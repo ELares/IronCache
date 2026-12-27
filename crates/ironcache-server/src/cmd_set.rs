@@ -35,9 +35,8 @@
 //!
 //! ## SSCAN cursor (KEYSPACE.md)
 //!
-//! For a HASHTABLE-encoded set, SSCAN reuses the SAME hash-ordered cursor mechanism the
-//! keyspace SCAN uses (`scan_plan`'s algorithm), applied to the set's OWN member table:
-//! members are ordered by the fixed-seed stable member hash ([`member_scan_hash`], the
+//! For a HASHTABLE-encoded set, SSCAN goes through the members in the order of their
+//! hashes: members are ordered by the fixed-seed stable member hash ([`member_scan_hash`], the
 //! command-layer analog of the store's `scan_hash`), the cursor is the resume threshold
 //! in that order, and an equal-hash group is never split. For a SMALL (intset/listpack)
 //! set, SSCAN returns the WHOLE set in ONE reply with next-cursor `0`, IGNORING COUNT
@@ -999,9 +998,7 @@ pub fn cmd_sscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 
 /// One bounded SSCAN batch over the set's `members` in ascending [`member_scan_hash`]
 /// order, starting after `cursor`, applying the MATCH glob. Returns the next cursor
-/// (`ScanCursor(0)` = complete) and the kept members. The set analog of the keyspace
-/// `scan_step` + `scan_plan` (the same cursor algorithm), at the command layer because the
-/// command layer cannot name the concrete store's `scan_plan` (the layering contract).
+/// (`ScanCursor(0)` = complete) and the kept members.
 ///
 /// `is_small` selects the Redis small-collection behavior: a SMALL (intset/listpack) set
 /// returns the WHOLE set in ONE batch with next-cursor 0, IGNORING COUNT; a hashtable set

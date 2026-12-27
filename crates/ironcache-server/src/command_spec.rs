@@ -75,11 +75,11 @@ pub const ICPUBSUB: &[u8] = b"__ICPUBSUB";
 /// string.
 pub const ICEXISTS: &[u8] = b"__ICEXISTS";
 
-/// The INTERNAL whole-keyspace verbs the cross-shard coordinator uses for the per-shard halves of
+/// The INTERNAL verbs with which the cross-shard coordinator asks the shard that has a slot for
 /// `CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` (#371, SLOT_KEY_ENUMERATION.md). NOT client commands:
-/// the serve-loop router rewrites a CLUSTER slot-scan into one of these and fans it out. Like
-/// [`ICEXISTS`] they are DELIBERATELY ABSENT from the [`spec_of`] registry (dispatched only via the
-/// whole-keyspace fan-out, which allow-lists them in its defense check).
+/// the serve-loop router rewrites a CLUSTER slot-scan into one of these. Like [`ICEXISTS`] they are
+/// DELIBERATELY ABSENT from the [`spec_of`] registry (they run like the whole-keyspace commands, which
+/// allow-list them in their defense check).
 pub const ICCOUNTKEYSINSLOT: &[u8] = b"__ICCOUNTKEYSINSLOT";
 /// See [`ICCOUNTKEYSINSLOT`]; this is the `GETKEYSINSLOT` (collect up to `<count>` keys) half.
 pub const ICGETKEYSINSLOT: &[u8] = b"__ICGETKEYSINSLOT";

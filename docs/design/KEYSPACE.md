@@ -1,8 +1,9 @@
 # Design: Generic keyspace commands and the SCAN cursor-stability contract
 
 Issue: #129. Decisions: ADR-0005 (per-shard map), ADR-0009 (behavioral
-equivalence), ADR-0011 (slot-ready). Related: #35 (per-slot hash table), #75
-(slot migration), #40 (DUMP/RESTORE consumers), #128 (per-type commands).
+equivalence), ADR-0011 (slot-ready), ADR-0047 (the order of a scan). Related: #35
+(per-slot hash table), #75 (slot migration), #40 (DUMP/RESTORE consumers), #128
+(per-type commands).
 
 ## Goal and scope
 
@@ -16,12 +17,13 @@ behavior, which is why it is owned here separately from #128.
 
 ### Generic commands
 
-`DEL`/`UNLINK` (multi-key delete; `UNLINK` enqueues large-value frees on the
-background reclamation queue, #51), `EXISTS` (counts), `TYPE`, `TOUCH`,
-`RANDOMKEY`, `RENAME`/`RENAMENX`, and `COPY` are compositions of the storage
-primitives (#34); cross-shard forms (a `RENAME`/`COPY` whose two keys differ in
-shard) go through the coordinator (#29). `KEYS` is supported but documented as
-O(N) and discouraged, exactly as in Redis.
+`DEL`/`UNLINK` (multi-key delete; both free the memory right away), `EXISTS`
+(counts), `TYPE`, `TOUCH`, `RANDOMKEY`, `RENAME`/`RENAMENX`, and `COPY` are
+compositions of the storage primitives (#34); cross-shard forms (a
+`RENAME`/`COPY` whose two keys differ in shard) go through the coordinator
+(#29). `KEYS` is supported but documented as O(N) and discouraged, exactly as in
+Redis: every shard goes through all of its keys once, and does nothing else
+meanwhile.
 
 ### SCAN cursor-stability contract
 
@@ -30,42 +32,72 @@ returned at least once; keys may be returned more than once; keys added or
 removed during the scan may or may not appear. The challenge is keeping this
 across a table resize.
 
+The server remembers nothing of a scan between two calls. So the cursor alone has
+to say where it goes on, and that place must still be the right one when tables
+have grown and shrunk in the meantime.
+
 Redis achieves it with reverse-binary-iteration over its dict bucket index, a
 trick tied to its bucket layout and its incremental two-table rehash
-[redis-dict-two-table-rehash]. IronCache's per-slot table is a stock `hashbrown`
-SwissTable (ADR-0005, #35) that resizes all-at-once, so the Redis bucket trick
-does not transfer. Instead the cursor is defined over the key hash, which a
-resize does not change:
+[redis-dict-two-table-rehash]. Here a scan goes through the keys in an order that
+no change of a table has any influence on (ADR-0047):
 
-- A SCAN cursor encodes the slot id (high bits) plus an intra-slot position: the
-  last FULL 64-bit key-hash returned, plus a small discriminator counting how many
-  keys sharing that exact hash were already emitted. Iteration within a slot
-  proceeds in ascending full-key-hash order, using the full hash recomputed from
-  the embedded key, never the truncated in-bucket tag. Resumption returns keys
-  whose hash is strictly greater than the cursor hash, plus any not-yet-emitted
-  keys whose hash equals the cursor hash (selected via the discriminator), so two
-  distinct keys that collide on the same 64-bit hash are never skipped. Because a
-  key's full hash is invariant across a `hashbrown` resize, this returns every key
-  present throughout the scan at least once regardless of any resize between calls,
-  including equal-hash keys. Keys inserted mid-scan may or may not appear; that is
-  within contract.
-- Because the shard is single-owner (ADR-0005), no locking is needed; SCAN runs as
-  bounded batches on the owning core (`COUNT` is a hint to batch size) and yields
-  between batches so it never stalls the core.
-- `HSCAN`/`SSCAN`/`ZSCAN` apply the same hash-ordered cursor within the
-  collection's own table; for small listpack-encoded collections (below the
-  ADR-0018 thresholds) the whole collection is returned in one reply with cursor
-  0, as Redis does.
+1. one shard after the other,
+2. on each shard one table of the database after the other (there are 256 of them
+   by default, #570),
+3. in each table by what the hashes of the keys begin with.
 
-### SCAN under slot migration
+A segment of a table (DASHTABLE.md) holds all of its keys whose hashes begin with
+the same bits. So a call takes whole segments, at most 64 keys each, until it has
+looked at `COUNT` keys or more. It finds the next one without looking at any other
+key: a call costs the same with a thousand keys as with a hundred million. When a
+segment is split or two of them are merged between two calls, the order stays the
+same. After a merge, keys may come again that the client has seen already.
 
-When a slot is being migrated out (#75), its keys move to another node; the
-cluster SCAN contract is that clients SCAN every node, so a node only owes the
-guarantee for slots it owns at the time. A slot migrating mid-scan is handled by
-the migration design (#75): the cursor's slot id lets the node report the slot as
-moved with a MOVED-style redirection [redis-cluster-moved-ask] (the client
-re-SCANs the new owner), so no key is silently dropped. This is why the cursor
-encodes the slot explicitly.
+If a shard has no more keys, the call goes on with the next one as long as it has
+looked at fewer than `COUNT` keys. So a client gets a small database with a single
+call, as from Redis, however many shards there are.
+
+The cursor is a number with these parts:
+
+| Bits | |
+|---|---|
+| 0 to 11 | a mark of the hash function |
+| 12 to 31 | the place in the table: what the hashes there begin with |
+| 32 to 39 | the shard |
+| 40 to 63 | the table |
+
+With 256 tables it is less than 2^48, because some clients read it as a
+floating-point number, which has 53 bits for this.
+
+**After a restart, or at another replica.** The hash function of the tables has a
+secret seed, so that nobody can choose keys that all end up in the same place, and
+every process has another one. So a place in a table only means something to the
+process that has made the cursor. The mark shows whether this is the one. If it is
+not, the call returns all keys of that table, whatever `COUNT` says, and the scan
+goes on with the next table. Which table a key is in is the same everywhere, so
+nothing is missed. For this there have to be as many shards and tables there as
+here. With fewer shards the answer is `-ERR invalid cursor`, or keys come again or
+are missed, and the client has to begin again.
+
+**What the order shows.** Whoever may run `SCAN` or `KEYS` sees which keys come
+together, and so a little of what the secret hash function does with them. The
+order of `HGETALL` and `SMEMBERS` shows the same.
+
+`HSCAN`, `SSCAN` and `ZSCAN` go through the members of one collection in the order
+of a hash that is the same everywhere, and the cursor is the next one of these
+hashes. For small listpack-encoded collections (below the ADR-0018 thresholds) the
+whole collection is returned in one reply with cursor 0, as Redis does. A large
+collection is sorted again for every call, which costs as much as reading all of
+it.
+
+### SCAN in a cluster
+
+As with Redis Cluster, a node only knows its own keys, and a client that wants all
+of them scans every primary. If a slot moves from a node that the client has not
+scanned yet to one that it has, the keys of that slot are missed. So whoever needs
+every key has to wait until no slots are about to move (`CLUSTER NODES` shows
+them). While a slot is on its way, the keys that the new node has already come
+from both nodes (REPLICATION.md, "Slots that move").
 
 ### DUMP / RESTORE
 
@@ -102,28 +134,14 @@ ENCODING) have one blob format to target, validated against the oracle
 > is the legacy ziplist-based list encodings (`RDB_TYPE_LIST_QUICKLIST` / `RDB_TYPE_LIST_ZIPLIST`, which
 > modern Redis never DUMPs), still refused as bad data.
 
-## Open questions
-
-- The exact cursor encoding bit-split (slot id, full-hash, and the equal-hash
-  discriminator) given 16384 slots [redis-cluster-hash-slots-16384] and a 64-bit
-  cursor, and whether very large slots need a secondary cursor field (a 64-bit
-  cursor may be too narrow to carry slot id + full hash + discriminator, so the
-  cursor encoding itself is an open question, possibly an opaque token rather than
-  a literal hash).
-- Hash-ordered iteration is REQUIRED for the guarantee, not optional: a
-  natural-table-order cursor position is meaningless after an all-at-once resize
-  (entries rehash to new buckets), so table order would break stability. The open
-  question is only the mechanism and its cost: a per-slot secondary index kept
-  sorted by hash, versus sorting each batch on the fly (O(n log n) per batch,
-  which is in tension with the bounded-batch yield property above), measured on
-  the harness (#8).
-
 ## Acceptance and test hooks
 
-- A SCAN that spans a resize returns every key present throughout at least once
-  (a property test that forces a `hashbrown` resize mid-scan, #98).
-- A SCAN that spans a slot migration drops no owned key and reports the migrated
-  slot so the client re-scans the new owner (#75 integration test).
+- A SCAN during which the tables grow or shrink returns every key that stays at
+  least once (`crates/ironcache-store/tests/index_growth.rs`), and so does one that
+  goes on after a restart or at another replica (`crates/ironcache-store/src/scan.rs`).
+- A call looks at `COUNT` keys or a few more, however many there are, and a small
+  database takes one call with any number of shards
+  (`crates/ironcache/tests/coordinator_stage1.rs`).
 - `DUMP` then `RESTORE` round-trips byte-identically and matches the oracle for
   every type (#97).
 

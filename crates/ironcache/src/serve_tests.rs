@@ -137,7 +137,7 @@ fn nothing_goes_on_its_own_during_a_pause() {
     adopt_process_memory_gauge(&gauge);
     let ctx = context_of(ironcache_config::Config::default());
     let (env, _, state) = timer_fixtures();
-    let store = Rc::new(RefCell::new(fresh_shard_store(16, "allkeys-lru", 0)));
+    let store = Rc::new(RefCell::new(fresh_shard_store(16, "allkeys-lru")));
     let now = UnixMillis(env.borrow().now_unix_millis());
     for i in 0..5_000 {
         let key = format!("k{i}").into_bytes();
@@ -200,7 +200,7 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
     let gauge = Arc::new(ironcache_observe::ProcessMemoryGauge::new());
     adopt_process_memory_gauge(&gauge);
     let (env, _, state) = timer_fixtures();
-    let store = Rc::new(RefCell::new(fresh_shard_store(16, "noeviction", 0)));
+    let store = Rc::new(RefCell::new(fresh_shard_store(16, "noeviction")));
     let now = UnixMillis(env.borrow().now_unix_millis());
     for i in 0..20_000 {
         let key = format!("k{i}").into_bytes();
@@ -644,7 +644,7 @@ async fn a_shard_hears_when_a_watch_of_its_keys_is_over() {
     assert_eq!(reply, ironcache_server::Value::ok());
     assert_eq!(conn.watch.len() + conn.watch_elsewhere.len(), keys.len());
 
-    end_watches(&shard_store(ctx.databases, "allkeys-lru", 0), &mut conn);
+    end_watches(&shard_store(ctx.databases, "allkeys-lru"), &mut conn);
     assert!(conn.watch.is_empty() && conn.watch_elsewhere.is_empty());
     release_watches(&inbox, &mut conn).await;
     assert!(conn.unwatch_elsewhere.is_empty());

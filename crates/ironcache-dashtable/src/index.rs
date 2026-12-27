@@ -73,9 +73,8 @@
 //!
 //! The table stores no hasher and draws no randomness: routing, splits, and iteration
 //! order are pure functions of the op history and the CALLER-supplied hashes. (The store
-//! feeds its per-run table hash here, exactly as it does hashbrown's explicit-hash API, and
-//! defends every ordering it exposes by sorting on its own fixed-seed `scan_hash` -- so
-//! per-run hash variance is invisible, on either backend.)
+//! feeds its per-run table hash here, exactly as it does hashbrown's explicit-hash API. The
+//! order in which `KEYS` and `SCAN` give the keys follows from that hash.)
 
 use core::mem::MaybeUninit;
 
@@ -92,6 +91,10 @@ const _: () = assert!(
     SEGMENT_CAP <= 64,
     "match_mask packs one match bit per slot into a u64"
 );
+
+/// How many of the first bits of a hash make a place ([`DashIndex::visit_from`]). The hashes in two
+/// different segments never differ in later bits only.
+pub const PLACE_BITS: u32 = MAX_GLOBAL_DEPTH as u32;
 
 /// Two buddy segments merge when they hold no more than this many records together. A segment
 /// splits when it is full, at [`SEGMENT_CAP`]; the gap between the two keeps a table that gains and
@@ -709,9 +712,27 @@ impl<T> DashIndex<T> {
 
     /// Iterate every live record. Walks [`Self::segments`] directly (each owned once), so
     /// an aliased segment is visited exactly once. Order is UNSPECIFIED, matching
-    /// hashbrown: the store sorts everything it exposes by its own fixed-seed scan hash.
+    /// hashbrown.
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.segments.iter().flat_map(Segment::iter)
+    }
+
+    /// Visit the records of one segment, and say where the next one begins (`None`: there is none).
+    /// This is for going through a table step by step while it changes.
+    ///
+    /// A place is what a hash begins with, its first [`PLACE_BITS`] bits. A segment has all the
+    /// records from one place up to another, and this visits the one that `place` is in. Splits and
+    /// merges change where segments begin and end, but the hash of a record stays the same. So a
+    /// walk that begins at 0 and goes on where each step says comes across every record that is
+    /// there from its beginning to its end. It may meet a record twice: after a merge the next
+    /// segment can begin before `place`.
+    pub fn visit_from(&self, place: u32, visit: impl FnMut(&T)) -> Option<u32> {
+        let entry = place >> (PLACE_BITS - u32::from(self.global_depth));
+        let segment = &self.segments[*self.directory.get(entry as usize)? as usize];
+        segment.iter().for_each(visit);
+        let places = 1 << (PLACE_BITS - u32::from(segment.local_depth));
+        let next = (place & !(places - 1)) + places;
+        (next < 1 << PLACE_BITS).then_some(next)
     }
 
     /// Double the directory: every entry is duplicated (`new[i] = old[i >> 1]`), so each
@@ -953,7 +974,7 @@ pub struct Absent;
 
 #[cfg(test)]
 mod tests {
-    use super::{DashIndex, Entry, SEGMENT_CAP};
+    use super::{DashIndex, Entry, PLACE_BITS, SEGMENT_CAP};
 
     /// The test record: key-in-object, like the store's `Entry` (key + payload in one
     /// object; the table stores only the object).
@@ -1135,6 +1156,80 @@ mod tests {
         assert_eq!(t.len(), n as usize);
     }
 
+    /// Go through `t` with [`DashIndex::visit_from`], and do `between` after every step.
+    fn walk(t: &mut DashIndex<Rec>, mut between: impl FnMut(&mut DashIndex<Rec>)) -> Vec<Vec<u64>> {
+        let mut steps = Vec::new();
+        let mut place = Some(0);
+        while let Some(at) = place {
+            let mut keys = Vec::new();
+            place = t.visit_from(at, |r| keys.push(r.key));
+            assert!(place.is_none_or(|next| next > at), "it goes on");
+            steps.push(keys);
+            between(t);
+        }
+        steps
+    }
+
+    #[test]
+    fn a_walk_visits_each_segment_once_and_in_the_order_of_the_hashes() {
+        let many = SEGMENT_CAP * if cfg!(miri) { 4 } else { 40 };
+        for n in [0, 1, SEGMENT_CAP, many] {
+            let mut t = DashIndex::new();
+            for k in 0..n as u64 {
+                insert(&mut t, k, k);
+            }
+            let steps = walk(&mut t, |_| ());
+            assert_eq!(steps.len(), t.segment_count().max(1));
+            let mut last = 0;
+            for keys in &steps {
+                assert!(keys.len() <= SEGMENT_CAP);
+                assert!(keys.iter().all(|&k| hash_of(k) > last));
+                last = keys.iter().map(|&k| hash_of(k)).max().unwrap_or(last);
+            }
+            let mut seen = steps.concat();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n as u64).collect::<Vec<_>>());
+            // There is nothing behind the last place.
+            for beyond in [1 << PLACE_BITS, u32::MAX] {
+                assert_eq!(t.visit_from(beyond, |_| panic!("a record")), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_walk_misses_nothing_while_segments_split_and_merge() {
+        let stay = SEGMENT_CAP as u64 * if cfg!(miri) { 2 } else { 10 };
+        let mut t = DashIndex::new();
+        for k in 0..stay {
+            insert(&mut t, k, k);
+        }
+        // Many others come during one walk, and go during the next one.
+        for come in [true, false, true, false] {
+            let before = t.segment_count();
+            let mut others = stay..stay * 5;
+            let steps = walk(&mut t, |t| {
+                for k in others.by_ref().take(stay as usize / 4) {
+                    if come {
+                        insert(t, k, k);
+                    } else {
+                        remove(t, k);
+                    }
+                }
+            });
+            assert!(others.is_empty());
+            let after = t.segment_count();
+            assert_eq!(after > 2 * before, come, "{before} segments, then {after}");
+            let mut seen = steps.concat();
+            seen.retain(|&k| k < stay);
+            seen.sort_unstable();
+            let visits = seen.len();
+            seen.dedup();
+            assert_eq!(seen, (0..stay).collect::<Vec<_>>());
+            // Some segment has grown at its beginning just when it was its turn.
+            assert_eq!(visits > seen.len(), !come);
+        }
+    }
+
     #[test]
     fn pathological_full_hash_collision_terminates_and_stays_correct() {
         // Every key hashes IDENTICALLY: splits cannot separate them, so the futility guard
@@ -1154,6 +1249,7 @@ mod tests {
             let got = t.find(0xDEAD_BEEF, |r| r.key == k).map(|r| r.val);
             assert_eq!(got, Some(k), "collided key {k} lost");
         }
+        assert_eq!(walk(&mut t, |_| ()), [(0..n).collect::<Vec<_>>()]);
         // And removal still works through the same collided hash. (`_` binding, the exact
         // shape the store uses -- it must bind RemovedVacancy here and hashbrown's
         // VacantEntry there.)

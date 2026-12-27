@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Integration tests for the additive [`Keyspace`] seam on the per-shard store
-//! (KEYSPACE.md): the hash-ordered SCAN cursor (including resize tolerance), KEYS via
-//! scan-to-completion, DBSIZE, RANDOMKEY, RENAME/RENAMENX/COPY/MOVE (value-object
-//! preservation), SWAPDB, FLUSHDB/FLUSHALL, and SCAN determinism.
+//! (KEYSPACE.md): SCAN while keys come and go, DBSIZE, RANDOMKEY, RENAME/RENAMENX/COPY/MOVE
+//! (value-object preservation), SWAPDB, FLUSHDB/FLUSHALL, and SCAN determinism.
 //!
-//! The forced equal-hash COLLISION case (two distinct keys sharing a 64-bit hash) is
-//! white-box and lives in the store crate's `scan_core_tests` (it needs hand-crafted
-//! hashes, which a black-box test cannot construct without inverting `scan_hash`).
+//! What a cursor means, and what a step costs, is tested in the store's `scan.rs`.
 
 use ironcache_storage::{
     DataType, Encoding, EncodingThresholds, ExpireWrite, Keyspace, ListValue, MoveMode,
     MoveOutcome, NewValue, ScanCursor, Store, UnixMillis,
 };
-use ironcache_store::ShardStore;
 use ironcache_store::kvobj::{KvObj, ListVal};
+use ironcache_store::{ShardStore, seed_hashes};
 use std::collections::HashSet;
 
 const NOW: UnixMillis = UnixMillis(1_000);
@@ -145,9 +142,8 @@ fn scan_under_delete_still_covers_surviving_keys() {
 fn scan_spans_a_forced_hashbrown_resize_and_returns_every_key() {
     // THE headline rehash-tolerance test: force the hashbrown map to GROW mid-scan
     // (insert enough keys to cross a power-of-two boundary), and assert every key
-    // present THROUGHOUT the scan is returned at least once. Because the SCAN cursor is
-    // ordered by the resize-invariant `scan_hash`, the order is identical before and
-    // after the resize, so no key is skipped.
+    // present THROUGHOUT the scan is returned at least once. A cursor names a place in
+    // the order of the hashes, which a resize does not change, so no key is skipped.
     let mut s = store();
     // Start with a modest set so the map has a small capacity.
     let initial: Vec<Vec<u8>> = (0..16).map(|i| format!("r:{i}").into_bytes()).collect();
@@ -187,35 +183,21 @@ fn scan_spans_a_forced_hashbrown_resize_and_returns_every_key() {
 }
 
 #[test]
-fn scan_order_is_identical_across_two_runs_and_a_resize() {
-    // Determinism (ADR-0003): the SCAN order is identical on two independent runs of the
-    // same key set, and identical whether or not the map has been grown (resize does not
-    // reorder, because scan_hash is resize-invariant).
-    let build = |grow: bool| -> Vec<Vec<u8>> {
-        let mut s = store();
-        for i in 0..50 {
+fn the_same_seed_and_the_same_commands_lead_to_the_same_order() {
+    // Determinism (ADR-0003).
+    let order = |seed| {
+        seed_hashes(seed);
+        let mut s = store().with_slots_per_db(1);
+        for i in 0..1_000 {
             set(&mut s, format!("o:{i}").as_bytes());
         }
-        if grow {
-            // Grow then shrink back to the same logical set: insert + delete extras, so
-            // the table capacity grew but the live set is identical.
-            for i in 1000..2000 {
-                set(&mut s, format!("x:{i}").as_bytes());
-            }
-            for i in 1000..2000 {
-                s.delete(0, format!("x:{i}").as_bytes(), NOW);
-            }
+        for i in (0..1_000).step_by(3) {
+            s.delete(0, format!("o:{i}").as_bytes(), NOW);
         }
         scan_all(&mut s, 0, 7, NOW)
-            .iter()
-            .map(|k| k.to_vec())
-            .collect()
     };
-    let a = build(false);
-    let b = build(false);
-    let c = build(true);
-    assert_eq!(a, b, "SCAN order identical across two runs");
-    assert_eq!(a, c, "SCAN order identical across a forced resize");
+    assert_eq!(order(1), order(1));
+    assert_ne!(order(1), order(2));
 }
 
 #[test]
@@ -536,21 +518,4 @@ fn flush_db_and_flush_all_empty_the_right_scope_and_account() {
         0,
         "accounting drops to zero after FLUSHALL"
     );
-}
-
-#[test]
-fn keys_via_scan_to_completion_equals_the_live_set() {
-    // KEYS == the SCAN-completed set (the command layer loops scan_step; here we mimic
-    // it directly to assert the store-level equivalence).
-    let mut s = store();
-    let keys: Vec<Vec<u8>> = (0..77).map(|i| format!("k:{i}").into_bytes()).collect();
-    for k in &keys {
-        set(&mut s, k);
-    }
-    let scanned: HashSet<Vec<u8>> = scan_all(&mut s, 0, 10, NOW)
-        .iter()
-        .map(|k| k.to_vec())
-        .collect();
-    let expected: HashSet<Vec<u8>> = keys.iter().cloned().collect();
-    assert_eq!(scanned, expected);
 }

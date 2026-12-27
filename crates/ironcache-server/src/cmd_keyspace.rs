@@ -24,6 +24,7 @@ use crate::glob::glob_match;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, key_slot};
 use ironcache_storage::{DataType, Keyspace, MoveMode, MoveOutcome, ScanCursor, Store, UnixMillis};
+use std::ops::ControlFlow;
 
 /// The default COUNT hint for SCAN when none is given (Redis SCAN default is 10).
 const SCAN_DEFAULT_COUNT: usize = 10;
@@ -112,11 +113,8 @@ pub fn cmd_unlink<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     del_generic(store, db, now, req, "unlink")
 }
 
-/// `KEYS pattern` -> an array of every live key whose bytes match the glob `pattern`.
-///
-/// O(N) and discouraged exactly as in Redis (it scans the whole keyspace): it loops
-/// [`Keyspace::scan_step`] to completion internally with the glob filter. The result
-/// order follows the SCAN hash order (Redis does not promise KEYS order either).
+/// `KEYS pattern` -> an array of every live key whose bytes match the glob `pattern`, in no
+/// particular order. It looks at every key, and the shard does nothing else meanwhile, as in Redis.
 pub fn cmd_keys<S: Store + Keyspace>(
     store: &mut S,
     db: u32,
@@ -126,32 +124,41 @@ pub fn cmd_keys<S: Store + Keyspace>(
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("keys"));
     }
-    let pattern = req.args[1].clone();
-    // Loop scan_step to completion (cursor 0 -> ... -> 0) with the glob filter. KEYS is
-    // O(N) and discouraged like Redis; a large COUNT per step keeps the loop count low.
-    let mut out: Vec<Value> = Vec::new();
-    let mut cursor = ScanCursor::START;
-    loop {
-        let (next, batch) =
-            store.scan_step(db, cursor, 256, now, |key, _ty| glob_match(&pattern, key));
-        for k in batch {
-            out.push(Value::bulk(k.into_vec()));
+    let mut keys = Vec::new();
+    store.visit_keys(db, now, |key| {
+        if glob_match(&req.args[1], key) {
+            keys.push(Value::bulk(key.to_vec()));
         }
-        if next.is_start() {
-            break;
-        }
-        cursor = next;
-    }
-    Value::Array(Some(out))
+        ControlFlow::Continue(())
+    });
+    Value::Array(Some(keys))
 }
 
 /// `SCAN cursor [MATCH pattern] [COUNT n] [TYPE t]` -> the 2-element reply
 /// `[next_cursor_bulkstring, [key bulkstrings...]]` (Redis SCAN reply shape).
 ///
 /// The cursor is the decimal wire token ([`ScanCursor`]); `0` starts and a returned
-/// `0` means complete. COUNT is a hint on keys EXAMINED (an empty batch with a
-/// non-zero cursor is legal). MATCH globs the key; TYPE filters by type name.
+/// `0` means complete. COUNT is a hint on keys EXAMINED: there may be some more of them, and
+/// an empty batch with a non-zero cursor is legal. MATCH globs the key; TYPE filters by type
+/// name.
 pub fn cmd_scan<S: Store + Keyspace>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    req: &Request,
+) -> Value {
+    match cmd_scan_part(store, db, now, req) {
+        Value::Array(Some(mut reply)) => {
+            reply.truncate(2);
+            Value::Array(Some(reply))
+        }
+        error => error,
+    }
+}
+
+/// `SCAN` on one shard of several, for the coordinator. The reply has a third part: how many of the
+/// `COUNT` keys this shard has left for the next one.
+pub fn cmd_scan_part<S: Store + Keyspace>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
@@ -206,7 +213,9 @@ pub fn cmd_scan<S: Store + Keyspace>(
         }
     }
 
+    let mut left = count;
     let (next, batch) = store.scan_step(db, cursor, count, now, |key, ty| {
+        left = left.saturating_sub(1);
         let type_ok = match type_filter {
             TypeFilter::Any => true,
             TypeFilter::Is(want) => ty == want,
@@ -220,10 +229,11 @@ pub fn cmd_scan<S: Store + Keyspace>(
         .into_iter()
         .map(|k| Value::bulk(k.into_vec()))
         .collect();
-    // The reply: [next_cursor_bulkstring, [key bulkstrings...]].
+    // The reply: [next_cursor_bulkstring, [key bulkstrings...], left].
     Value::Array(Some(vec![
         Value::bulk(next.to_token().into_bytes()),
         Value::Array(Some(keys)),
+        Value::Integer(left as i64),
     ]))
 }
 
@@ -279,72 +289,44 @@ pub fn cmd_dbsize<S: Store + Keyspace>(store: &mut S, db: u32, req: &Request) ->
     Value::Integer(store.db_len(db) as i64)
 }
 
-/// The per-`scan_step` examine batch for the slot-filter scans (the same large hint `KEYS` uses, so
-/// the loop count stays low over a big keyspace; `count`/`limit` bounds the RESULT, this bounds work
-/// per step).
-const KEYS_SCAN_BATCH: usize = 256;
-
-/// One shard's partial of `CLUSTER COUNTKEYSINSLOT <slot>` (#371, SLOT_KEY_ENUMERATION.md): the
-/// number of LIVE keys in `db` on THIS shard whose client cluster slot (`CRC16(hash_tag(key)) %
-/// 16384`, the `{hashtag}` rule) equals `slot`. The cross-shard coordinator SUMS the per-shard
-/// integers, exactly as it does for [`cmd_dbsize`].
-///
-/// Implemented as an on-demand scan over the [`Keyspace`] seam (NOT a maintained write-path index):
-/// it taxes only this cold admin call, never the write path or the standalone deployment (the
-/// command is cluster-mode-only). Lazily-expired keys are skipped by `scan_step`, so the count is
-/// what a client could actually read. O(keys in this shard's `db`).
+/// `CLUSTER COUNTKEYSINSLOT <slot>` on the shard that has the slot: the number of live keys in `db`
+/// whose cluster slot is `slot`. It looks at every key of the shard. Nothing keeps count of them while
+/// they are written, because that would cost every write something, and nobody but an administrator asks.
 #[must_use]
-pub fn count_keys_in_slot<S: Keyspace>(store: &mut S, db: u32, slot: u16, now: UnixMillis) -> u64 {
-    let mut total: u64 = 0;
-    let mut cursor = ScanCursor::START;
-    loop {
-        let (next, batch) = store.scan_step(db, cursor, KEYS_SCAN_BATCH, now, |key, _ty| {
-            key_slot(key) == slot
-        });
-        total += batch.len() as u64;
-        if next.is_start() {
-            break;
-        }
-        cursor = next;
-    }
-    total
+pub fn count_keys_in_slot<S: Keyspace>(store: &S, db: u32, slot: u16, now: UnixMillis) -> u64 {
+    let mut count = 0;
+    store.visit_keys(db, now, |key| {
+        count += u64::from(key_slot(key) == slot);
+        ControlFlow::Continue(())
+    });
+    count
 }
 
-/// One shard's partial of `CLUSTER GETKEYSINSLOT <slot> <count>` (#371, SLOT_KEY_ENUMERATION.md): up
-/// to `limit` LIVE keys in `db` on THIS shard whose client cluster slot equals `slot`, in the stable
-/// `scan_step` order (ADR-0003 determinism). The cross-shard coordinator CONCATENATES the per-shard
-/// vecs and truncates to the global `count`, exactly as it does for [`cmd_keys`]; a shard never needs
-/// to return more than `limit`, so it short-circuits once it has that many. O(keys examined until
-/// `limit` matches in this shard's `db`).
+/// `CLUSTER GETKEYSINSLOT <slot> <count>` on the shard that has the slot: up to `limit` live keys in `db`
+/// whose cluster slot is `slot`. As long as nothing changes these are the same ones every time.
 #[must_use]
 pub fn keys_in_slot<S: Keyspace>(
-    store: &mut S,
+    store: &S,
     db: u32,
     slot: u16,
     limit: usize,
     now: UnixMillis,
 ) -> Vec<Box<[u8]>> {
-    let mut out: Vec<Box<[u8]>> = Vec::new();
+    let mut keys: Vec<Box<[u8]>> = Vec::new();
     if limit == 0 {
-        return out;
+        return keys;
     }
-    let mut cursor = ScanCursor::START;
-    loop {
-        let (next, batch) = store.scan_step(db, cursor, KEYS_SCAN_BATCH, now, |key, _ty| {
-            key_slot(key) == slot
-        });
-        for k in batch {
-            out.push(k);
-            if out.len() >= limit {
-                return out;
-            }
+    store.visit_keys(db, now, |key| {
+        if key_slot(key) == slot {
+            keys.push(key.into());
         }
-        if next.is_start() {
-            break;
+        if keys.len() < limit {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
-        cursor = next;
-    }
-    out
+    });
+    keys
 }
 
 /// `RANDOMKEY` -> a pseudo-random live key, or null if the DB is empty. `pick` is the
@@ -714,13 +696,10 @@ mod tests {
         }
         store.insert_object(0, KvObj::from_bytes(b"{tag2}x", b"v", None));
 
-        assert_eq!(count_keys_in_slot(&mut store, 0, s1, now), 3);
-        assert_eq!(count_keys_in_slot(&mut store, 0, s2, now), 1);
+        assert_eq!(count_keys_in_slot(&store, 0, s1, now), 3);
+        assert_eq!(count_keys_in_slot(&store, 0, s2, now), 1);
         // A slot with no keys is 0, not an error.
-        assert_eq!(
-            count_keys_in_slot(&mut store, 0, an_empty_slot(s1, s2), now),
-            0
-        );
+        assert_eq!(count_keys_in_slot(&store, 0, an_empty_slot(s1, s2), now), 0);
         // The per-slot counts sum to the whole db (conservation: every key lands in exactly one slot).
         assert_eq!(u64::from(store.db_len(0) as u32), 4);
     }
@@ -737,7 +716,7 @@ mod tests {
         store.insert_object(0, KvObj::from_bytes(b"{tag2}x", b"v", None));
 
         // A generous limit returns exactly the 3 keys in s1, and ONLY those (not the s2 key).
-        let mut got: Vec<Vec<u8>> = keys_in_slot(&mut store, 0, s1, 10, now)
+        let mut got: Vec<Vec<u8>> = keys_in_slot(&store, 0, s1, 10, now)
             .into_iter()
             .map(Vec::from)
             .collect();
@@ -752,33 +731,32 @@ mod tests {
         );
 
         // The limit bounds the result; a 0 limit returns nothing.
-        assert_eq!(keys_in_slot(&mut store, 0, s1, 1, now).len(), 1);
-        assert!(keys_in_slot(&mut store, 0, s1, 0, now).is_empty());
+        assert_eq!(keys_in_slot(&store, 0, s1, 1, now).len(), 1);
+        assert!(keys_in_slot(&store, 0, s1, 0, now).is_empty());
 
         // Deterministic (ADR-0003): the same store state yields the same bounded prefix every call.
         assert_eq!(
-            keys_in_slot(&mut store, 0, s1, 2, now),
-            keys_in_slot(&mut store, 0, s1, 2, now)
+            keys_in_slot(&store, 0, s1, 2, now),
+            keys_in_slot(&store, 0, s1, 2, now)
         );
 
         // An empty slot yields no keys.
-        assert!(keys_in_slot(&mut store, 0, an_empty_slot(s1, s2), 10, now).is_empty());
+        assert!(keys_in_slot(&store, 0, an_empty_slot(s1, s2), 10, now).is_empty());
     }
 
     #[test]
     fn slot_partials_skip_lazily_expired_keys() {
         let mut store = test_store(1);
         let s = key_slot(b"tag");
-        // A key with a deadline in the past is lazily expired: scan_step skips it, so the slot
-        // count/keys exclude it (it matches what a client could read).
+        // A key whose deadline is in the past is not shown any more, although it is still there.
         store.insert_object(0, KvObj::from_bytes(b"{tag}live", b"v", None));
         store.insert_object(
             0,
             KvObj::from_bytes(b"{tag}dead", b"v", Some(UnixMillis(10))),
         );
         let now = UnixMillis(1000); // past the dead key's deadline.
-        assert_eq!(count_keys_in_slot(&mut store, 0, s, now), 1);
-        let keys = keys_in_slot(&mut store, 0, s, 10, now);
+        assert_eq!(count_keys_in_slot(&store, 0, s, now), 1);
+        let keys = keys_in_slot(&store, 0, s, 10, now);
         assert_eq!(keys.len(), 1);
         assert_eq!(&*keys[0], b"{tag}live");
     }

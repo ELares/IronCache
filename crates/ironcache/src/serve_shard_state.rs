@@ -12,7 +12,7 @@ use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking;
 use ironcache_server::{
-    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, MemoryLimit, Room, ScanCursor,
+    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, MemoryLimit, Room,
     ShardAccounting, TIMERS_PER_CYCLE, UnixMillis, make_room, maybe_hot_swap_policy,
 };
 use ironcache_storage::{ActiveExpiry, Admit};
@@ -168,8 +168,7 @@ pub(crate) fn ensure_shard_started(
     shard: usize,
 ) {
     let env = shard_env();
-    let reserved_bits = scan_reserved_bits(ctx.shards);
-    let store_rc = shard_store(ctx.databases, ctx.info.maxmemory_policy, reserved_bits);
+    let store_rc = shard_store(ctx.databases, ctx.info.maxmemory_policy);
     let state_rc = shard_state();
     let rt = TokioRuntime::new();
     spawn_expire_task(
@@ -460,20 +459,6 @@ fn refresh_process_memory_gauge() {
     });
 }
 
-/// The number of LOW `scan_hash` bits the cross-shard composite SCAN cursor must reserve
-/// for the shard index, given the total shard count (COORDINATOR.md #107, FIX 1). `0` for
-/// a single (or degenerate zero) shard server -- SCAN is then byte-identical to the
-/// pre-coordinator behavior (the inner cursor passes through verbatim) -- and
-/// [`ScanCursor::SHARD_BITS`] when more than one shard is configured, so `scan_step`
-/// returns BAND-ALIGNED next cursors the composite cursor round-trips losslessly.
-pub(crate) fn scan_reserved_bits(total_shards: usize) -> u32 {
-    if total_shards > 1 {
-        ScanCursor::SHARD_BITS
-    } else {
-        0
-    }
-}
-
 /// The per-DB store slot count (#570, `store-slots-per-db`) resolved from the boot config,
 /// defaulting to [`ironcache_store::DEFAULT_SLOTS_PER_DB`]. Set ONCE in `run_server_inner`
 /// before any shard spawns, then read by every per-shard store construction below. A
@@ -484,16 +469,12 @@ pub(crate) fn scan_reserved_bits(total_shards: usize) -> u32 {
 pub(crate) static STORE_SLOTS_PER_DB: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(ironcache_store::DEFAULT_SLOTS_PER_DB);
 
-/// Build a FRESH [`ShardStoreImpl`] with this shard's configured eviction policy, accounting,
-/// and scan-band width, WITHOUT caching it in the thread-local (unlike [`shard_store`], which
-/// builds-once-and-caches the LIVE store).
+/// Build a FRESH [`ShardStoreImpl`] with this shard's configured eviction policy and accounting,
+/// WITHOUT caching it in the thread-local (unlike [`shard_store`], which builds-once-and-caches the
+/// LIVE store).
 ///
 /// [`shard_store`] uses it, and tests that need another store of the same kind.
-pub(crate) fn fresh_shard_store(
-    databases: u32,
-    policy_name: &str,
-    reserved_bits: u32,
-) -> ShardStoreImpl {
+pub(crate) fn fresh_shard_store(databases: u32, policy_name: &str) -> ShardStoreImpl {
     // Build the shard's eviction policy from the configured name, seeding the Random variant
     // from THIS shard's Env RNG (ADR-0003: no std rand; the seed comes through the determinism
     // seam). The name was validated at config time, so map_policy_name cannot return None here;
@@ -507,29 +488,20 @@ pub(crate) fn fresh_shard_store(
     let gauge = PROCESS_MEMORY_GAUGE.with(|c| c.borrow().clone());
     let accounting = ShardAccounting::new(gauge.unwrap_or_default());
     let now = UnixMillis(env.borrow().now_unix_millis());
-    // The reserved-band width makes `scan_step` return band-aligned next cursors for the
-    // cross-shard composite cursor (0 on a single-shard server, so SCAN stays byte-identical to
-    // before the coordinator layer; FIX 1).
     ShardStore::with_hooks(databases, policy, accounting)
-        .with_scan_band_bits(reserved_bits)
         // The per-DB slot partition (#570): the configured (or default) slot count, published
         // by `run_server_inner` at boot. Bounds a table resize to ~one slot's entries.
         .with_slots_per_db(STORE_SLOTS_PER_DB.load(Ordering::Relaxed))
         .starting_at(now)
 }
 
-pub(crate) fn shard_store(
-    databases: u32,
-    policy_name: &str,
-    reserved_bits: u32,
-) -> Rc<RefCell<ShardStoreImpl>> {
+pub(crate) fn shard_store(databases: u32, policy_name: &str) -> Rc<RefCell<ShardStoreImpl>> {
     STORE.with(|cell| {
         let mut b = cell.borrow_mut();
         if b.is_none() {
             *b = Some(Rc::new(RefCell::new(fresh_shard_store(
                 databases,
                 policy_name,
-                reserved_bits,
             ))));
         }
         Rc::clone(b.as_ref().unwrap())

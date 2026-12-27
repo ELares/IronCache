@@ -57,6 +57,7 @@ mod hash;
 mod key_set;
 pub mod kvobj;
 pub mod ready;
+mod scan;
 
 /// A key with its value as it is in a table, and the same on its own ([`ShardStore::insert_object`]).
 pub use kvobj::{Entry, KvObj};
@@ -102,6 +103,7 @@ use ironcache_storage::{
     ValueRef, WatchEntry, allocated_size,
 };
 use std::hash::BuildHasher;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -116,25 +118,15 @@ enum Removal {
     Due,
 }
 
-/// The FIXED-SEED stable key hash that the SCAN cursor iterates in ascending order
-/// (KEYSPACE.md "the full hash recomputed from the embedded key"). It is a small
-/// dedicated wyhash-style mix over the raw key bytes (ADR-0003 determinism):
+/// A hash of a key that is the same in every process and at every time (ADR-0003). It says which table of
+/// its database a key is in ([`slot_index`]), and it orders the members of a collection for `SSCAN`,
+/// `HSCAN` and `ZSCAN`.
 ///
-/// - It is RECOMPUTABLE from the key bytes alone (the cursor encodes a position in
-///   this hash's order, and a resume re-derives every key's hash), so the iteration
-///   order is stable across calls and processes.
-/// - It is NOT `hashbrown`'s per-table hasher (a `RandomState` / per-table tag, which
-///   differs run-to-run and would break a multi-call SCAN), and NOT `std` `rand`.
-/// - Because the value depends ONLY on the key bytes, it is INVARIANT across a
-///   `hashbrown` all-at-once resize: a resize moves entries to new buckets but does
-///   not change any key's `scan_hash`, so a SCAN that spans a resize still visits
-///   every key present throughout in the same total order (the rehash-tolerance
-///   guarantee KEYSPACE.md mandates; reverse-binary bucket iteration is rejected
-///   there precisely because it is NOT resize-invariant for an all-at-once table).
+/// Inside a table the keys are found by another hash, which nobody can know ahead (`hash.rs`): with
+/// this one a client could choose keys that all land in the same place.
 ///
-/// The mix is the wyhash final-mix (a fixed 64-bit secret, deterministic, public
-/// domain), folded byte-by-byte so it is collision-resistant enough to spread keys
-/// across the 64-bit order while staying allocation-free and branch-light.
+/// Each byte is folded in with a multiplication, and the end is the finalizer of splitmix64, so that
+/// keys that are alike get hashes that are far apart.
 #[must_use]
 pub fn scan_hash(key: &[u8]) -> u64 {
     // wyhash-style: a fixed seed, then a per-byte fold through a 64-bit multiply-xor
@@ -180,116 +172,6 @@ fn slot_index(key: &[u8], slots: usize) -> usize {
     // low-bit mask. A single slot (`slots == 1`) masks to 0 (one table, the pre-#570
     // behavior).
     (scan_hash(key) as usize) & (slots - 1)
-}
-
-/// The result of the pure SCAN cursor-stepping core ([`scan_plan`]): which sorted
-/// keys to EXAMINE this batch (the borrow lives as long as the input `order`) and the
-/// next [`ScanCursor`] to return.
-struct ScanPlan<'a> {
-    /// The keys to examine this batch, in ascending (hash, bytes) order.
-    examined: Vec<&'a [u8]>,
-    /// The next cursor: `ScanCursor(0)` means the iteration is complete; otherwise the
-    /// `scan_hash` of the FIRST not-yet-examined key (the resume threshold).
-    next: ScanCursor,
-}
-
-/// The PURE SCAN cursor-stepping core over a pre-sorted `(scan_hash, key_bytes)`
-/// slice (KEYSPACE.md cursor-stability contract). Separated from the store so it can
-/// be unit-tested with HAND-CRAFTED hashes, including a FORCED equal-hash collision
-/// (two distinct keys sharing a 64-bit hash), without inverting [`scan_hash`].
-///
-/// ## The cursor invariant (and why a non-terminal cursor is never 0)
-///
-/// The cursor is the `scan_hash` of the NEXT not-yet-examined key (the resume
-/// THRESHOLD), with `>=` resume semantics; `ScanCursor(0)` is reserved for "complete".
-/// An equal-hash GROUP (all keys sharing one hash) is NEVER split across two calls:
-/// once a batch reaches its `count` budget, it keeps examining until the hash CHANGES,
-/// then stops at the group boundary. So the next cursor is always the hash at the
-/// START of a fresh, fully-un-examined group, and resuming at `hash >= cursor` returns
-/// every key of that group (the equal-hash discriminator is re-derived from the group
-/// boundary, needing no extra cursor field).
-///
-/// A non-terminal cursor is NEVER `0`: a key whose `scan_hash` is 0 sorts FIRST, so it
-/// is examined on the start batch (cursor 0 == start) and the next un-examined key
-/// then has a strictly greater hash. Thus a returned `ScanCursor(0)` unambiguously
-/// means complete, never "resume from the 0-hash key".
-///
-/// `count` bounds the keys EXAMINED (a hint, like Redis); `count == 0` is treated as
-/// 1 so progress is always made.
-///
-/// ## `band_bits`: BAND-ALIGNING the next cursor for the cross-shard composite cursor
-///
-/// `band_bits` is the number of LOW hash bits the cross-shard composite SCAN cursor
-/// CANNOT carry (it reserves them for the high shard-index field; see
-/// [`ScanCursor::SHARD_BITS`]). It is `0` on a single-shard server (the inner cursor
-/// passes through verbatim) and [`ScanCursor::SHARD_BITS`] when more than one shard is
-/// configured. When `band_bits > 0` the next cursor is rounded DOWN to its `2^band_bits`
-/// BAND FLOOR and a band is NEVER split across calls, so the composite cursor's truncating
-/// `inner >> band_bits` encode is LOSSLESS (the cleared low bits are already 0) and the
-/// cross-shard wire cursor strictly advances by at least one band -> termination. The
-/// inclusive `scan_hash >= cursor` resume re-includes the whole band start, so a band
-/// floor never skips an un-examined key.
-///
-/// With `band_bits == 0` (single shard) this is BYTE-IDENTICAL to the prior group-only
-/// logic: the stop rule degenerates to "hash changed" and the next cursor is the exact
-/// first un-examined hash, so single-shard SCAN tokens are unchanged.
-fn scan_plan<'a>(
-    order: &[(u64, &'a [u8])],
-    cursor: ScanCursor,
-    count: usize,
-    band_bits: u32,
-) -> ScanPlan<'a> {
-    let total = order.len();
-    // The resume position: the first key whose hash is >= the cursor. For the start
-    // cursor (0) that is index 0. Because a group/band is never split, `start` always
-    // lands on a group/band boundary, so `>=` returns the whole resumed group/band.
-    let start = if cursor.is_start() {
-        0
-    } else {
-        order.partition_point(|&(h, _)| h < cursor.0)
-    };
-    if start >= total {
-        return ScanPlan {
-            examined: Vec::new(),
-            next: ScanCursor::START,
-        };
-    }
-
-    // The BAND of a hash: with band_bits==0 a band IS the exact hash (today's group
-    // boundary); with band_bits>0 it is the hash with its low band_bits bits cleared, so
-    // all hashes in one 2^band_bits window share a band. `>> band_bits` is the band id
-    // (a u32 shift of 0 is the identity, so band_bits==0 yields the raw hash).
-    let band = |h: u64| h >> band_bits;
-
-    let count = count.max(1);
-    let mut examined: Vec<&'a [u8]> = Vec::new();
-    let mut i = start;
-    let mut n = 0usize;
-    while i < total {
-        let (h, key) = order[i];
-        // Stop once the per-call budget is spent AND we are at a BAND boundary (the band
-        // differs from the last examined key), so a band (and, with band_bits==0, an
-        // equal-hash group) is never split across two calls.
-        if n >= count && i > start && band(h) != band(order[i - 1].0) {
-            break;
-        }
-        examined.push(key);
-        n += 1;
-        i += 1;
-    }
-
-    // The next cursor: 0 (complete) if we consumed the whole order; otherwise the BAND
-    // FLOOR of the first un-examined key. The floor is `(hash >> band_bits) << band_bits`
-    // (with band_bits==0 it is the exact hash, today's behavior). The floor is always a
-    // strictly-greater band start than the prior batch's last band, never inside it. A
-    // non-terminal band floor for a non-start position is never 0 because a 0-band key
-    // sorts FIRST and is examined on the start batch (see the cursor invariant doc).
-    let next = if i >= total {
-        ScanCursor::START
-    } else {
-        ScanCursor(band(order[i].0) << band_bits)
-    };
-    ScanPlan { examined, next }
 }
 
 /// A boxed ring-drain callback for the #515 zero-copy fence, wrapped so it satisfies the
@@ -447,14 +329,6 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// case, no WATCH active) the funnel notify does a single integer check and returns;
     /// the non-watching hot path pays ~one branch.
     watched_count: usize,
-    /// The number of LOW `scan_hash` bits the cross-shard composite SCAN cursor reserves
-    /// for the shard index, so [`Self::scan_step`] returns BAND-ALIGNED next cursors that
-    /// the coordinator's `compose`/`decompose` round-trips LOSSLESSLY (COORDINATOR.md
-    /// #107). It is `0` on a single-shard server (`scan_step` is then byte-identical to
-    /// the pre-coordinator behavior: the exact next-key hash, no band rounding) and
-    /// [`ScanCursor::SHARD_BITS`] when more than one shard is configured. Set ONCE at
-    /// construction from the boot shard count; the store reads no shard topology otherwise.
-    scan_band_bits: u32,
     /// The table where the search for keys to evict goes on (see [`evict`]): table
     /// `hand % slots` of database `hand / slots`.
     hand: usize,
@@ -579,10 +453,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             watch_versions: HashMap::new(),
             version_clock: 0,
             watched_count: 0,
-            // Default 0: a single-shard server (and every test fixture) gets the
-            // pre-coordinator byte-identical SCAN behavior. The boot path sets the real
-            // reserved-band width via [`Self::with_scan_band_bits`] when shards > 1.
-            scan_band_bits: 0,
             hand: 0,
             victims: Vec::new(),
             // Filled in step with `dbs`, on each DB's first write.
@@ -600,25 +470,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // behavior. The boot/serve path installs the live snapshot via `set_encoding_thresholds`.
             encoding_thresholds: EncodingThresholds::defaults(),
         }
-    }
-
-    /// Set the cross-shard SCAN reserved-band width (a CONSUMING builder, COORDINATOR.md
-    /// #107). The boot path calls this with [`ScanCursor::SHARD_BITS`] when the server
-    /// runs more than one shard, so [`Self::scan_step`] returns BAND-ALIGNED next cursors
-    /// the coordinator's composite cursor round-trips losslessly; it stays `0` for a
-    /// single-shard server (SCAN is then byte-identical to the pre-coordinator behavior).
-    ///
-    /// `bits` MUST be `< 64` (it is a hash right-shift amount); the only callers pass `0`
-    /// or `ScanCursor::SHARD_BITS` (8). Builder form so the common constructors keep their
-    /// signatures and every existing test fixture is unaffected (defaults to `0`).
-    #[must_use]
-    pub fn with_scan_band_bits(mut self, bits: u32) -> Self {
-        debug_assert!(
-            bits < 64,
-            "scan_band_bits is a hash shift amount, must be < 64"
-        );
-        self.scan_band_bits = bits;
-        self
     }
 
     /// Set the per-DB slot partition count (#570, a CONSUMING builder, the tunability-tenet
@@ -1694,24 +1545,6 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
 }
 
 impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
-    /// One bounded SCAN batch in ascending [`scan_hash`] order (KEYSPACE.md). See the
-    /// trait method docs for the contract; the resume predicate matches KEYSPACE.md
-    /// exactly: a key is emitted iff `scan_hash(k) > cursor_hash` OR
-    /// (`scan_hash(k) == cursor_hash` AND `k_bytes > last_emitted_bytes_at_that_hash`),
-    /// so two distinct keys colliding on the same 64-bit hash are BOTH returned.
-    ///
-    /// The cursor's integer IS the last-emitted `scan_hash` (PR-4a single-slot: the
-    /// reserved slot high-bits are zero). The equal-hash discriminator is NOT carried
-    /// in the integer; instead, on resume, same-hash keys whose bytes sort at or before
-    /// the largest already-emitted-at-that-hash are skipped, which re-derives the
-    /// discriminator from the key bytes without widening the wire token.
-    ///
-    /// Implementation: build the sorted `(scan_hash, key)` view of the live db ONCE per
-    /// call (O(n log n), the "sort each batch on the fly" mechanism KEYSPACE.md names),
-    /// binary-search to the resume point, then examine up to `count` keys applying the
-    /// `keep` filter, skipping lazily-expired ones. Because `scan_hash` is
-    /// resize-invariant, the sorted order is identical before and after a `hashbrown`
-    /// resize, so iteration is total across a resize.
     fn scan_step(
         &mut self,
         db: u32,
@@ -1720,59 +1553,31 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
         now: UnixMillis,
         mut keep: impl FnMut(&[u8], DataType) -> bool,
     ) -> (ScanCursor, Vec<Box<[u8]>>) {
-        let db_idx = self.db_index(db);
-        let Some(slots) = self.dbs.get(db_idx) else {
-            return (ScanCursor::START, Vec::new());
-        };
-
-        // The sorted (scan_hash, key_bytes) view over EVERY slot table of the DB (#570).
-        // `scan_hash` is recomputed from the key bytes (read out of each entry), NOT from
-        // the table's internal hasher, so the order is stable across calls and across a
-        // resize (KEYSPACE.md). It is also SLOT-INDEPENDENT: partitioning the DB into slots
-        // does not change any key's `scan_hash`, so the MERGED order over all slots is
-        // byte-identical to the pre-#570 single table's, and the cursor stays the exact same
-        // `scan_hash` threshold. That is why the per-slot split needs NO cursor-format change:
-        // SCAN still returns every key exactly once across pages, and the wire token and the
-        // cross-shard composite cursor are unchanged. Sorting by (hash, bytes) gives a total
-        // order even for equal-hash keys. Each `&[u8]` borrows the key INSIDE its entry.
-        let mut order: Vec<(u64, &[u8])> = slots
-            .iter()
-            .flat_map(|t| t.iter())
-            .map(|e| (scan_hash(e.key()), e.key()))
-            .collect();
-        if order.is_empty() {
-            // Empty (or untouched) db -> complete immediately (cursor 0).
-            return (ScanCursor::START, Vec::new());
-        }
-        order.sort_unstable();
-
-        // Walk the sorted order, choosing which keys to EXAMINE this batch and what the
-        // next cursor is (the pure cursor-stepping core, unit-tested in isolation). The
-        // shard's `scan_band_bits` makes the next cursor BAND-ALIGNED for the cross-shard
-        // composite cursor (0 on a single-shard server -> byte-identical to before).
-        let plan = scan_plan(&order, cursor, count, self.scan_band_bits);
-
-        // Realize the plan: for each examined key, skip a lazily-expired one (the lazy
-        // backstop / active drain reclaim it; SCAN never returns it) and apply the
-        // MATCH/TYPE `keep` filter BEFORE cloning the key into the result.
-        let mut kept: Vec<Box<[u8]>> = Vec::with_capacity(plan.examined.len());
-        for &key in &plan.examined {
-            // Re-find the entry in ITS slot table (#570); the `order`/`plan.examined` slices
-            // borrow the keys inside the entries, and `self.slot_table` / `self.hasher` are
-            // further shared borrows, so all the immutable borrows coexist.
-            if let Some(obj) = self
-                .slot_table(db_idx, key)
-                .and_then(|t| t.find(self.hasher.hash_one(key), |e| e.key() == key))
-            {
-                if obj.is_expired(now) {
-                    continue;
-                }
-                if keep(key, obj.data_type()) {
-                    kept.push(key.to_vec().into_boxed_slice());
-                }
+        let tables = &self.dbs[self.db_index(db)];
+        let mut kept = Vec::new();
+        let next = scan::step(tables, &self.hasher, cursor, count, |entry| {
+            if !entry.is_expired(now) && keep(entry.key(), entry.data_type()) {
+                kept.push(entry.key().into());
             }
-        }
-        (plan.next, kept)
+        });
+        (next, kept)
+    }
+
+    fn visit_keys(
+        &self,
+        db: u32,
+        now: UnixMillis,
+        mut visit: impl FnMut(&[u8]) -> ControlFlow<()>,
+    ) {
+        let tables = self.dbs[self.db_index(db)].iter();
+        let mut entries = tables.flat_map(|table| table.iter());
+        let _ = entries.try_for_each(|entry| {
+            if entry.is_expired(now) {
+                ControlFlow::Continue(())
+            } else {
+                visit(entry.key())
+            }
+        });
     }
 
     fn db_len(&self, db: u32) -> usize {
@@ -1790,34 +1595,9 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
     }
 
     fn random_key(&mut self, db: u32, pick: u64, now: UnixMillis) -> Option<Box<[u8]>> {
-        let db_idx = self.db_index(db);
-        let slots = self.dbs.get(db_idx)?;
-        // Total count across every slot table of the DB (#570).
-        let n: usize = slots.iter().map(|t| t.len()).sum();
-        if n == 0 {
-            return None;
-        }
-        // The caller drew `pick` from the Env RNG (ADR-0003: the store reads no RNG).
-        // Map it to a starting index, then probe forward DETERMINISTICALLY in the
-        // sorted scan order, skipping expired keys, so an expired key at the picked
-        // position does not yield `None` while live keys remain. The order carries the
-        // key + its live/expired flag so no re-lookup is needed. Merged over all slots so
-        // the sorted order (and thus the deterministic pick) is slot-independent.
-        let mut order: Vec<(&[u8], bool)> = slots
-            .iter()
-            .flat_map(|t| t.iter())
-            .map(|e| (e.key(), e.is_expired(now)))
-            .collect();
-        order.sort_unstable_by(|a, b| scan_hash(a.0).cmp(&scan_hash(b.0)).then(a.0.cmp(b.0)));
-        let start = (pick % n as u64) as usize;
-        for off in 0..n {
-            let idx = (start + off) % n;
-            let (key, expired) = order[idx];
-            if !expired {
-                return Some(key.to_vec().into_boxed_slice());
-            }
-        }
-        None
+        let tables = &self.dbs[self.db_index(db)];
+        let entry = scan::pick(tables, pick, |entry| !entry.is_expired(now))?;
+        Some(entry.key().into())
     }
 
     fn flush_db(&mut self, db: u32) -> u64 {
@@ -2327,207 +2107,6 @@ pub fn process_memory() -> (u64, u64) {
 }
 
 #[cfg(test)]
-mod scan_core_tests {
-    //! White-box unit tests for the SCAN cursor primitives ([`scan_hash`],
-    //! [`scan_plan`]) that need HAND-CRAFTED hashes (a forced equal-hash collision),
-    //! which the black-box `tests/keyspace.rs` integration tests cannot construct
-    //! without inverting `scan_hash`.
-
-    use super::{ScanCursor, scan_hash, scan_plan};
-
-    /// Build a sorted `(hash, key)` order from explicit `(hash, key)` pairs (the input
-    /// shape `scan_plan` consumes). Sorts by (hash, bytes) like the store does.
-    fn order(pairs: &[(u64, &'static [u8])]) -> Vec<(u64, &'static [u8])> {
-        let mut v = pairs.to_vec();
-        v.sort_unstable();
-        v
-    }
-
-    /// Drive `scan_plan` to completion and collect every examined key, asserting the
-    /// cursor terminates at 0. Returns the examined keys in emission order.
-    fn drive(order: &[(u64, &'static [u8])], count: usize) -> Vec<&'static [u8]> {
-        drive_bands(order, count, 0)
-    }
-
-    /// Drive `scan_plan` to completion with an explicit `band_bits` reserved-band width
-    /// (the cross-shard composite-cursor case). Asserts the cursor terminates at 0; the
-    /// loop bound is GENEROUS (each step advances at least one band, but a band may take
-    /// several COUNT-bounded calls when keys share a band, so allow extra iterations).
-    fn drive_bands(
-        order: &[(u64, &'static [u8])],
-        count: usize,
-        band_bits: u32,
-    ) -> Vec<&'static [u8]> {
-        let mut out = Vec::new();
-        let mut cursor = ScanCursor::START;
-        // A generous loop bound so a cursor bug fails the test rather than hangs.
-        for _ in 0..(order.len() * 2 + 4) {
-            let plan = scan_plan(order, cursor, count, band_bits);
-            out.extend(plan.examined.iter().copied());
-            if plan.next.is_start() {
-                return out;
-            }
-            // Band-alignment invariant: a non-terminal next cursor has its low band_bits
-            // bits cleared, so the composite cursor's `>> band_bits` encode is lossless.
-            if band_bits > 0 {
-                let low_mask = (1u64 << band_bits) - 1;
-                assert_eq!(
-                    plan.next.0 & low_mask,
-                    0,
-                    "next cursor must be band-aligned (low band_bits clear)"
-                );
-            }
-            // Strict forward progress: the cursor must advance.
-            assert!(plan.next.0 > cursor.0, "cursor must strictly advance");
-            cursor = plan.next;
-        }
-        panic!("scan_plan did not terminate (cursor never returned 0)");
-    }
-
-    #[test]
-    fn scan_hash_is_deterministic_and_pure() {
-        // Recomputable from the key bytes alone: the same bytes always hash the same,
-        // across calls (and, by construction, processes). Different bytes differ.
-        assert_eq!(scan_hash(b"alpha"), scan_hash(b"alpha"));
-        assert_ne!(scan_hash(b"alpha"), scan_hash(b"beta"));
-        assert_ne!(scan_hash(b""), scan_hash(b"\0"));
-    }
-
-    #[test]
-    fn empty_order_completes_immediately() {
-        let plan = scan_plan(&[], ScanCursor::START, 10, 0);
-        assert!(plan.examined.is_empty());
-        assert!(plan.next.is_start(), "empty -> cursor 0 (complete)");
-    }
-
-    #[test]
-    fn full_iteration_visits_every_key_once_small_count() {
-        // Distinct hashes; COUNT 1 still completes and visits each key exactly once.
-        let o = order(&[(30, b"c"), (10, b"a"), (20, b"b"), (40, b"d")]);
-        let visited = drive(&o, 1);
-        assert_eq!(visited, vec![&b"a"[..], b"b", b"c", b"d"]);
-    }
-
-    #[test]
-    fn forced_equal_hash_collision_returns_both_keys() {
-        // THE forced-collision test: two DISTINCT keys sharing the same 64-bit hash
-        // (impossible to find by inverting scan_hash, so constructed here). The
-        // equal-hash group must NEVER be split and BOTH keys must be returned, even
-        // with COUNT 1 (the group is emitted whole once reached).
-        let o = order(&[(7, b"k1"), (7, b"k2"), (9, b"z")]);
-        let visited = drive(&o, 1);
-        assert!(visited.contains(&&b"k1"[..]), "k1 (collision) returned");
-        assert!(visited.contains(&&b"k2"[..]), "k2 (collision) returned");
-        assert!(visited.contains(&&b"z"[..]));
-        assert_eq!(visited.len(), 3, "every key returned exactly once");
-    }
-
-    #[test]
-    fn equal_hash_group_is_never_split_across_calls() {
-        // A group of 3 keys at hash 5, then one at hash 8. With COUNT 1 the first call
-        // must emit the WHOLE hash-5 group (never split), then a second call the hash-8
-        // key. The returned cursor after the first call is the hash-8 group start (8),
-        // never a value inside the hash-5 group.
-        let o = order(&[(5, b"a"), (5, b"b"), (5, b"c"), (8, b"d")]);
-        let plan1 = scan_plan(&o, ScanCursor::START, 1, 0);
-        assert_eq!(
-            plan1.examined.len(),
-            3,
-            "whole equal-hash group in one batch"
-        );
-        assert_eq!(
-            plan1.next,
-            ScanCursor(8),
-            "cursor resumes at the next group"
-        );
-        let plan2 = scan_plan(&o, plan1.next, 1, 0);
-        assert_eq!(plan2.examined, vec![&b"d"[..]]);
-        assert!(plan2.next.is_start(), "complete after the last group");
-    }
-
-    #[test]
-    fn non_terminal_cursor_is_never_zero_even_with_a_zero_hash_key() {
-        // A key whose scan_hash is 0 sorts FIRST and is examined on the start batch, so
-        // the next cursor is strictly greater than 0. A returned 0 thus unambiguously
-        // means complete, never "resume from the 0-hash key".
-        let o = order(&[(0, b"zero"), (1, b"one"), (2, b"two")]);
-        let plan = scan_plan(&o, ScanCursor::START, 1, 0);
-        assert!(
-            plan.examined.contains(&&b"zero"[..]),
-            "0-hash key examined first"
-        );
-        assert!(
-            !plan.next.is_start(),
-            "next cursor is non-zero (more remain)"
-        );
-        assert_ne!(plan.next, ScanCursor(0));
-        // Driving to completion still visits all three exactly once.
-        let visited = drive(&o, 1);
-        assert_eq!(visited.len(), 3);
-    }
-
-    #[test]
-    fn count_is_a_hint_examined_count_bounds_the_batch() {
-        // With distinct hashes and COUNT 2, the first batch examines exactly 2 keys.
-        let o = order(&[(1, b"a"), (2, b"b"), (3, b"c"), (4, b"d"), (5, b"e")]);
-        let plan = scan_plan(&o, ScanCursor::START, 2, 0);
-        assert_eq!(plan.examined.len(), 2);
-        assert_eq!(plan.next, ScanCursor(3), "resume at the 3rd key's hash");
-    }
-
-    #[test]
-    fn band_aligned_next_cursor_clears_low_bits() {
-        // FIX 1: with band_bits=8 the next cursor is the BAND FLOOR of the first
-        // un-examined key (low 8 bits cleared), so the composite cursor's `>> 8` encode
-        // is LOSSLESS. Two keys share the band [0x100, 0x1FF]; the next un-examined key
-        // 0x205 floors to 0x200.
-        let o = order(&[(0x105, b"a"), (0x1A0, b"b"), (0x205, b"c")]);
-        let plan = scan_plan(&o, ScanCursor::START, 1, 8);
-        // The whole [0x100, 0x1FF] band must be emitted in the first batch (a band is
-        // never split), and the next cursor is the floor of 0x205 -> 0x200.
-        assert_eq!(plan.examined.len(), 2, "whole band emitted, never split");
-        assert_eq!(
-            plan.next,
-            ScanCursor(0x200),
-            "next cursor is the band floor"
-        );
-        assert_eq!(plan.next.0 & 0xFF, 0, "low 8 bits cleared (band-aligned)");
-    }
-
-    #[test]
-    fn dense_band_terminates_and_visits_every_key_with_band_bits() {
-        // FIX 1 (the regression guard at the cursor-core level): a DENSE 256-band -- many
-        // keys whose hashes share the top 56 bits (all in band 0x300 = [0x300, 0x3FF]) --
-        // plus keys outside it. With band_bits=8 and COUNT 1 the loop MUST terminate (the
-        // band-aligned cursor strictly advances by >= one band, never re-floors into the
-        // same band forever) and visit every key. Before the band-alignment fix, the
-        // non-aligned next cursor inside a dense band would not advance the composite
-        // cursor and the SCAN loop would never terminate.
-        let dense: Vec<(u64, &'static [u8])> = vec![
-            (0x300, b"d0"),
-            (0x305, b"d1"),
-            (0x310, b"d2"),
-            (0x3AB, b"d3"),
-            (0x3FF, b"d4"),
-            (0x100, b"before"),
-            (0x900, b"after0"),
-            (0x9FF, b"after1"),
-        ];
-        let o = order(&dense);
-        // COUNT 1 (the worst case) and COUNT 3, both must terminate + cover.
-        for count in [1usize, 3] {
-            let visited = drive_bands(&o, count, 8);
-            let mut got: Vec<&[u8]> = visited.clone();
-            got.sort_unstable();
-            got.dedup();
-            let mut expect: Vec<&[u8]> = dense.iter().map(|&(_, k)| k).collect();
-            expect.sort_unstable();
-            assert_eq!(got, expect, "every key visited (count={count})");
-        }
-    }
-}
-
-#[cfg(test)]
 mod policy_swap_tests {
     //! The additive [`PolicySwap`](ironcache_storage::PolicySwap) hot-swap on the
     //! concrete [`ShardStore`] (CONFIG.md `maxmemory-policy` hot-swap, PR-4b). Proves
@@ -2875,6 +2454,15 @@ mod slot_tests {
                 "read/scan must not allocate untouched db {db}"
             );
         }
+    }
+
+    #[test]
+    fn scan_hash_is_deterministic_and_pure() {
+        // Recomputable from the key bytes alone: the same bytes always hash the same,
+        // in every process and in every version: a SCAN may go on in another one.
+        assert_eq!(scan_hash(b"alpha"), 7_346_145_166_371_445_645);
+        assert_ne!(scan_hash(b"alpha"), scan_hash(b"beta"));
+        assert_ne!(scan_hash(b""), scan_hash(b"\0"));
     }
 
     #[test]

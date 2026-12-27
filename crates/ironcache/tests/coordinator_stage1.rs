@@ -210,16 +210,18 @@ async fn keys(client: &mut TcpStream, buf: &mut Vec<u8>, pattern: &str) -> Vec<V
 }
 
 /// Drive a full cross-shard SCAN loop (cursor 0 until a returned cursor of "0"),
-/// collecting every key seen. `opts` is the option tail (MATCH/COUNT/TYPE), if any. Caps
-/// the iteration count so an infinite loop FAILS the test rather than hangs.
-async fn scan_all(client: &mut TcpStream, buf: &mut Vec<u8>, opts: &[&[u8]]) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+/// collecting the keys of every call. `opts` is the option tail (MATCH/COUNT/TYPE), if any.
+/// Caps the iteration count so an infinite loop FAILS the test rather than hangs.
+async fn scan_steps(
+    client: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    opts: &[&[u8]],
+) -> Vec<Vec<Vec<u8>>> {
+    let mut steps = Vec::new();
     let mut cursor = b"0".to_vec();
-    let mut iterations = 0u32;
     loop {
-        iterations += 1;
         assert!(
-            iterations < 100_000,
+            steps.len() < 100_000,
             "SCAN did not terminate (infinite loop): cursor stuck"
         );
         let mut parts: Vec<&[u8]> = vec![b"SCAN", cursor.as_slice()];
@@ -228,25 +230,24 @@ async fn scan_all(client: &mut TcpStream, buf: &mut Vec<u8>, opts: &[&[u8]]) -> 
         let Resp::Array(Some(items)) = read_reply(client, buf).await else {
             panic!("SCAN reply not an array");
         };
-        assert_eq!(items.len(), 2, "SCAN reply must be [cursor, keys]");
-        let mut it = items.into_iter();
-        let next = match it.next().unwrap() {
-            Resp::Bulk(Some(b)) => b,
-            other => panic!("SCAN cursor not a bulk string: {other:?}"),
+        let [Resp::Bulk(Some(next)), Resp::Array(Some(keys))] = &items[..] else {
+            panic!("SCAN reply must be [cursor, keys]: {items:?}");
         };
-        if let Resp::Array(Some(keys)) = it.next().unwrap() {
-            for k in keys {
-                if let Resp::Bulk(Some(b)) = k {
-                    out.push(b);
-                }
-            }
-        }
+        let keys = keys.iter().map(|key| match key {
+            Resp::Bulk(Some(key)) => key.clone(),
+            other => panic!("not a key: {other:?}"),
+        });
+        steps.push(keys.collect());
         if next == b"0" {
-            break;
+            return steps;
         }
-        cursor = next;
+        cursor.clone_from(next);
     }
-    out
+}
+
+/// The same, all keys in one list.
+async fn scan_all(client: &mut TcpStream, buf: &mut Vec<u8>, opts: &[&[u8]]) -> Vec<Vec<u8>> {
+    scan_steps(client, buf, opts).await.concat()
 }
 
 #[test]
@@ -925,8 +926,8 @@ fn scan_full_loop_visits_every_key_across_shards_exactly_covering_the_set() {
 #[test]
 fn whole_keyspace_shards_one_parity() {
     // shards == 1 parity: the whole-keyspace commands behave exactly as the single-shard
-    // path (fan_out_all degenerates to the local call; the SCAN composite cursor == the
-    // inner cursor, byte-identical). DBSIZE/KEYS/SCAN/FLUSH all work on one shard.
+    // path (fan_out_all degenerates to the local call). DBSIZE/KEYS/SCAN/FLUSH all work on
+    // one shard.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -965,67 +966,67 @@ fn whole_keyspace_shards_one_parity() {
 }
 
 #[test]
-fn scan_count_one_terminates_and_covers_every_key_the_band_advance_regression() {
-    // THE FIX 1 regression guard end to end (the critical one): a full cross-shard SCAN
-    // loop with COUNT 1 -- the WORST case, forcing the per-shard step to return a fresh
-    // (band-aligned) cursor on every single key -- over several hundred keys spanning all
-    // shards MUST (a) TERMINATE within scan_all's hard iteration cap (no infinite loop),
-    // (b) cover the FULL key set (every key visited at least once, no shard starved, no
-    // key skipped), (c) reach cursor 0 only after every shard.
-    //
-    // This exercises the band-ADVANCE path the composite cursor depends on: each step
-    // packs `compose(shard, band_floor)` and the next call `decompose`s it back; FIX 1
-    // makes the per-shard cursor band-aligned so that `>> 8` truncation is lossless and
-    // the wire cursor strictly advances. A genuine in-band hash collision (two keys
-    // sharing the top 56 scan_hash bits) is astronomically rare for real keys, so the
-    // *hand-crafted* dense band lives in the scan_plan unit tests
-    // (`band_aligned_next_cursor_clears_low_bits`,
-    // `dense_band_terminates_and_visits_every_key_with_band_bits` in ironcache-store),
-    // which is where the round-DOWN truncation defect is provable deterministically; this
-    // e2e test guards the same advance over the real wire with the worst-case COUNT 1.
+fn scan_goes_on_with_the_next_shard_until_it_has_seen_enough() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let (server, port) = boot(4);
-        let mut c = connect_retry(port).await;
-        let mut buf = Vec::new();
+        for shards in [1usize, 4] {
+            let (server, port) = boot(shards);
+            let mut c = connect_retry(port).await;
+            let mut buf = Vec::new();
+            let nothing: [Vec<Vec<u8>>; 1] = [Vec::new()];
+            assert_eq!(scan_steps(&mut c, &mut buf, &[]).await, nothing);
 
-        let mut expected: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
-        for i in 0..400 {
-            let k = format!("c1:{i}");
-            set(&mut c, &k, "v").await;
-            expected.insert(k.into_bytes());
+            // As from Redis, a client gets a small database with one call, however many shards there are.
+            let mut expected: Vec<Vec<u8>> = (0..400).map(|i| format!("c:{i}").into()).collect();
+            for key in &expected[..9] {
+                set(&mut c, std::str::from_utf8(key).unwrap(), "v").await;
+            }
+            let steps = scan_steps(&mut c, &mut buf, &[]).await;
+            assert_eq!((steps.len(), steps[0].len()), (1, 9));
+            let options: [&[u8]; 4] = [b"MATCH", b"c:8", b"TYPE", b"string"];
+            let only = vec![vec![b"c:8".to_vec()]];
+            assert_eq!(scan_steps(&mut c, &mut buf, &options).await, only);
+
+            // In a larger one each call looks at as many keys as it wants, or at a few more.
+            for key in &expected[9..] {
+                set(&mut c, std::str::from_utf8(key).unwrap(), "v").await;
+            }
+            expected.sort_unstable();
+            for count in ["1", "10", "150", "1000"] {
+                let options: [&[u8]; 2] = [b"COUNT", count.as_bytes()];
+                let mut steps = scan_steps(&mut c, &mut buf, &options).await;
+                let mut seen = steps.concat();
+                seen.sort_unstable();
+                assert_eq!(seen, expected, "COUNT {count}");
+                let count: usize = count.parse().unwrap();
+                assert!(steps.pop().unwrap().len() < count + 20);
+                for step in steps {
+                    assert!((count..count + 20).contains(&step.len()), "{}", step.len());
+                }
+            }
+
+            // There were more shards when the client got one of these.
+            for shard in [shards as u64, 255] {
+                let cursor = (shard << 32).to_string();
+                send_cmd(&mut c, &[b"SCAN", cursor.as_bytes()]).await;
+                let reply = read_reply(&mut c, &mut buf).await;
+                assert!(matches!(&reply, Resp::Error(line) if line == b"ERR invalid cursor"));
+            }
+
+            drop(c);
+            server.shutdown_and_join().unwrap();
         }
-
-        // COUNT 1 (worst case) and COUNT 7: both must terminate AND fully cover.
-        for count in [b"1".as_slice(), b"7".as_slice()] {
-            let collected: std::collections::BTreeSet<Vec<u8>> =
-                scan_all(&mut c, &mut buf, &[b"COUNT", count])
-                    .await
-                    .into_iter()
-                    .collect();
-            assert_eq!(
-                collected,
-                expected,
-                "full cross-shard SCAN must terminate AND visit every key (COUNT {})",
-                std::str::from_utf8(count).unwrap()
-            );
-        }
-
-        drop(c);
-        server.shutdown_and_join().unwrap();
     });
 }
 
 #[test]
 fn bare_scan_is_wrong_arity_not_invalid_cursor_at_one_and_many_shards() {
-    // FIX 4: a bare `SCAN` (no cursor) is arity -2, so it must return the wrong-arity
-    // error, NOT `-ERR invalid cursor`. This must hold at shards == 1 (parity with the
-    // single-shard cmd_scan, which checks arity first) AND at shards > 1 (the cross-shard
-    // scan_cross_shard checks arity before parsing the cursor).
+    // A bare `SCAN` (no cursor) is arity -2, so it must return the wrong-arity error, NOT
+    // `-ERR invalid cursor`.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

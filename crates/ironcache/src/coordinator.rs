@@ -761,11 +761,7 @@ pub(crate) fn follow_up(
 
 /// The store of the shard this runs on.
 pub(crate) fn this_shards_store(ctx: &ServerContext) -> Rc<RefCell<ShardStoreImpl>> {
-    shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        crate::serve::scan_reserved_bits(ctx.shards),
-    )
+    shard_store(ctx.databases, ctx.info.maxmemory_policy)
 }
 
 /// Start watching `keys`, which are on this shard, for a client in the database `db`.
@@ -940,11 +936,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     if crate::serve::ascii_upper(request.command()) == ironcache_server::ICEXISTS {
         let present = request.args.get(1).is_some_and(|key| {
             let env = shard_env();
-            let store_rc = shard_store(
-                ctx.databases,
-                ctx.info.maxmemory_policy,
-                crate::serve::scan_reserved_bits(ctx.shards),
-            );
+            let store_rc = this_shards_store(ctx);
             let now = UnixMillis(env.borrow().now_unix_millis());
             // A SHORT read-only borrow that drops before this closure returns; no `.await` runs
             // while it is held (this whole `run_remote` is synchronous).
@@ -960,11 +952,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     // serve_connection / handle_request do. These accessors are the shared per-shard
     // lazy-init, so the drain loop and the connection tasks see the SAME store/env.
     let env = shard_env();
-    let store_rc = shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        crate::serve::scan_reserved_bits(ctx.shards),
-    );
+    let store_rc = this_shards_store(ctx);
     let state_rc = shard_state();
 
     // Read `now` once from THIS shard's wall clock (ADR-0003: the determinism seam is the
@@ -1086,11 +1074,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
 /// replies AFTER this returns).
 pub fn run_local_whole_keyspace(ctx: &ServerContext, request: &Request, db: u32) -> ShardReply {
     let env = shard_env();
-    let store_rc = shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        crate::serve::scan_reserved_bits(ctx.shards),
-    );
+    let store_rc = this_shards_store(ctx);
     let now = UnixMillis(env.borrow().now_unix_millis());
     let lazy_expired;
     let value = {
@@ -1178,11 +1162,10 @@ pub fn encode_hop_reply(value: Option<Value>, out: &mut Vec<u8>, proto: ProtoVer
 }
 
 /// A SINGLE-TARGET cross-shard hop that returns the owning shard's reply [`Value`] (NOT
-/// encoded), so the home core can POST-PROCESS it before encoding -- used by the
-/// cross-shard SCAN, which hops to ONE shard per call (the current composite-cursor shard
-/// index) and must REWRITE the returned inner cursor into the composite wire cursor before
-/// encoding. On a send/await failure (the owning shard's drain loop is gone) it returns
-/// the shard-unavailable error [`Value`] so the caller still produces a well-formed reply.
+/// encoded), so the home core can POST-PROCESS it before encoding -- used by SCAN, which goes
+/// from one shard to the next and puts their parts together. On a send/await failure (the
+/// owning shard's drain loop is gone) it returns the shard-unavailable error [`Value`] so the
+/// caller still produces a well-formed reply.
 ///
 /// Like for every hop, the home core does NOT re-apply the reply's deltas (the owning
 /// shard already folded them); the serve loop bumps the issuing connection's
@@ -1789,11 +1772,7 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
     };
 
     let env = shard_env();
-    let store_rc = shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        crate::serve::scan_reserved_bits(ctx.shards),
-    );
+    let store_rc = this_shards_store(ctx);
     // `now` from THIS shard's wall clock (ADR-0003), a short borrow dropped immediately.
     let now = UnixMillis(env.borrow().now_unix_millis());
 
@@ -1923,11 +1902,7 @@ fn load_shard_on_boot(
     shard_index: usize,
 ) {
     let env = shard_env();
-    let store_rc = shard_store(
-        ctx.databases,
-        ctx.info.maxmemory_policy,
-        crate::serve::scan_reserved_bits(ctx.shards),
-    );
+    let store_rc = this_shards_store(ctx);
     let now = UnixMillis(env.borrow().now_unix_millis());
     let layout = ctx.layout();
     // Load from the dir THIS boot resolved (#390): the tmpfs upgrade-handoff staging dir when a
