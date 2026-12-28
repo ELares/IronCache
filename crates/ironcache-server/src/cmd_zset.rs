@@ -25,8 +25,7 @@
 //! ## Ordering and WITHSCORES (ZSET_LARGE.md)
 //!
 //! Members order by (score ASC, member-bytes ASC for equal scores) [redis-zset-skiplist
-//! -plus-ht]. A NaN INPUT score is rejected at parse time ([`parse_score`] /
-//! [`cmd_util::parse_f64`] reject NaN); a NaN ARITHMETIC RESULT (ZINCRBY / ZADD INCR of an
+//! -plus-ht]. A NaN INPUT score is rejected at parse time ([`parse_score`]); a NaN ARITHMETIC RESULT (ZINCRBY / ZADD INCR of an
 //! existing `+inf` by `-inf`) is caught in the store ([`IncrOutcome::Nan`]) and surfaced as
 //! `-ERR resulting score is not a number (NaN)` WITHOUT mutating; `+inf`/`-inf` are
 //! allowed. A SCALAR score reply (ZSCORE / ZMSCORE / ZINCRBY / ZADD INCR) is a
@@ -51,17 +50,16 @@
 //!
 //! [`ZSetValue`]: ironcache_storage::ZSetValue
 //! [`OccupiedEntryMut::as_zset_mut`]: ironcache_storage::OccupiedEntryMut::as_zset_mut
-//! [`format_human_double`]: ironcache_protocol::format_human_double
 
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_set::parse_limit;
 use crate::cmd_util::{
-    ascii_upper, look_at, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, pick_random,
+    ascii_upper, look_at, parse_i64, parse_lex_bound, parse_score, parse_score_bound, pick_random,
 };
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
-use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
+use ironcache_protocol::{ErrorReply, Request, Value, format_double};
 use ironcache_storage::{
     ExpireWrite, IncrOutcome, LexBound, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor,
     ScoreBound, Store, UnixMillis, ValueRef, ZAddFlags, ZSetValue,
@@ -88,13 +86,12 @@ fn bulk(bytes: Vec<u8>) -> Value {
     Value::BulkString(Some(Bytes::from(bytes)))
 }
 
-/// A score reply as a bulk string in the Redis HUMAN spelling: no trailing zeros, no
-/// scientific notation, `-0 -> 0`, `inf`/`-inf` for infinities. Used ONLY for ZSCAN, whose
+/// A score as a bulk string, written as in all other replies. Used ONLY for ZSCAN, whose
 /// scores stay flat bulk strings in BOTH protocols (the SCAN family replies flat bulk
 /// arrays, never a RESP3 typed double). The SCALAR score replies (ZSCORE / ZMSCORE /
 /// ZINCRBY / ZADD INCR) use [`score_double`] instead.
 fn score_bulk(score: f64) -> Value {
-    bulk(format_human_double(score).into_bytes())
+    bulk(format_double(score).into_bytes())
 }
 
 /// A SCALAR score reply as a [`Value::Double`]: the Redis reply type for ZSCORE / ZMSCORE /
@@ -180,7 +177,7 @@ pub fn cmd_zadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     let mut pairs: Vec<(f64, Vec<u8>)> = Vec::with_capacity(pair_count);
     let mut p = 0;
     while p < rest.len() {
-        let Some(score) = parse_f64(&rest[p]) else {
+        let Some(score) = parse_score(&rest[p]) else {
             return Value::error(ErrorReply::zadd_score_not_a_float());
         };
         pairs.push((score, rest[p + 1].to_vec()));
@@ -366,7 +363,7 @@ pub fn cmd_zincrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("zincrby"));
     }
-    let Some(delta) = parse_f64(&req.args[2]) else {
+    let Some(delta) = parse_score(&req.args[2]) else {
         return Value::error(ErrorReply::not_a_valid_float());
     };
     let member = req.args[3].to_vec();
@@ -1517,7 +1514,7 @@ impl Aggregation {
                         .split_at_checked(keys.len())
                         .ok_or_else(ErrorReply::syntax_error)?;
                     for (weight, arg) in parsed.weights.iter_mut().zip(weights) {
-                        *weight = parse_f64(arg).ok_or_else(ErrorReply::weight_not_a_float)?;
+                        *weight = parse_score(arg).ok_or_else(ErrorReply::weight_not_a_float)?;
                     }
                     rest
                 }
@@ -1814,7 +1811,7 @@ mod tests {
     fn bulk_str(v: &Value) -> Option<String> {
         match v {
             Value::BulkString(Some(b)) => Some(String::from_utf8(b.to_vec()).unwrap()),
-            Value::Double(d) => Some(format_human_double(*d)),
+            Value::Double(d) => Some(format_double(*d)),
             Value::Null => None,
             other => panic!("expected a bulk, double, or nil, got {other:?}"),
         }

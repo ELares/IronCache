@@ -29,7 +29,7 @@
 
 use crate::route::KeySpec;
 use crate::subcommands::{SubcommandSpec, full_name, no_such, subcommand_spec, subcommands_of};
-use ironcache_protocol::{ErrorReply, Request};
+use ironcache_protocol::{ErrorReply, Request, parse_i64};
 
 /// The INTERNAL token the cross-shard coordinator uses to fan a PUBLISH out to every shard's
 /// LOCAL subscriber table (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91a). NOT a client
@@ -449,12 +449,9 @@ pub fn extract_keys(kind: KeySpecKind, req: &Request) -> KeySpec<'_> {
 
 /// Parse `args[i]` as a NON-NEGATIVE decimal integer (a `numkeys`-style count). Returns
 /// `None` on a non-numeric / negative / overflowing token, so the caller falls back HOME.
-/// (Same logic as the legacy `route::parse_count`.)
+/// (The command itself then refuses what is written in another way than Redis wants it.)
 fn parse_count(arg: &[u8]) -> Option<usize> {
-    if arg.is_empty() || !arg.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(arg).ok()?.parse::<usize>().ok()
+    parse_i64(arg)?.try_into().ok()
 }
 
 /// Collect `req.args[start..]` (all trailing args) as borrowed key slices, collapsing to

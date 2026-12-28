@@ -71,7 +71,7 @@
 
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
-use ironcache_protocol::{ErrorReply, Request, Value};
+use ironcache_protocol::{ErrorReply, Request, Value, parse_i64};
 use ironcache_storage::{
     ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
@@ -1049,28 +1049,6 @@ pub fn cmd_restore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     })
 }
 
-/// Parse a base-10 signed integer argument (RESTORE ttl / IDLETIME / FREQ) with the STRICTNESS of
-/// redis's `string2ll`: no leading `+`, no surrounding whitespace, no leading zeros (only the
-/// standalone `0`), no `-0`. This keeps RESTORE's argument acceptance byte-for-byte with redis, so a
-/// value redis rejects (`RESTORE k +5 ...`, `RESTORE k 007 ...`) is rejected here too.
-fn parse_i64(bytes: &[u8]) -> Option<i64> {
-    let s = std::str::from_utf8(bytes).ok()?;
-    let magnitude = s.strip_prefix('-').unwrap_or(s);
-    // All digits, non-empty (this also rejects a leading '+', whitespace, or any sign but '-').
-    if magnitude.is_empty() || !magnitude.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    // Leading zeros: only the standalone "0" is legal; "007" / "-0" are not (redis string2ll).
-    if (magnitude.len() > 1 && magnitude.starts_with('0'))
-        || (s.starts_with('-') && magnitude == "0")
-    {
-        return None;
-    }
-    // `s` now has at most a leading '-' and canonical digits, so std parse (which handles i64::MIN)
-    // agrees with redis; the '+' std would otherwise accept was already excluded above.
-    s.parse::<i64>().ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,20 +1313,6 @@ mod tests {
             deserialize_string(&payload),
             Err(RestoreParseError::BadData)
         );
-    }
-
-    #[test]
-    fn parse_i64_matches_redis_string2ll_strictness() {
-        assert_eq!(parse_i64(b"0"), Some(0));
-        assert_eq!(parse_i64(b"12345"), Some(12345));
-        assert_eq!(parse_i64(b"-7"), Some(-7));
-        // Rejections redis's string2ll also makes:
-        assert_eq!(parse_i64(b"+5"), None, "leading + rejected");
-        assert_eq!(parse_i64(b"007"), None, "leading zeros rejected");
-        assert_eq!(parse_i64(b"-0"), None, "negative zero rejected");
-        assert_eq!(parse_i64(b" 5"), None, "whitespace rejected");
-        assert_eq!(parse_i64(b""), None, "empty rejected");
-        assert_eq!(parse_i64(b"9x"), None, "trailing junk rejected");
     }
 
     #[test]

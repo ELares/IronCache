@@ -82,10 +82,7 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
                 put_double(out, *d);
                 crlf(out);
             }
-            ProtoVersion::Resp2 => {
-                let s = format_double(*d);
-                encode(out, &Value::bulk_str(&s), proto);
-            }
+            ProtoVersion::Resp2 => encode_bulk_ref(out, format_double(*d).as_bytes()),
         },
         Value::Boolean(b) => match proto {
             ProtoVersion::Resp3 => {
@@ -289,11 +286,10 @@ fn put_double(out: &mut impl BufMut, d: f64) {
     out.put_slice(format_double(d).as_bytes());
 }
 
-/// Format a double the way Redis does (`util.c` `d2string` -> `fpconv_dtoa`):
-/// `inf`/`-inf`/`nan` specials, integral values with NO decimal point (`3`,
-/// `100`), very large/small magnitudes in `e+NN`/`e-N` exponent form (`1e+100`,
-/// `1e-7`), and everything else as the shortest round-trip decimal (`3.5`, `0.1`,
-/// `3.141592653589793`).
+/// Format a double the way Redis does (`util.c` `d2string`): `inf`/`-inf`/`nan` specials, whole numbers up to
+/// half the range of an `i64` as such (`3`, `100000000`), and the others with `fpconv_dtoa`: very large and
+/// very small ones in `e+NN`/`e-N` exponent form (`1e+100`, `1e-7`), and everything else as the shortest
+/// round-trip decimal (`3.5`, `0.1`, `3.141592653589793`).
 ///
 /// We obtain the shortest significant digits from `ryu` and then re-emit them with
 /// fpconv's exact `emit_digits` format-selection rule (the same thresholds Redis
@@ -303,7 +299,10 @@ fn put_double(out: &mut impl BufMut, d: f64) {
 /// (`ZADD`/`INCRBYFLOAT` validate first), so no command path actually emits
 /// `,nan`. The arm exists for spec-completeness only; PR-2/PR-3 command authors
 /// must NOT assume a NaN score round-trips through this encoder.
-fn format_double(d: f64) -> String {
+#[must_use]
+pub fn format_double(d: f64) -> String {
+    // Redis's `double2ll`.
+    const MOST: f64 = (i64::MAX / 2) as f64;
     if d.is_nan() {
         return "nan".to_owned();
     }
@@ -321,6 +320,9 @@ fn format_double(d: f64) -> String {
         } else {
             "0".to_owned()
         };
+    }
+    if d.fract() == 0.0 && d.abs() <= MOST {
+        return (d as i64).to_string();
     }
 
     let mut buf = ryu::Buffer::new();
@@ -627,10 +629,10 @@ mod tests {
     }
 
     #[test]
-    fn format_double_matches_fpconv() {
-        // The fpconv/Redis spelling, verified against the vendored fpconv_dtoa:
-        // integral doubles have no decimal point; large/small magnitudes use the
-        // unpadded e+NN / e-N exponent form; otherwise shortest decimal.
+    fn format_double_matches_redis() {
+        // What Redis 7.4.9 answers to ZSCORE: whole numbers are written as such up to half the range of an
+        // i64; larger and small magnitudes use the unpadded e+NN / e-N exponent form; otherwise it is the
+        // shortest decimal.
         let cases: &[(f64, &str)] = &[
             (1e100, "1e+100"),
             (1e-7, "1e-7"),
@@ -642,9 +644,19 @@ mod tests {
             (0.0, "0"),
             (-0.0, "-0"),
             (-3.5, "-3.5"),
-            (1e16, "1e+16"),
             (1e7, "10000000"),
-            (1e8, "1e+8"),
+            (1e8, "100000000"),
+            (-1e8, "-100000000"),
+            (1_735_300_000_000.0, "1735300000000"),
+            (1e16, "10000000000000000"),
+            (123_456_789_012_345_678.0, "123456789012345680"),
+            (4e18, "4000000000000000000"),
+            (-4_611_686_018_427_387_904.0, "-4611686018427387904"),
+            (4_611_686_018_427_388_928.0, "4611686018427389000"),
+            (5e18, "5e+18"),
+            (-9_223_372_036_854_775_808.0, "-9223372036854776000"),
+            (1.25e20, "1.25e+20"),
+            (100_000_000.5, "100000000.5"),
             (0.000_01, "0.00001"),
             (0.000_001, "0.000001"),
             (-1e100, "-1e+100"),

@@ -1402,12 +1402,6 @@ fn ascii_upper(b: &[u8]) -> crate::cmd_util::UpperToken {
     crate::cmd_util::ascii_upper(b)
 }
 
-/// Parse a base-10 i64 from an argument, returning `None` on any non-digit.
-fn parse_int_arg(arg: &[u8]) -> Option<i64> {
-    let s = core::str::from_utf8(arg).ok()?;
-    s.parse::<i64>().ok()
-}
-
 /// Fold a read command's hit/miss into the keyspace counters (PR-3b, INFO
 /// `keyspace_hits`/`keyspace_misses`), then return the reply unchanged.
 ///

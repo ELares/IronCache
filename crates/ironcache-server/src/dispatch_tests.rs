@@ -268,6 +268,14 @@ fn hello_bad_version_is_noproto_and_does_not_switch() {
         other => panic!("expected NOPROTO, got {other:?}"),
     }
     assert_eq!(s.proto, ProtoVersion::Resp2);
+    for version in [&b"three"[..], b"03", b"+3", b""] {
+        let reply = text(&run(&c, &mut s, &[b"HELLO", version]));
+        assert_eq!(
+            reply,
+            "-ERR Protocol version is not an integer or out of range"
+        );
+        assert_eq!(s.proto, ProtoVersion::Resp2);
+    }
 }
 
 #[test]

@@ -33,9 +33,7 @@
 //! that all come from that one seed, so a seeded replay is byte-identical.
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
-use crate::cmd_util::{
-    ascii_upper, count_distinct, look_at, parse_f64, parse_i64, parse_i64_strict, pick_random,
-};
+use crate::cmd_util::{ascii_upper, count_distinct, look_at, parse_f64, parse_i64, pick_random};
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -551,7 +549,7 @@ pub fn cmd_hincrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     let field = &req.args[2];
     // Redis parses the increment argument FIRST (getLongLongFromObjectOrReply); a
     // non-integer argument is the generic not-an-integer error, before any lookup.
-    let Some(incr) = parse_i64_strict(&req.args[3]) else {
+    let Some(incr) = parse_i64(&req.args[3]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     edit_hash(
@@ -568,7 +566,7 @@ pub fn cmd_hincrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
         |hash, thresholds| {
             // The field's current value as i64 (absent field -> 0). A non-canonical
             // -integer stored value is the hash-value-not-an-integer error.
-            let Some(current) = hash.get(field).map_or(Some(0), parse_i64_strict) else {
+            let Some(current) = hash.get(field).map_or(Some(0), parse_i64) else {
                 let error = ErrorReply::hash_value_not_an_integer();
                 return (Value::error(error), false);
             };
@@ -597,6 +595,9 @@ pub fn cmd_hincrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: 
     let Some(incr) = parse_f64(&req.args[3]) else {
         return Value::error(ErrorReply::not_a_valid_float());
     };
+    if incr.is_infinite() {
+        return Value::error(ErrorReply::err("value is NaN or Infinity"));
+    }
     let add_to = |current: f64| {
         let result = current + incr;
         if result.is_nan() || result.is_infinite() {

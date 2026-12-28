@@ -25,7 +25,7 @@
 //! among the named keys). The BLOCKING variants (BLPOP/BRPOP/BLMOVE/BLMPOP) are in
 //! `cmd_block`.
 
-use crate::cmd_util::{ascii_upper, look_at, parse_i64_strict};
+use crate::cmd_util::{ascii_upper, look_at, parse_i64};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -199,16 +199,13 @@ fn pop_generic<S: Store>(
     if req.args.len() < 2 || req.args.len() > 3 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    // Parse the optional count. A non-integer is the not-an-integer error; a negative
-    // count is the must-be-positive error (Redis classes these distinctly).
+    // The optional count. Redis has the same error for a negative one and for what is no number.
     let count: Option<i64> = if req.args.len() == 3 {
-        match parse_i64_strict(&req.args[2]) {
-            Some(n) if n < 0 => {
-                return Value::error(ErrorReply::value_out_of_range_must_be_positive());
-            }
-            Some(n) => Some(n),
-            None => return Value::error(ErrorReply::not_an_integer()),
+        let count = parse_i64(&req.args[2]).filter(|count| *count >= 0);
+        if count.is_none() {
+            return Value::error(ErrorReply::value_out_of_range_must_be_positive());
         }
+        count
     } else {
         None
     };
@@ -318,10 +315,7 @@ pub fn cmd_lrange<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("lrange"));
     }
-    let (Some(start), Some(stop)) = (
-        parse_i64_strict(&req.args[2]),
-        parse_i64_strict(&req.args[3]),
-    ) else {
+    let (Some(start), Some(stop)) = (parse_i64(&req.args[2]), parse_i64(&req.args[3])) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     look_at(store, db, now, &req.args[1], ValueRef::as_list).map_or_else(Value::error, |list| {
@@ -336,7 +330,7 @@ pub fn cmd_lindex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("lindex"));
     }
-    let Some(index) = parse_i64_strict(&req.args[2]) else {
+    let Some(index) = parse_i64(&req.args[2]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     look_at(store, db, now, &req.args[1], ValueRef::as_list).map_or_else(Value::error, |list| {
@@ -365,7 +359,7 @@ pub fn cmd_lpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                 if i + 1 >= req.args.len() {
                     return Value::error(ErrorReply::syntax_error());
                 }
-                match parse_i64_strict(&req.args[i + 1]) {
+                match parse_i64(&req.args[i + 1]) {
                     // A non-integer RANK is the generic not-an-integer error (Redis
                     // throws it in the integer parse, before the zero check).
                     None => return Value::error(ErrorReply::not_an_integer()),
@@ -379,7 +373,7 @@ pub fn cmd_lpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                 if i + 1 >= req.args.len() {
                     return Value::error(ErrorReply::syntax_error());
                 }
-                match parse_i64_strict(&req.args[i + 1]) {
+                match parse_i64(&req.args[i + 1]) {
                     // A non-integer COUNT is the generic not-an-integer error.
                     None => return Value::error(ErrorReply::not_an_integer()),
                     // A negative COUNT has its own specific reply.
@@ -392,7 +386,7 @@ pub fn cmd_lpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
                 if i + 1 >= req.args.len() {
                     return Value::error(ErrorReply::syntax_error());
                 }
-                match parse_i64_strict(&req.args[i + 1]) {
+                match parse_i64(&req.args[i + 1]) {
                     // A non-integer MAXLEN is the generic not-an-integer error.
                     None => return Value::error(ErrorReply::not_an_integer()),
                     // A negative MAXLEN has its own specific reply.
@@ -426,7 +420,7 @@ pub fn cmd_lset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("lset"));
     }
-    let Some(index) = parse_i64_strict(&req.args[2]) else {
+    let Some(index) = parse_i64(&req.args[2]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     let element = req.args[3].clone();
@@ -506,7 +500,7 @@ pub fn cmd_lrem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("lrem"));
     }
-    let Some(count) = parse_i64_strict(&req.args[2]) else {
+    let Some(count) = parse_i64(&req.args[2]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     let element = req.args[3].clone();
@@ -545,10 +539,7 @@ pub fn cmd_ltrim<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("ltrim"));
     }
-    let (Some(start), Some(stop)) = (
-        parse_i64_strict(&req.args[2]),
-        parse_i64_strict(&req.args[3]),
-    ) else {
+    let (Some(start), Some(stop)) = (parse_i64(&req.args[2]), parse_i64(&req.args[3])) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     let key = &req.args[1];
@@ -852,7 +843,7 @@ pub fn parse_mpop_args(
     if req.args.len() < 4 {
         return Err(ErrorReply::wrong_arity(cmd_name));
     }
-    let numkeys = match parse_i64_strict(&req.args[1]) {
+    let numkeys = match parse_i64(&req.args[1]) {
         Some(n) if n > 0 => n as usize,
         // Too small, or no number at all: Redis has the same words for both.
         _ => return Err(ErrorReply::numkeys_should_be_positive()),
@@ -875,7 +866,7 @@ pub fn parse_mpop_args(
     match tail {
         [] => {}
         [kw, cnt] if ascii_upper(kw) == b"COUNT" => {
-            count = match parse_i64_strict(cnt) {
+            count = match parse_i64(cnt) {
                 Some(n) if n > 0 => n as usize,
                 _ => return Err(ErrorReply::err("count should be greater than 0")),
             };
@@ -1192,7 +1183,7 @@ mod tests {
         let reply = cmd_lpop(&mut store, 0, NOW, &req(&[b"LPOP", b"k", b"+2"]));
         assert_eq!(
             err_line(&reply),
-            "-ERR value is not an integer or out of range"
+            "-ERR value is out of range, must be positive"
         );
     }
 
@@ -1203,7 +1194,7 @@ mod tests {
         // Class of bug: a competitor TRUNCATED a 64-bit LSET index to 32 bits BEFORE the
         // bounds check, so a huge index wrapped into range and silently overwrote the WRONG
         // element (data corruption). Our defense: the index is parsed as a full i64
-        // (`parse_i64_strict`) and `ListVal::resolve_index` bounds-checks in i64 with NO
+        // (`parse_i64`) and `ListVal::resolve_index` bounds-checks in i64 with NO
         // narrowing and no overflow (a positive index is never added to the length; a negative
         // index only moves TOWARD zero), so a 64-bit-extreme index is rejected with
         // `-ERR index out of range` and NOTHING is written.

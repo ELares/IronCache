@@ -23,9 +23,10 @@ pub mod error;
 pub mod slot;
 pub mod value;
 
-pub use decode::{DecodeOutcome, Limits, Partial, Request, decode, decode_shared};
+pub use decode::{DecodeOutcome, Limits, Partial, Request, decode, decode_shared, parse_i64};
 pub use encode::{
-    encode, encode_bulk_len_prefix, encode_bulk_ref, encode_to_vec, format_human_double,
+    encode, encode_bulk_len_prefix, encode_bulk_ref, encode_to_vec, format_double,
+    format_human_double,
 };
 pub use error::{ErrorCode, ErrorReply, errors_in};
 pub use slot::{CLUSTER_SLOTS, crc16, hash_tag, key_slot};
