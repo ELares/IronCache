@@ -407,6 +407,9 @@ indexed below with the file that emits them. Message text is verbatim.
   the same `data_dir`? On Linux `sudo fuser <data_dir>` says which process it is, on a Mac `lsof <data_dir>`.
 - ERROR `ironcache: the data_dir cannot be created, so nothing will be saved` (fields `data_dir`, `why`). The server runs,
   but every save will fail. -> Fix permissions / the mount, and start it again.
+- ERROR `ironcache: the data_dir cannot be written to, so nothing will be saved` (fields `data_dir`, `why`). The same.
+  -> With `Permission denied`, the folder has to belong to the user that the server runs as. In our image that is
+  65532, and Docker gives a volume to root if the image is 0.1.0 (README.md, "Run the container").
 - WARN `ironcache: the data_dir cannot be locked, so nobody will notice if another server uses it, too` (fields
   `data_dir`, `why`) -- the server may not read the folder, or its file system knows no locks.
 

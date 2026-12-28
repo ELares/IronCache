@@ -434,6 +434,9 @@ Point `IRONCACHE_ADDR` at a different `host:port` to run them against another se
 ### Run the container
 
 ```sh
+# Image 0.1.0 needs this once, or it can't save. Docker gives a new volume to root, not to the server's user.
+docker run --rm -v ironcache-data:/data alpine:3 chown 65532:65532 /data
+
 docker run -d --name ironcache --stop-timeout 60 \
   -p 6379:6379 -p 9121:9121 \
   -v ironcache-data:/var/lib/ironcache \

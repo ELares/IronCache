@@ -30,6 +30,8 @@ All of this runs before a change is merged, if it concerns what is tested:
 - **Input from strangers.** The parser gets random and damaged input, and is fuzzed for a short time.
 - **Kubernetes.** The chart and the manifests are checked against the schemas of Kubernetes. The chart is installed and
   upgraded in a real cluster (kind), with one node.
+- **Docker.** A server in our image saves to a new volume, is stopped, and has everything when it is started again. So do
+  the servers of the Compose files, one and three, with the image that these files name.
 - **The rest.** Lints, the licenses and known holes of the dependencies, the oldest compiler that we support, static
   builds, both io_uring paths, and the throughput compared with the version before.
 
@@ -47,7 +49,6 @@ Or not since much of it was written anew in December 2026:
   ([soak-memory-stability.md](experiments/soak-memory-stability.md)).
 - **Much data.** Nothing that we have a record of had more than a few gigabytes per node.
 - **Other clients** than the three above.
-- **The container images** before they are published. They are only built with a release.
 
 ## What to know before you rely on it
 

@@ -41,7 +41,7 @@ WORKDIR /stage
 # dist/amd64/ironcache and dist/arm64/ironcache are the fully-static musl binaries
 # unpacked from the release tarballs by the image-publish CI. Static = no libc to copy.
 COPY dist/${TARGETARCH}/ironcache /stage/ironcache
-RUN chmod 0755 /stage/ironcache
+RUN chmod 0755 /stage/ironcache && mkdir /stage/data
 
 # --- final: distroless static, nonroot, least-privilege -----------------------
 # gcr.io/distroless/static:nonroot ships CA certs + a nonroot user (uid/gid 65532)
@@ -58,6 +58,9 @@ LABEL org.opencontainers.image.source="https://github.com/ELares/IronCache"
 LABEL org.opencontainers.image.licenses="MIT OR Apache-2.0"
 
 COPY --from=stage /stage/ironcache /usr/local/bin/ironcache
+# Docker gives a new volume the owner of the directory that it covers. Without this one the volume would
+# belong to root, and the server could not save.
+COPY --from=stage --chown=65532:65532 /stage/data /var/lib/ironcache
 
 # Run as the distroless nonroot user (uid 65532), never root. The data VOLUME is
 # owned/writable by this user when the orchestrator sets fsGroup=65532 (see the

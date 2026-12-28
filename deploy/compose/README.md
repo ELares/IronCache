@@ -22,7 +22,7 @@ rolling-binary channel.
 cd deploy/compose
 docker compose up -d
 redis-cli -p 6379 ping        # -> PONG
-curl localhost:9121/readyz    # -> ready
+curl localhost:9121/readyz    # -> OK
 docker compose down           # stop (keeps the data volume)
 docker compose down -v        # stop + drop the data volume
 ```
@@ -30,6 +30,9 @@ docker compose down -v        # stop + drop the data volume
 Persistence is on (`IRONCACHE_DATA_DIR=/var/lib/ironcache` on the `ironcache-data`
 volume) with a 900s / >=1-change background save. Set `IRONCACHE_REQUIREPASS` in a
 `.env` file beside the compose file to enable client auth.
+
+The service `volume-owner` gives the volume to the user that the server runs as, and ends.
+Image 0.1.0 does not do that itself, and could not save without it.
 
 ## 3-node Raft cluster
 

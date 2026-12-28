@@ -17,8 +17,20 @@
 name: ironcache
 
 services:
+  # Gives the volume to the user that the server runs as, and ends. Images after 0.1.0 do that themselves.
+  # Without it, 0.1.0 can't save: Docker gives a new volume to root.
+  volume-owner:
+    image: alpine:3
+    command: chown 65532:65532 /var/lib/ironcache
+    network_mode: none
+    volumes:
+      - ironcache-data:/var/lib/ironcache
+
   ironcache:
     image: ghcr.io/elares/ironcache:${IRONCACHE_VERSION:-0.1.0}
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
     command:
       - server
       - --bind

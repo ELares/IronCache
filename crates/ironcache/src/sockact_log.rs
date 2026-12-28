@@ -46,45 +46,11 @@ pub fn log_boot_socket_activation() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::log_of;
     use ironcache_runtime::listen_fds::{ListenFdsError, parse_listen_fds};
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
 
-    /// A `MakeWriter` that captures the subscriber's formatted output into a shared buffer, so a
-    /// test can assert (via a tracing capture, the #557 cluster_bus pattern) that the boot log
-    /// actually fired on the branch under test.
-    #[derive(Clone)]
-    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for CaptureWriter {
-        type Writer = CaptureWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// Run `log_socket_activation` under a thread-local INFO-level capturing subscriber and return
-    /// what it logged. `with_default` is thread-scoped, so parallel tests never race.
     fn captured(activation: &Activation) -> String {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(CaptureWriter(Arc::clone(&buf)))
-            .with_max_level(tracing::Level::INFO)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || log_socket_activation(activation));
-        String::from_utf8(buf.lock().unwrap().clone()).unwrap()
+        log_of(|| log_socket_activation(activation)).1
     }
 
     #[test]

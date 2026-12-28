@@ -141,8 +141,10 @@ ironcache check --config /etc/ironcache/ironcache.toml
   unpacks it into `dist/<arch>/ironcache`.
 - **final** (`gcr.io/distroless/static:nonroot`): just CA certs + the nonroot user
   (uid 65532) + the binary. No shell, no package manager, no toolchain. Runs as
-  `USER 65532:65532`. `data_dir` is a `VOLUME`. The client / bus / repl / metrics
-  ports are `EXPOSE`d (metadata only).
+  `USER 65532:65532`. `/var/lib/ironcache` is a `VOLUME` for the `data_dir`, and belongs to
+  this user (not yet in image 0.1.0). If you mount a directory of the host there, give it to
+  this user, too: `sudo chown 65532:65532 DIR`. The client / bus / repl / metrics ports are
+  `EXPOSE`d (metadata only).
 
 Because the image is distroless (no shell/curl), container health checks probe via
 the binary's own tiny TCP client (`ironcache cli -p 6379`, with `tls=on` also
@@ -177,6 +179,9 @@ curl localhost:9121/readyz
 ### Plain docker
 
 ```sh
+# Image 0.1.0 needs this once, or it can't save. Docker gives a new volume to root, not to the server's user.
+docker run --rm -v ironcache-data:/data alpine:3 chown 65532:65532 /data
+
 docker run -d --name ironcache --stop-timeout 60 \
   -p 6379:6379 -p 9121:9121 \
   -v ironcache-data:/var/lib/ironcache \

@@ -29,9 +29,23 @@
 name: ironcache-cluster
 
 services:
+  # Gives the volumes to the user that the servers run as, and ends. Images after 0.1.0 do that themselves.
+  # Without it, a node with 0.1.0 can't write its Raft log, and ends: Docker gives a new volume to root.
+  volume-owner:
+    image: alpine:3
+    command: chown 65532:65532 /data/1 /data/2 /data/3
+    network_mode: none
+    volumes:
+      - ironcache-1-data:/data/1
+      - ironcache-2-data:/data/2
+      - ironcache-3-data:/data/3
+
   ironcache-1:
     image: ghcr.io/elares/ironcache:${IRONCACHE_VERSION:-0.1.0}
     hostname: ironcache-1
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
     command:
       - server
       - --config
@@ -67,6 +81,9 @@ services:
   ironcache-2:
     image: ghcr.io/elares/ironcache:${IRONCACHE_VERSION:-0.1.0}
     hostname: ironcache-2
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
     command:
       - server
       - --config
@@ -93,6 +110,9 @@ services:
   ironcache-3:
     image: ghcr.io/elares/ironcache:${IRONCACHE_VERSION:-0.1.0}
     hostname: ironcache-3
+    depends_on:
+      volume-owner:
+        condition: service_completed_successfully
     command:
       - server
       - --config
