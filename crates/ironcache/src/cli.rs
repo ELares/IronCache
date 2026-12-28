@@ -7,8 +7,7 @@
 //! (ADR-0020 "convenience, not the primary dispatch").
 
 use clap::{Parser, Subcommand};
-use ironcache::client::tls_for;
-use ironcache_runtime::{ClientTls, TlsConfigError};
+use ironcache_runtime::{ClientTls, TlsConfigError, tls_for};
 use std::net::IpAddr;
 use std::path::PathBuf;
 

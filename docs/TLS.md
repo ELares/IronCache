@@ -157,6 +157,10 @@ ironcache cli -p 6379 --tls-ca /etc/ironcache/server.cert.pem --tls-name my-iron
 
 Version 0.1.0 cannot do that yet.
 
+The console has `node_tls = true`, `node_tls_ca` and `node_tls_name` for this. Without the last
+one, each node needs a certificate for the host that stands for it in `seeds`. (The console of
+version 0.1.0 only accepts a certificate for the name `ironcache-cluster`.)
+
 ## 3. Enable TLS on the cluster bus + replication
 
 The intra-cluster links (the Raft RAFTMSG consensus bus and the replication stream)

@@ -479,6 +479,9 @@ console:
     caSecret:
       existingSecret: ""
       key: ca.crt
+    # The name that the certificate is for, if it is another one than those. The console of
+    # image 0.1.0 does not look at this: it only accepts one for the name ironcache-cluster.
+    name: ""
     # Encrypt, but accept any certificate.
     insecureSkipVerify: false
   # History comes from a SHARED Prometheus, so that every replica shows the same, e.g.

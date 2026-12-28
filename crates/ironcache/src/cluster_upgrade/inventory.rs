@@ -18,10 +18,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ironcache_runtime::TlsConfigError;
+use ironcache_runtime::{TlsConfigError, tls_for};
 use serde::Deserialize;
 
-use crate::client::{Server, tls_for};
+use crate::client::Server;
 
 /// How a node is reached.
 #[derive(Debug, Clone)]

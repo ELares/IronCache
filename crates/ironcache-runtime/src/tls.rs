@@ -33,6 +33,7 @@ use arc_swap::ArcSwap;
 use rustls_pki_types::pem::PemObject;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -653,6 +654,27 @@ impl ClientTls {
                     _ => e,
                 }
             })
+    }
+}
+
+/// How to connect with the server at `address`. With a file of authorities (`ca`), it is with TLS, and the server needs a
+/// certificate that one of them has signed, for `name` or else for the host in the address. If it `takes_any`, it is with
+/// TLS, too, but every certificate is good enough. Otherwise it is without TLS.
+///
+/// # Errors
+/// The file is no good, or this is no name.
+pub fn tls_for(
+    address: &str,
+    ca: Option<&Path>,
+    name: Option<&str>,
+    takes_any: bool,
+) -> Result<Option<ClientTls>, TlsConfigError> {
+    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
+    let name = name.unwrap_or(host.trim_matches(['[', ']']));
+    match ca {
+        Some(ca) => ClientTls::new(&ca.to_string_lossy(), name).map(Some),
+        None if takes_any => ClientTls::with_anybody(name).map(Some),
+        None => Ok(None),
     }
 }
 
@@ -1411,6 +1433,23 @@ mod tests {
                 assert_eq!(meet(server, &client).await, Ok(()));
             }
         }
+    }
+
+    #[test]
+    fn a_server_with_tls_has_the_name_of_its_host_or_another_one() {
+        let tls = |address: &str, ca: Option<&str>, name, takes_any| {
+            let tls = tls_for(address, ca.map(Path::new), name, takes_any);
+            tls.map(|tls| tls.is_some()).map_err(|e| e.to_string())
+        };
+        assert_eq!(tls("a.example:1", None, None, false), Ok(false));
+        assert_eq!(tls("a.example:1", None, None, true), Ok(true));
+        assert_eq!(tls("[::1]:1", None, None, true), Ok(true));
+        let wrong = "\"no name\" is neither the name of a host nor an IP address";
+        assert_eq!(tls("no name:1", None, None, true), Err(wrong.to_owned()));
+        assert_eq!(tls("no name:1", None, Some("::1"), true), Ok(true));
+        // With a file, the certificate is always checked.
+        let missing = tls("a.example:1", Some("/no/such/file"), None, true).unwrap_err();
+        assert!(missing.contains("/no/such/file"), "{missing}");
     }
 
     /// Whoever has signed it, and whether that one is in the file as well.

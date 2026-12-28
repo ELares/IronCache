@@ -103,6 +103,10 @@ spec:
             {{- if $nodeCa }}
             - name: IRONCACHE_CONSOLE_NODE_TLS_CA
               value: /run/console-ca/ca.crt
+            {{- with .Values.console.nodeTls.name }}
+            - name: IRONCACHE_CONSOLE_NODE_TLS_NAME
+              value: {{ . | quote }}
+            {{- end }}
             {{- else }}
             - name: IRONCACHE_CONSOLE_NODE_TLS_INSECURE_SKIP_VERIFY
               value: "true"

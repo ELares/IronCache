@@ -689,6 +689,10 @@
                 }
               }
             },
+            "name": {
+              "type": "string",
+              "description": "The name that the certificate of the nodes is for. Empty = the host of each node."
+            },
             "insecureSkipVerify": {
               "type": "boolean",
               "description": "Accept any certificate (encrypted, but not authenticated)."

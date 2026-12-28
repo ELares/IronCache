@@ -224,7 +224,7 @@ pub use tls::{
 #[cfg(feature = "tls")]
 pub use tls::{
     CLUSTER_TLS_SERVER_NAME, Judgement, SecureStream, accept_cluster_tls,
-    build_cluster_client_config, connect_tls, constant_time_eq, judge_cluster_certificate,
+    build_cluster_client_config, connect_tls, constant_time_eq, judge_cluster_certificate, tls_for,
 };
 #[cfg(feature = "tls")]
 pub mod peer_auth;

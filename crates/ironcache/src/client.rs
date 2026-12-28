@@ -3,10 +3,9 @@
 
 use std::fmt::{self, Write as _};
 use std::io::{self, ErrorKind};
-use std::path::Path;
 use std::time::Duration;
 
-use ironcache_runtime::{ClientTls, SecureStream, TlsConfigError};
+use ironcache_runtime::{ClientTls, SecureStream};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 
@@ -49,27 +48,6 @@ impl fmt::Debug for Server {
             .field("address", &self.address)
             .field("user", &self.user)
             .finish_non_exhaustive()
-    }
-}
-
-/// How to connect with the server at `address`. With a file of authorities (`ca`), it is with TLS, and the server needs a
-/// certificate that one of them has signed, for `name` or else for the host in the address. If it `takes_any`, it is with
-/// TLS, too, but every certificate is good enough. Otherwise it is without TLS.
-///
-/// # Errors
-/// The file is no good, or this is no name.
-pub fn tls_for(
-    address: &str,
-    ca: Option<&Path>,
-    name: Option<&str>,
-    takes_any: bool,
-) -> Result<Option<ClientTls>, TlsConfigError> {
-    let host = address.rsplit_once(':').map_or(address, |(host, _)| host);
-    let name = name.unwrap_or(host.trim_matches(['[', ']']));
-    match ca {
-        Some(ca) => ClientTls::new(&ca.to_string_lossy(), name).map(Some),
-        None if takes_any => ClientTls::with_anybody(name).map(Some),
-        None => Ok(None),
     }
 }
 
@@ -371,23 +349,6 @@ mod tests {
         }
         let expected = ["AUTH key", "AUTH me ", "AUTH me key"];
         assert_eq!(*commands.lock().unwrap(), expected);
-    }
-
-    #[test]
-    fn a_server_with_tls_has_the_name_of_its_host_or_another_one() {
-        let tls = |address: &str, ca: Option<&str>, name, takes_any| {
-            let tls = tls_for(address, ca.map(Path::new), name, takes_any);
-            tls.map(|tls| tls.is_some()).map_err(|e| e.to_string())
-        };
-        assert_eq!(tls("a.example:1", None, None, false), Ok(false));
-        assert_eq!(tls("a.example:1", None, None, true), Ok(true));
-        assert_eq!(tls("[::1]:1", None, None, true), Ok(true));
-        let wrong = "\"no name\" is neither the name of a host nor an IP address";
-        assert_eq!(tls("no name:1", None, None, true), Err(wrong.to_owned()));
-        assert_eq!(tls("no name:1", None, Some("::1"), true), Ok(true));
-        // With a file, the certificate is always checked.
-        let missing = tls("a.example:1", Some("/no/such/file"), None, true).unwrap_err();
-        assert!(missing.contains("/no/such/file"), "{missing}");
     }
 
     #[test]
