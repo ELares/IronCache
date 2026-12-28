@@ -1,5 +1,8 @@
 # Design: Observability (native Prometheus, INFO/SLOWLOG/LATENCY parity, metric registry)
 
+> **Status: built, without the section `# IronCache` in `INFO`.** `/metrics` has an address of its
+> own (`--metrics-addr`), and [METRICS.md](../METRICS.md) lists everything that is there.
+
 Issues: #86 (observability surface), #152 (metric/label registry + INFO catalog +
 cardinality bounds). Decisions: ADR-0009 (compat), ADR-0017 (native metrics feed
 the gates). Related: #81 (in-process, no sidecar), #85 (config), #137 (admission

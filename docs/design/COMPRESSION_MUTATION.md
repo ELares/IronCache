@@ -1,5 +1,8 @@
 # Design: Compression interaction with mutating commands and hot-key cost
 
+> **Status: not built.** This is a design from before the server existed. Values are kept as they
+> come.
+
 Issue: #56. Decisions: ADR-0015 (zstd-low default codec, lz4/none policy),
 ADR-0016 (throughput-per-core is the headline metric the disable-on-mutation
 policy protects), ADR-0007 (maxmemory ceiling that compression feeds). Related:

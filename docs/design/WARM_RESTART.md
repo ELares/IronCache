@@ -1,5 +1,9 @@
 # Design: mmap warm restart (graceful drain, state sidecar, pointer fixup)
 
+> **Status: not built.** This is a design from before the server existed. A server that is started
+> again reads its snapshot. `SIGUSR1` begins a live upgrade, in which a new process gets the data
+> from the running one ([LIVE_UPGRADE.md](LIVE_UPGRADE.md)).
+
 Issue: #62. Decisions: ADR-0014 (ephemeral default, warm restart is opt-in tier 2,
 not a durability guarantee), ADR-0023 (cold engine the flash index reloads
 against). Related: #58 (persistence umbrella, PERSISTENCE.md), #139 (graceful

@@ -1,5 +1,8 @@
 # Design: Correctness stack (conformance, differential, fuzz, property, DST)
 
+> **Status: a design from before the server existed.** What is tested today is in
+> [PRODUCTION_READINESS.md](../PRODUCTION_READINESS.md).
+
 Issue: #95. Sub-task: #96 (Valkey oracle, differential half). Decisions: ADR-0009
 (compat tiering), ADR-0003 (determinism / Env seam). Related: #97 (error/reply
 oracle), #15 (connection commands), #138 (parser hardening), #8 (benchmark

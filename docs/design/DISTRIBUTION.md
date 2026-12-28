@@ -1,5 +1,8 @@
 # Design: Single-node to multi-node distribution umbrella (the four-stage staircase)
 
+> **Status: stages 1 to 3 are built**, without SWIM, and with a replica that copies a whole node
+> ([REPLICATION.md](REPLICATION.md)). Stage 4 and the per-shard Raft are not.
+
 Issue: #68. Decisions: ADR-0011 (single-node-first, slot-ready storage layout),
 ADR-0012 (headline scale-out targets), ADR-0025 (16384 as the one dual-purpose
 shard/migration partition), ADR-0026 (async primary/replica default, best-effort

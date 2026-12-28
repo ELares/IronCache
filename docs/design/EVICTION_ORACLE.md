@@ -1,5 +1,7 @@
 # Design: Offline Belady optimal-eviction oracle in the benchmark harness
 
+> **Status: not built.** This is a design from before the server existed.
+
 Issue: #93. Decisions: ADR-0032 (the clock hand, the policy whose gap this oracle
 measures), ADR-0016 (headline metrics and benchmark methodology the oracle
 reports under). Related: #47 (eviction bake-off, the offline consumer of the

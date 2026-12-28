@@ -1,5 +1,9 @@
 # Design: Per-shard hash table and index
 
+> **Status: this is the index of a build with the feature `hashbrown-index`.** The usual one is that
+> of [DASHTABLE.md](DASHTABLE.md), since July 2026. With both, each database of a shard has 256
+> tables, not one for each slot.
+
 Issue: #35. Decisions: ADR-0005 (per-shard unsynchronized hashbrown map),
 ADR-0006 (allocator + accounting), ADR-0018 (encoding thresholds). Related:
 #111 (object layout), #112 (scalar encodings), #34 (storage API), #36.

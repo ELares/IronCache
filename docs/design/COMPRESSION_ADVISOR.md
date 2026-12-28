@@ -1,5 +1,8 @@
 # Design: Off-path per-value compression decision model
 
+> **Status: not built.** This is a design from before the server existed. Values are kept as they
+> come.
+
 Issue: #92. Decisions: this spec owns the offline classifier, its feature set,
 its CPU-per-byte-vs-memory-saved objective, the encoded per-class snapshot the
 hot path reads, and the build/refresh loop; it does NOT re-decide ADR-0015

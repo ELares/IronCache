@@ -4,7 +4,7 @@ Issue: #83. Decisions: ADR-0020 (clap `upgrade` subcommand + minisign artifact
 signing), ADR-0017 (Simple gate: kernel-only at runtime, static-binary size
 ceiling, install-time bound). Related: #81 (single static binary), #82 (the
 `upgrade` verb surface), #84 (packaging, artifact, and signature distribution),
-#62 (warm-restart handoff; open cross-ref), #1 (vision EPIC).
+#391 (live upgrade), #1 (vision EPIC).
 
 ## Goal and scope
 
@@ -29,23 +29,17 @@ is no background self-updater.
 
 ### Verify before swap (minisign, offline single key, no PKI)
 
-The upgrade refuses to swap an unverified artifact. `ironcache upgrade` fetches
-the new binary and its detached minisign signature, then verifies the signature
-over the new binary against a public key pinned on the node before any on-disk
-change. Minisign verifies a detached signature over a file with a single small
+The upgrade refuses to swap an unverified artifact. `ironcache upgrade` fetches the archive for this
+machine, the release's list of checksums (`SHA256SUMS`), and the signature of that list. It checks the
+signature with the public key that is built into the program that runs the command, and then the
+checksum of the archive. Minisign verifies a detached signature over a file with a single small
 Ed25519 public key, offline, with no PKI and no transparency log or network
 dependency [minisign-offline-ed25519-detached-verify]; the public key ships in
 the repo and the docs, so any operator can verify on any box with no
-infrastructure (ADR-0020 rejected cosign/sigstore for exactly this reason). The
-embedded reproducible-build SBOM (cargo-auditable, no timestamps, sorted
-[cargo-auditable-version-reproducible]) is checked alongside the signature so the
-artifact's dependency manifest is consistent with the supply-chain gate. The
-upgrade only checks the SBOM's presence and consistency with the verified
-artifact; what the SBOM is allowed to contain (the cargo-deny/license/RUSTSEC
-policy) is the merge/release gate's job, not the on-node mechanism's
-(SUPPLY_CHAIN.md, #144). A signature mismatch, a missing signature, or an SBOM
-mismatch aborts the upgrade with no on-disk change and a nonzero exit; the
-verifying key is the only trust anchor.
+infrastructure (ADR-0020 rejected cosign/sigstore for exactly this reason). A wrong or missing
+signature or checksum ends the upgrade with no on-disk change and a nonzero exit. What a release may
+consist of (the cargo-deny/license/RUSTSEC policy) is checked when it is made, not on the node
+(SUPPLY_CHAIN.md, #144).
 
 Resolved decision (signature scheme and key pinning): minisign detached
 signature, verified before the swap, against an in-repo/in-docs public key
@@ -97,14 +91,14 @@ binary, not in the state directory. One slot is the Simple choice (ADR-0017),
 bounds disk to a single extra copy, and keeps rollback independent of
 state-directory health. A versioned archive of old binaries is explicitly
 rejected; one recoverable predecessor is the whole contract. Rollback restores
-`ironcache.old` onto `ironcache` while PRESERVING the `.old` slot (a fresh
-hard-link/copy + atomic rename), so `.old` always still holds the
+`ironcache.old` onto `ironcache` while PRESERVING the `.old` slot (by way of a third name,
+`ironcache.restore`, and an atomic rename), so `.old` always still holds the
 last-known-good binary and a subsequent failed upgrade can still roll back.
 
 ### Post-swap stabilization probe
 
-After the swap, the new process must clear a health bar before `ironcache.old`
-is retired. The probe is the sole arbiter of "good"; assuming success is
+After the swap, the new process must clear a health bar, or `ironcache.old` comes
+back. The probe is the sole arbiter of "good"; assuming success is
 rejected. The new process must, within a bounded `--health-timeout`:
 
 1. Be another process than the one before, and stay up past a stabilization
@@ -112,8 +106,8 @@ rejected. The new process must, within a bounded `--health-timeout`:
 2. Say in `INFO` that it is exactly the requested version. The `--version` of the
    file proves nothing: the unit may run another file, and then the old version
    comes back up.
-3. Answer a readiness check confirming it has reattached the handed-off working
-   set and is accepting connections.
+3. Say that it is ready (`/readyz`), which it only does when it has loaded its data. Accepting
+   connections on an empty cache is not a successful upgrade.
 
 Resolved decision (version match): exact equality to the requested target,
 not a compat range. An exact match keeps the probe unambiguous: the operator
@@ -121,18 +115,11 @@ asked for version X, and the running process must report exactly X or the
 upgrade is treated as failed. A compat-range allowance would let a silently
 wrong build pass the probe.
 
-Resolved decision (readiness semantics): readiness requires both that the
-process is accepting connections and that it has reattached the handed-off
-working set (the #62 readiness signal), not merely that the socket is open.
-Accepting connections on a cold, empty cache is not a successful upgrade of a
-warm node.
-
 Resolved decision (stabilization window and `--health-timeout` defaults): a 5s
 stabilization window inside a 30s total `--health-timeout` by default, both
 overridable on the command line. The stabilization window guards against an
 immediate crash-loop; the outer timeout bounds how long the operator waits
-before auto-rollback fires. These are defaults, not invariants, and are tuned
-against the recovery-time measurements from #62 once they exist.
+before auto-rollback fires.
 
 Resolved decision (loading): the time in which the server loads its data does not
 count against `--health-timeout`. It depends on the data and not on the version,
@@ -148,12 +135,12 @@ that a version that crashes on the data gets no more time than any other.
 Any missed probe condition (process down, version mismatch, readiness not
 reached within `--health-timeout`) triggers automatic rollback with no operator
 action: restore `ironcache.old` onto `ironcache` (the same atomic rename, in
-reverse), re-exec, and re-probe the restored binary. If the server that runs has
+reverse), restart the service, and probe the restored binary as well. If the server that runs has
 nothing to do with the new binary, because it was not restarted or comes from
 another file, it is left alone. Auto-rollback keeps the
 node serving rather than leaving a dead binary and paging a human, so a failed
-upgrade never strands the node. A successful probe instead promotes the new
-binary and discards the `.old` slot. After a rollback the failed new artifact is
+upgrade never strands the node. After a success, `.old` is the version from before, for
+whoever wants to go back by hand. After a rollback the failed new artifact is
 discarded (not retained as `.old`); the `.old` slot always holds the
 last-known-good binary.
 
@@ -167,68 +154,44 @@ goes on until one of them runs as it should. A second Ctrl-C ends it at once.
 `systemctl` runs in a process group of its own, because Ctrl-C at a terminal goes
 to the whole group.
 
-### State directory is untouched
+### The data
 
-Rollback never writes to or depends on the state directory. The `.old` slot
-lives alongside the binary, the swap and its reverse are pure binary-path rename
-operations, and the working-set continuity comes from the warm-restart handoff
-(#62), not from rollback rewriting persisted data. A failed upgrade therefore
-cannot corrupt persisted state: the worst case is a reverted binary and a
-working set reloaded through the normal #62 path.
+The server writes its data before it is stopped, and the new one loads it. Before that `SAVE`, the
+command holds up the writes of all clients (`CLIENT PAUSE ... WRITE`), so the snapshot has everything that
+anybody has got an `OK` for. If the save fails, nothing has been swapped yet, and the server goes on as it was.
 
-### Data continuity via the warm-restart handoff (#62)
+A rollback does not touch the `data_dir`. The old version loads what is there: the snapshot from before the
+restart, or one that the new version has written since.
 
-The swap is driven through the #62 warm-restart handoff so the working set
-survives the binary swap rather than cold-flushing: the new binary attaches the
-existing mmap before the old process releases it (the swap-sequence coordination
-called out as an open decision in #62). This is what makes the readiness check's
-"working set reattached" condition meaningful.
+This takes as long as saving and loading take. A live upgrade (LIVE_UPGRADE.md) has no such gap, but the
+command does not use it yet.
 
 ## Open questions
 
-- Behavior when the warm-restart handoff (#62) fails but the new binary is
-  otherwise healthy (up, correct `--version`, accepting connections on a cold
-  cache). Options: treat a cold reattach as a probe failure and roll back, or
-  accept the upgrade and log a cold-start warning. This is the open cross-ref to
-  #62; resolving it requires the #62 fingerprint/clock invalidation rules and
-  the recovery-time measurements, and it is deferred to that issue.
-- Whether `upgrade` should refuse to run if the on-disk binary it is replacing
-  is not the currently running one (detecting an out-of-band swap), or treat
-  that as the operator's responsibility.
+- Whether the command should use the live upgrade where that is possible (#391).
 
 ## Acceptance and test hooks
 
 - `ironcache upgrade` verifies the detached minisign signature against the
-  pinned public key and refuses (nonzero exit, no on-disk change) on a mismatch,
-  a missing signature, or an SBOM mismatch
-  [minisign-offline-ed25519-detached-verify][cargo-auditable-version-reproducible].
+  pinned public key and refuses (nonzero exit, no on-disk change) on a mismatch or
+  a missing signature [minisign-offline-ed25519-detached-verify].
 - The swap is atomic AND never-absent: an upgrade interrupted at any point leaves
   the `ironcache` path pointing at a runnable binary (the old inode before the
   single final rename, the new one after it), never absent and never torn
   [self-replace-atomic-rename].
 - Exactly one `ironcache.old` is retained alongside the binary across an
   upgrade; a second upgrade replaces it (no versioned archive accumulates).
-- A failed health probe (process down, `--version` not exactly the target, or
+- A failed health probe (process down, not exactly the target version, or
   readiness not reached within `--health-timeout`) auto-restores the prior
   binary with no operator action, and the node keeps serving.
-- A successful probe (up past the stabilization window, exact `--version` match,
-  readiness confirming working-set reattach and accepting connections) promotes
-  the new binary and discards `.old`.
 - No code path updates a live server implicitly; upgrade is operator-initiated
   via the `upgrade` verb (#82, ADR-0020).
-- The working set is preserved across the swap via the #62 handoff; a rollback
-  neither writes to nor reads from the state directory (verified by running an
-  upgrade and a forced rollback against a read-only state directory).
+- Everything that was confirmed before the restart is there after it.
 
 ## References
 
 - ADR-0020 (CLI dispatch + minisign signing), ADR-0017 (Simple gate);
-  issues #83, #81, #82, #84, #62, #1; specs CLI_BINARY.md, SUPPLY_CHAIN.md;
+  issues #83, #81, #82, #84, #391, #1; specs CLI_BINARY.md, SUPPLY_CHAIN.md, LIVE_UPGRADE.md;
   packaging/distribution and signature publication are #84.
 - Claims: [minisign-offline-ed25519-detached-verify],
-  [self-replace-atomic-rename], [self-update-crate-version-backends],
-  [cargo-auditable-version-reproducible].
-
-<!-- Mechanism + lossless write-freeze implemented in #393 / #395 (epic #385). -->
-
-<!-- Freeze-path validated on a live box after the write-only CLIENT PAUSE fix (#397). -->
+  [self-replace-atomic-rename], [self-update-crate-version-backends].

@@ -1,5 +1,8 @@
 # Design: HybridLog cold engine (tri-region in-place log, swappable index)
 
+> **Status: not built.** This is a design from before the server existed. All keys and values are in
+> memory.
+
 Issue: #64. Decisions: ADR-0023 (cold engine: reject RocksDB/LSM, adopt a hybrid
 log; engine internals owned here). Related: #58 (persistence umbrella,
 PERSISTENCE.md), #34 (narrow-waist storage API, STORAGE_API.md), #111 (object

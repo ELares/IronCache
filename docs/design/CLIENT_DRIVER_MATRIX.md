@@ -1,5 +1,8 @@
 # Design: Real client-driver compatibility matrix
 
+> **Status: built for redis-py, go-redis and ioredis**, with tests of our own instead of those of
+> the libraries ([DRIVER_MATRIX.md](../../tests/drivers/DRIVER_MATRIX.md)).
+
 Issue: #158. Decisions: ADR-0009 (behavioral-equivalence tiering), ADR-0019
 (RESP3 matched per command, RESP2 fallback), ADR-0003 (determinism / Env seam,
 for reproducible reconnect and timeout points). Related: #95 (correctness stack,

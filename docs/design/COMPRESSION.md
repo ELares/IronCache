@@ -1,5 +1,8 @@
 # Design: Transparent value compression framing and the GET decode path
 
+> **Status: not built.** This is a design from before the server existed. Values are kept as they
+> come.
+
 Issue: #52. Decisions: ADR-0015 (zstd-low default codec, lz4/none policy),
 ADR-0021 (C-bound zstd crate for the static binary). Related: #55 (per-prefix
 dictionaries), #57 (size/entropy survey), #56 (in-place mutation), #92

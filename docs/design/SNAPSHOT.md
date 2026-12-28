@@ -1,5 +1,13 @@
 # Design: Forkless versioned point-in-time snapshot and diskless full-sync
 
+> **Status: built in another way.** There is no `fork()`, and a snapshot is of one moment for each
+> shard, as it says here. But there is no version in each entry, no channel, and no RDB file. A
+> shard lends its tables to the thread that writes them, and the first write to one of its 256
+> tables copies this table (`freeze.rs` in `ironcache-store`). What the files are is in
+> [ADR-0035](../adr/0035-every-save-has-its-own-files.md), and what a save costs in
+> [PERSISTENCE.md](PERSISTENCE.md). How a replica gets its first copy is in
+> [REPLICATION.md](REPLICATION.md).
+
 Issue: #60. Decisions: ADR-0022 (forkless serialization, no huge pages, no
 overcommit tuning), ADR-0014 (ephemeral default, the snapshot is opt-in).
 Related: #58 (persistence umbrella, PERSISTENCE.md), #11 (per-shard index and the
