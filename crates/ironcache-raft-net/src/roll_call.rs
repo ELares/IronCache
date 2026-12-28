@@ -621,7 +621,7 @@ where
 }
 
 /// Asks `node`, which is at one of these places. `caller` says who wants to know.
-async fn ask<R>(
+pub(crate) async fn ask<R>(
     rt: &R,
     node: NodeId,
     places: &[PeerEndpoint],

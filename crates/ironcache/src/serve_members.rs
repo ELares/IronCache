@@ -38,6 +38,9 @@ const PATIENCE: Duration = Duration::from_secs(4);
 /// The pause before it tries again.
 const PAUSE: Duration = Duration::from_millis(200);
 
+/// So long it looks for somebody who is mostly gone.
+const LOOK: Duration = Duration::from_secs(1);
+
 /// `CLUSTER MEET <host> <port> [<bus-port>]`: the node there belongs to this cluster from now on.
 ///
 /// It has no vote at first. The leader gives it one as soon as it has everything that has been decided so far.
@@ -73,18 +76,41 @@ pub(super) async fn meet(
             "Nothing was changed. The node at {place} can not be let in: {why}"
         )));
     }
-    if let Some(known) = map
-        .address_of(&who.id)
-        .filter(|its| is_worse(&host, &its.0))
-    {
-        return Err(ErrorReply::err(format!(
-            "Nothing was changed. The cluster knows the node {} at {}:{}, and the nodes on other machines would not find \
-             it at {host}",
-            who.id, known.0, known.1
-        )));
+    if let Some(why) = stays_where_it_is(ctx, map, &who, &host, port).await {
+        return Err(ErrorReply::err(format!("Nothing was changed. {why}")));
     }
-
     let_in(ctx, raft, &who.id, &host, port).await
+}
+
+/// Why the cluster must not look for the node `who` at this address from now on, if it knows another one of it.
+async fn stays_where_it_is(
+    ctx: &ServerContext,
+    map: &SlotMap,
+    who: &Who,
+    host: &str,
+    port: u16,
+) -> Option<String> {
+    let known = map.address_of(&who.id)?;
+    if known == (host.to_owned(), port) {
+        return None;
+    }
+    let why = if is_worse(host, &known.0) {
+        format!("the nodes on other machines would not find it at {host}")
+    } else {
+        let place = PeerEndpoint::new(known.0.clone(), bus_port(known.1));
+        let other = ask(ctx, &place, LOOK).await.ok()?;
+        // One server can have two addresses, if it is behind a router.
+        if other.id != who.id || other.life == who.life {
+            return None;
+        }
+        "another server still runs there with this id. Each node needs an id of its own (docs/RUNBOOK.md, \"Two servers with \
+         one id\")"
+            .to_owned()
+    };
+    Some(format!(
+        "The cluster knows the node {} at {}:{}, and {why}",
+        who.id, known.0, known.1
+    ))
 }
 
 /// The node `id`, whose clients find it at this address, belongs to the cluster from now on. If it does already, it may have
@@ -448,6 +474,44 @@ mod tests {
         }
         // It is where it was.
         assert_eq!(moves("10.0.0.1", 2, |_, _| {}), (vec![lets_in], true));
+    }
+
+    #[test]
+    fn a_node_has_to_be_gone_from_the_address_before() {
+        use crate::serve::serve_addresses::tests::{knows, run, somebody};
+        let [id, other] = ["a", "b"].map(|digit| digit.repeat(40));
+        run(async {
+            let (there, nobody) = (somebody(Some(&id)), somebody(None));
+            let place = PeerEndpoint::new(there.0.clone(), bus_port(there.1));
+            let first = ask(&knows(&id, &there).0, &place, PATIENCE).await.unwrap();
+            let second = Who {
+                life: first.life + 1,
+                ..first.clone()
+            };
+            // Where the cluster looks for it, who says now that it is somewhere else, and why it stays where it is.
+            let elsewhere = ("10.0.0.1".to_owned(), 7000);
+            let cases = [
+                (&there, &second, Some("another server still runs there")),
+                (&there, &first, None),
+                (&nobody, &second, None),
+                (&somebody(Some(&other)), &second, None),
+                (&elsewhere, &second, Some("would not find it at 127.0.0.1")),
+            ];
+            for (known, who, expected) in cases {
+                let ctx = knows(&id, known).0;
+                let map = slot_map(&ctx).unwrap();
+                let why = stays_where_it_is(&ctx, map, who, "127.0.0.1", 7000).await;
+                let is_right = match (&why, expected) {
+                    (Some(why), Some(expected)) => why.contains(expected),
+                    (why, expected) => why.is_none() && expected.is_none(),
+                };
+                assert!(is_right, "{known:?}: {why:?}");
+                assert_eq!(
+                    stays_where_it_is(&ctx, map, who, &known.0, known.1).await,
+                    None
+                );
+            }
+        });
     }
 
     /// Whether a node can go is certain when the nodes apply that. What the one that is asked knows may be a moment old.

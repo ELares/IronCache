@@ -203,6 +203,8 @@ where
             silent: self.silent_with(msg, times.as_ref(), now),
             times,
             cluster: cluster_of(&self.raft, msg, self.asked),
+            life: Some(self.life),
+            postmark: None,
         }
     }
 
@@ -526,6 +528,9 @@ mod tests {
         node_id_from_announce(&name(node))
     }
 
+    /// The number of the process of node 1.
+    const LIFE: u64 = 5;
+
     /// Node 1 of a cluster of two nodes, with this log.
     fn node_with(log: MemStorage) -> RaftClusterBusNode<TokioRuntime, MemStorage, ConfigSm> {
         let map = Arc::new(SlotMap::empty_self(&name(1), "one", 7001));
@@ -536,6 +541,7 @@ mod tests {
         let mut node =
             RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers).0;
         node.set_address(("one".to_owned(), 7001));
+        node.life = LIFE;
         node
     }
 
@@ -640,6 +646,7 @@ mod tests {
         let envelope = Envelope {
             to: Some(to),
             address: Some(("one".to_owned(), 7001)),
+            life: Some(LIFE),
             ..Envelope::default()
         };
         let bytes = encode_command(&[

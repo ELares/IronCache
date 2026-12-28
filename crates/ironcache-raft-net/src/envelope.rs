@@ -12,10 +12,12 @@
 //!   the first one. Their logs look the same to Raft, which only compares terms and places in the log. So a node that
 //!   belongs to a cluster takes nothing that is about another one ([`Envelope::is_about_another`]), and says so.
 //! - **The time** ([`Times`]), and who has not said anything for a while (the module `contact`).
+//! - **Which process of its sender** has written it: there must never be two at once (the module `twin`).
 //!
 //! Version 0.1.0 has no envelopes. It says nothing of all this, and does not take messages that do.
 
 use core::time::Duration;
+use std::net::IpAddr;
 
 use ironcache_raft::{NodeId, RaftMsg, RaftNode, RaftStorage, StateMachine};
 
@@ -42,6 +44,10 @@ pub struct Envelope {
     /// If this is the log of the leader, or the answer to that: the members of the cluster that have not said for a while
     /// that they are well.
     pub silent: Option<Silent>,
+    /// The number of the process that has sent it ([`Who::life`](crate::Who::life)).
+    pub life: Option<u64>,
+    /// Where it has come from. Its sender does not write that down: whoever gets it sees where the connection comes from.
+    pub postmark: Option<IpAddr>,
 }
 
 /// Whether `msg` asks for something for the log of its sender: for a vote, or that somebody takes what is in it.
@@ -91,6 +97,7 @@ impl Envelope {
     const HAS_TIMES: u8 = 4;
     const HAS_CLUSTER: u8 = 8;
     const HAS_SILENT: u8 = 16;
+    const HAS_LIFE: u8 = 32;
 
     /// Whether the node of `raft` does not take `msg`, which goes with this, because of the cluster that it is about.
     ///
@@ -145,6 +152,10 @@ impl Envelope {
                 put_u64(&mut out, nanos(silence));
             }
         }
+        if let Some(life) = self.life {
+            out[0] |= Self::HAS_LIFE;
+            put_u64(&mut out, life);
+        }
         out
     }
 
@@ -171,6 +182,9 @@ impl Envelope {
                 silent.insert(cur.node()?, Duration::from_nanos(cur.u64()?));
             }
             envelope.silent = Some(silent);
+        }
+        if flags & Self::HAS_LIFE != 0 {
+            envelope.life = Some(cur.u64()?);
         }
         Some(envelope)
     }
@@ -353,12 +367,14 @@ mod tests {
             for address in &address {
                 for times in &times {
                     for silent in &silent {
-                        envelopes.extend([None, Some(u64::MAX)].map(|cluster| Envelope {
+                        envelopes.extend([None, Some(u64::MAX)].map(|number| Envelope {
                             to,
                             address: address.clone(),
                             times: *times,
-                            cluster,
+                            cluster: number,
                             silent: silent.clone(),
+                            life: number.map(|number| number - 1),
+                            postmark: None,
                         }));
                     }
                 }

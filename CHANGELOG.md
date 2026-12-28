@@ -152,6 +152,11 @@ these three:
   the cluster's log contains the port. If all nodes got other ports, they began a new cluster, and the
   slots were where the configuration had them in the beginning. Now a node finds its log again, and it
   does not start with that of another node.
+- Nothing kept two servers from running with the id of one node, for example if the old machine of a
+  node that had moved was switched on again. The others took both for one, so the cluster could lose
+  what it had decided. Now a node does not start if another server with its id runs, and `CLUSTER MEET`
+  does not let in a copy. If the two do not see each other, the other nodes notice, and say so in their
+  logs.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
   exist in the `cluster_topology` crashed every node at each start.
 - `CLUSTER ADDSLOTS` took slots away from other nodes without a word, `CLUSTER SETSLOT` said `OK` to
