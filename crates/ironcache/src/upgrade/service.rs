@@ -5,7 +5,9 @@
 //! Whether the new version runs is another question ([`super::health`]): a unit of `Type=simple`, as ours is, counts as
 //! started as soon as there is a process.
 
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use super::proc::{BoundedError, run_bounded};
@@ -83,7 +85,11 @@ impl SystemdManager {
     /// Run `systemctl` with these words, for [`SYSTEMCTL_TIMEOUT`] at most.
     fn run(&self, words: &[&str]) -> Result<(), ServiceError> {
         let tool = "systemctl".to_owned();
-        let output = match run_bounded(&self.systemctl, words, SYSTEMCTL_TIMEOUT) {
+        let mut command = Command::new(&self.systemctl);
+        // Ctrl-C goes to all processes of a group. It is meant for this command, which goes on now ([`super::stop`]), and not
+        // for the one that it waits for.
+        command.args(words).process_group(0);
+        let output = match run_bounded(&mut command, SYSTEMCTL_TIMEOUT) {
             Ok(output) => output,
             Err(BoundedError::Timeout { timeout, .. }) => {
                 return Err(ServiceError::Timeout { tool, timeout });
@@ -115,10 +121,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ic-upgrade-systemctl-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let asked = dir.join("asked");
-        // It knows only one unit.
+        // It knows only one unit. Its group has the number of its first process.
         let script = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\n[ \"$2\" = cache ] && exit\n\
-             echo \"Unit $2.service not found.\" >&2\nexit 5\n",
+            "#!/bin/sh\necho \"$@\" >> '{}'\n[ $(ps -o pgid= -p $$) = $$ ] || exit 7\n\
+             [ \"$2\" = cache ] && exit\necho \"Unit $2.service not found.\" >&2\nexit 5\n",
             asked.display()
         );
         let systemctl = dir.join("systemctl");

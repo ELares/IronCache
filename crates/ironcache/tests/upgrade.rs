@@ -400,6 +400,17 @@ fn a_signal_does_not_leave_the_server_half_way() {
     assert_eq!(upgraded.installed_version, "0.1.0");
     assert_ne!(service.process_id(), process);
     service.is_as_before();
+
+    // With `nohup`, the end of the terminal is no reason to stop at all. Only Linux says what a process ignores.
+    if cfg!(target_os = "linux") {
+        // SAFETY: as above.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        service.signal.set(Some(("save", "-HUP")));
+        service
+            .upgrade(&new, |args| args.allow_same = true)
+            .unwrap();
+        service.is_as_before();
+    }
 }
 
 #[test]

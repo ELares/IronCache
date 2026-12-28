@@ -30,6 +30,7 @@
 //! unchanged.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use super::proc::{BoundedError, run_bounded};
@@ -361,10 +362,9 @@ fn fetch_url(url: &str, dest: &Path, bounds: FetchBounds) -> Result<(), FetchErr
     let max_filesize = bounds.max_bytes.to_string();
     let dest_str = dest.to_string_lossy().into_owned();
     let argv = build_curl_argv(url, &dest_str, &max_secs, &max_filesize, bounds.https_only);
-    let arg_refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     // The outer bound is generous over --max-time so curl reports its own (nicer) timeout first.
     let outer = bounds.timeout + Duration::from_secs(30);
-    let out = run_bounded(Path::new("curl"), &arg_refs, outer)
+    let out = run_bounded(Command::new("curl").args(argv), outer)
         .map_err(|e| subprocess_err("curl", url, &e))?;
     if !out.status.success() {
         return Err(FetchError::Subprocess {
@@ -448,7 +448,7 @@ fn extract_tarball(tarball: &Path, dest: &Path, bounds: FetchBounds) -> Result<(
     let tarball_str = tarball.to_string_lossy().into_owned();
     let dest_str = dest.to_string_lossy().into_owned();
     let args = ["-xzf", &tarball_str, "-C", &dest_str];
-    let out = run_bounded(Path::new("tar"), &args, bounds.timeout)
+    let out = run_bounded(Command::new("tar").args(args), bounds.timeout)
         .map_err(|e| subprocess_err("tar", &tarball_str, &e))?;
     if !out.status.success() {
         return Err(FetchError::Subprocess {
@@ -673,9 +673,8 @@ fn curl_effective_url(url: &str, bounds: FetchBounds) -> Result<String, FetchErr
         args.push("=https".into());
     }
     args.push(url.into());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let outer = bounds.timeout + Duration::from_secs(30);
-    let out = run_bounded(Path::new("curl"), &refs, outer)
+    let out = run_bounded(Command::new("curl").args(args), outer)
         .map_err(|e| subprocess_err("curl", url, &e))?;
     if !out.status.success() {
         return Err(FetchError::Subprocess {

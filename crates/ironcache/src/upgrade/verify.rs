@@ -17,6 +17,7 @@
 //! the graph, keeping the musl + cargo-deny posture (ADR-0017).
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use super::minisign::{self, MinisignError, MinisignPublicKey};
@@ -266,7 +267,9 @@ pub fn probe_binary_version(binary: &Path) -> Result<String, VerifyError> {
     // invariant 4 is about the SERVER never forking; the upgrade CLI legitimately spawns helpers).
     // BOUNDED (review fix #7): the new binary is UNTRUSTED, so a hung `--version` must time out into
     // a typed error rather than wedging the upgrade forever.
-    let output = run_bounded(binary, &["--version"], VERSION_PROBE_TIMEOUT).map_err(|e| {
+    let mut command = Command::new(binary);
+    command.arg("--version");
+    let output = run_bounded(&mut command, VERSION_PROBE_TIMEOUT).map_err(|e| {
         VerifyError::VersionProbe {
             path: binary.display().to_string(),
             detail: format!("could not run it: {e}"),
