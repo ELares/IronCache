@@ -20,13 +20,13 @@
 //!
 //! This module owns (a) [`NotifyFlags`]: the parse/render of the flag string into a
 //! compact bitset, with the canonical Redis re-emit order; and (b) a PER-SHARD
-//! thread-local [`PENDING`] buffer the engine RECORDS events into during a command and
-//! DRAINS after the reply, plus the free functions over it ([`record`], [`drain`],
-//! [`flags_for_command`]). The engine calls [`record`] when it has changed something; the
-//! serve layer sets the flags, and then [`drain`]s and PUBLISHes each recorded event through
-//! the existing Pub/Sub fan-out. Keeping the buffer here (the one crate both the command
-//! layer AND the store depend on) avoids a new cross-crate edge while staying lock-free (a
-//! thread-local, ADR-0002 shared-nothing).
+//! thread-local [`PENDING`] buffer that the engine RECORDS events into during a command,
+//! plus the free functions over it ([`record`], [`drain`], [`flags_for_command`]). The
+//! engine calls [`record`] when it has changed something; the serve layer sets the flags,
+//! and once the command is done it [`drain`]s the buffer and tells everybody who listens, on
+//! all shards. Keeping the buffer here (the one crate both the command layer AND the store
+//! depend on) avoids a new cross-crate edge while staying lock-free (a thread-local,
+//! ADR-0002 shared-nothing).
 //!
 //! ## Who records what
 //!
@@ -325,10 +325,10 @@ thread_local! {
     static COMMAND_FLAGS: Cell<NotifyFlags> = const { Cell::new(NotifyFlags::empty()) };
 
     /// The PER-SHARD pending keyspace-event buffer. [`record`] pushes here during a
-    /// command (from a handler or the store's expiry/eviction path); the serve loop
-    /// [`drain`]s it AFTER encoding the command's reply and PUBLISHes each event. A
-    /// thread-local (not a shared structure) keeps it lock-free under shared-nothing
-    /// (ADR-0002): each shard records + drains its own buffer.
+    /// command (from a handler or the store's expiry/eviction path), and [`drain`] takes
+    /// everything out when the command is done. A thread-local (not a shared structure)
+    /// keeps it lock-free under shared-nothing (ADR-0002): each shard records + drains its
+    /// own buffer.
     static PENDING: RefCell<Vec<KeyspaceEvent>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -350,8 +350,7 @@ pub fn flags_for_command() -> NotifyFlags {
 /// the FIRST thing this does is read the per-command flags `Cell` and short-circuit on a
 /// disabled / unselected-class set, BEFORE any allocation). When it fires, it pushes one
 /// [`KeyspaceEvent`] (with the resolved `K`/`E` channel selectors) into the per-shard
-/// [`PENDING`] buffer; the serve loop drains + publishes it after the reply. The `key` is
-/// copied into the owned event only on the firing path.
+/// [`PENDING`] buffer. The `key` is copied into the owned event only on the firing path.
 ///
 /// This is the SINGLE emit entry point the command handlers + the store expiry/eviction
 /// paths call, so the gate + the channel-selector resolution live in one place.
@@ -381,11 +380,8 @@ pub fn record(class: EventClass, event: &'static str, key: &[u8], db: u32) {
     });
 }
 
-/// DRAIN the per-shard pending events (the serve loop calls this AFTER encoding the
-/// command's reply, then publishes each through the existing Pub/Sub fan-out). Returns
-/// the recorded events in record order (per-connection FIFO: the events of one command
-/// publish after that command's reply, SERVER_PUSH.md). The common path (no events) is a
-/// single `is_empty` check + an empty Vec return.
+/// DRAIN the per-shard pending events. Returns them in the order in which they were recorded.
+/// The common path (no events) is a single `is_empty` check + an empty Vec return.
 #[must_use]
 pub fn drain() -> Vec<KeyspaceEvent> {
     PENDING.with(|p| {
@@ -398,19 +394,11 @@ pub fn drain() -> Vec<KeyspaceEvent> {
     })
 }
 
-/// Whether the per-shard pending buffer has any events to drain (the serve loop's
-/// post-reply fast check, so the drain + the async fan-out are skipped entirely when no
-/// event was recorded -- the common case). A single `borrow` + `is_empty`.
+/// Whether the per-shard pending buffer has any events to drain. In the common case there
+/// are none, and this is a single `borrow` + `is_empty`.
 #[must_use]
 pub fn has_pending() -> bool {
     PENDING.with(|p| !p.borrow().is_empty())
-}
-
-/// CLEAR the per-shard pending buffer WITHOUT publishing (the serve loop calls this on a
-/// path that records events but does NOT reach the publish drain -- e.g. a connection
-/// teardown -- so a stale event can never leak into the next command on this shard).
-pub fn clear_pending() {
-    PENDING.with(|p| p.borrow_mut().clear());
 }
 
 #[cfg(test)]
@@ -490,7 +478,7 @@ mod tests {
     fn record_short_circuits_when_disabled() {
         // Default (disabled) flags: record does nothing, nothing pends.
         set_command_flags(NotifyFlags::empty());
-        clear_pending();
+        let _ = drain();
         record(EventClass::String, "set", b"k", 0);
         assert!(!has_pending());
         assert!(drain().is_empty());
@@ -500,7 +488,7 @@ mod tests {
     fn record_fires_for_selected_class_only() {
         // KE$ = keyspace + keyevent + string class only.
         set_command_flags(NotifyFlags::parse("KE$").unwrap());
-        clear_pending();
+        let _ = drain();
         // A string event fires (string class selected).
         record(EventClass::String, "set", b"k", 0);
         // A list event does NOT (list class not selected).
@@ -523,7 +511,7 @@ mod tests {
     fn keyevent_only_skips_keyspace_channel() {
         // Elg = keyevent + list + generic (no K). A list event records keyevent-only.
         set_command_flags(NotifyFlags::parse("Elg").unwrap());
-        clear_pending();
+        let _ = drain();
         record(EventClass::List, "lpush", b"mylist", 3);
         let events = drain();
         assert_eq!(events.len(), 1);

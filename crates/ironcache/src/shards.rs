@@ -51,25 +51,30 @@ pub struct Step {
     /// What it touches there.
     pub(crate) touches: LockSet,
     db: u32,
-    work: Box<dyn FnOnce(&mut Here<'_>) + Send>,
+    work: Box<dyn FnOnce(&mut Here<'_>) -> Reply + Send>,
 }
+
+/// Sends the result of a [`Step`].
+type Reply = Box<dyn FnOnce()>;
 
 impl Step {
     /// Do the work on this shard. What expires on the way is counted and told like everywhere else. The
     /// client has read the keys if that is what it has asked for ([`tracking::remember`]).
-    /// Publishing the keyspace events is up to the caller.
-    pub(crate) fn run(self, ctx: &ServerContext) {
+    /// Publishing the keyspace events is up to the caller, and after that the reply.
+    #[must_use]
+    pub(crate) fn run(self, ctx: &ServerContext) -> Reply {
         ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
         let now = UnixMillis(shard_env().borrow().now_unix_millis());
         let store = coordinator::this_shards_store(ctx);
         let mut store = store.borrow_mut();
-        (self.work)(&mut Here {
+        let reply = (self.work)(&mut Here {
             store: &mut store,
             db: self.db,
             now,
         });
         count_expired(&mut store);
         tracking::remember(ctx, self.touches.keys());
+        reply
     }
 }
 
@@ -281,8 +286,9 @@ impl Shards<'_> {
                 touches,
                 db: self.db,
                 work: Box::new(move |here| {
+                    let result = work(here);
                     // Nobody waits for it if the client is gone.
-                    let _ = reply.send(work(here));
+                    Box::new(move || drop(reply.send(result)))
                 }),
             };
             if shard == self.home.index {
@@ -295,7 +301,7 @@ impl Shards<'_> {
         for step in here {
             let touches = || step.touches.clone();
             let turn = self.inbox.turn_for(self.ctx, touches).await?;
-            self.inbox.on_behalf(|| step.run(self.ctx));
+            self.inbox.on_behalf(|| step.run(self.ctx))();
             drop(turn);
         }
         let mut done = Vec::with_capacity(results.len());

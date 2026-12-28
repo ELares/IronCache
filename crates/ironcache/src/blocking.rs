@@ -292,8 +292,8 @@ impl Wait {
         LockSet::of_all([&self.client.request])
     }
 
-    /// Do that on the shard `here`.
-    pub(crate) fn run(self, ctx: &ServerContext, here: ShardId) {
+    /// Do that on the shard `here`. What this returns sends the reply.
+    pub(crate) fn run(self, ctx: &ServerContext, here: ShardId) -> impl FnOnce() + use<> {
         let Wait {
             db,
             spec,
@@ -308,9 +308,11 @@ impl Wait {
             Some(popped) => Tried::Reply(popped),
             None => Tried::InLine(line_up(ctx.layout(), here.index, db, &spec, client)),
         });
-        if let Err(Ok(Tried::InLine(place))) = reply.send(tried) {
-            // The connection is gone.
-            leave(place);
+        move || {
+            if let Err(Ok(Tried::InLine(place))) = reply.send(tried) {
+                // The connection is gone.
+                leave(place);
+            }
         }
     }
 }

@@ -859,9 +859,9 @@ pub(crate) async fn route_and_dispatch(
 
     // The command itself only knows `conn`. So this is where a RESET ends the subscriptions in the table of the shard.
     if cmd_upper == b"RESET" && conn.is_subscriber() {
-        // What was published until now still comes before the reply.
+        deregister_all_subscriptions(conn, inbox, home.index);
+        // What was published until then still comes before the reply.
         listener.pass_on(usize::MAX, out, usize::MAX, conn.proto);
-        deregister_all_subscriptions(conn);
     }
 
     // What a client listens to is kept here, in the serve layer (SERVER_PUSH.md). In a MULTI these commands are queued

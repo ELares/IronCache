@@ -2,8 +2,9 @@
 //! Who listens to what on a shard ([`ShardPubSub`]), and what there is for each of these clients ([`Listener`]).
 //! See docs/design/SERVER_PUSH.md.
 //!
-//! A shard only knows the clients whose connections it has. A `PUBLISH` goes to all shards, and so does an event of
-//! the keyspace ([`crate::coordinator`]). So everything here belongs to one thread, and nothing is locked.
+//! A shard only knows the clients whose connections it has. A `PUBLISH` goes to all shards
+//! ([`crate::coordinator::fan_out_publish`]), and so do the events of the keyspace ([`crate::keyspace_events`]). So
+//! everything here belongs to one thread, and nothing is locked.
 //!
 //! Nobody who publishes waits for those who listen. What a client has not been sent yet stays here, and its connection
 //! fetches it once the client has taken what came before. If more is left there than `pubsub-output-buffer-limit`
@@ -144,22 +145,15 @@ impl Listener {
 
     /// Leave `message` for the client. `false` if it does not get that, because its connection is about to be closed.
     fn leave(&self, message: &Message) -> bool {
-        const SETTING: &str = "pubsub-output-buffer-limit";
-
-        let Inner {
-            client,
-            runtime,
-            counters,
-            waiting,
-        } = &*self.0;
+        let client = &self.0.client;
         if client.is_killed() {
             return false;
         }
-        let mut waiting = waiting.borrow_mut();
-        let limit = runtime.pubsub_output_buffer_limit();
+        let mut waiting = self.0.waiting.borrow_mut();
+        let limit = self.0.runtime.pubsub_output_buffer_limit();
         // This is about what waits already. So nobody who keeps up is cut off because of a large message.
         if limit > 0 && waiting.bytes as u64 >= limit {
-            cut_off(client, counters, SETTING, waiting.bytes, limit);
+            self.cut_off(waiting.bytes, limit);
             return false;
         }
         waiting.bytes += message.size();
@@ -170,6 +164,16 @@ impl Listener {
             client.nudge();
         }
         true
+    }
+
+    /// Close the connection, because there are `bytes` for the client, and no more than `limit` is allowed.
+    fn cut_off(&self, bytes: usize, limit: u64) {
+        let Inner {
+            client, counters, ..
+        } = &*self.0;
+        if !client.is_killed() {
+            cut_off(client, counters, "pubsub-output-buffer-limit", bytes, limit);
+        }
     }
 }
 
@@ -237,6 +241,34 @@ impl ShardPubSub {
             }
         }
         count
+    }
+
+    /// Whether anybody listens to a channel or a pattern. Events of the keyspace are only for them.
+    pub(crate) fn may_hear_of_events(&self) -> bool {
+        !(self.channels.0.is_empty() && self.patterns.0.is_empty())
+    }
+
+    /// Close the connections of all who listen to events of the keyspace. There were `bytes` of events for this shard,
+    /// and no more than `limit` is allowed.
+    pub(crate) fn cut_off_from_events(&self, bytes: usize, limit: u64) {
+        const BEGIN: [&[u8]; 2] = [b"__keyspace@", b"__keyevent@"];
+
+        let is_one = |channel: &[u8]| BEGIN.iter().any(|begin| channel.starts_with(begin));
+        let may_fit_one = |pattern: &[u8]| {
+            let special = |byte: &u8| b"*?[\\".contains(byte);
+            let Some(end) = pattern.iter().position(special) else {
+                return is_one(pattern);
+            };
+            let before = &pattern[..end];
+            is_one(before) || BEGIN.iter().any(|begin| begin.starts_with(before))
+        };
+        let channels = self.channels.0.iter().filter(|(name, _)| is_one(name));
+        let patterns = self.patterns.0.iter().filter(|(name, _)| may_fit_one(name));
+        for (_, listeners) in channels.chain(patterns) {
+            for listener in listeners.values() {
+                listener.cut_off(bytes, limit);
+            }
+        }
     }
 
     /// `SPUBLISH`: a message for all who listen to the sharded channel `channel`. Returns how many get it.
@@ -346,6 +378,70 @@ mod tests {
         }
         assert_eq!(of_b.matches("message\r\n").count(), 5);
         assert_eq!(all(&c), message(&["smessage", "news", "two"]));
+    }
+
+    #[test]
+    fn it_is_known_who_may_hear_of_events() {
+        for (name, as_channel, as_pattern) in [
+            ("__keyspace@0__:a", true, true),
+            ("__keyevent@7__:set", true, true),
+            ("news", false, false),
+            ("", false, false),
+            ("__key", false, false),
+            ("*", false, true),
+            ("_*", false, true),
+            ("__key*", false, true),
+            ("__keyspace@*", true, true),
+            ("__keyspace@0__:a*", true, true),
+            ("?_keyspace@0__:a", false, true),
+            ("[_]*", false, true),
+            ("\\__keyspace@0__:a", false, true),
+            ("news*", false, false),
+            ("__keys*", false, true),
+            ("__keyword*", false, false),
+            ("__keyspaces@*", false, false),
+        ] {
+            for (is_pattern, expected) in [(false, as_channel), (true, as_pattern)] {
+                let listener = listener(1, &runtime(0));
+                let mut table = ShardPubSub::default();
+                assert!(!table.may_hear_of_events());
+                // This one stays in any case.
+                let other = self::listener(2, &runtime(0));
+                table.shard_channels.add(name.into(), other.clone());
+                assert!(!table.may_hear_of_events());
+                let names = if is_pattern {
+                    &mut table.patterns
+                } else {
+                    &mut table.channels
+                };
+                names.add(name.into(), listener.clone());
+                assert!(table.may_hear_of_events());
+                table.cut_off_from_events(3, 2);
+                let is_cut_off = listener.0.client.is_killed();
+                assert_eq!(is_cut_off, expected, "{name:?}, a pattern: {is_pattern}");
+                assert!(!other.0.client.is_killed());
+            }
+        }
+    }
+
+    #[test]
+    fn a_queue_that_was_long_gives_its_room_back() {
+        let runtime = runtime(0);
+        let a = listener(1, &runtime);
+        let mut table = ShardPubSub::default();
+        table.channels.add("news".into(), a.clone());
+        for _ in 0..1_000 {
+            table.publish(b"news", b"x");
+        }
+        let room = || a.0.waiting.borrow().messages.capacity();
+        assert!(room() >= 1_000);
+        assert_eq!(
+            a.pass_on(999, &mut Vec::new(), usize::MAX, ProtoVersion::Resp2),
+            0
+        );
+        assert!(room() >= 1_000);
+        all(&a);
+        assert_eq!(room(), 0);
     }
 
     #[test]

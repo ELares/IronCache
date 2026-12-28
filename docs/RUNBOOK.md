@@ -411,6 +411,8 @@ indexed below with the file that emits them. Message text is verbatim.
   it takes until the next one comes. It can connect again, but it has missed what was published in between. If it does keep
   up on average, and only large bursts are too much, raise the setting (`CONFIG SET`, it counts at once). `CLIENT LIST`
   shows how much waits for each client (`omem=`) before it comes to this.
+- The same line for all clients of a shard at once that listen to events of the keyspace: the shard was busy with one
+  command for so long that the events of the others became too many. -> `SLOWLOG GET` says which command that was.
 
 ### Data dir (`crates/ironcache/src/data_dir.rs`)
 - `another process uses the data_dir '<data_dir>': every server needs one of its own` -- the server does not start,

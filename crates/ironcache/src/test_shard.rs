@@ -156,6 +156,12 @@ impl Client {
         self.reply().await
     }
 
+    /// Whether the server closes the connection, and does not send anything before that.
+    pub(crate) async fn is_closed(&mut self) -> bool {
+        let next = timeout(LONG, self.0.read_u8()).await;
+        next.expect("the connection stays open").is_err()
+    }
+
     /// Whether nothing comes for a while.
     pub(crate) async fn has_to_wait(&self) -> bool {
         let while_ = Duration::from_millis(50);

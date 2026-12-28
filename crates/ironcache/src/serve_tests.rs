@@ -2213,6 +2213,33 @@ fn test_conn() -> ConnState {
     )
 }
 
+/// The rights of a client are looked at once more right before it is sent what others have published. They may have
+/// changed while the connection waited for another shard.
+#[test]
+fn a_client_that_has_lost_a_channel_is_not_sent_what_comes_from_there() {
+    use crate::pubsub::{Listener, ShardPubSub};
+    let ctx = context_of(Config::default());
+    let env = Rc::new(RefCell::new(SystemEnv::new()));
+    let mut conn = test_conn();
+    conn.sub_channels.insert("news".into());
+    let client = Arc::clone(&conn.client);
+    let listener = Listener::new(client, Arc::clone(&ctx.runtime), ShardCounters::default());
+    let mut table = ShardPubSub::default();
+    table.channels.add("news".into(), listener.clone());
+    for (rights, may_have_it) in [(&b"&new*"[..], true), (b"&other", false)] {
+        let mut out = Vec::new();
+        let change = rreq(&[b"ACL", b"SETUSER", b"default", b"resetchannels", rights]);
+        handle_acl_command(&ctx, &conn, &env, &change, &mut out);
+        assert_eq!(out, b"+OK\r\n");
+        out.clear();
+        table.publish(b"news", b"x");
+        let left = serve_wait::add_news(&ctx, &mut conn, &listener, 1, &mut out);
+        assert_eq!(left, may_have_it.then_some(0));
+        let message: &[u8] = b"*3\r\n$7\r\nmessage\r\n$4\r\nnews\r\n$1\r\nx\r\n";
+        assert_eq!(out, if may_have_it { message } else { b"" });
+    }
+}
+
 /// `ASKING` itself sets the flag (in the router) and must NOT consume the flag it is about to
 /// set: `consume_one_shot_asking` returns false for `ASKING` and leaves `conn.asking` untouched.
 #[test]

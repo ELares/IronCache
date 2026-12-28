@@ -20,6 +20,7 @@ mod common;
 use common::{Client, keys_of_each_shard, run};
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::test_ports::free_port;
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -239,19 +240,6 @@ fn config_set_get_round_trips_canonical_flag_string() {
 }
 
 #[test]
-// #543 FIXED (un-quarantined). This test kept THREE connections open at teardown (a mutator + two
-// subscribers) and exercised the cross-shard keyspace-notification fan-out. It used to hang for TWO
-// distinct reasons, both now fixed:
-//   1. TEARDOWN: a shard whose per-connection serve loop was parked in the subscribe-mode idle wait
-//      never observed the shutdown flag, so `shutdown_and_join` blocked on that shard's join. The
-//      idle wait now races a short poll of the shared shutdown flag, so a parked subscriber closes
-//      promptly (bounded shutdown; the dedicated bound is asserted in tests/shutdown.rs).
-//   2. ASSERTIONS: the keyspace-event fan-out from the coordinator DRAIN loop was SYNCHRONOUS -- it
-//      awaited every other shard's ICPUBLISH reply. Two shards' drain loops could each block in their
-//      own fan-out awaiting the other, so neither serviced the other's ICPUBLISH -> a cross-shard
-//      request/reply deadlock that stalled the mutator's reply. Notifications ignore the delivery
-//      count, so the fan-out is now FIRE-AND-FORGET (enqueue, no reply await), which breaks the cycle
-//      while keeping per source->target FIFO order.
 fn keyevent_and_keyspace_for_set_del_expire_lpush() {
     // With KEA enabled: SUBSCRIBE __keyevent@0__:set then SET k v -> ["message", ch, "k"];
     // PSUBSCRIBE __keyspace@0__:* then SET k v -> a pmessage payload "set"; DEL -> "del";
@@ -379,26 +367,207 @@ fn ttl_expiry_fires_expired_event() {
     });
 }
 
-/// It may have more to tell than anybody takes at once.
-#[test]
-fn a_command_tells_of_all_its_keys() {
-    run(async {
-        let (_server, port) = boot(1);
-        let mut writer = Client::connect(port).await;
-        writer.ask("CONFIG SET notify-keyspace-events KEA").await;
+/// Clients that listen to everything. With several shards, each of these has some of them.
+async fn listeners(port: u16, shards: usize) -> Vec<Client> {
+    let mut listeners = Vec::new();
+    for _ in 0..2 * shards {
         let mut listener = Client::connect(port).await;
         listener.ask("PSUBSCRIBE __key*").await;
+        listeners.push(listener);
+    }
+    listeners
+}
 
-        let keys: Vec<String> = (0..3_000).map(|n| format!("k{n}")).collect();
+/// Which key the next event is about. It comes to both channels.
+async fn next_key(listener: &mut Client, event: &str) -> String {
+    let of_event = "[$pmessage $__key* $__keyspace@0__:";
+    let next = listener.reply().await;
+    let key = next.strip_prefix(of_event);
+    let key = key.and_then(|key| key.strip_suffix(&format!(" ${event}]")));
+    let key = key.unwrap_or_else(|| panic!("{next}")).to_owned();
+    let second = format!("[$pmessage $__key* $__keyevent@0__:{event} ${key}]");
+    assert_eq!(listener.reply().await, second);
+    key
+}
+
+/// It may have more to tell than anybody takes at once, and to clients of other shards than that of the keys.
+#[test]
+fn a_command_tells_of_all_its_keys() {
+    for shards in [1, 2, 4] {
+        run(async {
+            let (_server, port) = boot(shards);
+            let mut writer = Client::connect(port).await;
+            writer.ask("CONFIG SET notify-keyspace-events KEA").await;
+            let mut listeners = listeners(port, shards).await;
+
+            let keys: Vec<String> = (0..3_000).map(|n| format!("k{n:04}")).collect();
+            let set = format!("MSET {}", keys.join(" v ") + " v");
+            let del = format!("DEL {}", keys.join(" "));
+            writer.ask_well(&set).await;
+            writer.ask_well(&del).await;
+            writer.transaction(&[&set, &del]).await;
+            for listener in &mut listeners {
+                for event in ["set", "del", "set", "del"] {
+                    let mut told = Vec::new();
+                    for _ in &keys {
+                        told.push(next_key(listener, event).await);
+                    }
+                    if shards > 1 {
+                        // They do their parts at the same time.
+                        told.sort();
+                    }
+                    assert!(told == keys, "{shards} shards, {event}: {told:?}");
+                }
+            }
+        });
+    }
+}
+
+/// If something has happened before something else, everybody hears it in this order, wherever it was.
+#[test]
+fn events_and_messages_come_in_order() {
+    run(async {
+        let (_server, port) = boot(4);
+        let keys = keys_of_each_shard(4, 1);
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            clients.push(Client::connect(port).await);
+        }
+        let on = "CONFIG SET notify-keyspace-events KEA";
+        clients[0].ask_well(on).await;
+        let mut listeners = Vec::new();
+        for _ in 0..8 {
+            let mut listener = Client::connect(port).await;
+            listener.ask("SUBSCRIBE __keyevent@0__:set").await;
+            listener.ask("SUBSCRIBE __keyevent@0__:rename_from").await;
+            listener.ask("SUBSCRIBE __keyevent@0__:rename_to").await;
+            listener.ask("SUBSCRIBE news").await;
+            listeners.push(listener);
+        }
+        // Each command is sent when the one before has its reply, and by another client.
+        for round in 0..200 {
+            let (from, to) = (&keys[round % 4], &keys[(round / 4 + 1 + round) % 4]);
+            let commands = [
+                format!("SET {from} {round}"),
+                format!("PUBLISH news {round}"),
+                format!("RENAME {from} {to}"),
+                format!("SET {from} 1"),
+            ];
+            for (n, command) in commands.iter().enumerate() {
+                clients[(round + 3 * n) % 8].ask_well(command).await;
+            }
+            let renamed = from != to;
+            for listener in &mut listeners {
+                let mut expected = vec![
+                    format!("[$message $__keyevent@0__:set ${from}]"),
+                    format!("[$message $news ${round}]"),
+                ];
+                if renamed {
+                    expected.push(format!("[$message $__keyevent@0__:rename_from ${from}]"));
+                    expected.push(format!("[$message $__keyevent@0__:rename_to ${to}]"));
+                }
+                expected.push(format!("[$message $__keyevent@0__:set ${from}]"));
+                for message in expected {
+                    assert_eq!(listener.reply().await, message, "{commands:?}");
+                }
+            }
+        }
+    });
+}
+
+/// The same for a command that keeps all shards busy, and a message right behind it.
+#[test]
+fn a_message_comes_after_all_that_was_done_before_it() {
+    run(async {
+        let (_server, port) = boot(4);
+        let mut writer = Client::connect(port).await;
+        writer.ask("CONFIG SET notify-keyspace-events KEA").await;
+        let mut listeners = Vec::new();
+        for _ in 0..8 {
+            let mut listener = Client::connect(port).await;
+            listener.ask("SUBSCRIBE __keyevent@0__:set").await;
+            listener.ask("SUBSCRIBE news").await;
+            listeners.push(listener);
+        }
+
+        let keys: Vec<String> = (0..400).map(|n| format!("k{n:03}")).collect();
         let set = format!("MSET {}", keys.join(" v ") + " v");
-        let del = format!("DEL {}", keys.join(" "));
-        for (command, event) in [(set, "set"), (del, "del")] {
-            writer.ask_well(command).await;
+        for round in 0..50 {
+            writer.send([&set, &format!("PUBLISH news {round}")]).await;
+            assert_eq!(writer.reply().await, "+OK");
+            assert_eq!(writer.reply().await, ":8");
+            for listener in &mut listeners {
+                for n in 0..keys.len() {
+                    let next = listener.reply().await;
+                    assert!(next.contains("event@0__:set"), "{round}, {n}: {next}");
+                }
+                let news = format!("[$message $news ${round}]");
+                assert_eq!(listener.reply().await, news);
+            }
+        }
+    });
+}
+
+/// As in Redis: first the reply, then what the command has done, then the reply to the next one. It does not matter which
+/// shard has the key.
+#[test]
+fn a_client_hears_of_its_own_commands_between_the_replies() {
+    run(async {
+        let (_server, port) = boot(4);
+        let keys = keys_of_each_shard(4, 1);
+        for _ in 0..4 {
+            let mut client = Client::connect(port).await;
+            client.ask("CONFIG SET notify-keyspace-events KEA").await;
+            client.ask("HELLO 3").await;
+            client.ask("SUBSCRIBE __keyevent@0__:set").await;
             for key in &keys {
-                let of_key = format!("[$pmessage $__key* $__keyspace@0__:{key} ${event}]");
-                assert_eq!(listener.reply().await, of_key);
-                let of_event = format!("[$pmessage $__key* $__keyevent@0__:{event} ${key}]");
-                assert_eq!(listener.reply().await, of_event);
+                let set = format!("SET {key} 1");
+                client.send([set.as_str(), "PING", "GET none", &set]).await;
+                let event = format!("[> $message $__keyevent@0__:set ${key}]");
+                for expected in ["+OK", &event, "+PONG", "_", "+OK", &event] {
+                    assert_eq!(client.reply().await, expected);
+                }
+            }
+        }
+    });
+}
+
+/// Shards that tell each other of thousands of things at the same time do not wait for each other, and nothing is lost.
+#[test]
+fn everybody_tells_everybody_at_the_same_time() {
+    run(async {
+        let (_server, port) = boot(4);
+        let mut writers = Vec::new();
+        for _ in 0..8 {
+            writers.push(Client::connect(port).await);
+        }
+        let on = "CONFIG SET notify-keyspace-events KEA";
+        writers[0].ask_well(on).await;
+        let mut listeners = listeners(port, 4).await;
+        for (n, writer) in writers.iter_mut().enumerate() {
+            let keys: Vec<String> = (0..500).map(|key| format!("{n}:{key}")).collect();
+            let set = format!("MSET {}", keys.join(" v ") + " v");
+            let del = format!("DEL {}", keys.join(" "));
+            writer.send([&set, &del, &set]).await;
+        }
+        for writer in &mut writers {
+            for reply in ["+OK", ":500", "+OK"] {
+                assert_eq!(writer.reply().await, reply);
+            }
+        }
+        for listener in &mut listeners {
+            let mut events: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for _ in 0..8 * 500 * 3 * 2 {
+                let next = listener.reply().await;
+                let words: Vec<&str> = next.trim_end_matches(']').split(" $").collect();
+                if let Some(key) = words[2].strip_prefix("__keyspace@0__:") {
+                    let event = words[3].to_owned();
+                    events.entry(key.to_owned()).or_default().push(event);
+                }
+            }
+            assert_eq!(events.len(), 8 * 500);
+            for (key, events) in events {
+                assert_eq!(events, ["set", "del", "set"], "{key}");
             }
         }
     });
