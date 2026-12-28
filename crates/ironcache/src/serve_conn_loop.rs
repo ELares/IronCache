@@ -16,6 +16,7 @@ use super::{
 };
 use crate::connection::{Connection, LargeValues};
 use crate::coordinator;
+use crate::keyspace_events::take_in;
 use crate::pubsub::Listener;
 use ironcache_env::Clock;
 use ironcache_observe::clients::Nudges;
@@ -172,6 +173,15 @@ pub(crate) async fn serve_connection<C: Connection>(
             }
         };
     }
+    // How many messages there are for the client, also about what its own last command has done on another shard.
+    macro_rules! count_messages {
+        () => {{
+            if conn.is_subscriber() {
+                take_in(&inbox, home.index);
+            }
+            listener.count()
+        }};
+    }
     // OUTPUT-BUFFER hard cap (PROD-SAFETY #5): whether the replies so far take more memory than
     // `output-buffer-limit` allows. The connection has to be closed then, and they are not sent (as Redis closes
     // a client over the limit). `0` disables the cap; the default is a high ceiling, so that a legitimate large
@@ -266,7 +276,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     }
                     // What others had for the client by now comes before the reply to this command.
                     if due == 0 {
-                        due = listener.count();
+                        due = count_messages!();
                     }
                     let Some(left) = add_news(&ctx, &mut conn, &listener, due, &mut out) else {
                         break 'conn;
@@ -477,7 +487,8 @@ pub(crate) async fn serve_connection<C: Connection>(
         drain_hops!();
         // What others have for the client goes along with the replies. If that is more than a portion, the rest
         // comes after them.
-        if add_news(&ctx, &mut conn, &listener, listener.count(), &mut out).is_none() {
+        let due = count_messages!();
+        if add_news(&ctx, &mut conn, &listener, due, &mut out).is_none() {
             break;
         }
 
@@ -489,7 +500,7 @@ pub(crate) async fn serve_connection<C: Connection>(
     }
 
     // Nobody has to tell this client anything any more.
-    deregister_all_subscriptions(&conn);
+    deregister_all_subscriptions(&conn, &inbox, home.index);
 
     // Connection close: deregister this connection's WATCHes from the shard store
     // (TRANSACTIONS.md, PR-10b). `ConnState` holds the watch SNAPSHOTS but not the store

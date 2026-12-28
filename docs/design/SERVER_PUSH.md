@@ -53,19 +53,37 @@ client-visible cluster contract (#70, the slot-math reference here).
 - Keyspace notifications are off by default and activate only via the `notify-keyspace-events`
   config flag string [keyspace-notifications-off-by-default], publishing to `__keyspace@db__`
   and `__keyevent@db__`. Off preserves the hot-path CPU budget: all that a write pays is one look
-  at a flag of its shard. When enabled, the notification enters the same per-shard broker as
-  classic Pub/Sub.
+  at a flag of its shard. For those who listen, an event is a message like any other.
 - A command records its event at the place where it changes the key, and only if it does change
   it: `SADD` of a member that is in the set already is no event. The names are those of Redis 7.4,
   which are not always the name of the command (`INCR` is an `incrby`, `BLPOP` an `lpop`). When a
   command takes the last element, the `del` of the key comes after its own event.
 - The same places decide what a transaction that watches the key notices. (It also notices
   `FLUSHDB`, `FLUSHALL` and `SWAPDB`, for which there are no events, as in Redis.)
-- The shard that has a key tells about it, so the events of one key come in the order in which
-  they happened. If a command changes keys on several shards, their events can come in another
-  order than in Redis: `SMOVE` adds the member before it removes it, so `sadd` can come before
-  `srem`. A shard delivers to its own subscribers at once, unless a message of another shard is
-  still waiting: that one can be about the same key, and older.
+- The shard that has a key tells about it. If one command changes keys on several shards, their
+  events can come in another order than in Redis: `SMOVE` adds the member before it removes it, so
+  `sadd` can come before `srem`.
+
+### How the shards tell each other of events
+
+- Those who listen can have their connections on any shard. So each shard has a feed, where the others
+  leave all events of a command as one bundle, but only if somebody on that shard listens to a channel
+  or a pattern. The feeds share the bundle, and each shard makes the messages for its own clients. One
+  note in its queue wakes the shard, and there is no second one before it has looked. If the queue is
+  full, the shard has work to do, and it looks into its feed before each piece of that. So no event is
+  lost, whether a command changes one key or ten thousand.
+- No shard ever waits for another one here. Two that waited for each other would never go on (#543).
+- What has happened first is told first, whichever shards the keys are on, as far as one thing came
+  before the other. The events of a command are in all feeds before its locks are given back, and
+  before anybody gets a reply. And a shard takes in what is in its feed before it leaves a message for
+  its own clients, before it runs the next command of a client that listens, and before it changes who
+  listens to what. So an event comes before a message that was published after it. A client with RESP3
+  that changes something itself gets the reply, then the event, and then the reply to its next command,
+  as in Redis. And whoever begins to listen hears nothing of what had happened before.
+- A feed may hold as much as `pubsub-output-buffer-limit` allows for a client. It only comes to that if
+  its shard is busy with one thing for very long. Then the events are given up, and all clients of the
+  shard that listen to events are disconnected, for the same reason as below: they would not notice
+  that something is missing.
 
 ### CSC invalidation delivery
 
@@ -117,7 +135,9 @@ client-visible cluster contract (#70, the slot-math reference here).
 - A message has the bytes that the encoder of the protocol makes, with RESP3 and without it
   [resp-type-prefixes][resp3-opt-in-via-hello] (`crates/ironcache/src/pubsub.rs`).
 - Thousands of messages at once, from a pipeline, a transaction or a single command with many keys, reach
-  everybody who listens (`crates/ironcache/tests/listeners.rs`, `keyspace_notifications.rs`).
+  everybody who listens, on every shard (`crates/ironcache/tests/listeners.rs`, `keyspace_notifications.rs`).
+- What has happened before something else is told before it, on every shard (`keyspace_notifications.rs`,
+  `crates/ironcache/src/keyspace_events.rs`).
 - Keyspace notifications default off and activate only via the config flag string
   [keyspace-notifications-off-by-default].
 - SSUBSCRIBE and a key write to the same hash tag resolve to one shard via CRC16, with no

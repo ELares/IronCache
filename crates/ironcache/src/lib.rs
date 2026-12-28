@@ -32,6 +32,7 @@ mod data_dir;
 pub mod final_save;
 /// After a start: are there keys whose slot belongs to another node?
 mod foreign_keys;
+mod keyspace_events;
 /// A new process takes over from the running one (`SIGUSR1`), and clients hardly notice.
 pub mod live_upgrade;
 /// The key locks of one shard, which keep a transaction across shards apart from everybody else.

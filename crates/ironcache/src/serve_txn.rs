@@ -18,9 +18,8 @@ use super::{
     is_subscribe_command, node_keyspace, redirect_elsewhere, run_spanning, tell_shards,
     write_guardrail,
 };
-use crate::coordinator::{
-    self, Inbox, ShardWork, publish_pending_keyspace_events, shard_unavailable_error,
-};
+use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
+use crate::keyspace_events;
 use crate::locks::{self, Access, LockSet};
 use crate::session::{Part, Refusal, Session};
 use crate::shards::Shards;
@@ -521,7 +520,7 @@ impl HomeShard<'_> {
                     _ => &session.inbox,
                 };
                 run_spanning(self, inbox, conn, spanning, &cmd_upper, &request, to).await;
-                publish_pending_keyspace_events(self.inbox, self.id.index);
+                keyspace_events::publish(self.ctx, self.inbox, self.id.index);
             } else {
                 self.run_here(conn, &cmd_upper, &request, to).await;
                 // It may have been a `CLIENT TRACKING` or `CLIENT CACHING`. That counts for the rest.
@@ -582,7 +581,7 @@ impl HomeShard<'_> {
         for (place, value) in places.into_iter().zip(&values) {
             replies.add(place, value, conn.proto);
         }
-        publish_pending_keyspace_events(self.inbox, self.id.index);
+        keyspace_events::publish(self.ctx, self.inbox, self.id.index);
     }
 
     /// Run a command of a transaction that is not about keys. Most of them the shard's own dispatch can
@@ -614,7 +613,7 @@ impl HomeShard<'_> {
             node_keyspace.as_deref(),
             out,
         );
-        publish_pending_keyspace_events(inbox, id.index);
+        keyspace_events::publish(ctx, inbox, id.index);
     }
 }
 

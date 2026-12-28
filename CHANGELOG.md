@@ -203,6 +203,10 @@ these three:
   `DEL` of some thousand keys with keyspace events. Now the size of what waits for it counts
   (`pubsub-output-buffer-limit`). A subscription also kept everything in memory that the client had
   sent together with it.
+- **No keyspace event gets lost between the shards.** With several shards, a client that listens to
+  events missed some of them, without any sign of it, as soon as a command changed more than about a
+  thousand keys, or many commands came at once. With 4 shards it heard of 1,100 to 1,600 of 3,000
+  keys. An event could also come after a message that was published later.
 - `RENAME`, `RENAMENX`, `COPY`, `LMPOP`, `ZMPOP` and `MSETEX` work with keys on different shards.
   `SMOVE`, `LMOVE`, `MSETNX`, `SORT ... STORE` and all commands that store a combination are atomic
   there: two clients could both move the same member. `SWAPDB` swapped the databases of one shard

@@ -29,6 +29,7 @@
 //! INSIDE one synchronous call and holds NOTHING across the `rx.recv().await` in the
 //! drain loop, exactly the contract the expiry timer task already follows.
 
+use crate::keyspace_events::{self, Feed};
 use crate::locks::{self, Held, LockSet};
 use crate::pubsub::Listeners;
 use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_pubsub, shard_state, shard_store};
@@ -150,6 +151,8 @@ pub enum ShardWork {
     /// This node is about to stop. If it is a primary, give its place to a replica, and say when that is over
     /// ([`crate::replication::leave_for_good`]).
     Leave(oneshot::Sender<()>),
+    /// Others have events for those who listen on this shard ([`crate::keyspace_events`]).
+    Events,
 }
 
 impl ShardWork {
@@ -180,7 +183,8 @@ impl ShardWork {
             | ShardWork::Track { .. }
             | ShardWork::LiveUpgrade(_)
             | ShardWork::Replicate(_)
-            | ShardWork::Leave(_) => {}
+            | ShardWork::Leave(_)
+            | ShardWork::Events => {}
         }
         set
     }
@@ -226,6 +230,8 @@ impl ShardReply {
 #[derive(Debug, Clone)]
 pub struct Inbox {
     queues: Arc<[mpsc::Sender<ShardWork>]>,
+    /// What the shards have to tell each other for those who listen. This is the same in a session.
+    feeds: Arc<[Feed]>,
     in_session: bool,
     /// Whose commands go this way. Each connection has an `Inbox` of its own.
     client: OnBehalf,
@@ -242,6 +248,7 @@ impl std::ops::Deref for Inbox {
 impl From<Vec<mpsc::Sender<ShardWork>>> for Inbox {
     fn from(queues: Vec<mpsc::Sender<ShardWork>>) -> Self {
         Inbox {
+            feeds: queues.iter().cloned().map(Feed::new).collect(),
             queues: queues.into(),
             in_session: false,
             client: OnBehalf::NOBODY,
@@ -255,9 +262,15 @@ impl Inbox {
     pub(crate) fn of_session(&self, queues: Vec<mpsc::Sender<ShardWork>>) -> Self {
         Inbox {
             queues: queues.into(),
+            feeds: Arc::clone(&self.feeds),
             in_session: true,
             client: self.client,
         }
+    }
+
+    /// The feed of each shard.
+    pub(crate) fn feeds(&self) -> &[Feed] {
+        &self.feeds
     }
 
     /// From now on, this is for commands of `client`.
@@ -608,7 +621,14 @@ pub async fn run_drain_loop(
 /// never wait for a lock: everything behind it would be stuck, down to the requests of other
 /// transactions, and two shards could end up waiting for each other. Nothing is reordered by that: a
 /// connection has at most one piece of work on its way to a shard.
-fn process_shard_work(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, work: ShardWork) {
+pub(crate) fn process_shard_work(
+    ctx: &ServerContext,
+    inbox: &Inbox,
+    shard_index: usize,
+    work: ShardWork,
+) {
+    // Nobody could call this shard for that if its queue was full.
+    keyspace_events::take_in(inbox, shard_index);
     if locks::in_use() {
         let touches = work.touches();
         if locks::blocked(&touches) {
@@ -631,6 +651,8 @@ fn process_shard_work(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, wo
 ///
 /// A session has locks too, but it does not say so here (`held` is `None`). So they keep off the clients
 /// that wait for what it brings, until it is over.
+///
+/// Whoever gets a reply may go on at once. So whatever follows from the work comes before its reply.
 pub(crate) fn run_shard_work(
     ctx: &ServerContext,
     inbox: &Inbox,
@@ -639,6 +661,7 @@ pub(crate) fn run_shard_work(
     held: Option<&Held>,
     in_session: bool,
 ) {
+    let follow_up = || follow_up(ctx, inbox, shard_index, held);
     match work {
         ShardWork::Single { request, db, reply } => {
             // #676 HOL-BLOCK FIX: `__ICSAVE` runs the whole per-shard
@@ -666,8 +689,10 @@ pub(crate) fn run_shard_work(
                 });
                 return;
             }
-            let r = run_remote(ctx, &request, db, in_session);
-            let _ = reply.send(r);
+            let done = run_remote(ctx, &request, db, in_session);
+            follow_up();
+            let _ = reply.send(done);
+            return;
         }
         ShardWork::Batch {
             requests,
@@ -678,9 +703,10 @@ pub(crate) fn run_shard_work(
             for request in &requests {
                 replies.push(run_remote(ctx, request, db, in_session));
                 // The next one must not get what a client is waiting for.
-                follow_up(ctx, inbox, shard_index, held);
+                follow_up();
             }
             let _ = reply.send(replies);
+            return;
         }
         ShardWork::Transaction {
             watched,
@@ -689,25 +715,34 @@ pub(crate) fn run_shard_work(
             reply,
         } => {
             let done = run_transaction(ctx, &watched, db, &commands, in_session);
+            follow_up();
             let _ = reply.send(done);
+            return;
         }
         ShardWork::Session(join) => crate::session::join(ctx, inbox, shard_index, *join),
         ShardWork::Step(step) => {
             // Only a session sends one that writes, so it needs no check either.
             debug_assert!(in_session || !step.touches.writes());
-            step.run(ctx);
+            let reply = step.run(ctx);
+            follow_up();
+            return reply();
         }
         ShardWork::Watch { db, keys, reply } => {
-            if let Err(entries) = reply.send(watch_here(ctx, db, &keys)) {
+            let entries = watch_here(ctx, db, &keys);
+            follow_up();
+            if let Err(entries) = reply.send(entries) {
                 // The client is gone.
                 this_shards_store(ctx).borrow_mut().unwatch(&entries);
             }
+            return;
         }
         ShardWork::Unwatch(entries) => this_shards_store(ctx).borrow_mut().unwatch(&entries),
         ShardWork::Wait(wait) => {
             let total = inbox.len();
             let index = shard_index;
-            wait.run(ctx, ShardId { index, total });
+            let reply = wait.run(ctx, ShardId { index, total });
+            follow_up();
+            return reply();
         }
         ShardWork::StopWaiting(place) => crate::blocking::leave(place),
         ShardWork::OnBehalf(client, work) => {
@@ -740,8 +775,9 @@ pub(crate) fn run_shard_work(
                 let _ = done.send(());
             });
         }
+        ShardWork::Events => return keyspace_events::is_called(inbox, shard_index),
     }
-    follow_up(ctx, inbox, shard_index, held);
+    follow_up();
 }
 
 /// Do on this shard what follows from a command or whatever else has changed its data: clients that wait
@@ -758,7 +794,7 @@ pub(crate) fn follow_up(
     held: Option<&Held>,
 ) {
     crate::blocking::serve_waiting(ctx, inbox, shard_index, held);
-    publish_pending_keyspace_events(inbox, shard_index);
+    keyspace_events::publish(ctx, inbox, shard_index);
 }
 
 /// The store of the shard this runs on.
@@ -2041,6 +2077,7 @@ pub async fn fan_out_publish(
 
     // The HOME shard's delivery: LOCAL + SYNCHRONOUS (no self-channel hop), exactly like the
     // single-key local fast path. The closure returns before the awaits below.
+    keyspace_events::take_in(inbox, home);
     total += publish_count(&run_local_publish(&request));
 
     // Gather the remote per-shard counts. A cancelled oneshot (a shard's drain loop went away
@@ -2051,62 +2088,6 @@ pub async fn fan_out_publish(
         }
     }
     total
-}
-
-/// FIRE-AND-FORGET fan-out for KEYSPACE NOTIFICATIONS (#543). The notification path IGNORES the
-/// delivery count (a notification's value is the delivery, not a reply), so unlike [`fan_out_publish`]
-/// this ENQUEUES the `__ICPUBLISH` to every non-home shard and RETURNS WITHOUT awaiting the per-shard
-/// reply oneshots.
-///
-/// WHY (the deadlock this removes): notification fan-out is driven from the coordinator DRAIN loop
-/// (a cross-shard keyed write that recorded events) AND the home serve loop. When it AWAITED the
-/// replies, two shards' DRAIN loops could each block inside their own fan-out awaiting the other's
-/// `__ICPUBLISH` reply -- and while a drain loop is parked in its fan-out it is NOT back at its inbox
-/// `recv`, so it cannot service the OTHER shard's `__ICPUBLISH`. That is a cross-shard request/reply
-/// CYCLE: both drain loops wait forever and the mutator's reply (assembled after the inline publish)
-/// never flushes. Enqueue-and-return breaks the cycle: no drain loop ever blocks on a sibling's
-/// reply, so every inbox keeps draining.
-///
-/// ORDERING: a subscriber gets the events in the order in which they happened, as far as one of them
-/// came before the other (those about the same key do). Each target drain loop delivers its inbox FIFO.
-/// This shard delivers to its own subscribers at once, but only if nothing waits in its inbox. That can
-/// be an earlier event of another shard, and even one about the same key: the two events of a `RENAME`
-/// come from the shard of the client. Then this one has to wait behind it.
-///
-/// BEST-EFFORT enqueue (`try_send`, NOT `send().await`): a keyspace/pub-sub notification is delivered
-/// on a best-effort basis (Redis keyspace events are explicitly lossy under subscriber pressure), so
-/// when a target inbox is FULL we DROP this event rather than block. Blocking would re-introduce the
-/// very deadlock this function removes from the reply path: if two drain loops each `send().await`
-/// into the other's full inbox, neither is back at its own `recv` to drain it, so neither send ever
-/// gets capacity -- a send-side cross-shard cycle. `try_send` cannot block, so a drain loop always
-/// returns to servicing its inbox; back-pressure is bounded by the inbox depth (a flood is dropped,
-/// never queued unboundedly). A closed inbox (a shard tearing down) is likewise a silent miss, as the
-/// awaited path already tolerated. Because it never awaits, this is a plain synchronous function.
-fn fan_out_publish_notify(inbox: &Inbox, channel: &[u8], payload: &[u8], db: u32, home: usize) {
-    let request = Request {
-        args: vec![
-            bytes::Bytes::from_static(ironcache_server::ICPUBLISH),
-            bytes::Bytes::copy_from_slice(channel),
-            bytes::Bytes::copy_from_slice(payload),
-        ],
-    };
-    let enqueue = |shard: usize| {
-        // ShardWork requires a reply channel, but the count is ignored: the receiver is dropped at
-        // once, and the target's `reply.send` fails harmlessly.
-        let (reply, _) = oneshot::channel::<ShardReply>();
-        let request = request.clone();
-        inbox[shard].try_send(ShardWork::Single { request, db, reply })
-    };
-    for shard in (0..inbox.len()).filter(|shard| *shard != home) {
-        // An Err (Full = best-effort drop, or Closed = shard tearing down) simply misses this delivery.
-        let _ = enqueue(shard);
-    }
-    let own = &inbox[home];
-    let nothing_waits = own.capacity() == own.max_capacity();
-    // If there is no room to wait, better too early than not at all.
-    if nothing_waits || enqueue(home).is_err() {
-        let _ = run_local_publish(&request);
-    }
 }
 
 /// Fan a SHARDED publish (`SPUBLISH channel payload`) out to every shard's LOCAL shard-channel
@@ -2147,6 +2128,7 @@ pub async fn fan_out_spublish(
             pending.push(rx);
         }
     }
+    keyspace_events::take_in(inbox, home);
     total += publish_count(&run_local_spublish(&request));
     for rx in pending {
         if let Ok(reply) = rx.await {
@@ -2154,32 +2136,6 @@ pub async fn fan_out_spublish(
         }
     }
     total
-}
-
-/// DRAIN this shard's pending keyspace events (PROD-8) and PUBLISH each through the existing Pub/Sub
-/// fan-out, so subscribers of `__keyspace@<db>__:<key>` and `__keyevent@<db>__:<event>` (and PSUBSCRIBE
-/// patterns, on whichever shard their connection is) receive them exactly like a client's PUBLISH.
-/// `home` is THIS shard's index.
-///
-/// This is part of what follows everything that can record events ([`follow_up`]). A transaction calls it
-/// after each of its parts as well. A client that is subscribed itself still gets the reply first: its connection
-/// looks for messages before the next command, not before the reply to this one.
-///
-/// FAST PATH: the drain returns an empty Vec when nothing was recorded (a read, a command that changed
-/// nothing, or notifications disabled -- the common case), so this costs a single thread-local `is_empty`
-/// check. The `__ICPUBLISH` that a fan-out enqueues does NOT go through dispatch, so it records nothing
-/// -- no notification loop.
-pub(crate) fn publish_pending_keyspace_events(inbox: &Inbox, home: usize) {
-    for event in ironcache_config::notify::drain() {
-        if event.keyspace {
-            let (channel, payload) = (event.keyspace_channel(), event.event.as_bytes());
-            fan_out_publish_notify(inbox, &channel, payload, event.db, home);
-        }
-        if event.keyevent {
-            let (channel, payload) = (event.keyevent_channel(), &event.key);
-            fan_out_publish_notify(inbox, &channel, payload, event.db, home);
-        }
-    }
 }
 
 /// Extract the integer receiver count a shard's `__ICPUBLISH` delivery returned. The pub/sub

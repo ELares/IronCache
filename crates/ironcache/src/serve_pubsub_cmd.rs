@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The commands of Pub/Sub (SERVER_PUSH.md): `SUBSCRIBE` and its relatives, `PUBLISH`, `SPUBLISH`, `PUBSUB`, and the
 //! `PING` of a client that listens. They are here in the serve layer and not in the dispatcher, because they need
-//! what only the connection has ([`Listener`]), the table of its shard ([`shard_pubsub`]), or the other shards.
+//! what only the connection has ([`Listener`]), the table of its shard ([`ShardPubSub`]), or the other shards.
 
-use super::{ShardState, encode_into, shard_pubsub};
+use super::{ShardState, encode_into};
 use crate::coordinator;
+use crate::keyspace_events::change_listeners;
 use crate::pubsub::{Listener, Listeners, ShardPubSub};
 use bytes::Bytes;
 use ironcache_protocol::ErrorReply;
@@ -33,13 +34,16 @@ pub(crate) async fn try_handle_pubsub(
     request: &Request,
     out: &mut Vec<u8>,
 ) -> Option<bool> {
+    let here = home.index;
     match cmd_upper {
-        b"SUBSCRIBE" => Kind::Channels.subscribe(conn, listener, request, out),
-        b"PSUBSCRIBE" => Kind::Patterns.subscribe(conn, listener, request, out),
-        b"SSUBSCRIBE" => Kind::ShardChannels.subscribe(conn, listener, request, out),
-        b"UNSUBSCRIBE" => Kind::Channels.unsubscribe(conn, listener, request, out),
-        b"PUNSUBSCRIBE" => Kind::Patterns.unsubscribe(conn, listener, request, out),
-        b"SUNSUBSCRIBE" => Kind::ShardChannels.unsubscribe(conn, listener, request, out),
+        b"SUBSCRIBE" => Kind::Channels.subscribe(inbox, here, conn, listener, request, out),
+        b"PSUBSCRIBE" => Kind::Patterns.subscribe(inbox, here, conn, listener, request, out),
+        b"SSUBSCRIBE" => Kind::ShardChannels.subscribe(inbox, here, conn, listener, request, out),
+        b"UNSUBSCRIBE" => Kind::Channels.unsubscribe(inbox, here, conn, listener, request, out),
+        b"PUNSUBSCRIBE" => Kind::Patterns.unsubscribe(inbox, here, conn, listener, request, out),
+        b"SUNSUBSCRIBE" => {
+            Kind::ShardChannels.unsubscribe(inbox, here, conn, listener, request, out);
+        }
         // The next three ask all shards.
         b"PUBSUB" => handle_pubsub(ctx, conn, inbox, home, request, out).await,
         b"PUBLISH" => handle_publish(conn, inbox, home, request, out).await,
@@ -103,9 +107,11 @@ impl Kind {
         }
     }
 
-    /// `SUBSCRIBE`, `PSUBSCRIBE` or `SSUBSCRIBE`: listen to the names in `request`.
+    /// `SUBSCRIBE`, `PSUBSCRIBE` or `SSUBSCRIBE`: listen to the names in `request`. `home` is this shard.
     fn subscribe(
         self,
+        inbox: &coordinator::Inbox,
+        home: usize,
         conn: &mut ConnState,
         listener: &Listener,
         request: &Request,
@@ -116,24 +122,25 @@ impl Kind {
             Kind::Patterns => "psubscribe",
             Kind::ShardChannels => "ssubscribe",
         };
-        let table = shard_pubsub();
-        let mut table = table.borrow_mut();
-        for name in &request.args[1..] {
-            if !self.names(conn).contains(name) {
-                // As it is, it would keep all that the client has sent together with it.
-                let name = Bytes::copy_from_slice(name);
-                self.listeners(&mut table)
-                    .add(name.clone(), listener.clone());
-                self.names(conn).insert(name);
+        change_listeners(inbox, home, |table| {
+            for name in &request.args[1..] {
+                if !self.names(conn).contains(name) {
+                    // As it is, it would keep all that the client has sent together with it.
+                    let name = Bytes::copy_from_slice(name);
+                    self.listeners(table).add(name.clone(), listener.clone());
+                    self.names(conn).insert(name);
+                }
+                self.confirm(word, Some(name), conn, out);
             }
-            self.confirm(word, Some(name), conn, out);
-        }
+        });
     }
 
     /// `UNSUBSCRIBE`, `PUNSUBSCRIBE` or `SUNSUBSCRIBE`: do not listen to the names in `request` any more, or to
-    /// anything of this kind if there are none.
+    /// anything of this kind if there are none. `home` is this shard.
     fn unsubscribe(
         self,
+        inbox: &coordinator::Inbox,
+        home: usize,
         conn: &mut ConnState,
         listener: &Listener,
         request: &Request,
@@ -144,23 +151,23 @@ impl Kind {
             Kind::Patterns => "punsubscribe",
             Kind::ShardChannels => "sunsubscribe",
         };
-        // Some may have come while the connection was sending the ones before. After the confirmation the client does
-        // not expect them, and without RESP3 it would take them for replies.
-        listener.pass_on(usize::MAX, out, usize::MAX, conn.proto);
         let names = match &request.args[1..] {
             [] => self.names(conn).iter().cloned().collect(),
             names => names.to_vec(),
         };
-        if names.is_empty() {
-            return self.confirm(word, None, conn, out);
-        }
-        let table = shard_pubsub();
-        let mut table = table.borrow_mut();
-        for name in names {
-            self.names(conn).remove(&name);
-            self.listeners(&mut table).remove(&name, conn.id);
-            self.confirm(word, Some(&name), conn, out);
-        }
+        change_listeners(inbox, home, |table| {
+            // Some may have come while the connection was sending the ones before. After the confirmation the client does
+            // not expect them, and without RESP3 it would take them for replies.
+            listener.pass_on(usize::MAX, out, usize::MAX, conn.proto);
+            if names.is_empty() {
+                self.confirm(word, None, conn, out);
+            }
+            for name in names {
+                self.names(conn).remove(&name);
+                self.listeners(table).remove(&name, conn.id);
+                self.confirm(word, Some(&name), conn, out);
+            }
+        });
     }
 
     /// Tell the client that it listens to `name` now, or does not any more, and to how many of them it does. As in
@@ -288,21 +295,25 @@ fn ping_subscribed_reply(request: &Request) -> Value {
     Value::Array(Some(vec![Value::bulk_str("pong"), Value::bulk(second)]))
 }
 
-/// `conn` does not listen to anything any more. This is only about the table of its shard: the connection is about to
-/// end, or a `RESET` does the rest.
-pub(crate) fn deregister_all_subscriptions(conn: &ConnState) {
+/// `conn` does not listen to anything any more. This is only about the table of its shard, `home`: the connection is
+/// about to end, or a `RESET` does the rest.
+pub(crate) fn deregister_all_subscriptions(
+    conn: &ConnState,
+    inbox: &coordinator::Inbox,
+    home: usize,
+) {
     if !conn.is_subscriber() {
         return;
     }
-    let table = shard_pubsub();
-    let table = &mut *table.borrow_mut();
-    for (names, listeners) in [
-        (&conn.sub_channels, &mut table.channels),
-        (&conn.sub_patterns, &mut table.patterns),
-        (&conn.sub_shard_channels, &mut table.shard_channels),
-    ] {
-        for name in names {
-            listeners.remove(name, conn.id);
+    change_listeners(inbox, home, |table| {
+        for (names, listeners) in [
+            (&conn.sub_channels, &mut table.channels),
+            (&conn.sub_patterns, &mut table.patterns),
+            (&conn.sub_shard_channels, &mut table.shard_channels),
+        ] {
+            for name in names {
+                listeners.remove(name, conn.id);
+            }
         }
-    }
+    });
 }
