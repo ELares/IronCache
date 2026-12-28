@@ -615,6 +615,11 @@ indexed below with the file that emits them. Message text is verbatim.
   FORCE)` (fields `primary`; `has`: what it goes on with) -> somebody has sent this command. Everything else is lost.
 - INFO `ironcache: slots of this node have moved to another one, which has everything that was in them` (fields `to`; `slots`:
   how many; `held_up`: how long the clients of this node had to wait) -> a move is complete.
+- WARN `ironcache: there were keys here in slots that are about to move here from another node. They are gone now, because what
+  that node has takes their place` (fields `shard`, `node`, `keys`: how many) -> mostly they are left from an earlier copy of the
+  same slots: this node was started again while they were on their way, or somebody has called the move off just before. Then
+  nothing is lost. Otherwise this node had keys that did not belong to it, and they were in its last snapshot only: see
+  [Keys that nobody can reach](#keys-that-nobody-can-reach).
 - WARN `ironcache: another node does not get the slots yet that are about to move there from this one. This node goes on with
   them, and tries it again` (fields `to`, `why`) -> it says so again only if the reason changes. See
   [Slots do not arrive at their new node](#slots-do-not-arrive-at-their-new-node).
@@ -795,15 +800,21 @@ Symptom: `CLUSTER NODES` on their owner still shows slots on their way to anothe
 long after `CLUSTER REBALANCE APPLY`, `MIGRATESLOTS`, or `SETSLOT`. The owner goes on with them, so nothing is lost, and there
 is time.
 1. Look at the log of the new node. `ironcache: this shard can't copy from the other node now, and tries again` says why it gets
-   nothing. Mostly it can't reach the replication port of the owner (its port + 20000).
-2. If it does copy, large slots take their time. `CLUSTER COUNTKEYSINSLOT <slot>` on both nodes shows how far it is.
+   nothing. Mostly it can't reach the replication port of the owner (its port + 20000). With `this node has ... databases`,
+   that is the number of the owner, and the new node needs the same (`databases`).
+2. If it does copy, large slots take their time. `CLUSTER COUNTKEYSINSLOT <slot>` on both nodes shows how far it is. (Do not
+   ask all the time: with 10 million keys on a shard, its other clients wait for about a second.)
 3. Look at the log of the owner. `ironcache: another node does not get the slots yet ...` says what has gone wrong at the end.
    With `it has not caught up within 5s` or `it still lacked something after ... without new writes`, the new node is too slow
    for what clients write, or takes nothing at the moment. With `it has no contact with the majority of the cluster`, the
    new node reaches this one, but it does not hear the leader. Look at its connections with the others (their cluster bus, port
    + 10000). In each case the owner tries it again by itself.
-4. If the owner is gone for good, and has no replica, its slots can't move any more, and their keys are lost. `CLUSTER
-   DELSLOTSRANGE` takes the slots away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them to that one.
+4. If the owner is gone for good, and has no replica, its slots can't move any more. What the new node has copied until then
+   may be the last copy of the keys, and it removes that as soon as somebody takes the slots away from the owner. So send
+   `SAVE` to the new node first, and copy its `data_dir`: these keys are in the snapshot. Then `CLUSTER DELSLOTSRANGE` takes
+   the slots away from the owner, and `CLUSTER ADDSLOTSRANGE`, sent to the new node right after that, gives them to it. Look
+   at `CLUSTER COUNTKEYSINSLOT` there. If keys are missing, get them from the copy, as in
+   [Keys that nobody can reach](#keys-that-nobody-can-reach), step 3.
 5. `CLUSTER SETSLOT <slot> STABLE` calls a move off, and `CLUSTER CANCELSLOTMIGRATIONS` at the owner all moves of its slots. The
    new node then removes what it has copied (`ironcache: removed the keys of slots that another node has` in its log).
 

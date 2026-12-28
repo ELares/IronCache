@@ -148,6 +148,7 @@ pub(super) async fn copy(shard: Rc<Shard>, what: What, mut stop: watch::Receiver
                 sources,
                 stop: stop_these.subscribe(),
                 session: None,
+                has_begun: false,
             };
             running.spawn_local(stream.run());
         }
@@ -193,6 +194,8 @@ struct Stream {
     stop: watch::Receiver<bool>,
     /// This is what the other shard has sent with this session, up to that change.
     session: Option<(Session, u64)>,
+    /// Whether anything of this copy may be here.
+    has_begun: bool,
 }
 
 /// Why a connection is over.
@@ -465,7 +468,8 @@ impl Copying<'_> {
     }
 
     /// The copy begins from scratch.
-    async fn begin(&self) -> Result<(), End> {
+    async fn begin(&mut self) -> Result<(), End> {
+        let has_begun = std::mem::replace(&mut self.stream.has_begun, true);
         let shard = &self.stream.shard;
         let (index, node) = (shard.index, self.stream.what.node());
         tracing::info!(
@@ -484,7 +488,18 @@ impl Copying<'_> {
         if !self.is_alone() {
             let is_wanted = || self.stream.what.is_wanted(&shard.map);
             let removed = shard.remove_keys(is_wanted, |key| self.has(key), 0).await;
-            return removed.map(drop).ok_or(End::Stopped);
+            let keys = removed.ok_or(End::Stopped)?;
+            // Mostly the other node has all of them, but it may be that nobody has. ([`crate::foreign_keys`])
+            if keys > 0 && !has_begun && self.link.is_none() {
+                tracing::warn!(
+                    shard = index,
+                    node,
+                    keys,
+                    "ironcache: there were keys here in slots that are about to move here from another node. They are gone \
+                     now, because what that node has takes their place"
+                );
+            }
+            return Ok(());
         }
         for db in 0..shard.ctx.databases {
             let turn = self.turn().await?;
@@ -648,6 +663,7 @@ mod tests {
     };
     use super::super::{is_current, is_incomplete, may_read};
     use super::*;
+    use crate::test_log::begin_log;
     use crate::test_shard::{LONG, until};
     use crate::test_support::{PRIMARY, REPLICA};
     use ironcache_raft::NodeId;
@@ -912,6 +928,8 @@ mod tests {
                 all.sort_unstable();
                 all
             };
+            write(&shard, "old");
+            let (_guard, log) = begin_log();
             let (_stop, _copying) = begin(&shard);
             let mut source = primary.accept().await;
             source.refuse(3, "this node has 3 shards").await;
@@ -929,6 +947,8 @@ mod tests {
                 source.arrives(position).await;
             }
             assert_eq!(held(&shard), all([1, 1, 1]));
+            // What a replica has had before does not matter to anybody.
+            assert!(!log.text().contains("WARN"), "{}", log.text());
             assert!(!is_incomplete(&shard.ctx));
             assert_eq!(own(&shard).position(), 10 + 11 + 12);
 

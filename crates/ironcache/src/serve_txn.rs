@@ -14,8 +14,8 @@
 use super::{
     Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, comes_too_late,
     dispatch_at_home, encode_into, handle_acl_command, handle_publish, handle_pubsub,
-    handle_request, handle_spublish, info_reply_includes_keyspace, is_subscribe_command,
-    node_keyspace, redirect_elsewhere, run_spanning, tell_shards, try_raft_cluster_mutator,
+    handle_request, handle_spublish, info_reply_includes_keyspace, is_cluster_change,
+    is_subscribe_command, node_keyspace, redirect_elsewhere, run_spanning, tell_shards,
     write_guardrail,
 };
 use crate::coordinator::{
@@ -70,7 +70,15 @@ pub(crate) async fn route_in_multi(
     }
     // What would refuse the command outside of a transaction refuses it here too, and dooms the
     // transaction: EXEC will not run a part of it.
-    let refused = if matches!(cmd_upper, b"SAVE" | b"SHUTDOWN") {
+    let has_to_wait = match cmd_upper {
+        b"SAVE" | b"SHUTDOWN" => true,
+        // Until the other nodes have agreed, or a slot has arrived. Until then nobody could get at the keys of the
+        // transaction, and some of these commands wait for somebody who has to. (Redis queues them: there they only change
+        // what this node believes.)
+        b"CLUSTER" => home.ctx.raft.is_some() && is_cluster_change(request),
+        _ => false,
+    };
+    let refused = if has_to_wait {
         Some(ErrorReply::not_in_a_transaction())
     } else if is_subscribe_command(cmd_upper) {
         // A DOCUMENTED DIVERGENCE from Redis (SERVER_PUSH.md #20), which queues them and runs them at
@@ -592,13 +600,6 @@ impl HomeShard<'_> {
             b"SPUBLISH" => return handle_spublish(conn, inbox, id, request, out).await,
             b"PUBSUB" => return handle_pubsub(ctx, conn, inbox, id, request, out).await,
             b"ACL" => return handle_acl_command(ctx, conn, self.env, request, out),
-            b"CLUSTER" if ctx.raft.is_some() => {
-                let state = self.state_rc;
-                let change = try_raft_cluster_mutator(ctx, conn, inbox, id, state, request, out);
-                if change.await.is_some() {
-                    return;
-                }
-            }
             _ => {}
         }
         let node_keyspace = node_keyspace(ctx, inbox, id, conn.db, cmd_upper, request).await;

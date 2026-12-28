@@ -69,6 +69,9 @@ pub(crate) async fn try_raft_cluster_mutator(
         .raft
         .as_ref()
         .expect("caller checked ctx.raft.is_some() before dispatching a raft mutator");
+    if !is_cluster_change(request) {
+        return None;
+    }
     let (sub, args) = split(request);
     let done = match (sub.as_slice(), args) {
         (b"MEET", [host, port]) => meet(ctx, raft, host, port, None).await,
@@ -90,6 +93,33 @@ pub(crate) async fn try_raft_cluster_mutator(
     encode_into(out, &reply, conn.proto);
     // The connection stays open in every case (mirrors the static CLUSTER path).
     Some(false)
+}
+
+/// Whether this `CLUSTER` command changes the cluster, if its nodes decide together. Then it waits until they have, and some of
+/// them wait for longer.
+pub(crate) fn is_cluster_change(request: &Request) -> bool {
+    let (sub, args) = split(request);
+    match sub.as_slice() {
+        b"MEET"
+        | b"FORGET"
+        | b"RECOVER"
+        | b"ADDSLOTS"
+        | b"ADDSLOTSRANGE"
+        | b"DELSLOTS"
+        | b"DELSLOTSRANGE"
+        | b"FLUSHSLOTS"
+        | b"SETSLOT"
+        | b"SET-CONFIG-EPOCH"
+        | b"MIGRATESLOTS"
+        | b"CANCELSLOTMIGRATIONS"
+        | b"REPLICATE"
+        | b"FAILOVER" => true,
+        // Otherwise it only shows what it would do.
+        b"REBALANCE" => args
+            .first()
+            .is_some_and(|mode| ascii_upper(mode) == b"APPLY"),
+        _ => false,
+    }
 }
 
 /// The sequence of commands to commit for a subcommand that changes something, or why it can't be done. `None`: it does
@@ -479,8 +509,11 @@ async fn bring_slot(
     let has_arrived = async {
         while !has_slot(map, &node, slot) {
             if !map.are_going_to(&node, &[slot]) {
-                // Somebody has called it off, or wants it to go somewhere else.
-                return Err(just_changed());
+                // Somebody has called it off, or wants it to go somewhere else, or that node has been replaced.
+                return Err(ErrorReply::clusterdown(format!(
+                    "Hash slot {slot} is not on its way to node {node} any more, because the cluster has just changed. Look \
+                     at CLUSTER NODES"
+                )));
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }

@@ -1719,14 +1719,64 @@ fn a_node_waits_until_a_slot_has_arrived() {
         until(|| map.destination_of(6).is_some()).await;
         map.keep_slots(&[6]);
         let reply = client.reply().await;
-        let changed = "-ERR Nothing was done, because the cluster has just changed";
-        assert!(reply.starts_with(changed), "{reply}");
+        let expected =
+            format!("-CLUSTERDOWN Hash slot 6 is not on its way to node {REPLICA} any more");
+        assert!(reply.starts_with(&expected), "{reply}");
         // This one does not arrive at all.
         let reply = client.ask(&bring(7)).await;
         let expected =
             format!("-CLUSTERDOWN Hash slot 7 is still on its way to node {REPLICA}, and");
         assert!(reply.starts_with(&expected), "{reply}");
         assert_eq!(map.destination_of(7).as_deref(), Some(REPLICA));
+    });
+}
+
+/// Such a command waits for others, and nobody could get at the keys of the transaction until then.
+#[test]
+fn a_transaction_does_not_change_the_cluster() {
+    let refused = "-ERR Command not allowed inside a transaction";
+    let changes = [
+        "MEET 10.0.0.9 7009",
+        "FORGET x",
+        "RECOVER",
+        "ADDSLOTS 1",
+        "ADDSLOTSRANGE 1 2",
+        "DELSLOTS 1",
+        "DELSLOTSRANGE 1 2",
+        "FLUSHSLOTS",
+        "SETSLOT 1 STABLE",
+        "SET-CONFIG-EPOCH 1",
+        "MIGRATESLOTS SLOTSRANGE 1 2 NODE x",
+        "CANCELSLOTMIGRATIONS",
+        "REPLICATE x",
+        "FAILOVER",
+        "rebalance apply",
+    ];
+    on_a_shard(one_of_two_with_raft(PRIMARY).0, move |ctx| async move {
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        for change in changes {
+            assert_eq!(client.ask("MULTI").await, "+OK");
+            let reply = client.ask(&format!("CLUSTER {change}")).await;
+            assert_eq!(reply, refused, "{change}");
+            let reply = client.ask("EXEC").await;
+            assert!(reply.starts_with("-EXECABORT"), "{change}: {reply}");
+        }
+        // These answer at once.
+        assert_eq!(client.ask("MULTI").await, "+OK");
+        for command in ["MYID", "KEYSLOT a", "REBALANCE", "REBALANCE DRYRUN"] {
+            let reply = client.ask(&format!("CLUSTER {command}")).await;
+            assert_eq!(reply, "+QUEUED", "{command}");
+        }
+    });
+    // Without Raft it only changes what this node believes.
+    on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let change = format!("CLUSTER SETSLOT 1 NODE {REPLICA}");
+        for (command, reply) in [("MULTI", "+OK"), (&change, "+QUEUED")] {
+            assert_eq!(client.ask(command).await, reply);
+        }
     });
 }
 

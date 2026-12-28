@@ -94,3 +94,12 @@ Rejected:
   gives them to another one, or starts a node with the files of a server that was not in a cluster, these may be the only
   copies. Such keys stay where they are.
 - **The old owner keeps a list of its own.** It could lose it at a restart, and nobody would remove the keys then.
+
+## Amendment (2026-12-28): what the new node has is only certain after a snapshot
+
+The consequences above say that the keys of a slot that has just moved are gone if the new node crashes before a snapshot
+"and has no replica". A replica is not enough: it copies the new node while that one copies the old one. After a large move it
+may lack some of the keys, or be busy with a copy from scratch. The old node has begun to remove its own keys by then.
+
+So whoever takes a node out of the cluster has the others save first (`BGSAVE`, deploy/SCALING.md). The old node does not wait
+for that by itself. It would need twice the memory in the meantime, and nobody could say for how long.

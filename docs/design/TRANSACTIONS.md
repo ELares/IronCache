@@ -138,7 +138,9 @@ way without a `MULTI` (COORDINATOR.md, "Commands with several keys").
 - Commands that arrive in one flush are queued in order, so a pipelined `MULTI ... EXEC` is the
   same as one sent step by step.
 - `SAVE` and `SHUTDOWN` cannot be queued, as in Redis. The `SUBSCRIBE` family cannot either,
-  unlike in Redis: its replies are not a part of the reply to `EXEC`.
+  unlike in Redis: its replies are not a part of the reply to `EXEC`. In raft mode it is the same
+  with the `CLUSTER` commands that change the cluster. They wait until the nodes have agreed, or
+  until a slot has arrived, and nobody could get at the keys of the transaction until then.
 
 ## Open questions
 

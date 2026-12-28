@@ -993,11 +993,16 @@ that is about to move to that node, and `[5-<-<id>]` for one that is about to co
   why it does not give them away. Until then the old one goes on with them.
 - The new node needs memory for the keys. If it has too little (`maxmemory`), it evicts keys as usual, and these can be some
   that have just arrived.
-- The new node has the keys only in its memory at first, like everything that clients write. A replica or a
-  snapshot (`BGSAVE`) keeps them if it crashes.
+- The new node has the keys only in its memory at first, like everything that clients write, and the old one removes its
+  own. So send a `BGSAVE` to the new node when the slots are there. Its replicas copy the keys, too, but after a large move
+  they may need a while.
 - A node that is gone for good can't give its slots away. If it had no replica,
   `CLUSTER DELSLOTSRANGE` takes them away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them
-  to that one, without their keys.
+  to that one, without their keys. If they were about to move when it failed, their new node may have the last copy of these
+  keys, and `DELSLOTSRANGE` would have it removed. See
+  [docs/RUNBOOK.md](docs/RUNBOOK.md#slots-do-not-arrive-at-their-new-node) first.
+- `redis-cli --cluster reshard` and `rebalance` can't be used: they move the keys themselves, with `MIGRATE`, which does not
+  exist here.
 
 **From a single server to a cluster** (raft mode), with its data:
 
