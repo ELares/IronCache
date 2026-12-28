@@ -18,7 +18,7 @@ use std::time::Duration;
 use ironcache_cluster::{NodeEntry, SlotMap};
 use ironcache_clusterbus::ClusterSecurity;
 use ironcache_repl::status::Replication;
-use ironcache_repl::wire::{Has, Question};
+use ironcache_repl::wire::Has;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::{Runtime as _, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
@@ -149,7 +149,7 @@ impl<'a> Search<'a> {
                 };
                 let replica = Replica {
                     node,
-                    question: Question::CopyOf(map.me().id.into()),
+                    primary: map.me().id,
                     security: security.clone(),
                 };
                 let why = match replica.says().await {
@@ -207,14 +207,15 @@ impl<'a> Search<'a> {
 /// A replica of this node.
 struct Replica {
     node: NodeEntry,
-    /// How much it has of this node.
-    question: Question,
+    /// The id of this node.
+    primary: Box<str>,
     security: Option<ClusterSecurity>,
 }
 
 impl Replica {
+    /// How much it has of this node.
     async fn says(&self) -> io::Result<Has> {
-        let answer = ask(&self.node, &self.question, self.security.as_ref());
+        let answer = ask(&self.node, &self.primary, self.security.as_ref());
         in_time(SIGN_OF_LIFE, answer).await
     }
 
@@ -235,6 +236,7 @@ mod tests {
     use crate::test_shard::{LONG, until};
     use crate::test_support::{PRIMARY, REPLICA, one_of_two_at};
     use ironcache_repl::status::Point;
+    use ironcache_repl::wire::Question;
     use std::cell::Cell;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -261,7 +263,8 @@ mod tests {
 
     impl Answers {
         fn next(&self, question: &Question) -> Option<Has> {
-            assert_eq!(*question, Question::CopyOf(PRIMARY.to_owned()));
+            let (asked, of) = (REPLICA.to_owned(), PRIMARY.to_owned());
+            assert_eq!(*question, Question::CopyOf { asked, of });
             self.asked.set(self.asked.get() + 1);
             let (run, position) = (5, 1);
             let (is_complete, is_leaving) = match self.says.get() {

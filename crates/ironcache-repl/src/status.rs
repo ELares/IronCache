@@ -24,7 +24,7 @@ use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
 use crate::pairing::{Pairing, Pairs};
-use crate::wire::SlotSet;
+use crate::wire::{Has, SlotSet};
 
 /// Everything that a node had at one moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +427,10 @@ struct Own {
 /// but with many busy clients it can take a while until it is their turn.
 const AT_WORK: Duration = Duration::from_secs(1);
 
+/// A node remembers of so many others what they have said without being asked. It never has so many replicas, but anybody could
+/// say something.
+const MOST_HELLOS: usize = 100;
+
 /// Nobody has counted the good replicas yet.
 const NOT_COUNTED: usize = usize::MAX;
 
@@ -450,6 +454,8 @@ pub struct Replication {
     replicas: Mutex<Vec<Arc<NodeCopy>>>,
     /// The copies of slots that are about to move away, as far as there is a connection.
     slot_copies: Mutex<Vec<Arc<SlotCopy>>>,
+    /// See [`Self::note_hello`].
+    hellos: Mutex<BTreeMap<Box<str>, (Monotonic, Has)>>,
     /// The copy that this node has, or had in an earlier role. Every read on a replica looks at it.
     own: ArcSwapOption<Own>,
     /// See [`Self::begun`].
@@ -487,6 +493,7 @@ impl Replication {
             beat: AtomicU64::new(0),
             replicas: Mutex::default(),
             slot_copies: Mutex::default(),
+            hellos: Mutex::default(),
             own: ArcSwapOption::empty(),
             begun: AtomicU64::new(0),
             good_replicas: AtomicUsize::new(NOT_COUNTED),
@@ -702,6 +709,23 @@ impl Replication {
         let copies = self.slot_copies_of(names);
         let mut says = copies.iter().map(|copy| &copy.is_in_contact);
         says.all(|is_in_contact| is_in_contact.load(Ordering::Acquire))
+    }
+
+    /// The node `node` has just come to copy everything from this one, and has so much already. As long as this node does not
+    /// know yet whether it may serve anybody, it wants to know that from its replicas.
+    pub fn note_hello(&self, node: &str, has: Has) {
+        let mut hellos = lock(&self.hellos);
+        if hellos.len() >= MOST_HELLOS && !hellos.contains_key(node) {
+            // The right ones come again after a moment.
+            hellos.clear();
+        }
+        hellos.insert(node.into(), (self.now(), has));
+    }
+
+    /// When that was the last time ([`Self::note_hello`]), and what the node had.
+    #[must_use]
+    pub fn last_hello(&self, node: &str) -> Option<(Monotonic, Has)> {
+        lock(&self.hellos).get(node).copied()
     }
 
     /// The copies of all replicas that have a connection.
@@ -999,6 +1023,28 @@ mod tests {
     fn is_over(wait: Notified<'_>) -> bool {
         let mut context = Context::from_waker(Waker::noop());
         pin!(wait).poll(&mut context).is_ready()
+    }
+
+    #[test]
+    fn a_node_remembers_what_its_replicas_have_said() {
+        let (replication, _) = at_changes([0]);
+        let has = |position| Has {
+            copy: Some(Point { run: RUN, position }),
+            is_leaving: false,
+        };
+        let said = |node: &str| replication.last_hello(node).map(|(_, has)| has);
+        assert_eq!(said("a"), None);
+        for position in [1, 2] {
+            replication.note_hello("a", has(position));
+            assert_eq!(said("a"), Some(has(position)));
+        }
+        // Whoever can connect can say that it is somebody.
+        for node in 0..10 * MOST_HELLOS {
+            replication.note_hello(&node.to_string(), has(3));
+            assert!(lock(&replication.hellos).len() <= MOST_HELLOS);
+        }
+        replication.note_hello("a", has(4));
+        assert_eq!(said("a"), Some(has(4)));
     }
 
     #[test]

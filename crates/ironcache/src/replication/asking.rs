@@ -28,8 +28,23 @@ const FRESH: u32 = 5;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Said {
     pub(super) has: Has,
+    /// It has said that so long ago.
+    pub(super) age: Duration,
     /// Whether the node should still be there.
     pub(super) is_fresh: bool,
+}
+
+impl Said {
+    /// It has said that at this time, and for so long that is fresh. `None`: it is too long ago.
+    pub(super) fn new(
+        (at, has): (Monotonic, Has),
+        now: Monotonic,
+        fresh: Duration,
+    ) -> Option<Self> {
+        let age = now.saturating_duration_since(at);
+        let is_fresh = age <= fresh;
+        (age <= PATIENCE).then_some(Said { has, age, is_fresh })
+    }
 }
 
 /// A node that is asked.
@@ -38,6 +53,19 @@ struct Asked {
     node: NodeEntry,
     /// What it has said last at this address, and when.
     said: Option<(Monotonic, Has)>,
+    /// Since then it has not been there each time, but nobody, or another node.
+    refused_since: Option<Monotonic>,
+}
+
+impl Asked {
+    /// It is asked at this address from now on.
+    fn at(node: &NodeEntry) -> Self {
+        Asked {
+            node: node.clone(),
+            said: None,
+            refused_since: None,
+        }
+    }
 }
 
 /// Those that are asked, by their ids.
@@ -45,7 +73,7 @@ type Nodes = Rc<RefCell<BTreeMap<Box<str>, Asked>>>;
 
 /// Asks nodes how much they have of a primary, as long as this is there.
 pub(super) struct Asking {
-    question: Question,
+    primary: Rc<str>,
     every: Duration,
     nodes: Nodes,
     tasks: JoinSet<()>,
@@ -55,51 +83,47 @@ impl Asking {
     /// They are asked about `primary`, so often.
     pub(super) fn about(primary: &str, every: Duration) -> Self {
         Asking {
-            question: Question::CopyOf(primary.to_owned()),
+            primary: primary.into(),
             every,
             nodes: Rc::default(),
             tasks: JoinSet::new(),
         }
     }
 
-    /// What `node` has said last. After [`PATIENCE`] that is forgotten. The first time that this is called for a node, there
-    /// is no answer yet, but from then on it is asked. If it has another address than before, it is asked there, and what
-    /// has come from the old one does not count.
+    /// What `node` has said last. After [`PATIENCE`] that is forgotten, and also when nobody is there any more. The first
+    /// time that this is called for a node, there is no answer yet, but from then on it is asked. If it has another address
+    /// than before, it is asked there, and what has come from the old one does not count.
     pub(super) fn last_answer(&mut self, shard: &Rc<Shard>, node: &NodeEntry) -> Option<Said> {
         let mut nodes = self.nodes.borrow_mut();
         let Some(asked) = nodes.get_mut(&node.id) else {
-            let asked = Asked {
-                node: node.clone(),
-                said: None,
-            };
-            nodes.insert(node.id.clone(), asked);
+            nodes.insert(node.id.clone(), Asked::at(node));
             self.tasks.spawn_local(ask_again_and_again(
                 Rc::clone(shard),
                 node.id.clone(),
-                self.question.clone(),
+                Rc::clone(&self.primary),
                 self.every,
                 Rc::clone(&self.nodes),
             ));
             return None;
         };
         if asked.node != *node {
-            *asked = Asked {
-                node: node.clone(),
-                said: None,
-            };
+            *asked = Asked::at(node);
         }
-        let (at, has) = asked.said?;
-        let age = shard.replication.now().saturating_duration_since(at);
-        let is_fresh = age <= self.every * FRESH;
-        (age <= PATIENCE).then_some(Said { has, is_fresh })
+        Said::new(asked.said?, shard.replication.now(), self.every * FRESH)
+    }
+
+    /// Since when the node `id` has not been at its address each time that it was asked, but nobody, or another node. `None`: it
+    /// is there, or that is not clear.
+    pub(super) fn refused_since(&self, id: &str) -> Option<Monotonic> {
+        self.nodes.borrow().get(id)?.refused_since
     }
 }
 
-/// Ask the node `id` this question, and write down what it says, until nobody wants to know that any more.
+/// Ask the node `id` how much it has of `primary`, and write down what it says, until nobody wants to know that any more.
 async fn ask_again_and_again(
     shard: Rc<Shard>,
     id: Box<str>,
-    question: Question,
+    primary: Rc<str>,
     every: Duration,
     nodes: Nodes,
 ) {
@@ -107,37 +131,48 @@ async fn ask_again_and_again(
         let Some(node) = nodes.borrow().get(&id).map(|asked| asked.node.clone()) else {
             return;
         };
-        let has = match ask(&node, &question, shard.security.as_ref()).await {
-            Ok(has) => Some(has),
-            // Nobody is there, and a copy is only in the memory of a server.
-            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => Some(Has {
-                copy: None,
-                is_leaving: false,
-            }),
-            Err(e) => {
-                tracing::debug!(node = %id, error = %e, "ironcache: this node does not say how much it has");
-                None
-            }
-        };
-        if let (Some(has), Some(asked)) = (has, nodes.borrow_mut().get_mut(&id)) {
-            if asked.node == node {
-                asked.said = Some((shard.replication.now(), has));
+        let answer = ask(&node, &primary, shard.security.as_ref()).await;
+        let now = shard.replication.now();
+        if let Some(asked) = nodes
+            .borrow_mut()
+            .get_mut(&id)
+            .filter(|asked| asked.node == node)
+        {
+            match answer {
+                Ok(has) => (asked.said, asked.refused_since) = (Some((now, has)), None),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    asked.said = None;
+                    asked.refused_since.get_or_insert(now);
+                }
+                Err(e) => {
+                    asked.refused_since = None;
+                    tracing::debug!(node = %id, error = %e, "ironcache: this node does not say how much it has");
+                }
             }
         }
         sleep(every).await;
     }
 }
 
-/// Ask `node` how much it has of another one.
+/// Ask `node` how much it has of the node `of`.
 pub(super) async fn ask(
     node: &NodeEntry,
-    question: &Question,
+    of: &str,
     security: Option<&ClusterSecurity>,
 ) -> io::Result<Has> {
+    let question = Question::CopyOf {
+        asked: node.id.to_string(),
+        of: of.to_owned(),
+    };
     let mut stream = dial(node, Preamble::QUESTION, security).await?;
     stream.write_all(&question.to_bytes()).await?;
     stream.flush().await?;
     let answer = in_time(PATIENCE, read_block(&mut stream)).await?;
+    if answer.is_empty() {
+        // `NOT_ME`. So the right one is not there, just like at an address where nobody is.
+        let why = "another node has its address now";
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, why));
+    }
     Has::from_bytes(&answer).ok_or_else(unknown)
 }
 
@@ -148,15 +183,11 @@ mod tests {
     use super::*;
     use crate::test_shard::until;
     use ironcache_repl::status::Point;
+    use ironcache_repl::wire::NOT_ME;
     use ironcache_runtime::test_ports::port_for_node;
     use tokio::time::timeout;
 
     const EVERY: Duration = Duration::from_millis(50);
-
-    const NOTHING: Has = Has {
-        copy: None,
-        is_leaving: false,
-    };
 
     #[test]
     fn a_node_is_asked_again_and_again() {
@@ -168,7 +199,8 @@ mod tests {
             let answers = [Some(point(1)), None, Some(point(2))];
             for (copy, is_leaving) in answers.into_iter().zip([false, false, true]) {
                 let (mut stream, question) = other.hears().await;
-                assert_eq!(question, Question::CopyOf("somebody".to_owned()));
+                let (asked, of) = (node.id.to_string(), "somebody".to_owned());
+                assert_eq!(question, Question::CopyOf { asked, of });
                 let has = Has { copy, is_leaving };
                 say(&mut stream, &has.to_bytes()).await.unwrap();
                 until(|| {
@@ -204,13 +236,14 @@ mod tests {
             };
             let mut asking = Asking::about("somebody", EVERY);
             until(|| {
-                let said = asking.last_answer(&shard, &elsewhere);
-                said.is_some_and(|said| said.has == NOTHING)
+                assert!(asking.last_answer(&shard, &elsewhere).is_none());
+                asking.refused_since(&node.id).is_some()
             })
             .await;
 
             // That is not about the place where it is now.
             assert!(asking.last_answer(&shard, &node).is_none());
+            assert_eq!(asking.refused_since(&node.id), None);
             let has = Has {
                 copy: Some(Point {
                     run: 5,
@@ -231,29 +264,40 @@ mod tests {
             assert!(asking.last_answer(&shard, &elsewhere).is_none());
             say(&mut stream, &has.to_bytes()).await.unwrap();
             until(|| {
-                let said = asking.last_answer(&shard, &elsewhere);
-                said.is_some_and(|said| {
-                    assert!(said.has == NOTHING);
-                    true
-                })
+                assert!(asking.last_answer(&shard, &elsewhere).is_none());
+                asking.refused_since(&node.id).is_some()
             })
             .await;
         });
     }
 
     #[test]
-    fn a_node_that_is_not_running_has_nothing() {
+    fn what_a_node_has_said_is_over_when_it_is_not_there_any_more() {
         with_a_primary(|shard, other| async move {
             let node = shard.map.my_primary().unwrap();
-            // Nobody listens at its port any more.
-            drop(other);
             let mut asking = Asking::about("somebody", EVERY);
             assert!(asking.last_answer(&shard, &node).is_none());
-            until(|| {
-                let said = asking.last_answer(&shard, &node);
-                said.is_some_and(|said| said.has == NOTHING && said.is_fresh)
-            })
-            .await;
+            let nothing = Has {
+                copy: None,
+                is_leaving: false,
+            };
+            let (mut stream, _) = other.hears().await;
+            say(&mut stream, &nothing.to_bytes()).await.unwrap();
+            until(|| asking.last_answer(&shard, &node).is_some()).await;
+            assert_eq!(asking.refused_since(&node.id), None);
+
+            // Another node has its address now.
+            let (mut stream, _) = other.hears().await;
+            say(&mut stream, &NOT_ME).await.unwrap();
+            until(|| asking.refused_since(&node.id).is_some()).await;
+            assert!(asking.last_answer(&shard, &node).is_none());
+            let since = asking.refused_since(&node.id);
+
+            // And then nobody.
+            drop(other);
+            sleep(3 * EVERY).await;
+            assert!(asking.last_answer(&shard, &node).is_none());
+            assert_eq!(asking.refused_since(&node.id), since);
         });
     }
 }

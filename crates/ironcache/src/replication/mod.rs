@@ -60,7 +60,7 @@ use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_protocol::CLUSTER_SLOTS;
 use ironcache_repl::status::Replication;
-use ironcache_repl::wire::{LONGEST_BLOCK, Preamble};
+use ironcache_repl::wire::{Has, LONGEST_BLOCK, Preamble};
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
 use ironcache_runtime::{Runtime as _, SecureStream, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
@@ -250,6 +250,16 @@ pub(crate) fn start(
     runtime.spawn_on_shard(contact::run(Rc::clone(&shard)));
     runtime.spawn_on_shard(leftovers::run(Rc::clone(&shard)));
     runtime.spawn_on_shard(control::run(shard));
+}
+
+/// How much this node has of `node`.
+fn copy_of(map: &SlotMap, replication: &Replication, node: &str) -> Has {
+    let role = map.role_number();
+    let copy = replication.own(role).filter(|_| map.is_replica_of(node));
+    Has {
+        copy: copy.and_then(|copy| copy.point()),
+        is_leaving: replication.is_leaving(),
+    }
 }
 
 /// The time of day.

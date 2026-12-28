@@ -163,6 +163,24 @@ impl Processes {
         self.nodes[node].port = now;
     }
 
+    /// From its next start on, `node` is where `other` has been, which does not run any more. Only its own configuration says
+    /// so. In there, `other` is where `node` has been.
+    pub fn takes_the_address_of(&mut self, node: usize, other: usize) {
+        let config = std::fs::read_to_string(self.config(node)).unwrap();
+        let (its, others) = (self.nodes[node].port, self.nodes[other].port);
+        let [is_its, is_others] = [its, others].map(|port| format!("port = {port}"));
+        let lines = config.lines().map(|line| {
+            let line = match line {
+                _ if line == is_its => &is_others,
+                _ if line == is_others => &is_its,
+                _ => line,
+            };
+            format!("{line}\n")
+        });
+        std::fs::write(self.config(node), lines.collect::<String>()).unwrap();
+        self.nodes[node].port = others;
+    }
+
     /// From their next start on, the configuration of each node says that all of them are at this host.
     pub fn are_at(&self, host: &str) {
         for node in 0..self.nodes.len() {

@@ -59,10 +59,11 @@ The shard that copies opens the connection. The other node listens on its client
 20,000 (minus 20,000 if the client port is above 45,535). The first 18 bytes only say which
 shard the connection is for, and it is given to that one. Everything after them is encrypted
 with `cluster_tls`, and with a `cluster_secret` both ends prove that they know it, before one
-of them says anything else. Then the shard says who it is and what it wants. It gets that if
-the slot map of the other node says that it is a replica of this one, or if the node has the
-slots that the other one asks for. The messages are described in
-`crates/ironcache-repl/src/wire.rs`.
+of them says anything else. Then the shard says who it is, for which node that is, and what it
+wants. It gets that if the slot map of the other node says that it is a replica of this one, or
+if the node has the slots that the other one asks for. If another node has the address by now,
+that one says so, and nobody takes it for a sign of life of the right one. The messages are
+described in `crates/ironcache-repl/src/wire.rs`.
 
 A replica does not know how many shards its primary has when it connects for the first time,
 or after the primary was started again with another number. So the answer has that number, and
@@ -299,9 +300,8 @@ it asks them first (ADR-0038, `replication/comeback.rs`):
 2. At the same time it asks every replica on the port from which it is copied: how much do you have of me? The answer is
    the number of a *run* and a position in it, or nothing. The run is the one in which the primary was when the copy was
    made. Every start of a server begins a new one with a greater number. The manifest of its own snapshot has the same
-   two numbers.
-3. When all have answered, or after `failover_timeout_secs` (at most 10 seconds), it compares. If nobody listens at the
-   port of a replica, its server is not running, so it has nothing, and nobody waits for it. The log says in which run
+   two numbers. A replica also says this by itself whenever it tries to connect to its primary, at least once a second.
+3. When all have answered, or after `failover_timeout_secs` (at most 10 seconds), it compares. The log says in which run
    it has served its replicas for the last time. Data from this run is newer than any other, and otherwise the greater
    run and the greater position count.
 4. If a replica has more, the node proposes to give its place to that one, and becomes a replica itself. Otherwise it
@@ -312,9 +312,14 @@ A failover that a replica proposes because the primary says nothing names the ru
 primary has written another one to the log in the meantime, that failover comes too late, and has no effect. So a
 primary that is allowed to go on cannot lose its place because of something that was decided before.
 
-A replica that says nothing may be gone for good. The answer "connection refused" says that no server is there, so there
-is no copy either, for a copy is only in memory. This is about the address at which the cluster knows the replica. If that one
-is somewhere else now, the cluster has to hear of it (`CLUSTER MEET`, "A node has another address" in the runbook).
+If nobody listens at the address of a replica, it may not be running. Then it has nothing, for a copy is only in memory, and
+nobody waits for it. But it may also be somewhere else now, and the cluster has not heard of it. Then it comes by itself. So
+the primary only goes on without it if the others have not heard from it for 3 seconds either. If it does not know that,
+because the cluster has just got a new leader, it gives the replica 2 seconds to come. The same goes for an address that
+another node has by now. If a replica that has moved gets the place, clients only find it when the cluster hears where it is
+(`CLUSTER MEET`, "A node has another address" in the runbook).
+
+A replica that is there but says nothing may hang, or be cut off. The primary waits for it until the time in step 3 is over.
 
 A primary without replicas goes on at once. But if some of its slots are about to move to another node, it has to write
 its new run to the log before it does: what it had said in its last run about these slots may still arrive ("Slots that

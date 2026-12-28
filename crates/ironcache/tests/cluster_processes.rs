@@ -1260,6 +1260,60 @@ fn a_primary_finds_the_data_at_a_replica_that_has_moved() {
     });
 }
 
+/// The same, but nobody has told the cluster yet where the replica is.
+#[test]
+fn a_primary_that_does_not_find_its_replica_hears_from_it() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("not-found", [2, 1, 3], NEVER).await;
+        cluster.nodes[1].stop();
+        cluster.moves(1);
+        cluster.nodes[1].start();
+        // Before it has the log of the cluster again, the others can't do without each other.
+        until_it_counts(&cluster, 1, 3).await;
+        cluster.until(&led_by(0)).await;
+        cluster.nodes[2].stop();
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+        cluster.nodes[0].kill();
+        cluster.nodes[0].start();
+        cluster.until_one_of(0..2, &[&led_by(1)]).await;
+        let log = cluster.log(0);
+        assert!(log.contains("CLUSTER MEET <host> <port>"), "{log}");
+
+        cluster.nodes[2].start();
+        let port = cluster.nodes[1].port;
+        let meet = format!("CLUSTER MEET 127.0.0.1 {port}");
+        change(&mut cluster.nodes[2].client().await, meet).await;
+        until_all_know_it_at(&cluster, "127.0.0.1", port).await;
+        check_all_nodes(&cluster, 1, 0).await;
+    });
+}
+
+/// What it says is no sign of life of the primary.
+#[test]
+fn a_node_with_the_address_of_a_dead_primary_does_not_hold_up_its_replica() {
+    run(async {
+        // The one that moves has nothing of the log of the cluster any more, so there have to be enough others.
+        let nodes: [(usize, &[[u16; 2]]); 5] = [(2, ALL), (1, &[]), (1, &[]), (1, &[]), (1, &[])];
+        let mut cluster = Processes::new("same-place", "failover_timeout_secs = 4", &nodes);
+        cluster.start().await;
+        let replicate = format!("CLUSTER REPLICATE {}", id(0));
+        change(&mut cluster.nodes[1].client().await, replicate).await;
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+
+        cluster.nodes[0].kill();
+        cluster.nodes[2].stop();
+        cluster.takes_the_address_of(2, 0);
+        cluster.nodes[2].start();
+        let taken_over = "0 copies 1, 1 has 0-16383, 2 has nothing, 3 has nothing, 4 has nothing";
+        cluster.until_one_of(1..5, &[taken_over]).await;
+        check_all(&mut cluster.nodes[1].client().await, 0).await;
+    });
+}
+
 /// Wait until all nodes tell their clients that one of them is there.
 async fn until_all_know_it_at(cluster: &Processes, host: &str, port: u16) {
     let place = format!(" {host}:{port}@");

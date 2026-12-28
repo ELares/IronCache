@@ -651,6 +651,9 @@ indexed below with the file that emits them. Message text is verbatim.
   - WARN `ironcache: a replica has newer data than this primary, so it takes its place` (fields `node`; `kept`: how far
     the snapshot is; `replicas`: how far each of them is) -> normal after a crash. This node becomes a replica of that
     one, and copies the newer data.
+  - After that WARN `ironcache: that replica is not at the address that the cluster knows. Clients and other nodes are sent
+    there, too, and can't find it. Tell the cluster where it is now: CLUSTER MEET <host> <port>` (fields `node`, `address`)
+    -> do that at once: [A node has another address](#a-node-has-another-address). Until then nobody reaches these keys.
   - WARN `ironcache: this primary goes on, although some of its replicas have not said whether they have newer data`
     (field `silent`) -> they did not answer within `failover_timeout_secs`, or 10 seconds if that is less. If one of
     them had more, that is lost.
@@ -815,8 +818,8 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
 ### A node has another address
 Symptom: `CLUSTER NODES` shows a node at an address where it is not any more. Clients are sent there (`-MOVED`) and can't connect.
 If the node is a primary, its replicas can't find it, and the log says `ironcache: this shard can't copy from the other node now,
-and tries again`. If it is a replica, nothing seems to be wrong at first. But when its primary crashes and is back at once, it asks
-the replica for newer data at the old address. Nobody is there, so it goes on with what it has itself, and the replica copies that.
+and tries again`. If it is a replica, nothing seems to be wrong at first. But as soon as it takes the place of its primary, clients
+are sent to the old address, and so are the nodes that want to copy it.
 1. Change the address in the configuration of the node itself: `host` and `port` of its own entry in `cluster_topology`, and
    `port` if that is another one. If it gets another port, do this with one node after the other: its log of the cluster has
    the port in its name, so it begins without one and has to get everything from the others.

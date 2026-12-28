@@ -20,6 +20,15 @@
 //! earlier run of it may have said that they can go, and nobody knows whether that has got anywhere. If this node served
 //! them before everybody knows its present run, and they went after all, what it has done since would be lost.
 //!
+//! **A replica can be somewhere else** than this node thinks: it has come back at another address, and the cluster has not
+//! heard of it. Or something between the two only lets connections through in the one direction. But a replica comes by itself,
+//! again and again, because it wants to copy this node, and says each time how much it has. That is as good as an answer.
+//!
+//! **A replica that is not running** has nothing: a copy is only in the memory of a server. If nobody is at its address, that
+//! may be so, but it may also be somewhere else. The same goes for an address that another node has by now. So this node only
+//! goes on without the replica if the others have not heard from it for a while either ([`GONE`]), or if nobody knows that,
+//! and it has not come by itself ([`COMES_BY_ITSELF`]).
+//!
 //! **A replica that says nothing** may be gone for good. This node waits for it as long as a replica waits for a primary
 //! that says nothing, but not longer than [`PATIENCE`]. If the replica has more after all, that is lost.
 
@@ -27,18 +36,27 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironcache_cluster::SlotMap;
+use ironcache_cluster::{NodeEntry, SlotMap};
 use ironcache_env::Monotonic;
 use ironcache_raft::ConfigCmd;
 use ironcache_repl::status::Point;
+use ironcache_repl::wire::Has;
 use ironcache_server::{ProposeOutcome, RaftHandle, View};
 use tokio::time::{sleep, timeout};
 
 use super::asking::{Asking, Said};
+use super::target::LONGEST_PAUSE;
 use super::{LOOK, PATIENCE, Shard};
 
 /// How often a replica is asked. Its answer can change, for example because it is started again itself.
 const ASK_AGAIN: Duration = Duration::from_millis(200);
+
+/// A replica is not at its address, and nobody else has heard from it for so long either: then it is not running. Of one that
+/// is running, the others have heard about a second ago, as far as this node can know.
+const GONE: Duration = Duration::from_secs(3);
+
+/// A replica that is running, and can reach this node, has come by then to copy it. And it comes again by then.
+const COMES_BY_ITSELF: Duration = LONGEST_PAUSE.saturating_mul(2);
 
 /// See to it that this node is known with its present run whenever another one copies something from it, and that it does not
 /// serve before that if it was started again. `applied` is what the nodes have agreed on, also while the rest of this
@@ -117,13 +135,28 @@ struct Replicas {
 }
 
 impl Replicas {
+    /// What `replica` has, if that is clear.
+    fn last_word(&mut self, shard: &Rc<Shard>, replica: &NodeEntry) -> Option<Said> {
+        let now = shard.replication.now();
+        let answer = self.asking.last_answer(shard, replica);
+        let hello = shard.replication.last_hello(&replica.id);
+        let refused_since = self.asking.refused_since(&replica.id);
+        let raft = shard.ctx.raft.as_ref();
+        let heard = Heard {
+            answer,
+            hello: hello.and_then(|hello| Said::new(hello, now, COMES_BY_ITSELF)),
+            refused_for: refused_since.map(|since| now.saturating_duration_since(since)),
+            silence: raft.and_then(|raft| raft.silence_of(&replica.id)),
+        };
+        heard.last_word()
+    }
+
     /// What the nodes have to agree on now, if that is clear yet.
     fn look(&mut self, shard: &Rc<Shard>, applied: &SlotMap) -> Option<ConfigCmd> {
         let me = applied.me().id;
-        let replicas = applied.replicas_of(&me).into_iter().map(|replica| {
-            let said = self.asking.last_answer(shard, &replica);
-            (replica.id, said)
-        });
+        let nodes = applied.replicas_of(&me);
+        let says = |replica: &NodeEntry| (replica.id.clone(), self.last_word(shard, replica));
+        let replicas = nodes.iter().map(says).collect();
         let now = shard.replication.now();
         let waited = now.saturating_duration_since(self.since);
         let persist = shard.persist.as_ref();
@@ -133,7 +166,7 @@ impl Replicas {
             has_loaded: shard.replication.has_all_heads(),
             // Some set the time for failovers to hours, so that there are none.
             is_late: waited >= shard.ctx.boot.failover_timeout().min(PATIENCE),
-            replicas: replicas.collect(),
+            replicas,
         };
         match situation.decide() {
             Next::Wait => None,
@@ -144,6 +177,15 @@ impl Replicas {
                     replicas = ?situation.replicas,
                     "ironcache: a replica has newer data than this primary, so it takes its place"
                 );
+                let node = nodes.iter().find(|node| *node.id == *replica);
+                if let Some(node) = node.filter(|_| self.asking.refused_since(replica).is_some()) {
+                    tracing::warn!(
+                        node = %replica,
+                        address = %format_args!("{}:{}", node.host, node.port),
+                        "ironcache: that replica is not at the address that the cluster knows. Clients and other nodes are \
+                         sent there, too, and can't find it. Tell the cluster where it is now: CLUSTER MEET <host> <port>"
+                    );
+                }
                 Some(ConfigCmd::FailOver {
                     from: me.into(),
                     to: replica.into(),
@@ -168,6 +210,51 @@ impl Replicas {
                 }
                 Some(serves(shard))
             }
+        }
+    }
+}
+
+/// What a primary has heard from a replica, and of it.
+#[derive(Debug, Clone, Copy)]
+struct Heard {
+    /// What it has said last when it was asked.
+    answer: Option<Said>,
+    /// What it has said last by itself.
+    hello: Option<Said>,
+    /// For so long it has not been at its address any more, but nobody, or another node.
+    refused_for: Option<Duration>,
+    /// For so long the others have not heard from it, if this node knows that ([`RaftHandle::silence_of`]).
+    silence: Option<Duration>,
+}
+
+impl Heard {
+    /// What it has, if that is clear.
+    fn last_word(self) -> Option<Said> {
+        let said = self.answer.into_iter().chain(self.hello);
+        let last = said.min_by_key(|said| (!said.is_fresh, said.age));
+        if last.is_some_and(|last| last.is_fresh) || !self.is_gone() {
+            return last;
+        }
+        let nothing = Has {
+            copy: None,
+            is_leaving: false,
+        };
+        Some(Said {
+            has: nothing,
+            age: Duration::ZERO,
+            is_fresh: true,
+        })
+    }
+
+    /// Whether it is not running, if it has not said anything for a while.
+    fn is_gone(self) -> bool {
+        let Some(refused_for) = self.refused_for else {
+            return false;
+        };
+        match self.silence {
+            // A node that has only just begun to lead the cluster has not heard from anybody yet.
+            None | Some(Duration::MAX) => refused_for >= COMES_BY_ITSELF,
+            Some(silence) => silence >= GONE,
         }
     }
 }
@@ -233,9 +320,15 @@ impl Situation {
 
 #[cfg(test)]
 mod tests {
+    use super::super::made_up::{shard_of, with_a_primary};
+    use super::super::source::say;
     use super::Next::{GiveWay, GoOn, Wait};
     use super::*;
-    use ironcache_repl::wire::Has;
+    use crate::test_shard::{on_a_shard, until};
+    use crate::test_support::{PRIMARY, REPLICA, one_of_two_at};
+    use ironcache_raft::NodeId;
+    use ironcache_runtime::test_ports::port_for_node;
+    use std::sync::atomic::AtomicU64;
 
     /// What a replica says.
     #[derive(Debug, Clone, Copy)]
@@ -264,6 +357,7 @@ mod tests {
             let is_leaving = false;
             Some(Said {
                 has: Has { copy, is_leaving },
+                age: Duration::ZERO,
                 is_fresh: !matches!(says, Says::Had(..)),
             })
         };
@@ -345,6 +439,166 @@ mod tests {
             situation.is_late = true;
             assert_eq!(situation.decide(), expected, "{said:?}");
         }
+    }
+
+    /// For so many seconds the replica has not been at its address, and nobody else has heard from it.
+    fn not_there(refused_for: f32, silence: Option<f32>) -> Heard {
+        let duration = |seconds| Duration::try_from_secs_f32(seconds).unwrap_or(Duration::MAX);
+        Heard {
+            answer: None,
+            hello: None,
+            refused_for: Some(duration(refused_for)),
+            silence: silence.map(duration),
+        }
+    }
+
+    #[test]
+    fn nobody_waits_for_a_replica_that_is_not_running() {
+        let never = f32::INFINITY;
+        for (refused_for, silence, expected) in [
+            // The others know that it is gone.
+            (0.0, Some(3.0), true),
+            (0.0, Some(100.0), true),
+            // They have heard from it not long ago. It may be somewhere else, or it has only just gone.
+            (0.0, Some(1.2), false),
+            (9.0, Some(1.2), false),
+            // Nobody knows.
+            (0.0, None, false),
+            (1.9, None, false),
+            (2.0, None, true),
+            (1.9, Some(never), false),
+            (2.0, Some(never), true),
+        ] {
+            let heard = not_there(refused_for, silence);
+            assert_eq!(heard.is_gone(), expected, "{heard:?}");
+            let word = heard.last_word().map(|said| (said.has.copy, said.is_fresh));
+            assert_eq!(word, expected.then_some((None, true)), "{heard:?}");
+
+            // Somebody is there, but does not say anything.
+            let hangs = Heard {
+                refused_for: None,
+                ..heard
+            };
+            assert!(hangs.last_word().is_none(), "{hangs:?}");
+        }
+    }
+
+    #[test]
+    fn a_replica_that_comes_by_itself_is_there() {
+        let at = |millis| Monotonic::from_since_origin(Duration::from_millis(millis));
+        let hello = |age| Said::new((at(0), has(age)), at(age), COMES_BY_ITSELF);
+        let answer = |age| Said::new((at(0), has(age)), at(age), 5 * ASK_AGAIN);
+        // It comes about once a second, and this one has come so many milliseconds ago.
+        for (age, is_there) in [(0, true), (1_100, true), (2_000, true), (2_001, false)] {
+            for silence in [None, Some(100.0)] {
+                let heard = Heard {
+                    hello: hello(age),
+                    ..not_there(9.0, silence)
+                };
+                let word = heard.last_word().unwrap();
+                assert!(word.is_fresh, "{heard:?}");
+                assert_eq!(word.has == has(age), is_there, "{heard:?}");
+            }
+        }
+        // The others hear from it. So it is not certain what it has, but nobody can say that it has nothing.
+        let heard = Heard {
+            hello: hello(5_000),
+            ..not_there(9.0, Some(1.2))
+        };
+        let word = heard.last_word().unwrap();
+        assert_eq!((word.has, word.is_fresh), (has(5_000), false));
+
+        // It answers, too. The last word counts, but above all it has to be certain.
+        for (answered, came, last) in [
+            (10, 20, 10),
+            (20, 10, 10),
+            (1_100, 1_200, 1_200),
+            (900, 2_100, 900),
+            (1_100, 2_100, 1_100),
+        ] {
+            let heard = Heard {
+                answer: answer(answered),
+                hello: hello(came),
+                refused_for: None,
+                silence: None,
+            };
+            assert_eq!(heard.last_word().unwrap().has, has(last), "{heard:?}");
+        }
+    }
+
+    impl Replicas {
+        fn of(shard: &Shard, primary: &str) -> Self {
+            Replicas {
+                since: shard.replication.now(),
+                asking: Asking::about(primary, ASK_AGAIN),
+            }
+        }
+    }
+
+    fn has(position: u64) -> Has {
+        Has {
+            copy: Some(Point { run: 5, position }),
+            is_leaving: false,
+        }
+    }
+
+    #[test]
+    fn a_replica_that_nobody_finds_says_by_itself_what_it_has() {
+        // Nobody listens there.
+        let mut ctx = one_of_two_at("127.0.0.1", port_for_node(), PRIMARY);
+        let raft = RaftHandle::for_test(NodeId(1), Some(NodeId(1)));
+        ctx.raft = Some(raft.clone());
+        on_a_shard(ctx, move |ctx| async move {
+            let shard = Rc::new(shard_of(ctx));
+            shard.replication.set_head(0, Arc::new(AtomicU64::new(0)));
+            let mut replicas = Replicas::of(&shard, PRIMARY);
+            let mut look = || replicas.look(&shard, &shard.map);
+            let start = shard.replication.now();
+            let since = || shard.replication.now().saturating_duration_since(start);
+            // It does run: the others hear from it. So nobody goes on without it.
+            raft.is_well_for_test(REPLICA);
+            until(|| {
+                assert_eq!(look(), None);
+                since() > 2 * ASK_AGAIN
+            })
+            .await;
+
+            shard.replication.note_hello(REPLICA, has(7));
+            let gives_way = ConfigCmd::FailOver {
+                from: PRIMARY.to_owned(),
+                to: REPLICA.to_owned(),
+                run: None,
+                on_its_own: None,
+            };
+            assert_eq!(look(), Some(gives_way));
+
+            // It does not come any more. It may have gone in the meantime, and after a while that is certain.
+            until(|| look().is_none()).await;
+            until(|| look().is_some()).await;
+            assert!(matches!(look(), Some(ConfigCmd::Serves { .. })));
+            assert!(since() >= GONE, "{:?}", since());
+        });
+    }
+
+    #[test]
+    fn what_a_replica_has_said_still_counts_when_it_hangs() {
+        with_a_primary(|shard, other| async move {
+            let node = shard.map.my_primary().unwrap();
+            let mut replicas = Replicas::of(&shard, "somebody");
+            let mut last_word = || replicas.last_word(&shard, &node);
+            assert!(last_word().is_none());
+            let (mut stream, _) = other.hears().await;
+            say(&mut stream, &has(7).to_bytes()).await.unwrap();
+            until(|| last_word().is_some_and(|said| said.has == has(7))).await;
+            // It says something else by itself, and that is newer.
+            shard.replication.note_hello(&node.id, has(8));
+            assert_eq!(last_word().unwrap().has, has(8));
+
+            // It takes the next question, and says nothing any more.
+            let _question = other.hears().await;
+            until(|| !last_word().unwrap().is_fresh).await;
+            assert_eq!(last_word().unwrap().has, has(8));
+        });
     }
 
     #[test]
