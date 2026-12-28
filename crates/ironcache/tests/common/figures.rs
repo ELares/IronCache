@@ -306,8 +306,8 @@ async fn check_memory(port: u16, shards: usize) {
     assert!(replies.starts_with(&expected), "{replies}");
     assert!(replies.contains("] $-1 $# Memory"), "{replies}");
     for replies in [replies, client.ask("MEMORY STATS").await] {
-        assert!(replies.contains(" $total.allocated :"), "{replies}");
-        assert!(!replies.contains(" $total.allocated :0 "), "{replies}");
+        assert!(replies.contains("$total.allocated :"), "{replies}");
+        assert!(!replies.contains("$total.allocated :0 "), "{replies}");
         assert!(!replies.contains("used_memory:0\\r"), "{replies}");
     }
 }

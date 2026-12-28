@@ -258,9 +258,9 @@ run is part of `EXEC`. A command that does not exist only shows up in `# Errorst
 ### MEMORY
 `MEMORY USAGE <key> [SAMPLES n]` (what the key and its value count towards `maxmemory` in
 bytes, nil if absent; `SAMPLES` is accepted and has no effect),
-`MEMORY DOCTOR` (human-readable assessment), `MEMORY STATS` (map incl. `peak.allocated`,
-`total.allocated`, `startup.allocated`, `maxmemory`, `maxmemory.policy`,
-`allocator.allocated`, `allocator.resident`, `fragmentation`).
+`MEMORY DOCTOR` (human-readable assessment), `MEMORY STATS` (what the whole process takes:
+`total.allocated` and `allocator.allocated`, which are the same here, `allocator.resident`,
+`fragmentation` and `fragmentation.bytes`). The limit and the policy are in `INFO memory`.
 
 ### SLOWLOG
 `SLOWLOG GET [count]` (default 10; entry shape

@@ -665,7 +665,7 @@ fn cluster_info(ctx: &ServerContext) -> Value {
             None => write!(body, "cluster_raft_id:none\r\n"),
         };
     }
-    verbatim_txt(body.as_bytes())
+    Value::text(body)
 }
 
 /// The `CLUSTER INFO` fields that vary between the map-driven and single-node paths.
@@ -1008,7 +1008,7 @@ fn cluster_nodes(ctx: &ServerContext) -> Value {
         }
         text.push_str(&node_line(&member, &flags.join(","), &moves));
     }
-    verbatim_txt(text.as_bytes())
+    Value::text(text)
 }
 
 /// The slice-1 single-node `CLUSTER NODES` line: self owns the whole `0-16383` space, flagged
@@ -1023,7 +1023,7 @@ fn cluster_nodes_singlenode(ctx: &ServerContext) -> Value {
         primary: None,
         slots: vec![(0, CLUSTER_SLOTS - 1)],
     };
-    verbatim_txt(node_line(&myself, "myself,master", &[]).as_bytes())
+    Value::text(node_line(&myself, "myself,master", &[]))
 }
 
 /// One line of `CLUSTER NODES`, as in Redis:
@@ -1054,15 +1054,6 @@ fn node_line(member: &Member, flags: &str, moves: &[OwnMove]) -> String {
     }
     line.push('\n');
     line
-}
-
-/// A RESP3 verbatim string with the `txt` format (degrades to a bulk string under RESP2).
-/// Redis replies CLUSTER INFO / CLUSTER NODES with `addReplyVerbatim(..., "txt")`.
-fn verbatim_txt(data: &[u8]) -> Value {
-    Value::VerbatimString {
-        format: *b"txt",
-        data: bytes::Bytes::copy_from_slice(data),
-    }
 }
 
 /// `CLUSTER COUNTKEYSINSLOT <slot>` if there is something wrong with it. A well-formed one goes to the

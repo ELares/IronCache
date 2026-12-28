@@ -1006,7 +1006,7 @@ pub(crate) fn pop_event(max: bool) -> &'static str {
 }
 
 /// Shared body for ZPOPMIN/ZPOPMAX: pop up to `count` (default 1) extreme members and
-/// reply with the member+score pairs (always WITHSCORES-shaped). Emptying deletes the key.
+/// reply with them and their scores. Emptying deletes the key.
 fn pop_generic<S: Store>(
     store: &mut S,
     db: u32,
@@ -1047,9 +1047,17 @@ fn pop_generic<S: Store>(
             } else {
                 zset.pop_min(want)
             };
-            // WITHSCORES-shaped: a Value::Pairs (member, ,double) -> RESP3 nests, RESP2
-            // flattens to [member, score, ...].
-            finish_removal(zset, pop_event(max), key, db, members_reply(popped, true))
+            // With a count these are pairs, as with WITHSCORES. Without one it is one array, with the
+            // member and its score, also in RESP3.
+            let reply = if count.is_some() {
+                members_reply(popped, true)
+            } else {
+                let parts = popped
+                    .into_iter()
+                    .flat_map(|(member, its_score)| [bulk(member), Value::Double(its_score)]);
+                Value::Array(Some(parts.collect()))
+            };
+            finish_removal(zset, pop_event(max), key, db, reply)
         }
         RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
     })
@@ -2302,12 +2310,12 @@ mod tests {
     fn zpopmin_zpopmax_count_and_empty_deletes() {
         let mut s = test_store();
         zadd(&mut s, &[b"ZADD", b"z", b"1", b"a", b"2", b"b", b"3", b"c"]);
-        // ZPOPMIN (no count) -> lowest as [member, score].
+        // ZPOPMIN (no count) -> the lowest member and its score, and no pairs.
         assert_eq!(
-            pairs(&cmd_zpopmin(&mut s, 0, NOW, &req(&[b"ZPOPMIN", b"z"]))),
-            vec![("a".to_owned(), 1.0)]
+            cmd_zpopmin(&mut s, 0, NOW, &req(&[b"ZPOPMIN", b"z"])),
+            Value::Array(Some(vec![Value::bulk_str("a"), Value::Double(1.0)]))
         );
-        // ZPOPMAX count 5 -> remaining highest-first; drains the key.
+        // ZPOPMAX count 5 -> remaining highest-first, as pairs; drains the key.
         assert_eq!(
             pairs(&cmd_zpopmax(
                 &mut s,
