@@ -145,6 +145,8 @@ pub(super) struct Source {
     pub(super) hello: Hello,
     /// How many slots its node still waits for, as it has said last.
     pub(super) left: u32,
+    /// Whether that one has contact with the majority of the cluster, as it has said last.
+    pub(super) is_in_contact: bool,
 }
 
 impl Source {
@@ -152,11 +154,11 @@ impl Source {
         let (preamble, hello, stream) = beginning(tcp).await?;
         let hello = Hello::from_bytes(&hello).unwrap();
         assert_eq!(preamble, hello.preamble);
-        let left = 0;
         Ok(Source {
             stream,
             hello,
-            left,
+            left: 0,
+            is_in_contact: false,
         })
     }
 
@@ -220,6 +222,7 @@ impl Source {
         read.ok()?;
         let ack = Ack::from_bytes(bytes).unwrap();
         self.left = ack.left;
+        self.is_in_contact = ack.is_in_contact;
         Some(ack)
     }
 }

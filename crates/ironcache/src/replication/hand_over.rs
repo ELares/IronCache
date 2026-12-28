@@ -217,6 +217,8 @@ fn check(ctx: &ServerContext, to: &str) -> Result<(), String> {
         "the primary does not know it as its replica"
     } else if !is_complete(replication, to) {
         "the replica does not have everything from the primary yet"
+    } else if !is_in_contact(replication, to) {
+        "the replica has no contact with the majority of the cluster"
     } else {
         return Ok(());
     };
@@ -228,6 +230,14 @@ fn is_complete(replication: &Replication, to: &str) -> bool {
     let (copies, now) = (replication.replicas(), replication.now());
     let mut its = copies.iter().filter(|copy| copy.node() == to);
     its.any(|copy| copy.age(now).is_some())
+}
+
+/// Whether the replica `to` would hear that it has the place of this node, as far as it has said. If it did not, nobody would
+/// serve the slots: this node would send all clients there, and that one would send them back.
+fn is_in_contact(replication: &Replication, to: &str) -> bool {
+    let copies = replication.replicas();
+    let mut its = copies.iter().filter(|copy| copy.node() == to);
+    its.any(|copy| copy.is_in_contact())
 }
 
 /// Wait until the replica `to` has everything that has changed by now.
@@ -519,12 +529,15 @@ pub(super) mod tests {
 
     #[test]
     fn the_cluster_may_change_before_the_replica_has_everything() {
-        for is_cut_off in [true, false] {
+        for who_is_cut_off in [Some(PRIMARY), Some(REPLICA), None] {
             with_a_replica(Others::Agree, async move |pair| {
                 let mut stream = pair.until_held_up().await;
-                let why = if is_cut_off {
+                let why = if who_is_cut_off == Some(PRIMARY) {
                     pair.ctx.raft.as_ref().unwrap().cut_off_for_test(true);
                     "the primary has no contact with the majority of the cluster"
+                } else if who_is_cut_off == Some(REPLICA) {
+                    pair.replica.is_in_contact = false;
+                    "the replica has no contact with the majority of the cluster"
                 } else {
                     // For a moment it was a replica.
                     join_as_a_replica(&pair.map);

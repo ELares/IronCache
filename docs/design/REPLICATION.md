@@ -186,6 +186,11 @@ asks the primary, on the port from which it copies, and that one does the rest:
 Until the third step the replica can call it off by closing the connection. In a test with 16 busy clients and all nodes on
 one machine, clients had to wait for about 20 milliseconds.
 
+**The replica has to hear of it.** With everything that it confirms, it says whether it has been in contact with the majority
+of the nodes within the last second. If not, the primary refuses: maybe only the connection between the replica and the leader
+is broken. Then the entry would be decided, the old primary would send all clients to the replica, and the replica would send
+them back, for as long as it does not hear the leader. Only a connection that breaks in the very last second is not noticed.
+
 ### When a primary fails
 
 **By force.** If the primary is gone, and no replica takes its place by itself, somebody has to decide whether what a
@@ -359,6 +364,9 @@ over" above):
    has its place.
 4. With everything that the new node confirms, it says how many of these slots are still on their way, as far as it knows.
    When it has heard that they are its own, the clients of the old owner go on. It sends them there.
+
+The new node also says whether it has been in contact with the majority of the nodes within the last second. If not, it gets
+nothing, for the same reason as a replica (see above), and the old owner goes on.
 
 After the third step the new node may be the owner, although the old one has not heard of it yet. So the old one refuses all
 commands about these slots with `-CLUSTERDOWN The cluster is down` until it knows what has become of them. If that takes

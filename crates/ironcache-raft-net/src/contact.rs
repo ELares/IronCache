@@ -113,7 +113,8 @@ pub(crate) const SOON: Duration = Duration::from_millis(100);
 const HEARS_NOBODY: Duration = Duration::from_secs(3);
 
 /// The leader only names those nodes that have been silent for longer than this. The others know it from the leader, so for
-/// them it is [`HEARS_NOBODY`].
+/// them it is [`HEARS_NOBODY`]. And a node that was in contact not longer ago can get something from another one
+/// ([`Contact::is_recent`]).
 const NOT_LONG_AGO: Duration = Duration::from_secs(1);
 
 /// Nobody watches the contact of this node, so it always is as if somebody had just told it everything.
@@ -134,6 +135,8 @@ pub(crate) struct Contact {
     clock: SystemEnv,
     /// In nanoseconds since the origin of the clock.
     until: AtomicU64,
+    /// As of when this node was last in contact, in the same way. 0: never.
+    last: AtomicU64,
     well: Mutex<Well>,
 }
 
@@ -175,6 +178,7 @@ impl Contact {
         Contact {
             clock: SystemEnv::new(),
             until: AtomicU64::new(u64::MAX),
+            last: AtomicU64::new(u64::MAX),
             well: Mutex::new(Well {
                 last: BTreeMap::new(),
                 told: Some(FOR_EVER),
@@ -185,6 +189,7 @@ impl Contact {
     /// From now on somebody does, but nothing is known yet.
     fn begin(&self) {
         self.lasts_until(None);
+        self.note_last(None);
         *self.well() = Well::default();
     }
 
@@ -206,6 +211,18 @@ impl Contact {
         nanos(self.now().since_origin()) >= until
     }
 
+    fn note_last(&self, at: Option<Monotonic>) {
+        let last = at.map_or(0, |at| nanos(at.since_origin()));
+        self.last.store(last, Ordering::Release);
+    }
+
+    /// Whether this node was in contact not longer before `now` than [`NOT_LONG_AGO`].
+    pub(crate) fn is_recent(&self, now: Monotonic) -> bool {
+        let last = self.last.load(Ordering::Acquire);
+        let silence = nanos(now.since_origin()).saturating_sub(last);
+        last > 0 && silence < nanos(NOT_LONG_AGO)
+    }
+
     pub(crate) fn well(&self) -> MutexGuard<'_, Well> {
         self.well.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -218,8 +235,9 @@ impl Contact {
     /// Only for tests.
     pub(crate) fn set_lost(&self, is_lost: bool) {
         self.well().told = (!is_lost).then_some(FOR_EVER);
-        let until = if is_lost { 0 } else { u64::MAX };
-        self.until.store(until, Ordering::Release);
+        let time = if is_lost { 0 } else { u64::MAX };
+        self.until.store(time, Ordering::Release);
+        self.last.store(time, Ordering::Release);
     }
 }
 
@@ -571,6 +589,7 @@ where
             let served = self.heard.served.filter(|_| !self.is_being_replaced());
             self.contact
                 .lasts_until(served.map(|at| at.saturating_add(left)));
+            self.contact.note_last(self.heard.in_contact);
         }
     }
 

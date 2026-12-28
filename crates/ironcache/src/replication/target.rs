@@ -26,6 +26,7 @@ use ironcache_repl::wire::{
     Wants, Welcome,
 };
 use ironcache_runtime::SecureStream;
+use ironcache_server::RaftHandle;
 use ironcache_storage::{Keyspace as _, Store as _, UnixMillis};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::sync::watch;
@@ -625,10 +626,12 @@ impl Copying<'_> {
             return Err(End::Stopped);
         }
         let session = self.stream.session.as_ref();
+        let raft = self.stream.shard.ctx.raft.as_ref();
         let ack = Ack {
             position: session.map_or(0, |&(_, position)| position),
             time: self.now(),
             left: self.stream.what.left(&self.stream.shard.map),
+            is_in_contact: raft.is_none_or(RaftHandle::is_in_contact),
         };
         self.writer.write_all(&ack.to_bytes()).await?;
         self.writer.flush().await?;
@@ -647,6 +650,7 @@ mod tests {
     use super::*;
     use crate::test_shard::{LONG, until};
     use crate::test_support::{PRIMARY, REPLICA};
+    use ironcache_raft::NodeId;
     use ironcache_repl::status::{NodeCopy, Point};
     use std::sync::Arc;
     use tokio::task::{JoinHandle, spawn_local};
@@ -738,6 +742,24 @@ mod tests {
             source.send(&[complete_after(7, wrong)]).await;
             source.arrives(7).await;
             assert!(age(next) <= LONG && LONG <= age(now()));
+        });
+    }
+
+    /// The other node wants to know that before it leaves anything to this one.
+    #[test]
+    fn a_node_says_whether_it_has_contact_with_the_others() {
+        with_a_primary(|mut shard, primary| async move {
+            let raft = RaftHandle::for_test(NodeId(2), Some(NodeId(1)));
+            Rc::get_mut(&mut shard).unwrap().ctx.raft = Some(raft.clone());
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            for (position, is_cut_off) in (1..).zip([false, true, false]) {
+                raft.cut_off_for_test(is_cut_off);
+                source.send(&[complete(position)]).await;
+                source.arrives(position).await;
+                assert_eq!(source.is_in_contact, !is_cut_off);
+            }
         });
     }
 
