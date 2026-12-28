@@ -66,13 +66,13 @@ use ironcache_runtime::{Runtime as _, SecureStream, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{ScanCursor, UnixMillis};
 use tokio::io::{AsyncReadExt, AsyncWriteExt as _};
-use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 use crate::coordinator::{self, Inbox, this_shards_store};
 use crate::locks::{self, Access, Held, LockSet};
 use crate::persist::PersistState;
 use crate::serve::ShardStoreImpl;
+use crate::share::Share;
 
 /// Each side says something at least once in this time, so that the other one knows that it is still there.
 const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
@@ -80,7 +80,8 @@ const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
 /// How long the other side may take for each answer while a connection begins.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// About so many bytes of messages are made or applied at once. Then the clients of the shard get their turn.
+/// About so many bytes of messages are made or applied at once. Then the clients of the shard get their turn. If that takes
+/// long, it may be more the next time ([`Share`]).
 const STEP: usize = 256 * 1024;
 
 /// The same in time.
@@ -161,15 +162,15 @@ impl Shard {
     }
 
     /// Remove all keys that `goes` is true for, and say how many those were. Clients get their turn in between, and `rest`
-    /// times as long as each step has taken. So `is_right` has to say before every step whether that is still right. If not,
-    /// the answer is `None`.
+    /// times as long as each step has taken. (With 0, this gets its [`Share`] of the time.) So `is_right` has to say before
+    /// every step whether that is still right. If not, the answer is `None`.
     async fn remove_keys(
         &self,
         is_right: impl Fn() -> bool,
         goes: impl Fn(&[u8]) -> bool,
         rest: u32,
     ) -> Option<u64> {
-        let store = self.store();
+        let (store, share) = (self.store(), Share::new());
         let mut removed = 0;
         for db in 0..self.ctx.databases {
             let mut cursor = ScanCursor::START;
@@ -180,7 +181,7 @@ impl Shard {
                 }
                 let began = self.replication.now();
                 let (mut took, mut gone) = (Duration::ZERO, 0);
-                while took < TURN {
+                while took < TURN || share.goes_on(0) {
                     let (next, its) = store.borrow_mut().remove_some(db, cursor, 256, &goes);
                     (cursor, gone) = (next, gone + its);
                     took = self.replication.now().saturating_duration_since(began);
@@ -195,7 +196,7 @@ impl Shard {
                     persist.note_writes(gone);
                 }
                 match rest {
-                    0 => yield_now().await,
+                    0 => share.rest().await,
                     _ => sleep(took * rest).await,
                 }
                 if cursor == ScanCursor::START {

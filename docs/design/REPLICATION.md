@@ -105,6 +105,13 @@ The rest is sent while clients go on writing, and after that the keys that have 
 meantime, which are mostly fewer. The largest value does not count for this, since the clients
 have to wait for it in any case.
 
+While the rest is sent, the clients have their turn after every 256 KB. But if a hundred of
+them have something to do all the time, such a turn can take 20 ms, and more may change in it
+than was sent before. So a copy has its share of the time: after a turn of the clients, it may
+work a third as long as that took, for up to 4 MB or 20 ms. If a shard works on several copies,
+each of them gets less, and all of them together never get more than a third of the time. The
+same goes for the shard that applies what comes, since it can have clients as well.
+
 If 16 MB are not enough either, clients may change more than can be sent in the same time, and
 this could go on for ever. So a unit ends there: the tables with the rest of its keys are
 frozen, as for a snapshot, and the unit gets what they have at this moment. Until that is sent,
@@ -439,7 +446,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 
 | What | How much |
 |---|---|
-| Messages in one piece, and work on a shard before its clients have their turn | 256 KB or 1 ms |
+| Messages in one piece, and work on a shard before its clients have their turn | 256 KB or 1 ms. After a long turn a third of its time, up to 4 MB or 20 ms |
 | Keys that are looked up in one go at the end of a unit | 256 KB, then 1, 4 and 16 MB; what is left then comes from frozen tables |
 | Pause between two units | 10 times the wait for clients, 1 to 100 ms |
 | Part of a unit that a replica keeps in memory | 8 MB |

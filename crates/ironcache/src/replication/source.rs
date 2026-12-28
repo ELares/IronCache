@@ -55,6 +55,7 @@ use super::{
 use crate::coordinator::{Inbox, this_shards_store};
 use crate::locks::{self, Access, Held, LockSet};
 use crate::serve::ShardStoreImpl;
+use crate::share::Share;
 
 /// So many pieces can wait for the connection. Then there is always something to send, and not much in memory.
 const PIECES: usize = 2;
@@ -347,6 +348,7 @@ impl Source {
             session,
             progress,
             work: Cell::default(),
+            share: Share::new(),
         };
         // Everybody can see already that this connection is there, so the one who makes the switch does, too, unless it has
         // said before that it has begun with that.
@@ -589,6 +591,7 @@ struct Service {
     progress: Progress,
     /// How long the clients of this shard had to wait for the current unit.
     work: Cell<Duration>,
+    share: Share,
 }
 
 /// Leads to the connection.
@@ -607,7 +610,7 @@ impl Service {
             biased;
             _ = stopped => return,
             why = self.read_acks(reader, &acks) => why,
-            why = write_pieces(writer, pieces) => why,
+            why = self.share.on_the_side(write_pieces(writer, pieces)) => why,
             why = self.send_units(&line, acks.subscribe()) => why,
             why = self.look_after_it() => why,
         };
@@ -746,7 +749,8 @@ impl Service {
                 self.session.note_names(emptied, &changed);
             }
             if let Some(turn) = turn {
-                let is_all = self.look_up(&mut piece, &mut keys, at_once, None)?;
+                let is_enough = |bytes| bytes >= at_once;
+                let is_all = self.look_up(&mut piece, &mut keys, None, is_enough)?;
                 if is_all || at_once >= MOST_AT_ONCE {
                     let (position, at) = (self.position(), self.now());
                     let asked_after = acks.borrow().time;
@@ -768,8 +772,8 @@ impl Service {
         }
     }
 
-    /// Add what is at all these `keys` to `piece`. Whenever it has [`STEP`] bytes, it is sent, and the clients of this shard
-    /// have their turn.
+    /// Add what is at all these `keys` to `piece`. Whenever it has [`STEP`] bytes, or as many as there is time for, it is
+    /// sent, and the clients of this shard have their turn.
     async fn add_all<'a>(
         &self,
         piece: &mut Vec<u8>,
@@ -777,9 +781,10 @@ impl Service {
         out: &mut Out<'_>,
         frozen: Option<&[FrozenSlot]>,
     ) -> io::Result<()> {
-        while !self.look_up(piece, keys, STEP, frozen)? {
+        let is_enough = |bytes| bytes >= STEP && !self.share.goes_on(bytes);
+        while !self.look_up(piece, keys, frozen, is_enough)? {
             out.send(take(piece)).await?;
-            yield_now().await;
+            self.share.rest().await;
         }
         Ok(())
     }
@@ -829,8 +834,8 @@ impl Service {
         }
     }
 
-    /// Add what is at the next of these `keys` to `piece`, until that has `most` bytes. Whether those were all keys. If there
-    /// are `frozen` tables, it is what they have, and not what is there now.
+    /// Add what is at the next of these `keys` to `piece`, until it has enough bytes. Whether those were all keys. If there are
+    /// `frozen` tables, it is what they have, and not what is there now.
     ///
     /// The largest value does not count, because it can only be looked up in one go anyway. If it was always too much, one
     /// that changes all the time would be sent several times in each unit.
@@ -838,14 +843,14 @@ impl Service {
         &self,
         piece: &mut Vec<u8>,
         keys: &mut Peekable<impl Iterator<Item = (u32, &'a [u8])>>,
-        most: usize,
         frozen: Option<&[FrozenSlot]>,
+        is_enough: impl Fn(usize) -> bool,
     ) -> io::Result<bool> {
         let (began, now) = (self.now(), unix_now());
         let store = self.session.store.borrow();
         let mut largest = 0;
         let is_all = loop {
-            let is_enough = piece.len() - largest >= most;
+            let is_enough = is_enough(piece.len() - largest);
             let Some((db, key)) = keys.next_if(|_| !is_enough) else {
                 break keys.peek().is_none();
             };
@@ -1052,7 +1057,7 @@ pub(super) mod tests {
     use super::*;
     use crate::coordinator::build_inboxes;
     use crate::test_shard::{
-        Clients, Contents, LONG, contents, differences, item, on_a_shard, run, until,
+        Clients, Contents, LONG, busy_clients, contents, differences, item, on_a_shard, run, until,
     };
     use crate::test_support::{
         PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
@@ -1578,6 +1583,23 @@ pub(super) mod tests {
                 target.unit().await;
             }
             assert_eq!(target.differences(), [""; 0]);
+        });
+    }
+
+    #[test]
+    fn a_shard_whose_clients_are_busy_sends_more_at_once() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            let value = "x".repeat(STEP);
+            for n in 0..200 {
+                send(&ctx, &format!("SET {n} {value}"));
+            }
+            let (turns, _clients) = busy_clients();
+            assert_eq!(target.changes().await.len(), 200);
+            // With two values in each step and two steps after each turn, it would be 50.
+            assert!(turns.get() < 30, "{turns:?}");
         });
     }
 

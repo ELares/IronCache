@@ -40,6 +40,7 @@ use super::{
 use crate::coordinator;
 use crate::locks::{self, Access, Held, LockSet};
 use crate::serve::ShardStoreImpl;
+use crate::share::Share;
 
 /// A unit of up to so many bytes is kept in memory until it is complete.
 const MOST_KEPT: u64 = 8 * 1024 * 1024;
@@ -419,6 +420,7 @@ impl Stream {
             asked_after,
             unit: Vec::new(),
             applied: 0,
+            share: Share::new(),
         };
         let Err(end) = copying.run(reader, welcome.goes_on).await;
         end
@@ -442,6 +444,7 @@ struct Copying<'a> {
     applied: u64,
     /// When this shard has said for the last time where it is.
     said_at: Monotonic,
+    share: Share,
 }
 
 impl Copying<'_> {
@@ -488,9 +491,10 @@ impl Copying<'_> {
             if self.now().saturating_duration_since(self.said_at) >= SIGN_OF_LIFE {
                 self.say_position().await?;
             }
-            if decoder.taken() - rested >= STEP as u64 {
+            let bytes = (decoder.taken() - rested) as usize;
+            if bytes >= STEP && !self.share.goes_on(bytes) {
                 rested = decoder.taken();
-                yield_now().await;
+                self.share.rest().await;
             }
         }
     }
@@ -638,8 +642,9 @@ impl Copying<'_> {
         let (mut began, count) = (self.now(), unit.len() as u64);
         for (i, change) in unit.into_iter().enumerate() {
             self.apply_one(&mut store.borrow_mut(), change, now);
-            if i % 16 == 15 && self.now().saturating_duration_since(began) >= TURN {
-                yield_now().await;
+            let is_over = || self.now().saturating_duration_since(began) >= TURN;
+            if i % 16 == 15 && is_over() && !self.share.goes_on(0) {
+                self.share.rest().await;
                 began = self.now();
             }
         }
@@ -717,7 +722,7 @@ mod tests {
     use super::super::{is_current, is_incomplete, may_read};
     use super::*;
     use crate::test_log::begin_log;
-    use crate::test_shard::{Client, LONG, until};
+    use crate::test_shard::{Client, LONG, busy_clients, until};
     use crate::test_support::{PRIMARY, REPLICA};
     use ironcache_raft::NodeId;
     use ironcache_repl::status::{NodeCopy, Point};
@@ -963,6 +968,42 @@ mod tests {
             source.arrives(8).await;
             assert!(may_read() && !is_incomplete(&shard.ctx));
             assert_eq!(held(&shard), ["e=xxxxx", "f=xxxxx", "g=xxxxx"]);
+        });
+    }
+
+    #[test]
+    fn a_shard_whose_clients_are_busy_takes_more_at_once() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            until(|| is_incomplete(&shard.ctx)).await;
+            let (turns, clients) = busy_clients();
+            let value = "x".repeat(STEP);
+            for n in 0..100 {
+                source.send(&[put(&n.to_string(), &value)]).await;
+            }
+            source.send(&[complete(1)]).await;
+            source.arrives(1).await;
+            drop(clients);
+            assert_eq!(held(&shard).len(), 100);
+            assert!(turns.get() < 50, "each value is a step: {turns:?}");
+
+            // This is kept until it is complete, and then applied as a whole.
+            let small: Vec<Vec<u8>> = (0..50_000).map(|n| put(&n.to_string(), "1")).collect();
+            source.send(&[small.concat(), ping(2)]).await;
+            until(|| own(&shard).lag() == 1).await;
+            let (turns, clients) = busy_clients();
+            source.send(&[complete(2)]).await;
+            source.arrives(2).await;
+            drop(clients);
+            assert!(turns.get() < 30, "a step takes 1 ms: {turns:?}");
+
+            // Before the next copy, all of this has to go.
+            let (turns, _clients) = busy_clients();
+            let removed = shard.remove_keys(|| true, |_| true, 0).await;
+            assert_eq!(removed, Some(50_000));
+            assert!(turns.get() < 25, "a step takes 1 ms: {turns:?}");
         });
     }
 
