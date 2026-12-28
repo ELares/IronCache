@@ -8,77 +8,358 @@ breaking changes until `1.0.0`).
 
 ## [Unreleased]
 
-### Added
+Nearly every part of the server has been gone through for this version. Before you upgrade, read
+these three:
 
-- Per-subcommand ACL for SLOWLOG (issue #367, extending the Redis 7 `+cmd|sub` surface that already
-  covers CLUSTER / CONFIG / CLIENT): `+slowlog|get` / `+slowlog|len` grant ONLY the read half while
-  `SLOWLOG RESET` (the log wipe) stays denied, matching Redis's `COMMAND INFO slowlog|<sub>` flags
-  (GET / LEN / RESET are `@admin @slow @dangerous`, HELP is `@slow`). This closes the last gap in
-  the least-privilege monitoring credential: a read-only user can now be granted the FULL
-  introspection surface the bundled console's poll loop issues (PING / INFO / SLOWLOG GET / CLIENT
-  LIST) without holding a single mutating verb. Live `ACL SETUSER`, the aclfile save/load
-  round-trip, and `ACL GETUSER` / `ACL LIST` rendering all cover the new rules. DEPLOY.md now
-  documents the generic per-subcommand monitor shape, and the reference console aclfile grants
-  `console_monitor` `+slowlog|get` (the slowlog panel works read-only) and narrows `console_admin`
-  from the whole `+slowlog` to `+slowlog|get`.
+- The [pre-flight checks](docs/UPGRADE.md#pre-flight-checks-run-before-every-upgrade). This version
+  does not start with some configurations that the ones before it took without a word.
+- [All nodes at once](docs/UPGRADE.md#from-an-older-release-all-nodes-at-once), for raft clusters.
+  One with replicas or with a `cluster_secret` has to be stopped as a whole, this one time.
+- "Changed" below, which may concern the programs that use the server.
 
-- systemd socket-activation deployment finish-out (issue #389 Phase 2a, closing the sub-issue): a
-  DEPLOY.md "systemd socket activation" section documenting how to install/enable `ironcache.socket`
-  + `ironcache.service` and WHY a restart under it QUEUES clients in the kernel backlog instead of
-  returning `ECONNREFUSED` (the listen queue systemd owns is never closed across the swap). The RESP
-  fd adoption now DISAMBIGUATES via `LISTEN_FDNAMES`: `listener_for` adopts the fd NAMED `resp` (the
-  packaged `.socket` now sets `FileDescriptorName=resp`) when a multi-socket unit passes names, else
-  the first inherited fd (fd 3, unchanged for the single-socket default) -- a `resp_listener_fd`
-  selector guarding a future multi-socket unit from binding the RESP listener to the wrong socket.
+### Security
 
-### Fixed
+- The nodes of a cluster with a `cluster_secret` sent the secret itself to whoever connected to the
+  cluster bus or the replication port. Now both ends prove that they know it, and it never leaves a
+  node. **A cluster that had a secret with an older version needs a new one.**
+- A raft node refuses messages that contradict themselves. Without a `cluster_secret`, a single
+  forged one could end a node, and again at each start.
+- `RESET` left a restricted user with full rights. The password that `ACL SETUSER` or the `aclfile`
+  gives to the `default` user did not count for new connections.
+- Rights are checked where they were not: for the keys of blocking pops, `WATCH`, `MEMORY USAGE` and
+  `SORT ... STORE`, for the patterns of `PSUBSCRIBE`, and for the channels of `SSUBSCRIBE` and
+  `SPUBLISH`. A user who loses a right loses it at once, also while waiting in a `BLPOP` or
+  listening to a channel. A new user with the name of a deleted one does not inherit the connections
+  of that one.
+- Commands and subcommands are in the ACL categories of Redis 7.4. With `-@dangerous`, for example,
+  a user could use `LATENCY`. docs/UPGRADE.md says for whom that changes something.
+- Passwords no longer show up in `HOTKEYS` and `SLOWLOG`. `ACL GENPASS` takes its random numbers
+  from the operating system.
+- Somebody who has to log in first can send no more than 10 words of 16 KiB per command, and a web
+  request (`POST`, `Host:`) closes the connection, both as in Redis.
 
-- **A full cache follows its clients to other keys again.** Under the default policy
-  (`allkeys-lru`), once every stored key had been read, each new key was evicted to make room for the
-  next one, for as long as the server ran. Popularity now fades when a key is no longer used, and an
-  eviction costs the same however many keys a shard holds; it used to scan the whole shard for every
-  64 of them. ADR-0032 describes the design and supersedes ADR-0008; docs/design/EVICTION.md now says
-  what exists and what does not.
-- `allkeys-random`, `volatile-random`, `allkeys-lfu` and `volatile-lfu` no longer search a list of all
-  keys for each key that is added or removed, nor keep a second copy of every key.
-- `volatile-ttl` evicts the keys nearest to their deadline first. It used to ignore the deadline.
-- `OBJECT FREQ` returns the number that the `*-lfu` policies go by (0 to 127, exact up to 16).
-  Overwriting a key counts as a use, like reading it, and so does `TOUCH`.
-- Changing `maxmemory-policy` or an encoding threshold with `CONFIG SET` no longer stalls a server
-  that holds many keys. Each such change used to set the policy up again from all of them.
+### Fixed: stopping, saving and starting
+
+- **A graceful stop (SIGTERM, SIGINT, `SHUTDOWN`) no longer loses data.** All shards stay until the
+  final save is done, and no write is taken once it has begun. If the save fails or takes too long,
+  the log says `STOPPED WITHOUT SAVING`, and the exit code is 1.
+- **A failed save no longer damages the snapshot before it**, and neither does a crash during one.
+  Every save writes files of its own, and the snapshot changes in one step. A data dir needs room
+  for two of them.
+- **A damaged snapshot is no longer loaded in part without a word**, and then replaced by the next
+  save. It is kept in `snapshot-set-aside-<id>`, and the log, `INFO`, `/metrics` and an alert say
+  so. The same goes for a snapshot of a newer version.
+- Two servers with the same `data_dir` replaced each other's snapshots, and two on the same port
+  each got a part of the clients. The second one does not start now.
+- `SAVE` and `BGSAVE` said `OK` without a `data_dir`, and while another save was going on, although
+  nothing was saved. Both are errors now.
+- Saves and starts need no copy of the data in memory any more. Loading a large hash, set or sorted
+  set took quadratic time: about a second for 20,000 members, and a good part of an hour for a
+  million.
+- `FLUSHALL` during a save copied every table before it emptied it, and a command that only read a
+  large collection copied the table with its key, which took 10 to 26 ms for a million members.
+- Writes that came during a save did not count for the save policy after it. A failed `BGSAVE` was
+  not in the log.
+- With `snapshot_deltas`, the list of changed keys could grow without end, and `FLUSHALL` noted
+  every single key.
+- A log that could not be written (a closed terminal, a pipe without a reader, a full disk) ended
+  the server without its final save, and so did `SIGHUP` without TLS.
+- With fewer open files allowed than all shards need, the server started some of its shards and said
+  that it was ready. Now it does not start.
+- Under the systemd unit that we ship, a server with `persist_cpu` was ended by systemd at its first
+  save. A copy of the unit needs `SystemCallErrorNumber=EPERM` and
+  `SystemCallFilter=sched_setaffinity`, too.
+- On a Mac, jemalloc stopped half way through its own start, and all threads shared one lock. Linux
+  was never affected.
+
+### Fixed: upgrading
+
+- `ironcache upgrade` let the old server write over the snapshot that it had just confirmed, so that
+  some or all keys could be gone although the upgrade reported success.
+- It reported success although the old version went on, if `--target` or `--unit` was that of
+  another server. It took a good version back if that needed more than 30 seconds to load its data,
+  if the old server had only just been started, or if `--readyz-addr` was wrong. If the restart
+  failed, the new program stayed in its place.
+- With `--binary` it could not use the files of a release, and with `--to` it did not work where
+  nothing may be run from `/tmp`. Now it copies the new program next to the old one, checks it
+  there, and only then holds up the writes of the server.
+- Ctrl-C or a lost connection left the server with its writes held up and without its save policy.
+  Now it gets both back at once. A second upgrade of the same program is refused as long as one is
+  at work.
+- It could not talk to a server with TLS, or whose `default` user is off (new: `--user`, `--tls-ca`,
+  `--tls-name`).
+- The live upgrade (`handoff_socket`, SIGUSR1) always gave up with the default settings, refused
+  writes for the whole copy, and under systemd the new process was stopped together with the old
+  one. Now writes wait for less than a second in the usual case. docs/UPGRADE.md says what it needs.
+- `ironcache upgrade --cluster` could lose confirmed writes when a replica took over, and could not
+  do clusters with several primaries. It is written anew, prints every step, and can be stopped and
+  run again.
+
+### Fixed: replicas
+
+- **A replica has all keys of its primary.** With more than one shard it only had those of one of
+  them. After 65,536 changes in a shard it copied everything from scratch, again and again, and got
+  nothing new in between.
+- `WAIT`, `INFO`, `min-replicas-to-write` and failovers go by what a replica has confirmed, not by
+  what its primary has sent. `WAIT` does not confirm a write that a failover has lost.
+- `CLUSTER REPLICATE` could erase the data of a node that had slots of its own. A replica belongs to
+  a whole node now, as in Redis, a node can have any number of them (a slot could have only one),
+  and they stay with it when slots move.
+- **`CLUSTER FAILOVER` loses nothing any more.** The primary itself holds its clients up for some
+  milliseconds, until the replica has everything, and gives it its place. The same happens when a
+  primary is stopped, so that nobody has to wait for a failover then.
+- A primary that hangs, or whose machine is gone, is replaced, too. The replica with the newest copy
+  takes over, not just any of them. One whose connection to its primary had been broken for more
+  than a minute before does not do it on its own.
+- A primary that is cut off from the others stops taking writes before a replica can take its place.
+  Before, it went on confirming writes that were lost later. Commands that were waiting on it at
+  that moment, and the rest of long replies, are no longer carried out or sent either.
+- A primary that was started again right after a crash went on with its last snapshot, and its
+  replicas threw their newer copies away. Now it asks them first, and one that has more takes its
+  place.
+- A replica did not remove keys that had expired on its primary, so its memory grew without end. One
+  that had stood still for a while could show old data for new.
+- A replica that is about to stop no longer confirms writes that are not in its last snapshot.
+
+### Fixed: clusters
+
+- **Moving a slot loses no write any more**, and brings no deleted keys back. The old node makes the
+  switch itself once the new one has everything, and removes its keys afterwards. All shards take
+  part.
+- A node only used a part of its shards and of its memory: with three nodes and eight shards each,
+  three or four of the eight.
+- One node that hangs kept the others from deciding anything, and a new cluster could stay without
+  most of its slots, or without a lasting leader.
+- A node that had just been started took writes for every key until it had heard from the others,
+  and those were lost. It answers `-CLUSTERDOWN` until it knows what the cluster has decided, and
+  `/readyz` says so.
+- Who belongs to a raft cluster is in its log, and no longer in the configuration of each node.
+  Before, a changed `cluster_topology`, or more `replicas` in the Helm chart, could begin a second
+  cluster (ADR-0040).
+- A node that has lost its log, or a part of it, asks the others how much they know before it votes.
+  It could help to elect a leader that lacked something that had been decided, and it did not always
+  get its log back (ADR-0041).
+- A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
+  exist in the `cluster_topology` crashed every node at each start.
+- `CLUSTER ADDSLOTS` took slots away from other nodes without a word, `CLUSTER SETSLOT` said `OK` to
+  the id of a node that nobody knows, `CLUSTER MEET` made up an id for a node that did not answer,
+  and `CLUSTER FORGET` could take away so many votes that the whole cluster stopped. All four are
+  errors now.
+- The reply to a cluster command says what has come of it. It could be an error although the change
+  was made, or `OK` before the asked node knew about it.
+- Nodes that listen on all addresses told clients `0.0.0.0` as their own one. A node behind a name
+  with several addresses was only tried at the first one. A node that joined later could not be
+  reached after a change of the leader.
+- A cluster with `cluster_tls` that was set up as docs/TLS.md said never came together. The guide is
+  right now, and a node whose certificate no other one would accept does not start and says why.
+
+### Fixed: memory and expiry
+
 - **`maxmemory` limits what the process really uses.** The shards used to count only the bytes of
   keys and values. With a limit of 64 MB and 16-byte values, a node had 160 MB in use and had not
-  evicted anything yet. They now count what their data costs the allocator, and buffers are taken into
-  account. A full node stays within a few percent of the limit, and a node without traffic also shrinks
-  when the limit is lowered. With a policy that evicts, a write gets `-OOM` only if there is nothing to
-  evict. **The same `maxmemory` now holds less data than before**, so raise it if you had set it by what
-  a node could hold. ADR-0034 describes the design.
-- Commands that read or change one element of a hash, a set or a sorted set no longer take longer the
-  larger it is. `HGET` took 3 ms with a million fields. It now takes 1 us.
-- Keys whose TTL is renewed again and again no longer fill up the memory with copies of their names,
-  one for each renewal, that were kept until the old TTL would have run out.
-- **Every key goes when it expires, also if nobody asks for it.** A key that came from a snapshot or
-  from another node, or had its TTL from `RENAME`, `COPY`, `MOVE` or `RESTORE`, stayed in memory until a
-  client used it. The shards now note each deadline, wherever it comes from.
-- Many keys with the same deadline no longer hold up other commands. With 5 million of them on a shard, a
-  single command could take 0.4 seconds, and a server without traffic needed over an hour to remove them.
-  It now removes 100 keys per millisecond.
-- `expired` and `evicted` events are sent at once. A server without other traffic used to keep them until
-  the next command.
-- `used_memory` no longer includes free memory that the allocator keeps at hand for each thread, as in
-  Redis. An idle node with 8 shards reports about 1 MB instead of 9.
-- `MEMORY USAGE` returns what a key adds to the count that `maxmemory` limits, for every type of value,
-  and does not count as a use of the key.
+  evicted anything yet. A full node now stays within a few percent of the limit, and shrinks when
+  the limit is lowered, also without traffic. With a policy that evicts, a write gets `-OOM` only if
+  there is nothing to evict. **The same `maxmemory` holds less data than before**, so raise it if
+  you had set it by what a node could hold (ADR-0034).
+- **A full cache follows its clients to other keys again.** Under the default policy
+  (`allkeys-lru`), once every stored key had been read, each new key was evicted to make room for
+  the next one, for as long as the server ran. Popularity now fades when a key is no longer used
+  (ADR-0032).
+- An eviction costs the same however many keys a shard has. It used to scan the whole shard for
+  every 64 of them, and the `*-random` and `*-lfu` policies searched a list of all keys for each key
+  that was added or removed. A new policy or encoding threshold no longer stalls a server with many
+  keys. `volatile-ttl` ignored the deadline.
+- **Every key goes when it expires, also if nobody asks for it.** One that came from a snapshot or
+  from another node, or had its TTL from `RENAME`, `COPY`, `MOVE` or `RESTORE`, stayed in memory
+  until a client used it.
+- Many keys with the same deadline no longer hold up other commands. With 5 million of them on a
+  shard, a single command could take 0.4 seconds. Keys whose TTL is renewed again and again no
+  longer fill up the memory.
+- `HINCRBY`, `HSETNX`, `SORT ... GET` and replicas went on with hash fields whose time was up, and
+  `DUMP` lost the TTLs of hash fields.
+- `used_memory` no longer includes free memory that the allocator keeps at hand for each thread, as
+  in Redis. `MEMORY USAGE` returns what a key adds to the count that `maxmemory` limits, and does
+  not count as a use of the key.
+
+### Fixed: clients and transactions
+
+- **`MULTI`, `EXEC` and `WATCH` work with keys on any shard.** Before, all of them had to be on the
+  shard of the connection, so with 8 shards 7 of 8 transactions failed. Commands about all keys,
+  `PUBLISH`, `ACL` and `BGSAVE` work in them as well.
+- **Blocking commands notice what happens on other shards.** With 8 shards, 7 of 8 clients in a
+  `BLPOP`, `BLMOVE` or `BZPOPMIN` waited for ever, `BLMOVE` lost elements, and some replies were
+  sent twice. Whoever waits longest is served first, whichever command brings the element.
+- **A client with `CLIENT TRACKING` hears of every change.** With 8 shards it heard of 8 of 64
+  changes, and went on with its old values. Expired and evicted keys, transactions and moved slots
+  were not told either.
+- `RENAME`, `RENAMENX`, `COPY`, `LMPOP`, `ZMPOP` and `MSETEX` work with keys on different shards.
+  `SMOVE`, `LMOVE`, `MSETNX`, `SORT ... STORE` and all commands that store a combination are atomic
+  there: two clients could both move the same member. `SWAPDB` swapped the databases of one shard
+  only.
+- Pipelined commands for several shards keep their order. `MGET` could return old values, and keys
+  could survive a `DEL` or `FLUSHALL`.
+- A client that sends a very long pipeline before it reads the first reply (as `redis-py` does) no
+  longer waits for ever. One that has sent very many commands no longer keeps a shard to itself, and
+  a `SET` of 64 MB no longer blocks it for 18 seconds.
+- `CLIENT KILL` closed the wrong clients: ids were given by each shard for itself, and `TYPE`,
+  `USER` and `MAXAGE` were ignored. A killed client is gone at once, and what a `CLIENT PAUSE` had
+  held up for it does not run any more. `CLIENT LIST` has all fields of Redis 7.4.
+- Large replies over TLS no longer hang. Idle connections no longer keep the memory of their last
+  large command. A subscriber that does not read is closed at once, and the `timeout` also counts
+  for clients that take nothing of their replies.
+- With `--runtime io_uring` or `io_uring_raw`: blocking commands wait, a client that has got a
+  message while it was idle gets the reply to its next command, and one client that does not read
+  can't use up the buffers of the others.
+
+### Fixed: commands
+
+- Short commands with extreme numbers (a count of -9223372036854775808, an offset near the end of
+  the range) could stop the server. They are errors now, as in Redis.
+- The keyspace events of `notify-keyspace-events` are those of Redis for every command. 41 commands
+  made none, and some made one although they had changed nothing. `expired` and `evicted` events are
+  sent at once.
+- A command that changes nothing (`SADD` of a member that is there, say) is no write any more: a
+  transaction that watches the key goes through, and nothing is saved or replicated for it.
+- Numbers are read and written as in Redis. Whole scores that end in eight zeros or more came back
+  in exponent form (`1735300000000` as `1.7353e+12`), and a score that does not fit was stored as
+  infinity or 0.
+- Under RESP3, `ZPOPMIN` without a count, `SPOP` with one, `INFO` and others have the types of
+  Redis. Errors for unknown subcommands, wrong numbers of words, wrong options and wrong types have
+  the texts of Redis.
+- `INFO` has the figures of all shards. `errorstats` had those of one, `expires` and `avg_ttl` were
+  always 0, and only the first of several sections was shown. `MEMORY USAGE` and `DEBUG OBJECT` only
+  found the keys of one shard, `MEMORY STATS` always showed 0 bytes.
+- `ACL SAVE` replaces the file in one step, and the server can always read it again (names with
+  blanks are refused). `CONFIG SET` with several parameters changes all of them or none.
+- `COMMAND`, `COMMAND LIST` and `COMMAND GETKEYS` show the flags, categories, key positions and
+  subcommands of Redis.
+
+### Fixed: large collections and many keys
+
+- Commands that look at a part of a large collection no longer copy or walk through all of it. With
+  a million members: `ZRANK` and `ZRANGE` took 80 ms and now take 0.1, a step of `SSCAN`, `HSCAN` or
+  `ZSCAN` took 70 to 130 ms and now 0.2, `SRANDMEMBER` and `SPOP` took 42 ms and now 0.1. `HGET`
+  took 3 ms and now 1 us.
+- `SINTER`, `SUNION`, `SDIFF`, `ZINTER`, `ZUNION`, `ZDIFF` and their `STORE` forms copy no sources
+  any more. With a small set and one with a million members, `SINTER` took 222 ms and now takes 0.1,
+  `ZINTER` 330 and now 0.07.
+- `RENAME` and `MOVE` take the value along instead of copying it (between two shards it is still
+  copied).
+- An `HSET` with 100,000 new fields took 41 seconds, and now takes well under one. `SADD` and `ZADD`
+  were like that, too.
+- Large sets, hashes and sorted sets take 40 to 55 % less memory, and no longer stop their shard for
+  25 to 40 ms when their table grows (ADR-0048).
+- Every step of a `SCAN` sorted all keys of the shard, and `KEYS`, `CLUSTER COUNTKEYSINSLOT` and
+  `CLUSTER GETKEYSINSLOT` did that once for every 256 keys. Now each key is looked at once
+  (ADR-0047). The key table grows in linear time, and compares its fingerprints with a tenth of the
+  instructions.
+
+### Fixed: console and deployment
+
+- The console asks only for what it shows. It could not show large values, one key without rights
+  made a whole page an error, and keys beyond the 200th of a page were left out without a word.
+- The console gives a change of the cluster 30 seconds instead of 5, always answers, and writes
+  every change to the audit log. It notices a SIGTERM in a container, and its log says why a node
+  can't be reached.
+- With `node_tls` and a CA, the console only accepted a certificate for the name
+  `ironcache-cluster`. Now it has to be for the host of the node, or for the new `node_tls_name`.
+- `docker-compose.console.yml` started a second cache instead of joining the one that runs. Whoever
+  used it has a project `ironcache-console` to remove (`docker compose -p ironcache-console down`,
+  with `-v` if its data can go, too).
+- The Helm chart's alert for a node that is down could not fire. The ServiceMonitor names its job
+  `ironcache` now (before: the name of the Service), which concerns rules and dashboards of your
+  own.
+
+### Added
+
+- `CLUSTER FAILOVER FORCE`, `CLUSTER RECOVER` (one node goes on if the others are gone for good),
+  `CLUSTER MIGRATESLOTS` and `CLUSTER CANCELSLOTMIGRATIONS` (as in Valkey 9), the form of
+  `CLUSTER REPLICATE` that Redis has, and `cluster_raft_leader` and `cluster_raft_id` in
+  `CLUSTER INFO`.
+- `SHUTDOWN NOW`, `CLIENT UNBLOCK`, `CLIENT REPLY`, `CLIENT GETREDIR`, `CLIENT HELP`,
+  `CLIENT LIST TYPE`.
+- ACL rules for the subcommands of `ACL`, `COMMAND`, `HOTKEYS`, `LATENCY`, `MEMORY`, `OBJECT`,
+  `PUBSUB` and `SLOWLOG`, like `+slowlog|get` (#367). So a user can be allowed to read everything
+  that the console shows, and to change nothing.
+- Settings: `shutdown_save_timeout_secs` (45), `shutdown_failover_timeout_secs` (10),
+  `failover_max_age_secs` (60), `tracking-table-max-keys` (1,000,000).
+- `/readyz` of a replica waits until it has everything from its primary. `/readyz?exclude=copy`, for
+  startup probes, does not.
+- `ironcache upgrade` has `--save-timeout`, `--user`, `--tls-ca`, `--tls-name` and
+  `--tls-insecure-skip-verify`, and `--binary` takes a release archive. `ironcache cli` has the
+  options for TLS as well, for health checks.
+- `ironcache check` reads the certificates and keys, too.
+- Helm chart 0.4.0: `acl.existingSecret`, `extraEnv`, `console.nodeTls`, `console.nodeHttpUrl`,
+  `console.historyEmbeddedHours`, `console.extraEnv`. Without `console.seeds` the console watches
+  the nodes of its own release.
+- Metrics and alerts: `ironcache_persistence_last_save_ok`,
+  `ironcache_persistence_snapshots_set_aside`, `ironcache_error_replies_total`;
+  `IronCacheSaveFailed`, `IronCacheSnapshotSetAside`, `IronCacheNotScraped`.
+- `packaging/ironcache.socket` names its socket (`FileDescriptorName=resp`), so that a unit can have
+  several (#389). DEPLOY.md describes socket activation.
+- A cluster node warns at its start if its snapshot has keys that only other nodes serve. DEPLOY.md
+  describes how a single server becomes a cluster with its data.
 
 ### Changed
 
-- `databases` times `slots_per_db` can be 16,777,216 at most. With more, the server does not start.
-- Socket activation now follows the `sd_listen_fds(3)` `unset_environment` convention (issue #389):
-  the server captures the `LISTEN_PID` / `LISTEN_FDS` / `LISTEN_FDNAMES` environment ONCE at the very
-  top of boot and then UNSETS it, so a later-exec'd child cannot re-adopt fds meant for this pid. The
-  captured snapshot feeds every boot consumer (the adopt-vs-fallback log, the RESP adoption, the
-  shard-owner guard), so clearing the env after the first read changes no decision. The unset is a
-  no-op when not socket-activated (env absent), so a normal launch is byte-unchanged.
+- **The server does not start** with a `--config` file that is not there, a `data_dir` or a port
+  that another server uses, a `proto_max_bulk_len` over 1 GiB, more than 16,777,216 tables
+  (`databases` times `slots_per_db`), an `aclfile` with a pattern after `~*` or `&*`, fewer open
+  files allowed than it needs, a damaged log of the cluster, wrong slots in the `cluster_topology`,
+  or a certificate for `cluster_tls` that no other node would accept.
+- **The port for the other nodes of a raft cluster listens at `bind`**, as in Redis. With the
+  default (`127.0.0.1`) the nodes on other machines can't connect; a warning says so.
+- With replicas, as in Redis: `INFO replication` says `role:slave`, `min_replicas_max_lag` is in
+  seconds, `replica_max_lag` is off by default, `WAIT` on a replica is an error, and `FLUSHALL`
+  there gets `-READONLY`. `repl_backlog_disk_bytes` has no effect any more.
+- A primary with replicas that has no contact to most of the nodes refuses commands with keys, also
+  those that only read, and `CLUSTER INFO` says `cluster_state:fail`. A `failover_timeout_secs`
+  under 4 counts as 4. After a planned stop it comes back as a replica. A replica whose copy is more
+  than a minute older than what its primary had takes over only with `CLUSTER FAILOVER FORCE`.
+- A new leader is elected after 1 to 2 seconds instead of 150 to 300 ms, so that a machine that is
+  busy for a moment keeps the leadership.
+- `CLUSTER` commands that change something work at any node, wait up to 3 seconds for a leader, and
+  are errors if they would do nothing. In raft mode one `CLUSTER SETSLOT` is enough to move a slot,
+  and there is no `-ASK` and no `-TRYAGAIN`.
+- A key in a slot that no node has gets `-CLUSTERDOWN Hash slot not served`, as in Redis.
+- Over `maxmemory`, `EXEC` is refused as a whole, and so are `BLMOVE`, `BRPOPLPUSH` and `HEXPIRE`,
+  as in Redis. `RENAME` is not refused any more.
+- `010`, `-0` and `+5` are no numbers for any command, as in Redis.
+- A step of `SCAN`, `SSCAN`, `HSCAN` or `ZSCAN` may return up to 63 more than `COUNT`, and cursors
+  are other numbers. A `SCAN` that is going on during the upgrade has to begin again. The keys, and
+  the members of large collections and of set operations, come in another order.
+- A set of whole numbers with more than `set-max-intset-entries` members is a `hashtable`, as in
+  Redis.
+- `OBJECT FREQ` returns the number that the `*-lfu` policies go by (0 to 127, exact up to 16).
+  Overwriting a key counts as a use, and so does `TOUCH`.
+- No key expires on its own, and none is evicted, during a `CLIENT PAUSE`, as in Redis.
+- A client that gets more than `query-buffer-limit` ahead of its replies is closed. `SRANDMEMBER`,
+  `HRANDFIELD` and `ZRANDMEMBER` with a negative count refuse replies over 512 MB.
+- The files of a snapshot have other names with every save, so a backup job that only adds files
+  keeps all of them. deploy/BACKUP.md has a new recipe, and says how to bring back an old snapshot
+  of a primary with replicas.
+- `INFO commandstats` counts subcommands by themselves (`cmdstat_config|get`). `MEMORY STATS` has
+  fewer figures: some were wrong, and Redis does not have the others.
+- The commands about TTLs of hash fields answer as in Redis: -2 for each field if there is no such
+  key, and an error for a negative time.
+- `ironcache upgrade` needs a running server, a `--target` that exists, and a user who may run
+  `INFO`.
+- `ironcache bench`, which is not built yet, ends with an error, and so does `ironcache cli` if it
+  gets no answer. A link to the program with the name `redis-cli` only knows `PING`.
+- The server goes on after a `SIGHUP`, so one that was started in a terminal goes on when that is
+  closed.
+- `terminationGracePeriodSeconds` in the chart and the manifests is 75 instead of 60, for a primary
+  that gives its place away before it saves.
+- The environment variables of socket activation (`LISTEN_FDS` and the like) are removed once they
+  have been read, so that no child takes the sockets for its own.
+
+### Removed
+
+- `SAVE HANDOFF` and the setting `upgrade_handoff_dir`, which only builds from 2026.0709.4 on had. A
+  configuration that names it stops the start. They put the data into a folder that is the same for
+  all servers of a machine, so another server could load it.
+- `--drain-timeout` and `--pause-ms` of `ironcache upgrade --cluster`. `CLUSTER FAILOVER` does that
+  by itself.
 
 ## [0.1.0]
 
