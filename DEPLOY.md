@@ -72,6 +72,7 @@ pass `--metrics-addr off`.
 | `timeout` | `IRONCACHE_TIMEOUT` | disconnect a client after this many seconds without a command, or without taking anything of its replies (default 0 = never) |
 | `tcp_keepalive_secs` | `IRONCACHE_TCP_KEEPALIVE` | SO_KEEPALIVE idle interval (default 300; 0 = off) |
 | `output_buffer_limit` | `IRONCACHE_OUTPUT_BUFFER_LIMIT` | per-connection reply-buffer cap in bytes (default 1 GiB; at least 1 MiB; 0 = unbounded) |
+| `pubsub_output_buffer_limit` | `IRONCACHE_PUBSUB_OUTPUT_BUFFER_LIMIT` | how many bytes of messages may wait for a client that listens to channels, before its connection is closed (default 32 MiB; at least 1 MiB; 0 = unbounded) |
 | `query_buffer_limit` | `IRONCACHE_QUERY_BUFFER_LIMIT` | how many bytes a client may have sent that have not run yet (default 1 GiB; at least 1 MiB; 0 = unbounded; at most 1 MiB until it has logged in) |
 | `notify_keyspace_events` | `IRONCACHE_NOTIFY_KEYSPACE_EVENTS` | keyspace-notification flags, e.g. `"KEA"` (default `""` = off) |
 | `databases` | (TOML only) | logical database count (default 16) |

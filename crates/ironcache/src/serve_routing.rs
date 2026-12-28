@@ -12,6 +12,7 @@ use super::{
 };
 use crate::coordinator;
 use crate::locks::{Access, LockSet, whole_shard};
+use crate::pubsub::Listener;
 use crate::replication;
 use ironcache_env::{Clock, Monotonic, SystemEnv};
 use ironcache_protocol::ErrorReply;
@@ -730,9 +731,7 @@ pub(crate) async fn route_and_dispatch(
     conn: &mut ConnState,
     home: ShardId,
     inbox: &coordinator::Inbox,
-    push_tx: &mut tokio::sync::mpsc::Sender<crate::pubsub::ServerPush>,
-    push_rx: &mut tokio::sync::mpsc::Receiver<crate::pubsub::ServerPush>,
-    shed_flag: &mut std::sync::Arc<crate::pubsub::ShedSignal>,
+    listener: &Listener,
     env: &Rc<RefCell<SystemEnv>>,
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
     state_rc: &Rc<RefCell<ShardState>>,
@@ -858,42 +857,18 @@ pub(crate) async fn route_and_dispatch(
         }
     }
 
-    // -- RESET INTERCEPTION (SERVER_PUSH.md #20, FIX A). RESET goes through the home dispatch path
-    // (`dispatch_inner`'s RESET arm), which clears `conn.sub_channels` / `sub_patterns` but CANNOT
-    // reach the per-shard subscription table (the push senders live in this serve layer). Without
-    // this interception a post-RESET connection would still appear subscribed in the shard table:
-    // a PUBLISH would still count + deliver to it (a GHOST), and PUBSUB CHANNELS would still list
-    // it. So when RESET arrives on a subscriber, we FIRST deregister all its subscriptions from
-    // the table (driven off the PRE-reset conn sub sets), THEN replace the per-connection push
-    // channel (drop the old sender/receiver + shed flag, install a fresh trio) so a post-RESET
-    // SUBSCRIBE re-registers cleanly with a live channel, and only THEN let dispatch run RESET
-    // (which clears the conn sub sets + the rest of the reset). A RESET on a non-subscriber skips
-    // straight to dispatch (the deregister is a no-op), so the non-subscriber path is unchanged.
+    // The command itself only knows `conn`. So this is where a RESET ends the subscriptions in the table of the shard.
     if cmd_upper == b"RESET" && conn.is_subscriber() {
+        // What was published until now still comes before the reply.
+        listener.pass_on(usize::MAX, out, usize::MAX, conn.proto);
         deregister_all_subscriptions(conn);
-        // Swap in a fresh push channel + shed flag: the old `push_tx`/`push_rx`/`shed_flag` are
-        // dropped, so any in-flight ghost sender the publisher still holds is closed, and a fresh
-        // SUBSCRIBE after RESET registers the NEW sender. The serve loop owns these by &mut, so
-        // the swap is visible to the idle wait on the next iteration.
-        let (new_tx, new_rx) = tokio::sync::mpsc::channel::<crate::pubsub::ServerPush>(
-            crate::pubsub::PUSH_CHANNEL_BOUND,
-        );
-        *push_tx = new_tx;
-        *push_rx = new_rx;
-        *shed_flag = std::sync::Arc::new(crate::pubsub::ShedSignal::default());
-        // Fall through to dispatch so the RESET arm clears the conn sub sets + the rest of reset
-        // and replies "+RESET".
     }
 
-    // -- PUB/SUB SERVE-LAYER INTERCEPTION (SERVER_PUSH.md #20, PR 91a). SUBSCRIBE / UNSUBSCRIBE /
-    // PUBLISH (and PING-while-subscribed under RESP2) are handled HERE because registration needs
-    // the per-connection push sender + the per-shard subscription table that live in this serve
-    // layer (the server crate has no tokio dep). In a MULTI they are queued or refused.
-    // When `try_handle_pubsub` handled the command it returns `Some(close)`; every other command
-    // (`None`) falls through to the normal routing + dispatch. Split out so this router stays small.
+    // What a client listens to is kept here, in the serve layer (SERVER_PUSH.md). In a MULTI these commands are queued
+    // or refused.
     if !conn.in_multi {
         if let Some(close) = try_handle_pubsub(
-            ctx, conn, home, inbox, push_tx, shed_flag, state_rc, &cmd_upper, request, out,
+            ctx, conn, home, inbox, listener, state_rc, &cmd_upper, request, out,
         )
         .await
         {

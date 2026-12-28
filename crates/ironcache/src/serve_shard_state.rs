@@ -78,13 +78,8 @@ thread_local! {
     // because the process is about to end. Empty without a data_dir.
     static PERSIST: std::cell::OnceCell<Arc<crate::persist::PersistState>> =
         const { std::cell::OnceCell::new() };
-    // The shard's PER-SHARD Pub/Sub subscription table (SERVER_PUSH.md #20, PR 91a): channel
-    // -> {conn id -> push sender}. Core-local (per shard, shared-nothing ADR-0002) with NO
-    // lock; held as Rc<RefCell<..>> exactly like STORE/ENV so a connection task, the
-    // coordinator drain loop's `__ICPUBLISH` delivery, and the disconnect cleanup all reach
-    // the SAME table on this shard. Created lazily per shard thread. The only cross-core
-    // handle it stores is the `Send` mpsc push sender of each subscriber (a PUBLISH fans out
-    // to every shard, so each shard renders to its own connections from its own table).
+    // Who listens to what on this shard (SERVER_PUSH.md): only clients whose connections are here. Whoever
+    // publishes on another shard tells this one ([`crate::coordinator`]).
     static PUBSUB: RefCell<Option<Rc<RefCell<crate::pubsub::ShardPubSub>>>> =
         const { RefCell::new(None) };
 }
@@ -136,10 +131,8 @@ pub(crate) fn begin_steps() -> Result<Option<crate::final_save::Steps>, ()> {
     })
 }
 
-/// The shard's per-shard Pub/Sub subscription table handle (SERVER_PUSH.md #20, PR 91a),
-/// lazily created on first use on this shard thread (mirrors [`shard_store`] / [`shard_state`]).
-/// `pub(crate)` so the [`crate::coordinator`] `__ICPUBLISH` delivery reaches the SAME table the
-/// connection tasks register into.
+/// Who listens to what on this shard (SERVER_PUSH.md #20), created on first use like [`shard_store`] and
+/// [`shard_state`].
 pub(crate) fn shard_pubsub() -> Rc<RefCell<crate::pubsub::ShardPubSub>> {
     PUBSUB.with(|cell| {
         let mut b = cell.borrow_mut();

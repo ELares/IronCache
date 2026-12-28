@@ -170,7 +170,8 @@ pub(crate) fn check_proto_max_bulk_len(bytes: u64) -> Result<(), &'static str> {
     }
 }
 
-/// The same for a `query-buffer-limit` and an `output-buffer-limit`, where 0 is no limit.
+/// The same for a `query-buffer-limit`, an `output-buffer-limit` and a `pubsub-output-buffer-limit`, where 0 is no
+/// limit.
 pub(crate) fn check_buffer_limit(bytes: u64) -> Result<(), &'static str> {
     match bytes {
         0 | LEAST_CLIENT_LIMIT.. => Ok(()),
@@ -542,14 +543,15 @@ pub struct Config {
     /// (unlimited connections, the pre-fix behavior), but the default is the Redis
     /// 10000 ceiling so an unconfigured node is protected.
     pub maxclients: u64,
-    /// The per-connection OUTPUT-BUFFER hard cap in bytes (the IronCache analog of Redis
-    /// `client-output-buffer-limit`, PROD-SAFETY #5). A connection whose pending unflushed
-    /// reply buffer would exceed this is CLOSED rather than allowed to grow unbounded (a
-    /// slow consumer / a huge reply / a pub-sub flood would otherwise be a server-memory
-    /// DoS). `0` DISABLES the cap (the pre-fix unbounded behavior); the default is a high
-    /// ceiling ([`DEFAULT_OUTPUT_BUFFER_LIMIT`]) so a legitimate large pipeline/reply is
-    /// unaffected while a pathological accumulation is bounded.
+    /// How many bytes of replies there may be for a client that it has not been sent yet (PROD-SAFETY #5). Its
+    /// connection is closed if there are more. 0 is no limit. The default ([`DEFAULT_OUTPUT_BUFFER_LIMIT`]) is far more
+    /// than ordinary replies need. In Redis this is the hard limit of the class `normal` of
+    /// `client-output-buffer-limit`. For messages there is another one ([`Self::pubsub_output_buffer_limit`]).
     pub output_buffer_limit: u64,
+    /// How many bytes of messages may wait for a client that listens to channels (`SUBSCRIBE` and its relatives, so
+    /// keyspace events, too). Its connection is closed if there are more: it does not keep up, or it does not read at
+    /// all. 0 is no limit. In Redis this is the hard limit of the class `pubsub` of `client-output-buffer-limit`.
+    pub pubsub_output_buffer_limit: u64,
     /// The #515 ZERO-COPY GET size floor in bytes: the minimum present String value size for a home
     /// GET on the io_uring datapath to be SPLICED straight from the store into the socket write
     /// (`send_zc`) instead of copied into the reply buffer. A smaller value takes the #511 by-ref COPY
@@ -934,6 +936,7 @@ impl Default for Config {
             // unbounded accumulation (slow consumer / pub-sub flood) is bounded so it
             // cannot OOM the host. 0 disables it (unbounded, the pre-fix behavior).
             output_buffer_limit: DEFAULT_OUTPUT_BUFFER_LIMIT,
+            pubsub_output_buffer_limit: DEFAULT_PUBSUB_OUTPUT_BUFFER_LIMIT,
             // #515: splice a home GET's String value straight from the store at/above the measured
             // 16 KiB break-even; below it the by-ref copy is cheaper. 0 would disable zero-copy.
             zero_copy_get_threshold: DEFAULT_ZERO_COPY_GET_THRESHOLD,
@@ -1059,14 +1062,12 @@ impl Default for Config {
 /// workload; `0` disables the cap (unlimited, the pre-fix behavior).
 pub const DEFAULT_MAXCLIENTS: u64 = 10_000;
 
-/// Default per-connection output-buffer hard cap in bytes (PROD-SAFETY #5): 1 GiB. A
-/// connection whose pending unflushed reply would exceed this is closed, bounding a
-/// slow-consumer / huge-reply / pub-sub-flood server-memory DoS. The default is high
-/// enough that a legitimate large reply or deep pipeline (a bulk-string value is itself
-/// capped at the 512 MB `proto-max-bulk-len`) is never affected, while a pathological
-/// unbounded accumulation is bounded; `0` disables the cap (unbounded, the pre-fix
-/// behavior).
+/// The default [`Config::output_buffer_limit`]: 1 GiB. A single value has at most 512 MB unless `proto-max-bulk-len`
+/// is raised, so this only concerns a client that asks for an unusual amount at once.
 pub const DEFAULT_OUTPUT_BUFFER_LIMIT: u64 = 1024 * 1024 * 1024;
+
+/// The default [`Config::pubsub_output_buffer_limit`]: 32 MiB, as in Redis.
+pub const DEFAULT_PUBSUB_OUTPUT_BUFFER_LIMIT: u64 = 32 * 1024 * 1024;
 
 /// Default #515 zero-copy GET size floor in bytes: 16 KiB. A home GET whose present String value is
 /// at least this large, on the io_uring datapath, is SPLICED straight from the store into the socket
@@ -1292,6 +1293,34 @@ impl Config {
         Ok(())
     }
 
+    /// How much a client may send, and leave unread. The rules are those for a `CONFIG SET`.
+    fn validate_client_limits(&self) -> Result<(), ConfigError> {
+        for (field, checked) in [
+            (
+                "proto-max-bulk-len",
+                check_proto_max_bulk_len(self.proto_max_bulk_len),
+            ),
+            (
+                "query-buffer-limit",
+                check_buffer_limit(self.query_buffer_limit),
+            ),
+            (
+                "output-buffer-limit",
+                check_buffer_limit(self.output_buffer_limit),
+            ),
+            (
+                "pubsub-output-buffer-limit",
+                check_buffer_limit(self.pubsub_output_buffer_limit),
+            ),
+        ] {
+            if let Err(reason) = checked {
+                let reason = reason.to_owned();
+                return Err(ConfigError::Invalid { field, reason });
+            }
+        }
+        Ok(())
+    }
+
     /// Validate cross-field invariants after resolution.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.shards == 0 {
@@ -1315,26 +1344,7 @@ impl Config {
             });
         }
         self.validate_tables()?;
-        // The same rules as for a `CONFIG SET`.
-        for (field, checked) in [
-            (
-                "proto-max-bulk-len",
-                check_proto_max_bulk_len(self.proto_max_bulk_len),
-            ),
-            (
-                "query-buffer-limit",
-                check_buffer_limit(self.query_buffer_limit),
-            ),
-            (
-                "output-buffer-limit",
-                check_buffer_limit(self.output_buffer_limit),
-            ),
-        ] {
-            if let Err(reason) = checked {
-                let reason = reason.to_owned();
-                return Err(ConfigError::Invalid { field, reason });
-            }
-        }
+        self.validate_client_limits()?;
         // maxmemory-policy must be one of the eight Redis names (case-insensitive),
         // EVICTION.md #50. An unknown name hard-fails boot rather than silently
         // falling back to a default (an operator typo must be visible).
@@ -1861,6 +1871,8 @@ pub struct ConfigOverlay {
     /// (`output_buffer_limit = 1073741824`) + the `IRONCACHE_OUTPUT_BUFFER_LIMIT` env var.
     /// `None` leaves the lower layer (default [`DEFAULT_OUTPUT_BUFFER_LIMIT`]); `0` disables it.
     pub output_buffer_limit: Option<u64>,
+    /// See [`Config::pubsub_output_buffer_limit`]. TOML and `IRONCACHE_PUBSUB_OUTPUT_BUFFER_LIMIT`.
+    pub pubsub_output_buffer_limit: Option<u64>,
     /// The #515 zero-copy GET size floor in bytes. TOML (`zero_copy_get_threshold = 16384`) + the
     /// `IRONCACHE_ZERO_COPY_GET_THRESHOLD` env var. `None` leaves the lower layer (default
     /// [`DEFAULT_ZERO_COPY_GET_THRESHOLD`] = 16 KiB); `0` disables zero-copy (every GET copies).
@@ -2071,6 +2083,7 @@ const KNOWN_TOML_KEYS: &[&str] = &[
     "timeout",
     "maxclients",
     "output_buffer_limit",
+    "pubsub_output_buffer_limit",
     "zero_copy_get_threshold",
     "query_buffer_limit",
     "proto_max_bulk_len",
@@ -2301,6 +2314,12 @@ impl ConfigOverlay {
         if let Ok(v) = env_var("IRONCACHE_OUTPUT_BUFFER_LIMIT") {
             o.output_buffer_limit = Some(v.parse().map_err(|_| ConfigError::Invalid {
                 field: "output_buffer_limit",
+                reason: format!("not a number of bytes: {v}"),
+            })?);
+        }
+        if let Ok(v) = env_var("IRONCACHE_PUBSUB_OUTPUT_BUFFER_LIMIT") {
+            o.pubsub_output_buffer_limit = Some(v.parse().map_err(|_| ConfigError::Invalid {
+                field: "pubsub_output_buffer_limit",
                 reason: format!("not a number of bytes: {v}"),
             })?);
         }
@@ -2694,6 +2713,9 @@ impl ConfigOverlay {
         }
         if let Some(v) = self.output_buffer_limit {
             cfg.output_buffer_limit = v;
+        }
+        if let Some(v) = self.pubsub_output_buffer_limit {
+            cfg.pubsub_output_buffer_limit = v;
         }
         if let Some(v) = self.zero_copy_get_threshold {
             cfg.zero_copy_get_threshold = v;
@@ -3188,6 +3210,7 @@ mod tests {
         assert_eq!(c.maxclients, 10_000);
         assert_eq!(c.output_buffer_limit, DEFAULT_OUTPUT_BUFFER_LIMIT);
         assert_eq!(c.output_buffer_limit, 1024 * 1024 * 1024);
+        assert_eq!(c.pubsub_output_buffer_limit, 32 * 1024 * 1024);
         // The query-buffer cap (#528) mirrors the output cap: a high 1 GiB ceiling by default so a
         // legitimate large request / deep pipeline is unaffected while a slow-dribble multibulk is
         // bounded.
@@ -3209,14 +3232,18 @@ mod tests {
         c.validate().unwrap();
     }
 
-    /// Each of them at its lowest value but one would lock out everybody, and 0 is none at all for two of them.
+    /// Each of them at its lowest value but one would lock out everybody, and 0 is none at all for most of them.
     #[test]
     fn the_limits_for_a_client_are_checked_at_the_start() {
         type Limit = fn(&mut Config) -> &mut u64;
-        let limits: [(Limit, [bool; 2]); 3] = [
+        let limits: [(Limit, [bool; 2]); 4] = [
             (|config| &mut config.proto_max_bulk_len, [false, false]),
             (|config| &mut config.query_buffer_limit, [true, true]),
             (|config| &mut config.output_buffer_limit, [true, true]),
+            (
+                |config| &mut config.pubsub_output_buffer_limit,
+                [true, true],
+            ),
         ];
         for (limit, [zero, over_a_gigabyte]) in limits {
             for (bytes, is_right) in [
@@ -4734,6 +4761,36 @@ mod tests {
             effective_value("maxmemory", &runtime, &reloaded_boot).as_deref(),
             Some((512 * 1024 * 1024).to_string().as_str())
         );
+    }
+
+    #[test]
+    fn the_limit_for_messages_is_a_setting() {
+        use crate::registry::{SetOutcome, apply_set, effective_value};
+        use crate::runtime::RuntimeConfig;
+
+        const NAME: &str = "pubsub-output-buffer-limit";
+        let overlay = ConfigOverlay::from_toml_str("pubsub_output_buffer_limit = 0").unwrap();
+        let config = Config::resolve(&[overlay]).unwrap();
+        let runtime = RuntimeConfig::from_config(&config);
+        let limit = || {
+            let shown = effective_value(NAME, &runtime, &config).unwrap();
+            (runtime.pubsub_output_buffer_limit(), shown)
+        };
+        assert_eq!(limit(), (0, "0".to_owned()));
+        for (value, bytes) in [
+            ("4mb", 4_194_304),
+            ("0", 0),
+            ("1048576", 1_048_576),
+            ("5gb", 5_368_709_120),
+        ] {
+            assert_eq!(apply_set(NAME, value, &runtime), SetOutcome::Applied);
+            assert_eq!(limit(), (bytes, bytes.to_string()));
+        }
+        for wrong in ["1.5gb", "1", "1023kb", "-1", ""] {
+            let outcome = apply_set(NAME, wrong, &runtime);
+            assert!(matches!(outcome, SetOutcome::InvalidValue(_)), "{wrong}");
+        }
+        assert_eq!(limit().0, 5_368_709_120);
     }
 
     /// PROD-SAFETY #3/#4/#5 + #528: the connection-safety knobs (`maxclients`, `timeout`,

@@ -310,6 +310,9 @@ pub struct ShardCountersCell {
     /// #527): bumped once per serve SEND on both datapaths. `redis_exporter` reads
     /// `redis_net_output_bytes_total` from this INFO field. Resettable like the input total.
     total_net_output_bytes: AtomicU64,
+    /// Clients whose connection was closed because more waited for them than they may leave unread (INFO
+    /// `client_output_buffer_limit_disconnections`).
+    clients_cut_off: AtomicU64,
     evicted_keys: AtomicU64,
     expired_keys: AtomicU64,
     keyspace_hits: AtomicU64,
@@ -373,6 +376,7 @@ impl Default for ShardCountersCell {
             blocked_clients: AtomicU64::new(0),
             total_net_input_bytes: AtomicU64::new(0),
             total_net_output_bytes: AtomicU64::new(0),
+            clients_cut_off: AtomicU64::new(0),
             evicted_keys: AtomicU64::new(0),
             expired_keys: AtomicU64::new(0),
             keyspace_hits: AtomicU64::new(0),
@@ -406,6 +410,7 @@ impl ShardCountersCell {
             blocked_clients: self.blocked_clients.load(Ordering::Relaxed),
             total_net_input_bytes: self.total_net_input_bytes.load(Ordering::Relaxed),
             total_net_output_bytes: self.total_net_output_bytes.load(Ordering::Relaxed),
+            clients_cut_off: self.clients_cut_off.load(Ordering::Relaxed),
             evicted_keys: self.evicted_keys.load(Ordering::Relaxed),
             expired_keys: self.expired_keys.load(Ordering::Relaxed),
             keyspace_hits: self.keyspace_hits.load(Ordering::Relaxed),
@@ -472,6 +477,7 @@ impl ShardCountersCell {
     /// [`MetricsRegistry::reset_stats`]; each store is `Relaxed` (independent monotonic tallies,
     /// the same relaxation the increments use).
     pub fn reset_stats(&self) {
+        self.clients_cut_off.store(0, Ordering::Relaxed);
         self.evicted_keys.store(0, Ordering::Relaxed);
         self.expired_keys.store(0, Ordering::Relaxed);
         self.keyspace_hits.store(0, Ordering::Relaxed);
@@ -681,6 +687,12 @@ impl ShardCounters {
     /// increment on the existing home-serve branch.
     pub fn on_local_served(&self) {
         self.cell.local_served.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A client has to go, because it does not read what it is sent (INFO
+    /// `client_output_buffer_limit_disconnections`).
+    pub fn on_client_cut_off(&self) {
+        self.cell.clients_cut_off.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Record `n` keys evicted to honor the memory ceiling (PR-3a; INFO
@@ -1082,6 +1094,11 @@ pub fn render_prometheus(counters: CounterSnapshot, gauges: MetricsGauges) -> St
         "ironcache_commands_processed_total",
         "Commands processed since start.",
         counters.commands_processed,
+    );
+    counter(
+        "ironcache_client_output_buffer_limit_disconnections_total",
+        "Clients that were cut off because they left too much unread.",
+        counters.clients_cut_off,
     );
     counter(
         "ironcache_evicted_keys_total",
@@ -1502,6 +1519,9 @@ pub struct CounterSnapshot {
     /// Total bytes WRITTEN to this shard's client sockets since start (INFO
     /// `total_net_output_bytes`, #527); the node-wide `redis_net_output_bytes_total` source.
     pub total_net_output_bytes: u64,
+    /// The clients of this shard that were cut off since start, because they did not read what they were sent (INFO
+    /// `client_output_buffer_limit_disconnections`).
+    pub clients_cut_off: u64,
     /// Total keys evicted by this shard to honor the memory ceiling (INFO
     /// `evicted_keys`, PR-3a).
     pub evicted_keys: u64,
@@ -1545,6 +1565,7 @@ impl CounterSnapshot {
             blocked_clients: self.blocked_clients + other.blocked_clients,
             total_net_input_bytes: self.total_net_input_bytes + other.total_net_input_bytes,
             total_net_output_bytes: self.total_net_output_bytes + other.total_net_output_bytes,
+            clients_cut_off: self.clients_cut_off + other.clients_cut_off,
             evicted_keys: self.evicted_keys + other.evicted_keys,
             expired_keys: self.expired_keys + other.expired_keys,
             keyspace_hits: self.keyspace_hits + other.keyspace_hits,
@@ -2498,6 +2519,11 @@ pub fn build_info<C: Clock>(
             out,
             "rejected_connections:{}\r\n",
             runtime_stats.rejected_connections
+        );
+        let _ = write!(
+            out,
+            "client_output_buffer_limit_disconnections:{}\r\n",
+            rolled.clients_cut_off
         );
         // PR-3b: expired_keys is the rolled-up TTL-reclamation total (active expiry
         // + lazy backstop). PR-3a: evicted_keys is the maxmemory-eviction total.
@@ -3740,9 +3766,11 @@ mod tests {
         s0.on_connection_open();
         s0.on_command();
         s0.on_command(); // shard 0: 2 commands
+        s0.on_client_cut_off();
         s1.on_connection_open();
         s1.on_connection_open();
         s1.on_command(); // shard 1: 1 command, 2 conns
+        s1.on_client_cut_off();
         // The registry reads the SAME cells the shards mutated (cross-cell aggregation).
         let rolled = reg.aggregate();
         assert_eq!(rolled.commands_processed, 3, "2 + 1 across the two shards");
@@ -3751,6 +3779,10 @@ mod tests {
             "1 + 2 across the two shards"
         );
         assert_eq!(rolled.connected_clients, 3);
+        assert_eq!(rolled.clients_cut_off, 2);
+        let page = render_prometheus(rolled, gauges());
+        let line = "\nironcache_client_output_buffer_limit_disconnections_total 2\n";
+        assert!(page.contains(line), "{page}");
         // The keyspace gauge is published off-band; sums across shards.
         reg.shard_cell(0).set_keyspace_keys(10);
         reg.shard_cell(1).set_keyspace_keys(7);
@@ -3766,6 +3798,7 @@ mod tests {
         s.on_connection_open();
         s.on_command();
         s.on_evicted(5);
+        s.on_client_cut_off();
         s.apply(CounterDeltas {
             reset_stats: true,
             ..Default::default()
@@ -3773,6 +3806,7 @@ mod tests {
         let rolled = reg.aggregate();
         assert_eq!(rolled.commands_processed, 0);
         assert_eq!(rolled.evicted_keys, 0);
+        assert_eq!(rolled.clients_cut_off, 0);
         assert_eq!(
             rolled.connected_clients, 1,
             "the live gauge survives RESETSTAT"
@@ -4067,6 +4101,20 @@ mod tests {
             gauge.look_again(now);
             assert_eq!(gauge.overhead(), overhead, "{now}");
         }
+    }
+
+    /// As long as the node is over its limit, somebody looks every few milliseconds. A peak does not count any earlier
+    /// for that.
+    #[test]
+    fn a_peak_does_not_count_because_somebody_looks_often() {
+        static USED: AtomicU64 = AtomicU64::new(1_000);
+        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0));
+        gauge.read(1_000);
+        USED.store(9_000, Ordering::Relaxed);
+        for look in 1..=100 {
+            gauge.look_again(1_000 + look * NEW_ENOUGH);
+        }
+        assert_eq!((gauge.used_memory(), gauge.overhead()), (9_000, 1_000));
     }
 
     /// Another shard goes on while the allocator adds its figures up. Whether these have what it has built or

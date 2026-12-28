@@ -30,7 +30,8 @@
 //! drain loop, exactly the contract the expiry timer task already follows.
 
 use crate::locks::{self, Held, LockSet};
-use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_state, shard_store};
+use crate::pubsub::Listeners;
+use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_pubsub, shard_state, shard_store};
 use crate::session::Refusal;
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
@@ -878,13 +879,8 @@ pub(crate) fn run_transaction(
 /// Every borrow is taken and dropped inside this function: nothing escapes to be held
 /// across the caller's `.await` (the no-borrow-across-await contract).
 fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool) -> ShardReply {
-    // INTERNAL `__ICPUBLISH <channel> <payload>` (SERVER_PUSH.md #20, PR 91a): the cross-shard
-    // PUBLISH fan-out. It touches the per-shard SUBSCRIPTION table, NOT the store/env, so
-    // it is handled BEFORE any store borrow and produces NO counter deltas (a PUBLISH is not a
-    // keyed write). Delivery is synchronous non-blocking `try_send` (see `run_local_publish`),
-    // so no RefCell borrow is held across an `.await` (the drain loop's no-borrow-across-await
-    // contract). It returns the count of LOCAL subscribers that received the message; the home
-    // core SUMS the per-shard counts into the PUBLISH integer reply.
+    // INTERNAL `__ICPUBLISH <channel> <payload>` (SERVER_PUSH.md): a client of another shard has published
+    // something. This is not about keys, so nothing is counted here but how many clients get it.
     if crate::serve::ascii_upper(request.command()) == ironcache_server::ICPUBLISH {
         return ShardReply {
             value: run_local_publish(request),
@@ -892,11 +888,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
         };
     }
 
-    // INTERNAL `__ICSPUBLISH <channel> <payload>` (#410): the cross-shard SHARDED PUBLISH
-    // fan-out, the SPUBLISH analog of `__ICPUBLISH`. Delivers to THIS shard's LOCAL shard-channel
-    // subscribers (NO pattern delivery) and returns the local receiver count; the home core SUMS
-    // the per-shard counts into the SPUBLISH integer reply. Same no-store / no-deltas /
-    // no-borrow-across-await contract as `__ICPUBLISH`.
+    // INTERNAL `__ICSPUBLISH <channel> <payload>` (#410): the same for a sharded channel.
     if crate::serve::ascii_upper(request.command()) == ironcache_server::ICSPUBLISH {
         return ShardReply {
             value: run_local_spublish(request),
@@ -911,7 +903,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     // async. A stray `__ICSAVE` reaching here would fall through to the keyed dispatcher, which
     // defensively refuses a mis-routed internal verb -- but `run_shard_work` intercepts it first.
 
-    // INTERNAL `__ICPUBSUB <subcommand> [args]` (SERVER_PUSH.md #20, PR 91b): the cross-shard
+    // INTERNAL `__ICPUBSUB <subcommand> [args]` (SERVER_PUSH.md #20): the cross-shard
     // PUBSUB-introspection gather. Like `__ICPUBLISH` it touches ONLY the per-shard SUBSCRIPTION
     // table (read-only) and produces NO counter deltas (introspection is not a keyed write), so it
     // is handled BEFORE any store borrow. It returns THIS shard's local partial (channels with a
@@ -1549,68 +1541,24 @@ fn run_keyed_at(
     ShardReply { value, deltas }
 }
 
-/// Deliver an `__ICPUBLISH <channel> <payload>` to THIS shard's LOCAL subscribers and
-/// return the count delivered as a [`Value::Integer`] (SERVER_PUSH.md #20, PR 91a). This is
-/// the per-shard delivery the cross-shard PUBLISH fan-out runs on EVERY shard: the home shard
-/// runs it LOCALLY via [`fan_out_publish`]'s closure (no self-channel hop), every other shard
-/// runs it inside [`run_remote`] off the inbox.
-///
-/// It looks the channel up in this shard's [`crate::serve::shard_pubsub`] table and
-/// `try_send`s a [`crate::pubsub::ServerPush::Message`] to each local subscriber (NEVER
-/// `send().await`: a push must not block the publishing shard); a slow consumer past the
-/// channel bound is SHED inside `ShardPubSub::deliver` (its sender dropped, so its serve loop
-/// disconnects), keeping shard memory bounded. The borrow of the subscription table is taken +
-/// released entirely within this SYNCHRONOUS call (try_send is non-blocking), so nothing is
-/// held across the caller's `.await` (the no-borrow-across-await contract).
-///
-/// A malformed `__ICPUBLISH` (missing channel/payload) delivers to nobody and returns 0; the
-/// coordinator only ever issues it well-formed (the PUBLISH arity is validated client-side).
-///
-/// PATTERN delivery (PR 91b): in addition to the exact `channel` subscribers, this also delivers
-/// to every LOCAL pattern subscriber whose pattern `glob_match`es `channel` (a `pmessage`), via
-/// [`crate::pubsub::ShardPubSub::deliver_patterns`] with the binary-safe Redis matcher. The
-/// returned count is exact-channel + pattern receivers (a connection subscribed to BOTH the
-/// exact channel AND a matching pattern is counted TWICE -- it receives BOTH a `message` and a
-/// `pmessage`, Redis semantics, NO dedup). Both fan-outs hold the table borrow only across the
-/// synchronous `try_send`s (no `.await` between borrow and release).
+/// `__ICPUBLISH <channel> <payload>`: leave the message for the clients of this shard that listen
+/// ([`crate::pubsub::ShardPubSub::publish`]). Returns how many get it.
 #[must_use]
 pub fn run_local_publish(request: &Request) -> Value {
-    let (Some(channel), Some(payload)) = (request.args.get(1), request.args.get(2)) else {
-        return Value::Integer(0);
+    let count = match &request.args[..] {
+        [_, channel, payload] => shard_pubsub().borrow().publish(channel, payload),
+        _ => 0,
     };
-    let push = crate::pubsub::ServerPush::Message {
-        channel: channel.clone(),
-        payload: payload.clone(),
-    };
-    let pubsub = crate::serve::shard_pubsub();
-    let mut count = pubsub.borrow_mut().deliver(channel.as_ref(), &push);
-    // Pattern subscribers: each matching pattern delivers a `pmessage` and counts toward the
-    // PUBLISH receiver total IN ADDITION to the exact-channel delivery above (no dedup).
-    count += pubsub.borrow_mut().deliver_patterns(
-        channel.as_ref(),
-        payload,
-        ironcache_server::glob::glob_match,
-    );
     Value::Integer(count)
 }
 
-/// Deliver an `__ICSPUBLISH <channel> <payload>` to THIS shard's LOCAL SHARD-channel subscribers
-/// and return the count (#410), the SPUBLISH analog of [`run_local_publish`]. UNLIKE the regular
-/// publish there is NO pattern delivery (sharded Pub/Sub has no PSSUBSCRIBE) and the SHARD-channel
-/// table (`shard_channels`) is consulted, NOT `channels` -- so an SPUBLISH never reaches a regular
-/// SUBSCRIBE subscriber. The table borrow is held only across the synchronous `try_send`s (no
-/// `.await` between borrow and release). A malformed verb delivers to nobody and returns 0.
+/// `__ICSPUBLISH <channel> <payload>`: the same for a sharded channel (#410).
 #[must_use]
 pub fn run_local_spublish(request: &Request) -> Value {
-    let (Some(channel), Some(payload)) = (request.args.get(1), request.args.get(2)) else {
-        return Value::Integer(0);
+    let count = match &request.args[..] {
+        [_, channel, payload] => shard_pubsub().borrow().publish_sharded(channel, payload),
+        _ => 0,
     };
-    let push = crate::pubsub::ServerPush::SMessage {
-        channel: channel.clone(),
-        payload: payload.clone(),
-    };
-    let pubsub = crate::serve::shard_pubsub();
-    let count = pubsub.borrow_mut().deliver_shard(channel.as_ref(), &push);
     Value::Integer(count)
 }
 
@@ -2036,7 +1984,7 @@ fn spawn_periodic_save(
 
 /// Fan a `PUBLISH <channel> <payload>` out to EVERY shard's LOCAL subscriber table and SUM the
 /// per-shard receiver counts into the PUBLISH integer reply (SERVER_PUSH.md #20 / COORDINATOR.md
-/// #107, PR 91a). Modeled on [`fan_out_all`]: classic Pub/Sub channels are NOT slotted, so a
+/// #107). Modeled on [`fan_out_all`]: classic Pub/Sub channels are NOT slotted, so a
 /// PUBLISH must reach subscribers on ANY core; it broadcasts the SAME `__ICPUBLISH channel
 /// payload` request to every shard.
 ///
@@ -2084,9 +2032,8 @@ pub async fn fan_out_publish(
             db,
             reply: tx,
         };
-        // Await-on-full back-pressure on the INBOX (the cross-shard queue, NOT the push
-        // channel). A send error means that shard's drain loop is gone (shutdown): it
-        // contributes 0 (it delivered to nobody), never a hang.
+        // Await-on-full back-pressure on the INBOX. A send error means that shard's drain loop is gone
+        // (shutdown): it contributes 0 (it delivered to nobody), never a hang.
         if inbox[target].send(work).await.is_ok() {
             pending.push(rx);
         }
@@ -2215,8 +2162,8 @@ pub async fn fan_out_spublish(
 /// `home` is THIS shard's index.
 ///
 /// This is part of what follows everything that can record events ([`follow_up`]). A transaction calls it
-/// after each of its parts as well. A client that is subscribed itself still gets the reply first: pushes
-/// go through a channel of their own, which its connection looks at when the replies have been sent.
+/// after each of its parts as well. A client that is subscribed itself still gets the reply first: its connection
+/// looks for messages before the next command, not before the reply to this one.
 ///
 /// FAST PATH: the drain returns an empty Vec when nothing was recorded (a read, a command that changed
 /// nothing, or notifications disabled -- the common case), so this costs a single thread-local `is_empty`
@@ -2247,7 +2194,7 @@ fn publish_count(value: &Value) -> i64 {
 
 /// Run an `__ICPUBSUB <subcommand> [args]` PUBSUB-introspection PARTIAL against THIS shard's
 /// LOCAL subscription table and return the shard's contribution as a [`Value`] (SERVER_PUSH.md
-/// #20, PR 91b). The home core MERGES the per-shard partials (see [`fan_out_pubsub`]); the wire
+/// #20). The home core MERGES the per-shard partials (see [`fan_out_pubsub`]); the wire
 /// shape of each partial is chosen so the merge is a simple union / sum / union-count:
 ///
 /// - `CHANNELS [pat]` -> a [`Value::Array`] of this shard's channel names that have >= 1 LOCAL
@@ -2267,53 +2214,39 @@ pub fn run_local_pubsub(request: &Request) -> Value {
     let Some(sub) = request.args.get(1) else {
         return Value::Array(Some(Vec::new()));
     };
-    let pubsub = crate::serve::shard_pubsub();
-    let table = pubsub.borrow();
-    match crate::serve::ascii_upper(sub.as_ref()).as_slice() {
-        b"CHANNELS" => {
-            // Optional glob filter (args[2]); None -> every locally-subscribed channel.
-            let pat = request.args.get(2).map(bytes::Bytes::as_ref);
-            let names = table.local_channels(pat, ironcache_server::glob::glob_match);
-            Value::Array(Some(names.into_iter().map(Value::bulk).collect()))
-        }
-        b"NUMSUB" => {
-            // One [name, local_count] pair per requested channel, in the requested order.
-            let mut flat: Vec<Value> = Vec::with_capacity((request.args.len() - 2) * 2);
-            for ch in &request.args[2..] {
-                flat.push(Value::bulk(ch.clone()));
-                flat.push(Value::Integer(table.local_numsub(ch.as_ref())));
-            }
-            Value::Array(Some(flat))
-        }
-        b"NUMPAT" => {
-            let names = table.local_patterns();
-            Value::Array(Some(names.into_iter().map(Value::bulk).collect()))
-        }
-        // SHARDCHANNELS / SHARDNUMSUB (#410): the sharded analogs of CHANNELS / NUMSUB over the
-        // SHARD-channel table. Same wire-shape so the home core reuses the CHANNELS / NUMSUB
-        // merges (union+dedup / sum-per-channel).
-        b"SHARDCHANNELS" => {
-            let pat = request.args.get(2).map(bytes::Bytes::as_ref);
-            let names = table.local_shard_channels(pat, ironcache_server::glob::glob_match);
-            Value::Array(Some(names.into_iter().map(Value::bulk).collect()))
-        }
-        b"SHARDNUMSUB" => {
-            let mut flat: Vec<Value> = Vec::with_capacity((request.args.len() - 2) * 2);
-            for ch in &request.args[2..] {
-                flat.push(Value::bulk(ch.clone()));
-                flat.push(Value::Integer(table.local_shard_numsub(ch.as_ref())));
-            }
-            Value::Array(Some(flat))
-        }
+    let words = &request.args[2..];
+    let names = |listeners: &Listeners, pattern: Option<&[u8]>| -> Vec<Value> {
+        let names = listeners.names(pattern);
+        names.into_iter().map(Value::bulk).collect()
+    };
+    // One [name, local count] pair per requested channel, in the requested order.
+    let counts = |listeners: &Listeners| -> Vec<Value> {
+        let of = |name: &bytes::Bytes| {
+            let count = Value::Integer(listeners.count(name));
+            [Value::bulk(name.clone()), count]
+        };
+        words.iter().flat_map(of).collect()
+    };
+    let pattern = words.first().map(bytes::Bytes::as_ref);
+    let table = shard_pubsub();
+    let table = table.borrow();
+    let part = match crate::serve::ascii_upper(sub.as_ref()).as_slice() {
+        b"CHANNELS" => names(&table.channels, pattern),
+        b"NUMSUB" => counts(&table.channels),
+        b"NUMPAT" => names(&table.patterns, None),
+        // The same for sharded channels (#410).
+        b"SHARDCHANNELS" => names(&table.shard_channels, pattern),
+        b"SHARDNUMSUB" => counts(&table.shard_channels),
         // An unknown subcommand never reaches the coordinator (the serve layer validates it
         // before fanning out); contribute an empty array defensively.
-        _ => Value::Array(Some(Vec::new())),
-    }
+        _ => Vec::new(),
+    };
+    Value::Array(Some(part))
 }
 
 /// Fan a `PUBSUB <subcommand> [args]` introspection request out to EVERY shard's LOCAL
 /// subscription table and MERGE the per-shard partials into the Redis-shaped reply
-/// (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91b). Modeled on [`fan_out_all`]: subscription
+/// (SERVER_PUSH.md #20 / COORDINATOR.md #107). Modeled on [`fan_out_all`]: subscription
 /// state is per-shard (a channel may have subscribers on several shards), so introspection must
 /// gather from every core. It broadcasts the SAME internal `__ICPUBSUB <subcommand> [args]`
 /// request (built from `request.args[1..]`) to every shard.

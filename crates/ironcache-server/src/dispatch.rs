@@ -607,7 +607,7 @@ pub fn dispatch_with_cmd<
         return Value::error(ErrorReply::noauth());
     }
 
-    // THE SUBSCRIBE-MODE GATE (SERVER_PUSH.md #20, PR 91a). The serve router asks this before it
+    // THE SUBSCRIBE-MODE GATE (SERVER_PUSH.md #20). The serve router asks this before it
     // handles the pub/sub commands, so here it is a backstop like the one above.
     if let Some(error) = subscription_denies(state, cmd, req) {
         return Value::error(error);

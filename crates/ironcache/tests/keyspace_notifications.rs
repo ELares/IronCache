@@ -17,7 +17,7 @@
 
 mod common;
 
-use common::{Client, keys_of_each_shard};
+use common::{Client, keys_of_each_shard, run};
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
@@ -376,6 +376,31 @@ fn ttl_expiry_fires_expired_event() {
         assert_pmessage(&exp, b"__keyspace@0__:*", b"__keyspace@0__:t", b"expired");
 
         server.shutdown_and_join().unwrap();
+    });
+}
+
+/// It may have more to tell than anybody takes at once.
+#[test]
+fn a_command_tells_of_all_its_keys() {
+    run(async {
+        let (_server, port) = boot(1);
+        let mut writer = Client::connect(port).await;
+        writer.ask("CONFIG SET notify-keyspace-events KEA").await;
+        let mut listener = Client::connect(port).await;
+        listener.ask("PSUBSCRIBE __key*").await;
+
+        let keys: Vec<String> = (0..3_000).map(|n| format!("k{n}")).collect();
+        let set = format!("MSET {}", keys.join(" v ") + " v");
+        let del = format!("DEL {}", keys.join(" "));
+        for (command, event) in [(set, "set"), (del, "del")] {
+            writer.ask_well(command).await;
+            for key in &keys {
+                let of_key = format!("[$pmessage $__key* $__keyspace@0__:{key} ${event}]");
+                assert_eq!(listener.reply().await, of_key);
+                let of_event = format!("[$pmessage $__key* $__keyevent@0__:{event} ${key}]");
+                assert_eq!(listener.reply().await, of_event);
+            }
+        }
     });
 }
 

@@ -133,13 +133,15 @@ pub fn param_specs() -> &'static [ParamSpec] {
             name: "timeout",
             kind: SetKind::Runtime,
         },
-        // The per-connection output-buffer hard cap in bytes (PROD-SAFETY #5, the IronCache analog
-        // of Redis `client-output-buffer-limit`). RUNTIME-SETTABLE: `CONFIG SET output-buffer-limit
-        // <bytes>` updates the live cap the serve loop enforces; `0` disables it. Named with the
-        // simple scalar `output-buffer-limit` (IronCache uses a single hard byte cap, not Redis's
-        // per-class `<class> <hard> <soft> <secs>` grammar).
+        // How many bytes of replies a client may leave unread, and how many bytes of messages one that listens to
+        // channels. In Redis both are in `client-output-buffer-limit`, as the hard limits of the classes `normal`
+        // and `pubsub`. There are no soft limits here. 0 is no limit.
         ParamSpec {
             name: "output-buffer-limit",
+            kind: SetKind::Runtime,
+        },
+        ParamSpec {
+            name: "pubsub-output-buffer-limit",
             kind: SetKind::Runtime,
         },
         // The #515 zero-copy GET size floor in bytes. RUNTIME-SETTABLE: `CONFIG SET
@@ -345,6 +347,7 @@ pub fn effective_value(name: &str, runtime: &RuntimeConfig, boot: &Config) -> Op
         // timeout` is reflected. `0` means idle disconnection is disabled.
         "timeout" => runtime.timeout_secs().to_string(),
         "output-buffer-limit" => runtime.output_buffer_limit().to_string(),
+        "pubsub-output-buffer-limit" => runtime.pubsub_output_buffer_limit().to_string(),
         // The #515 zero-copy GET size floor: read the live value so a `CONFIG SET
         // zero-copy-get-threshold` is reflected; reported as a byte count (`0` = zero-copy disabled).
         "zero-copy-get-threshold" => runtime.zero_copy_get_threshold().to_string(),
@@ -542,11 +545,17 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
             }
             Err(_) => SetOutcome::InvalidValue(format!("'{value}' is not a valid timeout")),
         },
-        // The three limits for what a client may send and be sent: a human size ("256mb") or a plain
-        // number of bytes.
+        // The limits for what a client may send and be sent: a human size ("256mb") or a plain number of bytes.
         "output-buffer-limit" => match size(value, crate::check_buffer_limit) {
             Ok(bytes) => {
                 runtime.set_output_buffer_limit(bytes);
+                SetOutcome::Applied
+            }
+            Err(reason) => SetOutcome::InvalidValue(reason),
+        },
+        "pubsub-output-buffer-limit" => match size(value, crate::check_buffer_limit) {
+            Ok(bytes) => {
+                runtime.set_pubsub_output_buffer_limit(bytes);
                 SetOutcome::Applied
             }
             Err(reason) => SetOutcome::InvalidValue(reason),

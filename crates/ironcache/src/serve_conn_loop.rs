@@ -5,7 +5,7 @@
 
 use super::serve_input::Input;
 use super::serve_turn::Turn;
-use super::serve_wait::{ClientSide, add_news, held_up_for};
+use super::serve_wait::{ClientSide, PORTION, add_news, cut_off, held_up_for};
 use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
     RoutePlan, adopt_metrics_cell, adopt_process_memory_gauge, count_error,
@@ -16,6 +16,7 @@ use super::{
 };
 use crate::connection::{Connection, LargeValues};
 use crate::coordinator;
+use crate::pubsub::Listener;
 use ironcache_env::Clock;
 use ironcache_observe::clients::Nudges;
 use ironcache_runtime::Meanwhile;
@@ -27,13 +28,8 @@ use ironcache_server::{
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
-/// The replies are sent once there are this many bytes of them, also if there are more commands to run. So they
-/// never take much more memory than that, unless a single one of them does.
-const PORTION: usize = 256 * 1024;
-
 // `too_many_lines` is allowed: this is the per-connection WIRING + read/dispatch/write loop --
-// the shard-handle lazy-inits, the per-connection push channel + shed signal (FIX D), the
-// pipelined decode/route/flush loop, the subscribe-mode idle wait, and the close-path cleanup
+// the shard-handle lazy-inits, the pipelined decode/route/flush loop, and the close-path cleanup
 // (subscription deregistration + WATCH deregistration + counter close). Each is a documented step
 // the connection lifecycle must run in one place; splitting it would scatter the loop's control
 // flow across helpers that all need the same locals.
@@ -132,24 +128,12 @@ pub(crate) async fn serve_connection<C: Connection>(
     let mut nudges = Nudges::of(&client);
     let mut conn = ConnState::of(Arc::clone(&client), default_proto, ctx.requires_auth());
 
-    // The per-connection PUSH channel (SERVER_PUSH.md #20, PR 91a). `push_tx` is the `Send`
-    // handle registered into the home shard's subscription table on SUBSCRIBE (so a PUBLISH on
-    // any core can hand this connection a message); `push_rx` is owned by THIS serve loop and
-    // drained in the subscribe-mode idle-wait below. Bounded for back-pressure: a slow consumer
-    // past the bound is shed by the publisher. Created for EVERY connection (cheap), but only
-    // WIRED into the select! once the connection enters subscribe mode, so the non-subscriber
-    // hot path never touches it.
-    let (mut push_tx, mut push_rx) =
-        tokio::sync::mpsc::channel::<crate::pubsub::ServerPush>(crate::pubsub::PUSH_CHANNEL_BOUND);
-    // The per-connection SHED/kill signal (SERVER_PUSH.md #20, FIX D). When the publisher sheds
-    // this connection (its bounded push channel overflowed past the bound), it both drops the
-    // table sender AND trips this signal; the subscriber idle-wait observes it and CLOSES the
-    // connection. This is necessary because the serve loop holds its OWN `push_tx` clone, so
-    // `push_rx.recv()` would NEVER return None on a shed alone -- the signal is the disconnect
-    // trigger. Registered into the table alongside `push_tx` on each (P)SUBSCRIBE. Shared
-    // cross-core (the publisher runs on any shard), so an `Arc<ShedSignal>` (an atomic latch +
-    // a `Notify` for a spin-free wake).
-    let mut shed_flag = std::sync::Arc::new(crate::pubsub::ShedSignal::default());
+    // What others publish for this client (SERVER_PUSH.md).
+    let counters = state_rc.borrow().counters.clone();
+    let listener = Listener::new(Arc::clone(&client), Arc::clone(&ctx.runtime), counters);
+    // How many messages come before the reply to the next command: those that were there when it was its turn. So
+    // others cannot keep it from running by publishing more and more.
+    let mut due = 0;
 
     // The decoder hardening Limits (#138): the `proto-max-bulk-len` ceiling is RUNTIME-SETTABLE, so
     // build the Limits from the live overlay at connection setup (a single cold relaxed load) rather
@@ -170,8 +154,7 @@ pub(crate) async fn serve_connection<C: Connection>(
     let mut pending: Vec<DeferredHop> = Vec::new();
     let mut turn = Turn::default();
 
-    // The parts of the connection that a wait is about. They are put together anew for each wait: a RESET
-    // gives the connection another push channel.
+    // The parts of the connection that a wait is about.
     macro_rules! side {
         () => {
             ClientSide {
@@ -182,8 +165,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                 conn: &mut conn,
                 client: &client,
                 nudges: &mut nudges,
-                pushes: &mut push_rx,
-                shed: &shed_flag,
+                listener: &listener,
                 shutdown: &shutdown,
                 input: &mut input,
                 out: &mut out,
@@ -191,13 +173,19 @@ pub(crate) async fn serve_connection<C: Connection>(
         };
     }
     // OUTPUT-BUFFER hard cap (PROD-SAFETY #5): whether the replies so far take more memory than
-    // `output-buffer-limit` allows. The connection is closed then, and they are not sent (as Redis closes a
-    // client over the limit). `0` disables the cap; the default is a high ceiling, so that a legitimate large
+    // `output-buffer-limit` allows. The connection has to be closed then, and they are not sent (as Redis closes
+    // a client over the limit). `0` disables the cap; the default is a high ceiling, so that a legitimate large
     // reply is never affected.
     macro_rules! is_too_much {
         () => {{
             let limit = ctx.runtime.output_buffer_limit();
-            limit > 0 && (out.len() + large.bytes()) as u64 > limit
+            let bytes = (out.len() + large.bytes()).saturating_sub(listener.on_the_way());
+            let is_too_much = limit > 0 && bytes as u64 > limit;
+            if is_too_much {
+                let counters = &state_rc.borrow().counters;
+                cut_off(&client, counters, "output-buffer-limit", bytes, limit);
+            }
+            is_too_much
         }};
     }
     // Send the replies so far. `false` if the connection has to be closed.
@@ -277,8 +265,17 @@ pub(crate) async fn serve_connection<C: Connection>(
                         continue;
                     }
                     // What others had for the client by now comes before the reply to this command.
-                    if !add_news(&ctx, &mut conn, &mut push_rx, &mut out) {
+                    if due == 0 {
+                        due = listener.count();
+                    }
+                    let Some(left) = add_news(&ctx, &mut conn, &listener, due, &mut out) else {
                         break 'conn;
+                    };
+                    due = left;
+                    if due > 0 {
+                        // That is a portion. Come back to this command when it has been sent.
+                        turn.goes_on(env.borrow().now());
+                        continue;
                     }
                     // SLOWLOG TIMING HOOK (PROD-7). When the SLOWLOG is ENABLED (threshold >= 0) read
                     // the monotonic clock ONCE before dispatch; when DISABLED (-1, the default) this
@@ -317,9 +314,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                         &mut conn,
                         home,
                         &inbox,
-                        &mut push_tx,
-                        &mut push_rx,
-                        &mut shed_flag,
+                        &listener,
                         &env,
                         &store_rc,
                         &state_rc,
@@ -480,8 +475,9 @@ pub(crate) async fn serve_connection<C: Connection>(
         // still pending (no trailing barrier drained them). Assemble their replies into `out` NOW, in
         // order, BEFORE the flush -- so every reply for this batch is on the wire in command order.
         drain_hops!();
-        // What others have for the client goes along with the replies.
-        if !add_news(&ctx, &mut conn, &mut push_rx, &mut out) {
+        // What others have for the client goes along with the replies. If that is more than a portion, the rest
+        // comes after them.
+        if add_news(&ctx, &mut conn, &listener, listener.count(), &mut out).is_none() {
             break;
         }
 
@@ -492,16 +488,8 @@ pub(crate) async fn serve_connection<C: Connection>(
         }
     }
 
-    // Connection close: deregister this connection's PUB/SUB subscriptions from THIS shard's
-    // subscription table (SERVER_PUSH.md #20, PR 91a). The connection's subscriptions are
-    // home-shard-local, so this runs on the home shard, driven off `conn.sub_channels` /
-    // `sub_patterns` (O(subs)). Like the WATCH cleanup below, this is the only exit that bypasses
-    // the per-command deregistration, so a QUIT / error close / peer close all prune the table
-    // here. Then DROP `push_tx`: with both the registered table senders and this owned handle
-    // gone, the channel is fully closed (a no-op for a non-subscriber). A no-op when not
-    // subscribed. The borrow of the subscription table is taken + released inside the helper.
+    // Nobody has to tell this client anything any more.
     deregister_all_subscriptions(&conn);
-    drop(push_tx);
 
     // Connection close: deregister this connection's WATCHes from the shard store
     // (TRANSACTIONS.md, PR-10b). `ConnState` holds the watch SNAPSHOTS but not the store

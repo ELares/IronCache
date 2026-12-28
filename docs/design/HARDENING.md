@@ -51,7 +51,8 @@ Each limit is a config knob (#85) with a safe default and a defined failure mode
   Replies go out in portions of 256 KiB, so it takes a very large one to get over
   the default, or many large ones that come from other shards together.
   Exceeding it CLOSES the connection with the oversized buffer dropped unsent. `0`
-  disables it. Runtime-settable via `CONFIG SET output-buffer-limit`.
+  disables it. Runtime-settable via `CONFIG SET output-buffer-limit`. The messages of
+  channels are no replies and have a limit of their own (SERVER_PUSH.md).
 - **No nesting:** a request is one array of strings, in RESP3 as well. Anything else in it is
   an error, so there is nothing that could be nested too deeply.
 - **Line length cap:** 64 KiB, as in Redis, for a bare inline line and for the

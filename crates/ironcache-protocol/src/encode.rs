@@ -188,14 +188,7 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
             }
         }
         Value::Push(items) => {
-            let marker = if proto == ProtoVersion::Resp3 {
-                b'>'
-            } else {
-                b'*'
-            };
-            out.put_u8(marker);
-            put_i64(out, items.len() as i64);
-            crlf(out);
+            push_prefix(out, items.len(), proto);
             for item in items {
                 encode(out, item, proto);
             }
@@ -229,6 +222,29 @@ pub fn encode_bulk_ref(out: &mut impl BufMut, data: &[u8]) {
 /// byte-identical to the copy path -- only the value's copy into `out` is elided.
 pub fn encode_bulk_len_prefix(out: &mut impl BufMut, len: usize) {
     out.put_u8(b'$');
+    put_i64(out, len as i64);
+    crlf(out);
+}
+
+/// Write a push of these words. That is what [`encode`] makes of a [`Value::Push`] of bulk strings.
+pub fn encode_push_ref(out: &mut impl BufMut, words: &[&[u8]], proto: ProtoVersion) {
+    push_prefix(out, words.len(), proto);
+    for word in words {
+        encode_bulk_ref(out, word);
+    }
+}
+
+/// The byte that a push begins with. Without RESP3 it is an array, and nothing else about it is different.
+#[must_use]
+pub const fn push_marker(proto: ProtoVersion) -> u8 {
+    match proto {
+        ProtoVersion::Resp3 => b'>',
+        ProtoVersion::Resp2 => b'*',
+    }
+}
+
+fn push_prefix(out: &mut impl BufMut, len: usize, proto: ProtoVersion) {
+    out.put_u8(push_marker(proto));
     put_i64(out, len as i64);
     crlf(out);
 }
@@ -822,6 +838,14 @@ mod tests {
         let p = Value::Push(vec![Value::bulk_str("message")]);
         assert_eq!(enc(&p, ProtoVersion::Resp3), b">1\r\n$7\r\nmessage\r\n");
         assert_eq!(enc(&p, ProtoVersion::Resp2), b"*1\r\n$7\r\nmessage\r\n");
+
+        let words = ["message", "", "a\r\nb"];
+        let p = Value::Push(words.map(Value::bulk_str).to_vec());
+        for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+            let mut by_ref = Vec::new();
+            encode_push_ref(&mut by_ref, &words.map(str::as_bytes), proto);
+            assert_eq!(by_ref, enc(&p, proto));
+        }
     }
 
     #[test]

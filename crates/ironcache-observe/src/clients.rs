@@ -111,6 +111,16 @@ pub mod flag {
     pub const REDIRECT_IS_GONE: u64 = 1 << 6;
 }
 
+figures! {
+    /// The messages that wait for a client, because it listens to channels.
+    Messages, SharedMessages {
+        /// How many there are.
+        count,
+        /// The memory that they take.
+        bytes,
+    }
+}
+
 /// What a client is called.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Names {
@@ -228,6 +238,7 @@ pub struct ClientHandle {
     unsent: AtomicU64,
     activity: SharedActivity,
     buffers: SharedBuffers,
+    messages: SharedMessages,
     names: Mutex<Names>, // lint-allow: shared-nothing -- taken when a name changes, and by commands about clients.
     killed: AtomicBool,
     /// Whether it has to wait before its next command can run or answer, and for what.
@@ -265,6 +276,7 @@ impl ClientHandle {
             unsent: AtomicU64::new(0),
             activity: SharedActivity::default(),
             buffers: SharedBuffers::default(),
+            messages: SharedMessages::default(),
             names: Mutex::default(),
             killed: AtomicBool::new(false),
             waits: AtomicU8::new(DOES_NOT_WAIT),
@@ -283,6 +295,11 @@ impl ClientHandle {
     /// For the connection: tell the others how full its buffers are.
     pub fn publish_buffers(&self, buffers: Buffers) {
         self.buffers.store(buffers);
+    }
+
+    /// For its shard: tell the others how many messages wait for it.
+    pub fn publish_messages(&self, messages: Messages) {
+        self.messages.store(messages);
     }
 
     /// For the connection: something has arrived, or has been sent.
@@ -320,6 +337,12 @@ impl ClientHandle {
         self.buffers.load()
     }
 
+    /// What its shard has last told with [`Self::publish_messages`].
+    #[must_use]
+    pub fn messages(&self) -> Messages {
+        self.messages.load()
+    }
+
     /// What the client is called, to look at or to change.
     pub fn names(&self) -> MutexGuard<'_, Names> {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
@@ -331,8 +354,8 @@ impl ClientHandle {
         self.killed.load(Ordering::Relaxed)
     }
 
-    /// `CLIENT KILL`: no other command of this client begins, and its connection closes as soon as it
-    /// can.
+    /// `CLIENT KILL`, and what becomes of a client that leaves too much unread: no other command of this client begins,
+    /// and its connection closes as soon as it can.
     pub fn kill(&self) {
         self.killed.store(true, Ordering::Relaxed);
         self.nudge();

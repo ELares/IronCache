@@ -101,6 +101,8 @@ pub(crate) use serve_spanning::{Place, Spanning, add_parts, run_by_itself, run_s
 pub(crate) use serve_txn::{
     HomeShard, end_watches, release_watches, route_in_multi, watch_across_shards,
 };
+// What becomes of a client that does not read.
+pub(crate) use serve_wait::cut_off;
 // Blocking commands.
 pub(crate) use serve_blocking::{BlockPark, First, Parked, begin_blocking};
 // #625: the home-shard command dispatch and the INFO-keyspace gate, for the router.

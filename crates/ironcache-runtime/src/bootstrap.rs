@@ -232,7 +232,7 @@ mod start {
     /// `serve` is cloned per shard and invoked per connection with the shard's
     /// [`TokioRuntime`], the accepted [`tokio::net::TcpStream`], the [`ShardId`],
     /// AND the shared shutdown flag (#543): a per-connection serve loop that PARKS
-    /// (e.g. a pub/sub subscriber blocked on its push channel) can then race the
+    /// (e.g. one whose client only listens to channels) can then race the
     /// same flag the acceptor and drain loop watch, so a graceful stop closes it
     /// PROMPTLY instead of blocking the shard-thread join until the drain grace.
     /// It returns a `'static` future (the connection task).

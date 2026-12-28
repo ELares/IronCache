@@ -8,12 +8,12 @@
 //! again every now and then: who changes something nudges the connection ([`ClientHandle::nudge`]).
 
 use super::serve_input::{Input, SMALL};
-use super::{ShardState, add_mail, ascii_upper, encode_into};
+use super::{ShardState, add_mail, ascii_upper};
 use crate::connection::{Connection, LargeValues};
-use crate::pubsub::{ServerPush, ShedSignal};
+use crate::pubsub::Listener;
 use ironcache_env::{Clock, SystemEnv};
-use ironcache_observe::ClientHandle;
 use ironcache_observe::clients::{Buffers, Nudges, Unblock};
+use ironcache_observe::{ClientHandle, ShardCounters};
 use ironcache_runtime::{Meanwhile, Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
@@ -27,16 +27,17 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
-use tokio::sync::mpsc;
+
+/// What a connection has for its client is sent once there are this many bytes of it, also if there are more commands to
+/// run, or more messages to send. So that never takes much more memory, unless a single reply does.
+pub(crate) const PORTION: usize = 256 * 1024;
 
 /// What happens to a connection that waits.
 pub(crate) enum Event {
     /// The client has sent something. It does not have to be a complete command.
     Input,
-    /// Somebody has a message for the client.
-    Push(ServerPush),
-    /// There is something in the client's mailbox: keys have changed that it wants to hear of.
-    Mail,
+    /// Others have something for the client ([`add_news`]).
+    News,
     /// Something has changed. It is time to look again at whatever the connection waits for.
     Nudge,
     /// It must not wait any longer.
@@ -62,10 +63,8 @@ pub(crate) struct ClientSide<'a, C> {
     /// The handle in `conn`.
     pub(crate) client: &'a ClientHandle,
     pub(crate) nudges: &'a mut Nudges,
-    /// What others have for the client.
-    pub(crate) pushes: &'a mut mpsc::Receiver<ServerPush>,
-    /// Whether that was too much for it.
-    pub(crate) shed: &'a ShedSignal,
+    /// What there is for the client, because it listens to something.
+    pub(crate) listener: &'a Listener,
     /// Whether the server is about to stop.
     pub(crate) shutdown: &'a AtomicBool,
     /// What the client sends.
@@ -85,7 +84,7 @@ impl<C: Connection> ClientSide<'_, C> {
             }
         }
         // A client that never lets us wait has to go for the same reasons.
-        has_ended(self.ctx, self.env, self.conn, self.shed, self.shutdown).is_none()
+        has_ended(self.ctx, self.env, self.conn, self.shutdown).is_none()
     }
 
     /// Wait until no `CLIENT PAUSE` holds up `request` any more. `false` if the connection has to be closed
@@ -107,18 +106,24 @@ impl<C: Connection> ClientSide<'_, C> {
 
     /// Wait until something happens. This can be given up at any time.
     pub(crate) async fn event(&mut self) -> Event {
-        if let Some(end) = has_ended(self.ctx, self.env, self.conn, self.shed, self.shutdown) {
+        if let Some(end) = has_ended(self.ctx, self.env, self.conn, self.shutdown) {
             return Event::End(end);
         }
-        if self.client.has_mail() {
-            return Event::Mail;
-        }
-        if self.out.capacity() > SMALL {
+        let (client, listener) = (self.client, self.listener);
+        let has_news = || client.has_mail() || listener.count() > 0;
+        if self.out.capacity() > SMALL && !has_news() {
             // This may take long, and most clients never need it again.
             *self.out = Vec::new();
             self.publish_buffers();
         }
-        let listens = self.conn.is_subscriber();
+        // Nobody has to know who waits here: whoever has something nudges the client.
+        let news = poll_fn(|_| {
+            if has_news() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
         // What the client sends comes first, so that a flood of messages cannot keep it from leaving its
         // channels. Nor can it keep messages back by sending all the time: they go along with the replies.
         tokio::select! {
@@ -127,33 +132,38 @@ impl<C: Connection> ClientSide<'_, C> {
                 Ok(bytes) if self.has_arrived(bytes) => Event::Input,
                 _ => Event::End(End::Close),
             },
-            push = self.pushes.recv(), if listens => push.map_or(Event::End(End::Close), Event::Push),
-            () = woken(self.ctx, self.env, self.conn, self.nudges, self.shed) => Event::Nudge,
+            () = news => Event::News,
+            () = woken(self.ctx, self.env, self.conn, self.nudges) => Event::Nudge,
         }
     }
 
     /// What every wait does about an event: it passes on what others have for the client. Returns how the
     /// wait ends if that is what the event was about.
     pub(crate) async fn is_the_end(&mut self, event: Event) -> Option<End> {
-        let first = match event {
+        match event {
             Event::Input => {
                 self.publish_buffers();
-                return None;
+                None
             }
-            Event::Nudge => return None,
-            Event::Push(push) => Some(push),
-            Event::Mail => None,
-            Event::End(end) => return Some(end),
-        };
-        (!self.pass_on(first).await).then_some(End::Close)
+            Event::Nudge => None,
+            Event::News => (!self.pass_on().await).then_some(End::Close),
+            Event::End(end) => Some(end),
+        }
     }
 
-    /// Send `first` to the client, together with what else there is for it by now. `false` if the
-    /// connection has to be closed.
-    async fn pass_on(&mut self, first: Option<ServerPush>) -> bool {
-        first.is_none_or(|first| add_push(self.ctx, self.conn, &first, self.out))
-            && add_news(self.ctx, self.conn, self.pushes, self.out)
-            && self.send(LargeValues::default()).await
+    /// Send what others have for the client, or the first portion of that. `false` if the connection has to be
+    /// closed.
+    async fn pass_on(&mut self) -> bool {
+        let due = self.listener.count();
+        let Some(left) = add_news(self.ctx, self.conn, self.listener, due, self.out) else {
+            return false;
+        };
+        let is_sent = self.send(LargeValues::default()).await;
+        if is_sent && left > 0 {
+            // The client may take any number of portions without a pause.
+            self.stream.give_way().await;
+        }
+        is_sent
     }
 
     /// Send what is in `out`, together with `large`, and leave it empty. Before that, tell the other clients
@@ -176,6 +186,7 @@ impl<C: Connection> ClientSide<'_, C> {
         if self.out.is_empty() {
             return true;
         }
+        self.listener.are_sent();
         let (client, env) = (self.client, self.env);
         let bytes = self.out.len() + large.bytes();
         client.sends(bytes);
@@ -214,14 +225,14 @@ impl<C: Connection> ClientSide<'_, C> {
                         // It is only now that we wait for the client. It may have waited for us before.
                         touch();
                     }
-                    woken(self.ctx, env, self.conn, self.nudges, self.shed).await;
+                    woken(self.ctx, env, self.conn, self.nudges).await;
                 };
                 tokio::select! {
                     biased;
                     sent = &mut sending => break sent,
                     () = must_look => {}
                 }
-                if must_go(self.ctx, env, self.conn, self.shed, self.shutdown) {
+                if must_go(self.ctx, env, self.conn, self.shutdown) {
                     return false;
                 }
             }
@@ -277,56 +288,53 @@ fn input_limit(ctx: &ServerContext, conn: &ConnState) -> usize {
     }
 }
 
-/// Put `push` behind what is in `out`. `false` if the client must not have it, because its user or a right
-/// of that user is gone. The connection has to be closed then. Redis does the same, and does not send what
-/// it has for the client either.
-fn add_push(
-    ctx: &ServerContext,
-    conn: &mut ConnState,
-    push: &ServerPush,
-    out: &mut Vec<u8>,
-) -> bool {
-    // This is looked at for each message (a relaxed load). One that was sent after the rights have changed
-    // comes after the change here, too.
-    let allowed = acl_resolve_if_stale(ctx, conn);
-    if allowed {
-        encode_into(out, &push.render(conn.proto), conn.proto);
-    }
-    allowed
+/// Close the connection of a client, because there is more for it than it may leave unread: `bytes`, while `setting`
+/// allows `limit`. Redis does the same.
+pub(crate) fn cut_off(
+    client: &ClientHandle,
+    counters: &ShardCounters,
+    setting: &str,
+    bytes: usize,
+    limit: u64,
+) {
+    tracing::warn!(
+        client = %client.addr,
+        bytes,
+        limit,
+        setting,
+        "closed a connection, because there was more for its client to read than the setting allows"
+    );
+    counters.on_client_cut_off();
+    client.kill();
 }
 
-/// Put what others have for the client by now behind the replies in `out`: messages, and which keys have
-/// changed. Returns the same as [`add_push`].
+/// Put what others have for the client behind the replies in `out`: which keys have changed, and then the next `due`
+/// messages. Returns how many of these are left, because there is a [`PORTION`] in `out`. `None` if the client must not
+/// have them, because its user or a right of that user is gone. The connection has to be closed then. Redis does the
+/// same, and does not send what it has for the client either.
 ///
-/// This is done before each command runs. So the client gets a message before the reply to an
-/// `UNSUBSCRIBE` that came later, and after the reply to a `GET` whose value it is about.
+/// The messages come last, because one of them may be about a key that has changed. The client may look into its own
+/// cache then.
 ///
-/// For most clients there is never anything. Then this is a look at whether they are subscribed to
-/// something, and a relaxed load.
+/// This is done before each command runs. So the client gets a message before the reply to an `UNSUBSCRIBE` that came
+/// later, and it hears that a key has changed after the reply to the `GET` that it has the value from.
+///
+/// For most clients there is never anything. Then this is a relaxed load.
 pub(crate) fn add_news(
     ctx: &ServerContext,
     conn: &mut ConnState,
-    pushes: &mut mpsc::Receiver<ServerPush>,
+    listener: &Listener,
+    due: usize,
     out: &mut Vec<u8>,
-) -> bool {
-    (!conn.is_subscriber() || add_pushes(ctx, conn, pushes, out))
-        && (!conn.client.has_mail() || add_mail(ctx, conn, out))
-}
-
-fn add_pushes(
-    ctx: &ServerContext,
-    conn: &mut ConnState,
-    pushes: &mut mpsc::Receiver<ServerPush>,
-    out: &mut Vec<u8>,
-) -> bool {
-    // Not more than there are now. Others may add to them as fast as this takes them.
-    for _ in 0..pushes.len() {
-        let Ok(push) = pushes.try_recv() else { break };
-        if !add_push(ctx, conn, &push, out) {
-            return false;
-        }
+) -> Option<usize> {
+    if conn.client.has_mail() && !add_mail(ctx, conn, out) {
+        return None;
     }
-    true
+    if due == 0 {
+        return Some(0);
+    }
+    // Whatever was published after the rights of the client had changed comes after that change here, too.
+    acl_resolve_if_stale(ctx, conn).then(|| listener.pass_on(due, out, PORTION, conn.proto))
 }
 
 /// Whether a connection must not wait any longer, for whatever it is. It has to be closed if the user of the
@@ -335,17 +343,16 @@ fn has_ended(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     conn: &mut ConnState,
-    shed: &ShedSignal,
     shutdown: &AtomicBool,
 ) -> Option<End> {
-    if !acl_resolve_if_stale(ctx, conn) || must_go(ctx, env, conn, shed, shutdown) {
+    if !acl_resolve_if_stale(ctx, conn) || must_go(ctx, env, conn, shutdown) {
         return Some(End::Close);
     }
     conn.client.unblocked().map(End::Unblocked)
 }
 
 /// Whether a connection has to be closed, also if the client has not got all replies yet: somebody has killed
-/// it, it has been idle for too long, or it listens but did not keep up. That the server is about to stop is
+/// it, there is too much for it ([`cut_off`]), or it has been idle for too long. That the server is about to stop is
 /// only a reason if the client listens, or waits for something that may never come. One that sends commands
 /// may go on until the very end.
 ///
@@ -354,13 +361,10 @@ fn must_go(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     conn: &ConnState,
-    shed: &ShedSignal,
     shutdown: &AtomicBool,
 ) -> bool {
-    let listens = conn.is_subscriber();
     conn.client.is_killed()
-        || (listens && shed.is_tripped())
-        || ((listens || conn.client.is_waiting()) && shutdown.load(Ordering::Relaxed))
+        || ((conn.is_subscriber() || conn.client.is_waiting()) && shutdown.load(Ordering::Relaxed))
         || time_to_be_idle(ctx, env, conn).is_some_and(|left| left.is_zero())
 }
 
@@ -371,7 +375,6 @@ async fn woken(
     env: &Rc<RefCell<SystemEnv>>,
     conn: &ConnState,
     nudges: &mut Nudges,
-    shed: &ShedSignal,
 ) {
     let time_is_up = async {
         match time_to_be_idle(ctx, env, conn) {
@@ -382,7 +385,6 @@ async fn woken(
     tokio::select! {
         biased;
         () = nudges.wait() => {}
-        () = shed.wait(), if conn.is_subscriber() => {}
         () = time_is_up => {}
     }
 }

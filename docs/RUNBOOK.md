@@ -194,7 +194,8 @@ Load-bearing fields per section:
   whole snapshot, `snapshots_set_aside` how many [damaged ones](#damaged-snapshot) are kept.
 - `# Stats`: `total_connections_received`, `total_commands_processed`,
   `instantaneous_ops_per_sec` (coarse ops/sec), `rejected_connections` (refused by the
-  `maxclients` gate), `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`,
+  `maxclients` gate), `client_output_buffer_limit_disconnections` (cut off, because they did
+  not read), `expired_keys`, `evicted_keys`, `keyspace_hits`, `keyspace_misses`,
   `total_error_replies`, `tracking_total_keys`, `tracking_total_items`, `tracking_total_prefixes`.
   When `tracking_total_keys` is at `tracking-table-max-keys`, clients are told to drop copies that
   are still good.
@@ -234,7 +235,9 @@ one, look at
 - `cmd=`: its last command. With a `b` in `flags=` it is waiting in that one, or a `CLIENT
   PAUSE` holds it up;
 - `obl=`: bytes that are being sent to it. If this does not go down, the client does not read;
-- `tot-mem=`: the memory that its connection takes.
+- `oll=` and `omem=`: how many messages wait for it, because it listens to channels, and how much
+  memory they take;
+- `tot-mem=`: the memory that its connection takes, with those messages.
 
 `CLIENT KILL ID <id>` (or `ADDR <ip:port>`) drops it at once, whatever it is doing. All options
 that are given have to fit, so `CLIENT KILL USER worker MAXAGE 3600` closes the connections of
@@ -400,6 +403,14 @@ indexed below with the file that emits them. Message text is verbatim.
   (fields `error`, `target`, `hard_limit`) -- `setrlimit` was denied; same remedy.
 - INFO `raised the open-file soft limit (RLIMIT_NOFILE) to fit maxclients plus reserved fds`
   -- benign; the requested ceiling was preserved by raising the soft limit.
+
+### Clients that do not read (`crates/ironcache/src/serve_wait.rs`)
+- WARN `closed a connection, because there was more for its client to read than the setting allows` (fields `client`:
+  its address, `bytes`, `limit`, `setting`). `setting` is `pubsub-output-buffer-limit` for the messages of channels that
+  the client listens to, and `output-buffer-limit` for replies. -> The client hangs, or it takes longer for a message than
+  it takes until the next one comes. It can connect again, but it has missed what was published in between. If it does keep
+  up on average, and only large bursts are too much, raise the setting (`CONFIG SET`, it counts at once). `CLIENT LIST`
+  shows how much waits for each client (`omem=`) before it comes to this.
 
 ### Data dir (`crates/ironcache/src/data_dir.rs`)
 - `another process uses the data_dir '<data_dir>': every server needs one of its own` -- the server does not start,

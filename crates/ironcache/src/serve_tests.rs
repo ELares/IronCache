@@ -12,7 +12,8 @@ use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication};
 use ironcache_runtime::{ShardId, TokioRuntime};
 use ironcache_server::{CounterDeltas, Value};
-use ironcache_storage::{ExpireWrite, NewValue, Store};
+use ironcache_storage::{Admit, ExpireWrite, NewValue, Store};
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -250,6 +251,37 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
     while tick() {}
     let left_now = store.borrow().used_memory();
     assert!(left_now <= left * 3 / 4 + 10_000, "{left_now} of {left}");
+}
+
+/// Another shard has needed a lot until a moment ago. This one evicts nothing for that, because it asks the allocator again
+/// before.
+#[test]
+fn an_idle_shard_evicts_nothing_because_of_an_old_figure() {
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let gauge = ironcache_observe::ProcessMemoryGauge::new();
+    let gauge = Arc::new(gauge.asking(|| (USED.load(Ordering::Relaxed), 0)));
+    adopt_process_memory_gauge(&gauge);
+    let (env, _, state) = timer_fixtures();
+    let store = Rc::new(RefCell::new(fresh_shard_store(16, "allkeys-lru")));
+    for i in 0..1_000 {
+        let key = format!("k{i}").into_bytes();
+        let now = UnixMillis(env.borrow().now_unix_millis());
+        let value = NewValue::Bytes(&[b'x'; 100]);
+        let mut store = store.borrow_mut();
+        store.upsert(0, &key, value, ExpireWrite::Clear, now);
+    }
+    let data = store.borrow().node_memory();
+    USED.store(data + 100_000, Ordering::Relaxed);
+    gauge.read(1);
+    let mut ctx = context_of(ironcache_config::Config::default());
+    ctx.process_memory = gauge;
+    ctx.runtime.set_policy_name("allkeys-lru");
+    ctx.runtime.set_maxmemory(data + 50_000);
+    assert!(ctx.memory_limit().unwrap().excess(data) >= 50_000);
+
+    USED.store(data + 10_000, Ordering::Relaxed);
+    assert!(!evict_cycle_tick(&ctx, &env, &store, &state));
+    assert_eq!(store.borrow().len(), 1_000);
 }
 
 #[test]
