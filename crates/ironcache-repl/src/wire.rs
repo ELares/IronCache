@@ -8,14 +8,14 @@
 //! |---|---|
 //! | target | a [`Preamble`]. It says which shard of the source has to take the connection |
 //! | both | with `cluster_tls` the TLS handshake, and with a `cluster_secret` the proofs that both know it |
-//! | target | a [`Hello`]: who it is and what it wants |
+//! | target | a [`Hello`]: who it is, from whom it wants what, and what it has already |
 //! | source | an [`Answer`] |
 //! | source | `[1]` `[db u32]` `[length u64]` `[record]`: a key with its value |
 //! | source | `[2]` `[db u32]` `[key]`: a key that is gone |
 //! | source | `[3]` `[db u32]`: all keys of this database are gone |
 //! | source | `[4]` `[position u64]` `[time u64]`: with this the target has everything up to that change |
 //! | source | `[5]` `[position u64]`: there is more to come, and the source is at that change |
-//! | target | `[1]` `[position u64]` `[time u64]` `[left u32]`: it has everything up to that change |
+//! | target | `[1]` `[position u64]` `[time u64]` `[left u32]` `[contact u8]`: it has everything up to that change |
 //!
 //! The source sends a *unit*: some keys, and then the `[4]`, which completes it. The next unit does not begin
 //! before the target has answered that. A target that applies a unit as a whole always has what was in the
@@ -28,7 +28,11 @@
 //! time than that.
 //!
 //! **Slots that move.** A node that copies slots because they are about to move to it also says with every `[1]` how many of
-//! them still are. So the source knows whether the other node has heard of it when some have moved, and serves them.
+//! them still are. So the source knows whether the other node has heard of it when some have moved, and serves them. And it
+//! says whether it has contact with the majority of the cluster.
+//!
+//! **Who is meant.** Nodes can move, and then another one may have the address. So a [`Hello`] and a question about what somebody
+//! has also say for whom they are, and nobody else takes them for its own.
 //!
 //! **Questions.** A node may also want no copy, but something else. Then it sends [`Preamble::QUESTION`],
 //! which is for no shard, and a [`Question`] in place of the [`Hello`]. The connection is over with the answer
@@ -208,6 +212,8 @@ pub struct Hello {
     pub preamble: Preamble,
     /// The id of the node.
     pub node: String,
+    /// The id of the node that this is for.
+    pub asked: String,
     /// How many databases it has.
     pub databases: u32,
     /// How many shards the source has, as far as it knows. 0: it does not know that yet.
@@ -216,6 +222,8 @@ pub struct Hello {
     pub wants: Wants,
     /// It has everything that this session has completed, and wants to go on with it.
     pub session: Option<Session>,
+    /// How much it has of the source. If that one was started again, it may have less itself.
+    pub has: Has,
 }
 
 impl Hello {
@@ -225,6 +233,7 @@ impl Hello {
         block(|out| {
             out.extend_from_slice(&self.preamble.to_bytes());
             put_string(out, self.node.as_bytes());
+            put_string(out, self.asked.as_bytes());
             out.extend_from_slice(&self.databases.to_le_bytes());
             out.extend_from_slice(&self.sources.to_le_bytes());
             match &self.wants {
@@ -237,6 +246,7 @@ impl Hello {
             if let Some(session) = &self.session {
                 put_session(out, session);
             }
+            put_has(out, self.has);
         })
     }
 
@@ -247,6 +257,7 @@ impl Hello {
         Some(Hello {
             preamble: Preamble::from_bytes(source.take_bytes(Preamble::LEN)?.try_into().ok()?)?,
             node: take_text(source)?,
+            asked: take_text(source)?,
             databases: source.take_u32()?,
             sources: source.take_u32()?,
             wants: match source.take_string()? {
@@ -263,6 +274,7 @@ impl Hello {
                 0 => None,
                 _ => Some(take_session(source)?),
             },
+            has: take_has(source)?,
         })
     }
 }
@@ -342,25 +354,37 @@ impl Answer {
 /// What a node wants to know from another one, or wants it to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Question {
-    /// How much does it have of the node with this id? [`Has`] is the answer.
-    CopyOf(String),
+    /// How much does the node `asked` have of the node `of`? [`Has`] is the answer. If this is another node, it says
+    /// [`NOT_ME`].
+    CopyOf {
+        /// The id of the one.
+        asked: String,
+        /// The id of the other.
+        of: String,
+    },
     /// Will it give its place to this replica of it, as soon as that one has everything? If not, [`Objection`] is the
     /// answer. If it does, the replica hears that from the cluster, and closes the connection when it serves clients. If
     /// it closes the connection earlier, it does not want that any more.
     HandOver(String),
 }
 
+/// What a node says to a [`Question::CopyOf`] that is for another one: nothing, with the length in front of it.
+pub const NOT_ME: [u8; 4] = [0; 4];
+
 impl Question {
     /// What it looks like, with its length in front of it.
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
-        let (kind, node) = match self {
-            Question::CopyOf(node) => (COPY_OF, node),
-            Question::HandOver(node) => (HAND_OVER, node),
-        };
-        block(|out| {
-            out.push(kind);
-            put_string(out, node.as_bytes());
+        block(|out| match self {
+            Question::CopyOf { asked, of } => {
+                out.push(COPY_OF);
+                put_string(out, asked.as_bytes());
+                put_string(out, of.as_bytes());
+            }
+            Question::HandOver(replica) => {
+                out.push(HAND_OVER);
+                put_string(out, replica.as_bytes());
+            }
         })
     }
 
@@ -369,14 +393,17 @@ impl Question {
     pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
         let source = &mut bytes;
         match source.take_u8()? {
-            COPY_OF => Some(Question::CopyOf(take_text(source)?)),
+            COPY_OF => Some(Question::CopyOf {
+                asked: take_text(source)?,
+                of: take_text(source)?,
+            }),
             HAND_OVER => Some(Question::HandOver(take_text(source)?)),
             _ => None,
         }
     }
 }
 
-/// So much a node has of another one ([`Question::CopyOf`]).
+/// So much a node has of another one ([`Question::CopyOf`], [`Hello::has`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Has {
     /// `None`: nothing, or not a complete copy.
@@ -389,28 +416,33 @@ impl Has {
     /// What it looks like, with its length in front of it.
     #[must_use]
     pub fn to_bytes(self) -> Vec<u8> {
-        block(|out| {
-            out.extend([self.is_leaving, self.copy.is_some()].map(u8::from));
-            if let Some(Point { run, position }) = self.copy {
-                out.extend_from_slice(&run.to_le_bytes());
-                out.extend_from_slice(&position.to_le_bytes());
-            }
-        })
+        block(|out| put_has(out, self))
     }
 
     /// The same without the length. `None`: this is something else.
     #[must_use]
     pub fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
-        let source = &mut bytes;
-        let is_leaving = source.take_u8()? != 0;
-        let copy = if source.take_u8()? != 0 {
-            let (run, position) = (source.take_u64()?, source.take_u64()?);
-            Some(Point { run, position })
-        } else {
-            None
-        };
-        Some(Has { copy, is_leaving })
+        take_has(&mut bytes)
     }
+}
+
+fn put_has(out: &mut Vec<u8>, has: Has) {
+    out.extend([has.is_leaving, has.copy.is_some()].map(u8::from));
+    if let Some(Point { run, position }) = has.copy {
+        out.extend_from_slice(&run.to_le_bytes());
+        out.extend_from_slice(&position.to_le_bytes());
+    }
+}
+
+fn take_has(source: &mut &[u8]) -> Option<Has> {
+    let is_leaving = source.take_u8()? != 0;
+    let copy = if source.take_u8()? != 0 {
+        let (run, position) = (source.take_u64()?, source.take_u64()?);
+        Some(Point { run, position })
+    } else {
+        None
+    };
+    Some(Has { copy, is_leaving })
 }
 
 /// Why a node does not do what another one wants ([`Question::HandOver`]).
@@ -723,12 +755,19 @@ mod tests {
                 k: 1,
             },
             node: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            asked: "the one with the data".to_owned(),
             databases: 16,
             sources: 4,
             wants,
             session,
+            has: NOTHING,
         }
     }
+
+    const NOTHING: Has = Has {
+        copy: None,
+        is_leaving: false,
+    };
 
     fn session() -> Session {
         Session {
@@ -757,9 +796,20 @@ mod tests {
     fn who_a_target_is_and_what_it_gets_come_through() {
         let slots = [0, 7, 8, 16_383].into_iter().collect();
         let as_of = 1 << 33;
+        let copy = Point {
+            run: 1 << 60,
+            position: 5,
+        };
+        let has = Has {
+            copy: Some(copy),
+            is_leaving: true,
+        };
         let hellos = [
             hello(Wants::Everything, None),
-            hello(Wants::Everything, Some(session())),
+            Hello {
+                has,
+                ..hello(Wants::Everything, Some(session()))
+            },
             hello(Wants::Slots { slots, as_of }, Some(session())),
         ];
         for hello in hellos {
@@ -802,8 +852,11 @@ mod tests {
 
     #[test]
     fn questions_and_their_answers_come_through() {
-        let id = || "0123456789abcdef".to_owned();
-        for question in [Question::CopyOf(id()), Question::HandOver(id())] {
+        let (id, of) = (|| "0123456789abcdef".to_owned(), "abc".to_owned());
+        for question in [
+            Question::CopyOf { asked: id(), of },
+            Question::HandOver(id()),
+        ] {
             let bytes = question.to_bytes();
             let block = &bytes[4..];
             assert_eq!(Question::from_bytes(block), Some(question));
@@ -813,6 +866,9 @@ mod tests {
         }
         assert_eq!(Question::from_bytes(b"\x03what is this?"), None);
 
+        let (len, nothing) = NOT_ME.split_first_chunk().unwrap();
+        assert_eq!(u32::from_le_bytes(*len) as usize, nothing.len());
+        assert_eq!(Has::from_bytes(nothing), None);
         let (run, position) = (1 << 60, 5);
         let copies = [(None, true), (Some(Point { run, position }), false)];
         for (copy, is_leaving) in copies {

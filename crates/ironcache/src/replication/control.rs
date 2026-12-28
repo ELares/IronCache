@@ -664,7 +664,8 @@ mod tests {
             };
             other.has(position, false);
             spawn_local(OtherNode::new(listener).answers(move |question| {
-                assert_eq!(question, Question::CopyOf(PRIMARY.to_owned()));
+                let (asked, of) = (OTHER.to_owned(), PRIMARY.to_owned());
+                assert_eq!(question, Question::CopyOf { asked, of });
                 says.get()
             }));
             spawn_local(keep_watch(Rc::new(shard)));

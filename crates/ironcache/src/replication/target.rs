@@ -34,8 +34,8 @@ use tokio::task::{JoinSet, yield_now};
 use tokio::time::sleep;
 
 use super::{
-    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, dial, in_time, read_block,
-    unix_now, unknown,
+    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, copy_of, dial, in_time,
+    read_block, unix_now, unknown,
 };
 use crate::coordinator;
 use crate::locks::{self, Access, Held, LockSet};
@@ -50,7 +50,7 @@ const SILENT: u32 = 10;
 
 /// How long to wait before trying to connect again: this at first, and every time twice as long.
 const SHORTEST_PAUSE: Duration = Duration::from_millis(100);
-const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+pub(super) const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 /// The same if this node had no room for what it wants to copy. Most likely it has none the next time either, and both nodes
 /// go through all of that again.
@@ -326,10 +326,12 @@ impl Stream {
         let hello = Hello {
             preamble,
             node: map.me().id.into(),
+            asked: node.id.into(),
             databases: self.shard.ctx.databases,
             sources: self.sources,
             wants: self.what.wants(map),
             session: self.session.as_ref().map(|(session, _)| session.clone()),
+            has: copy_of(map, &self.shard.replication, self.what.node()),
         };
         let asked_after = self.shard.replication.now();
         stream.write_all(&hello.to_bytes()).await?;
@@ -882,6 +884,7 @@ mod tests {
         with_a_primary(|shard, primary| async move {
             let (_stop, _copying) = begin(&shard);
             let mut source = primary.accept().await;
+            assert_eq!(source.hello.has.copy, None);
             source.welcome(1, 7, false).await;
             source.send(&[put("a", "1"), complete(5)]).await;
             source.arrives(5).await;
@@ -896,6 +899,7 @@ mod tests {
             // The primary was only just started, or it does not want to. Only the second one is a sign of life.
             let mut source = primary.accept().await;
             assert_eq!(source.hello.session, Some(session(7)));
+            assert_eq!(source.hello.has.copy, Some(copy));
             let later = shard.replication.now().saturating_add(LONG);
             let silence = own(&shard).silence(later);
             source.is_not_up_yet(1).await;

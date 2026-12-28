@@ -35,7 +35,7 @@ use ironcache_protocol::key_slot;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication, SlotLink};
 use ironcache_repl::wire::{
-    self, Ack, Answer, Has, Hello, Preamble, Question, Refusal, VERSION, Wants, Welcome,
+    self, Ack, Answer, Hello, Preamble, Question, Refusal, VERSION, Wants, Welcome,
 };
 use ironcache_runtime::{SecureStream, ShardId};
 use ironcache_server::View;
@@ -50,7 +50,8 @@ use tokio::time::{sleep, timeout};
 use super::hand_over::hand_over;
 use super::listener::Connection;
 use super::{
-    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, closed, in_time, read_block, unix_now, unknown,
+    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, closed, copy_of, in_time, read_block, unix_now,
+    unknown,
 };
 use crate::coordinator::{Inbox, this_shards_store};
 use crate::locks::{self, Access, Held, LockSet};
@@ -299,9 +300,11 @@ impl Source {
         let hello = in_time(PATIENCE, read_block(&mut stream)).await?;
         if connection.preamble.targets == 0 {
             return match Question::from_bytes(&hello).ok_or_else(unknown)? {
-                Question::CopyOf(node) => {
-                    let has = self.copy_of(&node).to_bytes();
-                    in_time(PATIENCE, say(&mut stream, &has)).await
+                Question::CopyOf { asked, of } => {
+                    let has = copy_of(&self.map, &self.replication, &of).to_bytes();
+                    let is_me = self.map.is_self(&asked);
+                    let answer: &[u8] = if is_me { &has } else { &wire::NOT_ME };
+                    in_time(PATIENCE, say(&mut stream, answer)).await
                 }
                 Question::HandOver(replica) => {
                     drop(connection.beginning);
@@ -316,12 +319,16 @@ impl Source {
         let hello = Hello::from_bytes(&hello)
             .filter(|hello| hello.preamble == connection.preamble)
             .ok_or_else(unknown)?;
+        let is_me = self.map.is_self(&hello.asked);
+        if is_me && hello.wants == Wants::Everything && !self.is_up() {
+            self.replication.note_hello(&hello.node, hello.has);
+        }
         let pairing = match self.check(&hello) {
             Ok(pairing) => pairing,
             Err(why) => {
                 // This is nothing special: the two nodes do not hear of a change at the same moment.
                 tracing::debug!(from = %connection.from, why, "ironcache: this node can't be copied");
-                let is_up = self.is_up() && !self.ctx.is_cut_off();
+                let is_up = is_me && self.is_up() && !self.ctx.is_cut_off();
                 let refusal = Err(Refusal { why, is_up });
                 return in_time(PATIENCE, self.answer(&mut stream, &hello, refusal)).await;
             }
@@ -395,6 +402,10 @@ impl Source {
         if version == 0 || targets > MOST_SHARDS {
             return Err("this can't be a node of IronCache".to_owned());
         }
+        if !self.map.is_self(&hello.asked) {
+            let me = self.map.me().id;
+            return Err(format!("this is another node, {me}"));
+        }
         let databases = self.ctx.databases;
         if hello.databases != databases {
             return Err(format!("this node has {databases} databases"));
@@ -439,16 +450,6 @@ impl Source {
         };
         let unsettled = self.replication.unsettled();
         unsettled.is_some_and(|unsettled| unsettled.iter().any(|slot| slots.has(slot)))
-    }
-
-    /// How much this node has of `node`.
-    fn copy_of(&self, node: &str) -> Has {
-        let role = self.map.role_number();
-        let copy = (self.replication.own(role)).filter(|_| self.map.is_replica_of(node));
-        Has {
-            copy: copy.and_then(|copy| copy.point()),
-            is_leaving: self.replication.is_leaving(),
-        }
     }
 
     /// Whether the other node still gets what it wants. This changes when the nodes agree on something else.
@@ -1064,7 +1065,7 @@ pub(super) mod tests {
     };
     use ironcache_raft::NodeId;
     use ironcache_repl::status::Point;
-    use ironcache_repl::wire::{Change, Decoder, Message};
+    use ironcache_repl::wire::{Change, Decoder, Has, Message};
     use ironcache_server::RaftHandle;
     use ironcache_storage::Keyspace as _;
     use std::sync::atomic::AtomicUsize;
@@ -1143,10 +1144,15 @@ pub(super) mod tests {
             let hello = Hello {
                 preamble,
                 node: REPLICA.to_owned(),
+                asked: ctx.info.cluster_node_id.to_owned(),
                 databases: ctx.databases,
                 sources: 1,
                 wants: Wants::Everything,
                 session: None,
+                has: Has {
+                    copy: None,
+                    is_leaving: false,
+                },
             };
             Target {
                 ctx: ctx.clone(),
@@ -1835,7 +1841,12 @@ pub(super) mod tests {
 
     /// How much this node says that it has of the one with the id `node`.
     async fn copy_of(node: &str, ctx: &ServerContext) -> Option<Point> {
-        let question = Question::CopyOf(node.to_owned()).to_bytes();
+        let of = node.to_owned();
+        let question = Question::CopyOf {
+            asked: REPLICA.to_owned(),
+            of,
+        };
+        let question = question.to_bytes();
         let (_, answer) = begin(ctx, Preamble::QUESTION, &question).await;
         let has = Has::from_bytes(&answer).unwrap();
         assert_eq!(
@@ -1872,9 +1883,8 @@ pub(super) mod tests {
         });
     }
 
-    /// Why a replica can't have a copy of the node.
-    async fn refusal(ctx: &ServerContext) -> Refusal {
-        let hello = Target::new(ctx, 0, 1).hello;
+    /// Why it can't have a copy of the node.
+    async fn refusal(Target { ctx, hello, .. }: &Target) -> Refusal {
         let (_, answer) = begin(ctx, hello.preamble, &hello.to_bytes()).await;
         let answer = Answer::from_bytes(&answer).unwrap();
         assert_eq!(answer.sources, 1);
@@ -1886,8 +1896,47 @@ pub(super) mod tests {
         let mut ctx = one_of_two(PRIMARY);
         ctx.raft = Some(RaftHandle::for_test(NodeId(1), None));
         on_a_shard(ctx, |ctx| async move {
-            let refusal = refusal(&ctx).await;
-            assert!(!refusal.is_up, "{refusal:?}");
+            let replication = ctx.replication.clone().unwrap();
+            let said = || replication.last_hello(REPLICA).map(|(_, has)| has);
+            let target = || Target::new(&ctx, 0, 1);
+            let of_slots = refusal(&target().wants(&[5], 1)).await;
+            assert!(!of_slots.is_up, "{of_slots:?}");
+            assert_eq!(said(), None);
+            // Until then, it wants to know from its replicas how much they have.
+            for position in [7, 8] {
+                let mut target = target();
+                target.hello.has.copy = Some(Point { run: 5, position });
+                let refusal = refusal(&target).await;
+                assert!(!refusal.is_up, "{refusal:?}");
+                assert_eq!(said(), Some(target.hello.has));
+            }
+            // But this one means somebody else.
+            let last = said();
+            let mut target = target();
+            target.hello.asked = REPLICA.to_owned();
+            assert!(!self::refusal(&target).await.is_up);
+            assert_eq!(said(), last);
+        });
+    }
+
+    #[test]
+    fn a_node_does_not_answer_for_another_one_that_had_its_address() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            target.hello.asked = "c".repeat(40);
+            let refusal = refusal(&target).await;
+            assert_eq!(refusal.why, format!("this is another node, {PRIMARY}"));
+            // So nobody takes this for a sign of life of the right one.
+            assert!(!refusal.is_up);
+
+            let (asked, of) = (target.hello.asked.clone(), REPLICA.to_owned());
+            let question = Question::CopyOf { asked, of }.to_bytes();
+            let (_, answer) = begin(&ctx, Preamble::QUESTION, &question).await;
+            assert_eq!(Has::from_bytes(&answer), None);
+            assert!(answer.is_empty());
+
+            target.hello.asked = PRIMARY.to_owned();
+            assert_eq!(target.connect().await, Ok(false));
         });
     }
 
@@ -1901,9 +1950,11 @@ pub(super) mod tests {
 
             send(&ctx, "SET a 1");
             raft.cut_off_for_test(true);
-            let refusal = refusal(&ctx).await;
+            let refusal = refusal(&Target::new(&ctx, 0, 1)).await;
             let why = "this node has no contact with the majority of the cluster";
             assert_eq!((refusal.why.as_str(), refusal.is_up), (why, false));
+            let replication = ctx.replication.as_ref().unwrap();
+            assert!(replication.last_hello(REPLICA).is_none(), "it is up");
             // Nothing can change any more. Who has a connection already still gets what has changed until now.
             assert_eq!(run(&ctx, 0, "SET b 1"), None);
             assert_eq!(target.changes().await, ["0 a"]);

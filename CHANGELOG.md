@@ -119,7 +119,7 @@ these three:
   that moment, and the rest of long replies, are no longer carried out or sent either.
 - A primary that was started again right after a crash went on with its last snapshot, and its
   replicas threw their newer copies away. Now it asks them first, and one that has more takes its
-  place.
+  place, also if it has got another address meanwhile.
 - A replica did not remove keys that had expired on its primary, so its memory grew without end. One
   that had stood still for a while could show old data for new.
 - A replica that is about to stop no longer confirms writes that are not in its last snapshot.
@@ -144,7 +144,7 @@ these three:
   get its log back (ADR-0041).
 - Two nodes that came back after a restart with the address of each other both served the slots of
   both, and so did a new node with the address of a lost one. What was written there was lost. A node
-  is only known by its id now.
+  is only known by its id now, also when a replica looks for its primary.
 - `CLUSTER MEET` with the new address of a node that the cluster knows already said `OK` and changed
   nothing, so clients were sent to the old address for ever. Now all nodes know the new one.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not

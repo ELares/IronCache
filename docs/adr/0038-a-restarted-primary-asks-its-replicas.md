@@ -84,3 +84,22 @@ much they have. If one of them has more, that one takes its place.**
 - A key that goes because its time is up does not count as a change any more. The deadline
   is part of what a replica has, so nothing is missing without that, and reads remove such
   keys even while the last snapshot is made. A replica would seem to have more than that.
+
+## Amendment (2026-12-28): a replica that is not at its address
+
+If nobody listened at the address of a replica, the primary took that for an answer: it
+is not running, so it has nothing. But a replica that has got another address, without the
+cluster having heard of it, has everything. Then all changes since the last snapshot were
+lost. Another node that had the address by now said that it had nothing, too.
+
+- The first message between two nodes about data says for which of them it is. If it is
+  another one, that one says so.
+- Whenever a replica connects to its primary, it says how much it has. A primary that was
+  started again still refuses to serve it, but takes note of that. So it hears from a
+  replica that it does not find itself.
+- If a replica is not at its address, the primary goes on without it as soon as the others
+  have not heard from it for 3 seconds. If it does not know what they have heard, it does so
+  when the replica has not come by itself for 2 seconds.
+
+So a primary whose replica is gone for good serves up to 3 seconds later after a start than
+before.
