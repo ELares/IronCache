@@ -228,7 +228,7 @@ pub(crate) mod tests {
     const SECRET: &[u8] = b"only the nodes know this";
 
     /// The end of the dialer and that of the listener.
-    async fn tcp() -> (TcpStream, TcpStream) {
+    pub(crate) async fn tcp() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dialer = TcpStream::connect(listener.local_addr().unwrap());
         let (dialer, accepted) = tokio::join!(dialer, listener.accept());

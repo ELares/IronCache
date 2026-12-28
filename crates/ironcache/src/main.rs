@@ -19,8 +19,9 @@ use cli::{Cli, Command};
 // tests can boot the real `run_server`; the binary consumes the same modules here.
 use ironcache::live_upgrade::{self, start::Program};
 use ironcache::metrics_http::{self, MetricsState, ReadyState};
+use ironcache::raft_boot;
 use ironcache::serve;
-use ironcache_config::{Config, ConfigOverlay};
+use ironcache_config::{Config, ConfigOverlay, TlsMode};
 use ironcache_observe::MetricsRegistry;
 use std::path::Path;
 use std::sync::Arc;
@@ -478,6 +479,7 @@ fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
     // Apply the K8s/k3s OOMKill guard so `check` reports the EFFECTIVE maxmemory the server will
     // boot with (an auto-derived cap under a cgroup memory limit), not the pre-derivation `0`.
     cfg.apply_cgroup_memory_guard();
+    check_certificates(&cfg)?;
     println!("ironcache check: configuration OK");
     println!("  bind        = {}:{}", cfg.bind, cfg.port);
     println!("  shards      = {}", cfg.shards);
@@ -580,6 +582,22 @@ fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
         }
     }
     print_allocator_check();
+    Ok(())
+}
+
+/// The server reads these files when it starts, and does not start if they are no good. A certificate that the other nodes
+/// refuse only at the moment is no error, but the log says so.
+fn check_certificates(cfg: &Config) -> anyhow::Result<()> {
+    if let (TlsMode::On, Some(cert), Some(key)) = (cfg.tls, &cfg.tls_cert_path, &cfg.tls_key_path) {
+        ironcache_runtime::build_server_config(&cert.to_string_lossy(), &key.to_string_lossy())
+            .context("the certificate for clients")?;
+    }
+    if cfg.cluster_tls == TlsMode::On {
+        raft_boot::build_cluster_security(cfg)?;
+    }
+    if let Some(doubt) = raft_boot::check_own_certificate(cfg)? {
+        tracing::warn!("ironcache: {doubt}");
+    }
     Ok(())
 }
 

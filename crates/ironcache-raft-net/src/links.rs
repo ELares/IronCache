@@ -23,6 +23,8 @@
 
 use core::time::Duration;
 use std::cell::RefCell;
+#[cfg(feature = "tls")]
+use std::net::IpAddr;
 use std::rc::Rc;
 
 use ironcache_clusterbus::{
@@ -52,8 +54,8 @@ const BYTES_PER_SECOND: usize = 1024 * 1024;
 /// How long to wait after an attempt that has failed.
 pub(crate) const PAUSE: Duration = Duration::from_millis(100);
 
-/// A node remembers of so many others what they have said about their address. There are never so many in a cluster, but
-/// anybody could say that.
+/// A node remembers of so many others what they have said about their address, or why they were refused. There are never so
+/// many in a cluster, but anybody could say something, or come.
 const MOST_TOLD: usize = 1_000;
 
 /// What did not work the last time. The next attempts fail for the same reason, many of them in a second, and the log is
@@ -74,6 +76,27 @@ impl Trouble {
     /// It works. Whether it did not before.
     pub(crate) fn end(&mut self) -> bool {
         self.0.take().is_some()
+    }
+}
+
+/// The same for the connections of others, whoever they are: what did not work the last time, for each address.
+#[cfg(feature = "tls")]
+#[derive(Default)]
+pub(crate) struct Refused(std::collections::BTreeMap<IpAddr, Trouble>);
+
+#[cfg(feature = "tls")]
+impl Refused {
+    /// The connection from this address is of no use, for this reason. Whether the log has to say so.
+    pub(crate) fn note(&mut self, from: IpAddr, why: &str) -> bool {
+        if self.0.len() >= MOST_TOLD && !self.0.contains_key(&from) {
+            self.0.clear();
+        }
+        self.0.entry(from).or_default().note(why)
+    }
+
+    /// A node at this address has come in.
+    pub(crate) fn end(&mut self, from: IpAddr) {
+        self.0.remove(&from);
     }
 }
 
@@ -431,6 +454,29 @@ mod tests {
 
     /// This confirms one message.
     const OK: &[u8] = b"+OK\r\n";
+
+    /// Whoever comes ten times a second with the wrong settings must not fill the log.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn the_log_names_a_reason_once_for_each_address() {
+        let [one, other] = [[127, 0, 0, 1], [10, 0, 0, 1]].map(IpAddr::from);
+        let mut refused = Refused::default();
+        assert!(refused.note(one, "another secret"));
+        assert!(!refused.note(one, "another secret"));
+        assert!(refused.note(other, "another secret"));
+        assert!(refused.note(one, "no TLS"));
+        assert!(!refused.note(other, "another secret"));
+        // One of them has come in, and later it does not any more.
+        refused.end(one);
+        assert!(!refused.note(other, "another secret"));
+        assert!(refused.note(one, "no TLS"));
+
+        // Anybody may come, from more addresses than there are nodes.
+        for i in 0..2 * MOST_TOLD as u32 {
+            assert!(refused.note(std::net::Ipv4Addr::from(i).into(), "a stranger"));
+            assert!(refused.0.len() <= MOST_TOLD);
+        }
+    }
 
     /// Run this where a link can have its task.
     fn run(test: impl Future<Output = ()>) {

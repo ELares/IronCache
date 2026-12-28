@@ -7,7 +7,7 @@ use ironcache_eviction::Policy;
 use ironcache_storage::changes::{Changed, listen};
 use ironcache_storage::{
     ActiveExpiry, Admit, CountingAccounting, ExpireWrite, Keyspace, MoveMode, NewValue,
-    NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    NewValueOwned, RmwAction, RmwEntry, RmwStep, SetValue, Store, UnixMillis,
 };
 use ironcache_store::ShardStore;
 use std::cell::RefCell;
@@ -170,6 +170,33 @@ fn a_key_whose_time_is_up_is_told_when_it_goes() {
     }
     assert_eq!(heard(), ["dropped left alone"]);
     assert_eq!(store.len(), 0);
+}
+
+/// It does not count as overwritten, whatever takes its place.
+#[test]
+fn a_key_whose_time_is_up_goes_before_something_takes_its_place() {
+    let mut store = store_with(&[]);
+    let puts: [fn(&mut ShardStore, UnixMillis); 3] = [
+        |store, now| {
+            store.upsert(0, b"k", NewValue::Bytes(b"new"), ExpireWrite::Clear, now);
+        },
+        |store, now| {
+            let mut members = <ShardStore>::new_set();
+            members.add(b"member", &store.encoding_thresholds());
+            store.put_set(0, b"k", members, now);
+        },
+        |store, now| store.put_zset(0, b"k", [(&b"member"[..], 1.0)].into_iter(), now),
+    ];
+    for put in puts {
+        for (now, expected) in [(NOW, &["k"][..]), (MUCH_LATER, &["dropped k", "k"])] {
+            set(&mut store, "k", ExpireWrite::Set(LATER));
+            store.take_lazy_expired();
+            heard();
+            put(&mut store, now);
+            assert_eq!(heard(), expected);
+            assert_eq!(store.take_lazy_expired(), expected.len() as u64 - 1);
+        }
+    }
 }
 
 /// It only hides such a key, and its primary says when to remove it.

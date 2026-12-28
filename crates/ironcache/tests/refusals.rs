@@ -93,6 +93,57 @@ fn a_node_of_a_cluster_does_not_start_without_its_port_or_its_log() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The other nodes would refuse this certificate. The node would wait for them for ever, and `check` says so before.
+#[test]
+fn a_node_with_a_certificate_that_is_no_good_does_not_start() {
+    let dir = std::env::temp_dir().join(format!("ironcache-certificate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("node.toml");
+    let port = common::port_for_node();
+    let certificates = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../ironcache-runtime/tests/tls/cluster"
+    );
+    let error_with = |command: &str, settings: String| {
+        let id = "a".repeat(40);
+        let text = format!(
+            "port = {port}\nshards = 1\ndata_dir = '{}'\n{settings}\n\
+             cluster_enabled = true\ncluster_mode = 'raft'\ncluster_announce_id = '{id}'\n\
+             [[cluster_topology.nodes]]\n\
+             id = '{id}'\nhost = '127.0.0.1'\nport = {port}\nslots = [[0, 16383]]\n",
+            dir.join("data").display()
+        );
+        std::fs::write(&config, text).unwrap();
+        let options = [command, "--metrics-addr", "off", "--config"];
+        error_of(Command::new(PROGRAM).args(options).arg(&config))
+    };
+    let between_nodes = |certificate: &str, key: &str| {
+        format!(
+            "cluster_secret = 'only the nodes know this'\ncluster_tls = 'on'\n\
+             cluster_tls_cert_path = '{certificates}/{certificate}.pem'\n\
+             cluster_tls_key_path = '{certificates}/{key}.pem'\n\
+             cluster_ca_path = '{certificates}/{certificate}.pem'"
+        )
+    };
+    for command in ["check", "server"] {
+        let said = error_with(command, between_nodes("authority", "authority"));
+        assert!(
+            said.contains("is no good for the other nodes"),
+            "{command}: {said}"
+        );
+        assert!(said.contains("CA:TRUE"), "{command}: {said}");
+        let said = error_with(command, between_nodes("node", "next"));
+        assert!(said.contains("cluster TLS"), "{command}: {said}");
+        let for_clients = format!(
+            "tls = 'on'\ntls_cert_path = '{certificates}/node.pem'\n\
+             tls_key_path = '{certificates}/next.pem'"
+        );
+        let said = error_with(command, for_clients);
+        assert!(said.contains("rustls rejected"), "{command}: {said}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn a_config_file_that_is_named_has_to_exist() {
     let file = std::env::temp_dir().join("ironcache-there-is-no-such-file.toml");

@@ -308,10 +308,10 @@ user a connection authenticated as.
 binding a port and prints it: `bind`, `shards`, `runtime`, `databases`, `persist-cpu`
 (the #589 save-thread pin; `off (no pin)` by default), `maxmemory`,
 `policy`, `requirepass` (set/unset), `tls`, and the live `allocator` line. A malformed
-`maxmemory`, a bad `maxmemory-policy`, or an unresolvable overlay fails here with a clear
-error instead of at boot (`crates/ironcache/src/main.rs` `cmd_check`). Run it before every
-deploy and after every config edit. `ironcache config` prints the same resolved config in
-TOML form.
+`maxmemory`, a bad `maxmemory-policy`, an unresolvable overlay, or a certificate that is no
+good for `tls` or `cluster_tls` fails here with a clear error instead of at boot
+(`crates/ironcache/src/main.rs` `cmd_check`). Run it before every deploy and after every
+config edit. `ironcache config` prints the same resolved config in TOML form.
 
 ---
 
@@ -475,6 +475,10 @@ indexed below with the file that emits them. Message text is verbatim.
 - `the cluster's log in '<file>': <reason>` -- the server does not start. If it can't write to its `data_dir`, fix
   permissions / the mount. If the log or the snapshot beside it is damaged, or not complete:
   [A damaged log of the cluster](#a-damaged-log-of-the-cluster).
+- `the certificate in cluster_tls_cert_path = '<file>' is no good for the other nodes: <reason>` -- the server does not
+  start, because no other node would ever accept this certificate. As a WARN: the server has started, but the others refuse
+  it for now. It has expired, or is not valid yet, or no authority in `cluster_ca_path` has signed it. `docs/TLS.md` says
+  how to make a good one, and how to replace the one of a running cluster.
 - WARN `only programs on this machine can reach this node, but the nodes of its cluster are not all on one machine: set
   bind` (fields `bind`, `host`) -- the others can't connect to this node, and it says `cluster_state:fail` sooner or
   later. Set `bind` to the address of its machine, or to `0.0.0.0`.
@@ -517,7 +521,9 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `raft cluster-bus: another node can't be reached` (fields `node`, `why`), later INFO `raft
   cluster-bus: another node can be reached again` -> it is down, hangs, or is cut off, its name does not
   resolve, or the `handshake` has failed: then the two have another `cluster_secret`, another
-  `cluster_tls`, or different versions. Or it says `this is node ..., not ...` (the first 16 digits of
+  `cluster_tls`, or different versions. With `invalid peer certificate`, this node does not accept the
+  certificate of the other one: `cluster_ca_path` has to have the authority that has signed it
+  (`docs/TLS.md`). Or it says `this is node ..., not ...` (the first 16 digits of
   their ids): another node is at this address, so look at the topology in the configurations. If the node
   may be at more than one address, `why` has the reason for each of them. It is tried again all the time,
   and the log says so again only when the reason changes. For `this node belongs to the cluster ..., not to ...`,
@@ -527,6 +533,10 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `raft cluster-bus: a node of another cluster sends messages to this one, which does not take them`
   (fields `node`, `address`, `its_cluster`, `this_cluster`) -> [A node of another
   cluster](#a-node-of-another-cluster). It says so once for each such node.
+- WARN `raft cluster-bus: the handshake with another node has failed` (fields `from`, `why`) -> somebody at this
+  address has connected, and does not know the `cluster_secret`, or has another `cluster_tls` or another version. With
+  `the other node refuses the certificate of this one`, look at `cluster_tls_cert_path` here and at `cluster_ca_path`
+  there. The log names a reason once for each address, until a node from there has come in.
 - WARN `raft cluster-bus: can't take the connection of another node` (field `why`) -> too many open files,
   most likely; it tries again.
 - WARN `raft: there was nothing in the log of this node, so it waits until all nodes in its configuration are there, and

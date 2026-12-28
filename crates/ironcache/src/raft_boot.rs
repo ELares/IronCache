@@ -48,15 +48,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
-use ironcache_config::{ClusterTopology, Config, TlsMode};
+use ironcache_config::{ClusterMode, ClusterTopology, Config, TlsMode};
 use ironcache_env::SystemEnv;
 use ironcache_raft::{NodeId, RaftConfig, RaftNode, RaftStorage};
 use ironcache_raft_net::{
     ConfigSm, FileStorage, IsAtWork, NodeHandle, RaftClusterBusNode, RaftHandle,
     run_listener_secure,
 };
-use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
+use ironcache_runtime::{Judgement, TokioRuntime, judge_cluster_certificate};
 
 pub use ironcache_clusterbus::bus_port;
 
@@ -152,11 +152,9 @@ fn node_id_map(topo: &ClusterTopology) -> BTreeMap<String, NodeId> {
 /// client-listener TLS boot, which also fails boot loudly on a bad cert rather than starting a
 /// listener that rejects every peer.
 ///
-/// `pub(crate)`: the connections over which nodes copy each other's data ([`crate::replication`]) are protected
-/// in the same way as the bus, from the same `cluster_tls`/`cluster_secret`/cert/key/CA config.
-pub(crate) fn build_cluster_security(
-    config: &Config,
-) -> Result<Option<ClusterSecurity>, BootError> {
+/// The connections over which nodes copy each other's data ([`crate::replication`]) are protected in the same way as the
+/// bus, from the same `cluster_tls`/`cluster_secret`/cert/key/CA config.
+pub fn build_cluster_security(config: &Config) -> Result<Option<ClusterSecurity>, BootError> {
     let tls_on = config.cluster_tls == TlsMode::On;
     let secret = config
         .cluster_secret
@@ -200,6 +198,36 @@ pub(crate) fn build_cluster_security(
         (None, None)
     };
     Ok(Some(ClusterSecurity::new(connector, acceptor, secret)))
+}
+
+/// Look at the certificate that this node shows the others as they do it. A node that none of them can reach would wait for
+/// ever, and only the others would know why. If they refuse it, but not for good, the reason is returned.
+///
+/// # Errors
+///
+/// They always refuse this certificate, or something is wrong with one of the files.
+pub fn check_own_certificate(config: &Config) -> Result<Option<String>, BootError> {
+    let is_in_use = config.cluster_enabled
+        && config.cluster_mode == ClusterMode::Raft
+        && config.cluster_tls == TlsMode::On;
+    let files = (&config.cluster_tls_cert_path, &config.cluster_ca_path);
+    // Nodes without authorities take any certificate (`cluster_tls_insecure_skip_verify`).
+    let (true, (Some(own), Some(authorities))) = (is_in_use, files) else {
+        return Ok(None);
+    };
+    let own = own.to_string_lossy();
+    let judgement = judge_cluster_certificate(&own, &authorities.to_string_lossy())
+        .map_err(|e| BootError(format!("the files for cluster_tls: {e}")))?;
+    let no_good = |why| {
+        format!(
+            "the certificate in cluster_tls_cert_path = '{own}' is no good for the other nodes: {why}"
+        )
+    };
+    match judgement {
+        Judgement::Good => Ok(None),
+        Judgement::NotNow(why) => Ok(Some(no_good(why))),
+        Judgement::Never(why) => Err(BootError(no_good(why))),
+    }
 }
 
 /// Wire up the raft-mode control plane for THIS node. Called only from the raft-mode branch of
@@ -636,6 +664,52 @@ mod tests {
     use super::*;
     use ironcache_config::{ClusterNode, ClusterTopology};
     use ironcache_raft::{EntryPayload, LogEntry, MemStorage};
+
+    #[test]
+    fn a_node_looks_at_its_own_certificate_before_it_shows_it_to_others() {
+        let folder =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ironcache-runtime/tests/tls/cluster");
+        let with = |name: &str| {
+            let file = Some(folder.join(name).with_extension("pem"));
+            Config {
+                cluster_enabled: true,
+                cluster_mode: ClusterMode::Raft,
+                cluster_tls: TlsMode::On,
+                cluster_tls_cert_path: file.clone(),
+                cluster_ca_path: file,
+                ..Config::default()
+            }
+        };
+        assert_eq!(check_own_certificate(&with("node")).unwrap(), None);
+        let doubt = check_own_certificate(&with("expired")).unwrap().unwrap();
+        assert!(
+            doubt.contains("expired.pem") && doubt.contains("certificate expired"),
+            "{doubt}"
+        );
+        let error = check_own_certificate(&with("authority"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("authority.pem") && error.contains("CA:TRUE"),
+            "{error}"
+        );
+        let error = check_own_certificate(&with("no-such-file"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no-such-file.pem"), "{error}");
+
+        // Nobody looks at it.
+        for change in [
+            (|config| config.cluster_tls = TlsMode::Off) as fn(&mut Config),
+            |config| config.cluster_mode = ClusterMode::Static,
+            |config| config.cluster_enabled = false,
+            |config| config.cluster_ca_path = None,
+        ] {
+            let mut config = with("authority");
+            change(&mut config);
+            assert_eq!(check_own_certificate(&config).unwrap(), None);
+        }
+    }
 
     fn topo() -> ClusterTopology {
         ClusterTopology {

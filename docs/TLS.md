@@ -67,12 +67,17 @@ key). IronCache accepts PKCS#8, RSA (PKCS#1), and SEC1 (EC) private keys.
 openssl req -x509 -newkey rsa:4096 -sha256 -days 365 -nodes \
   -keyout server.key.pem -out server.cert.pem \
   -subj "/CN=my-ironcache" \
-  -addext "subjectAltName=DNS:my-ironcache,IP:127.0.0.1"
+  -addext "subjectAltName=DNS:my-ironcache,IP:127.0.0.1" \
+  -addext "basicConstraints=critical,CA:FALSE"
 ```
 
 `server.cert.pem` is the cert chain (leaf first, then any intermediates);
 `server.key.pem` is the matching private key. Clients must trust `server.cert.pem`
 (or its issuing CA).
+
+Do not leave out the last option. Without it, `openssl req -x509` marks the certificate as
+that of an authority (`CA:TRUE`). `redis-cli` takes such a one from a server, but not every
+TLS library does. rustls refuses it, for example, and so do the nodes of a cluster (below).
 
 ### A cluster CA + a shared cluster cert (for `cluster_tls`)
 
@@ -86,13 +91,23 @@ as both the presented cert AND the CA that verifies it (it verifies against itse
 openssl req -x509 -newkey rsa:4096 -sha256 -days 365 -nodes \
   -keyout cluster.key.pem -out cluster.cert.pem \
   -subj "/CN=ironcache-cluster" \
-  -addext "subjectAltName=DNS:ironcache-cluster"
+  -addext "subjectAltName=DNS:ironcache-cluster" \
+  -addext "basicConstraints=critical,CA:FALSE"
 ```
 
 Distribute `cluster.cert.pem` + `cluster.key.pem` to every node and point BOTH
-`cluster_tls_cert_path` and `cluster_ca_path` at `cluster.cert.pem`. (For a stricter
-posture, run a real CA and issue a distinct cert per node, all signed by the CA
-`cluster.cert.pem`.)
+`cluster_tls_cert_path` and `cluster_ca_path` at `cluster.cert.pem`.
+
+For a stricter posture, run a real CA, and issue a distinct cert per node. Then
+`cluster_ca_path` is the cert of the CA. The cert of a node needs the name
+`ironcache-cluster` (`subjectAltName`), must not be marked as that of an authority, and if it
+has an `extendedKeyUsage`, `serverAuth` has to be one of them.
+
+A node looks at its own cert when it starts, as the other nodes will. If they would refuse it
+in any case, it does not start and says why. If it has expired, or is not valid yet, or no
+authority in `cluster_ca_path` has signed it, the log has a warning. `ironcache check` says the
+same, so you can try new files before a restart (`crates/ironcache/src/raft_boot.rs`,
+`check_own_certificate`).
 
 ## 2. Enable TLS on the public client port
 
@@ -222,16 +237,35 @@ themselves, restart with the new config.
 The intra-cluster (`cluster_tls`) acceptor + connector are still built ONCE at boot and
 cloned onto every dial / accept (`crates/ironcache/src/raft_boot.rs`,
 `build_cluster_security`); `SIGHUP` does NOT reload them (extending the same `ArcSwap`
-mechanism to the bus + repl dials is a documented follow-up). To rotate a cluster cert:
+mechanism to the bus + repl dials is a documented follow-up). So a node needs a restart to use
+other files. Restart one node after the other, and go on only when `/readyz` of the last one
+says that it is ready again.
 
-1. Write the new cert + key to the configured cluster paths.
-2. Restart the node. In a cluster, do a ROLLING restart (one node at a time), waiting for
-   each node to rejoin and report healthy before moving on, so the cluster stays available.
-   Because the cluster peer identity rests on the `cluster_secret` (and the CA), a node
-   presenting a NEW cert signed by the SAME cluster CA is accepted by peers that have not
-   yet rotated, which lets a rolling cert rotation proceed without a flag-day.
+A node accepts what an authority in its `cluster_ca_path` has signed. That file may have more
+than one of them.
 
-Plan rotations before expiry either way (a cert past its validity fails new handshakes).
+**If a CA has signed the certs of the nodes,** and signs the new ones too: write the new cert +
+key of a node to the configured paths, and restart it. The others accept both.
+
+**If all nodes have the same self-signed cert,** the new one is a new authority. A node that
+only knows one of the two refuses the nodes with the other one, and they refuse it. So all
+nodes have to know both, before the first one shows the new cert:
+
+1. Write both certs into one file (`cat old.cert.pem new.cert.pem > cluster.ca.pem`). On each
+   node, set `cluster_ca_path` to that file, and restart it.
+2. When all of them are back: on each node, write the new cert + key to
+   `cluster_tls_cert_path` and `cluster_tls_key_path`, and restart it.
+3. When all of them have the new cert, `cluster_ca_path` can be the new cert alone. That is
+   only needed if somebody else may have the old key.
+
+A change of the CA goes the same way: first both authorities everywhere, then the certs, and
+at the end only the new authority. With the Helm chart, the three steps are values of
+`clusterTls`: first `ca`, then `cert` and `key`, then `ca` again. Its pods do not restart on
+their own when only these values change (`kubectl rollout restart statefulset <name>`).
+
+Rotate before the old cert expires. From then on, no node accepts a new connection to a node
+with this cert. The nodes keep the connections that they have, so nobody may notice until the
+next restart.
 
 ## 5. Version and cipher floor
 

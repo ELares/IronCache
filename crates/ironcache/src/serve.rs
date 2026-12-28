@@ -689,6 +689,9 @@ pub fn run_server_observed(
         };
         // Until this node may act on what the cluster has decided, that is only in the second one.
         let (shared, applied) = (empty(), empty());
+        if let Some(doubt) = crate::raft_boot::check_own_certificate(config)? {
+            tracing::warn!("ironcache: {doubt}");
+        }
         // Something may be wrong with this. Then the others should not see this node at all.
         let setup = crate::replication::Setup::new(config, Arc::clone(&applied))?;
         replication_setup = Some(Arc::new(setup));
