@@ -7,7 +7,7 @@
 
 use ironcache_storage::{
     DataType, Encoding, EncodingThresholds, ExpireWrite, Keyspace, ListValue, MoveMode,
-    MoveOutcome, NewValue, ScanCursor, Store, UnixMillis,
+    MoveOutcome, NewValue, NewValueOwned, ScanCursor, Store, UnixMillis,
 };
 use ironcache_store::kvobj::{KvObj, ListVal};
 use ironcache_store::{ShardStore, seed_hashes};
@@ -395,6 +395,41 @@ fn rename_preserves_value_encoding_and_ttl() {
         s.read(0, b"dst", UnixMillis(50_001)).is_none(),
         "expired past deadline"
     );
+}
+
+/// A collection can be large. One that gets another name, or goes to another database, is not copied: it
+/// is the same object, at the same place in memory. Only a COPY makes another one.
+#[test]
+fn a_renamed_collection_is_the_same_object() {
+    let names = || (0..2_000).map(|n: u32| n.to_string().into_bytes());
+    let deadline = Some(UnixMillis(50_000));
+    for value in [
+        NewValueOwned::List(names().collect()),
+        NewValueOwned::Set(names().collect()),
+        NewValueOwned::Hash(names().map(|name| (name.clone(), name)).collect()),
+        NewValueOwned::ZSet(names().map(|name| (name, 1.0)).collect()),
+    ] {
+        let mut s = store();
+        let value = KvObj::from_new_owned(b"a", value, deadline, &EncodingThresholds::defaults());
+        s.insert_object(0, value);
+        let place = |s: &ShardStore, db, key: &[u8]| {
+            let entry = s.peek(db, key)?;
+            assert_eq!(entry.expire_at(), deadline);
+            Some(std::ptr::from_ref(entry.as_coll_val().unwrap()))
+        };
+        let at = place(&s, 0, b"a");
+        assert!(at.is_some());
+
+        let renamed = s.move_object(0, b"a", 0, b"b", MoveMode::Rename, true, NOW);
+        assert_eq!((renamed, place(&s, 0, b"b")), (MoveOutcome::Moved, at));
+        let moved = s.move_object(0, b"b", 1, b"b", MoveMode::Rename, true, NOW);
+        assert_eq!((moved, place(&s, 1, b"b")), (MoveOutcome::Moved, at));
+        assert_eq!((place(&s, 0, b"a"), place(&s, 0, b"b")), (None, None));
+
+        let copied = s.move_object(1, b"b", 1, b"c", MoveMode::Copy, true, NOW);
+        assert_eq!((copied, place(&s, 1, b"b")), (MoveOutcome::Copied, at));
+        assert!(![None, at].contains(&place(&s, 1, b"c")));
+    }
 }
 
 #[test]
