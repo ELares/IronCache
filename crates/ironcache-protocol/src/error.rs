@@ -936,6 +936,15 @@ impl ErrorReply {
         ErrorReply::err("One or more scores can't be converted into double")
     }
 
+    /// The reply to a SORT whose patterns find so much that it would take more than `megabytes` of memory. Redis has no
+    /// limit there.
+    #[must_use]
+    pub fn sort_finds_too_much(megabytes: usize) -> Self {
+        ErrorReply::err(format!(
+            "What the BY or the GETs of this SORT find takes more than {megabytes} MB"
+        ))
+    }
+
     /// The reply of Redis in cluster mode to a SORT whose `option`, `BY` or `GET`, has a pattern that can
     /// lead to keys in another slot than that of the source. Byte-exact.
     #[must_use]

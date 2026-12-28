@@ -489,18 +489,21 @@ pub fn cmd_hstrlen<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     })
 }
 
-/// The value of one field, for a `SORT` that leads to `key->field`. A key that is not a hash has none either.
-pub(crate) fn value_of_field<S: Store>(
+/// Look at the value of one field, for a `SORT` that leads to `key->field`. A key that is not a hash has none either.
+pub(crate) fn look_at_field<S: Store, T>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     key: &[u8],
     field: &[u8],
-) -> Option<Vec<u8>> {
-    match read_hash(store, db, now, key, |hash| bulk_or_nil(hash.get(field))) {
-        Value::BulkString(Some(value)) => Some(value.into()),
-        _ => None,
-    }
+    look: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    let mut seen = None;
+    read_hash(store, db, now, key, |hash| {
+        seen = hash.get(field).map(look);
+        Value::Null
+    });
+    seen
 }
 
 // ---------------------------------------------------------------------------

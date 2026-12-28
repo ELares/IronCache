@@ -95,6 +95,10 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
 - **Commands take any keys of a node.** The keys of one command may be on any shard, and those that a
   `SORT` finds with its `BY` and `GET` patterns too. Commands that write somewhere what they have read
   elsewhere (`RENAME`, `SMOVE`, `LMOVE`, `SINTERSTORE`, `MSETNX`, `LMPOP`, ...) are atomic.
+- **What a short command may take has a limit.** `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` with a
+  negative count refuse replies over 512 MB, and `SORT` does the same with what its `BY` or its `GET`s
+  find. (Each result counts as 128 bytes and its own length: that is about four million short ones.)
+  Redis goes on until the memory is used up.
 - **`MGET`, `MSET`, `DEL` and commands that only read are atomic per shard.** Another client may see
   some keys of an `MSET` before the others, and `SINTER` may see one set before a change or a
   transaction and another one after it. Send them in a `MULTI` where that matters

@@ -13,7 +13,7 @@ use crate::shards::{Here, Shards};
 use bytes::Bytes;
 use ironcache_protocol::ErrorReply;
 use ironcache_server::cmd_sort::{
-    Pattern, Sort, look_up, read_elements, reply_sorted, store_sorted,
+    Pattern, Room, Sort, look_up, read_elements, reply_sorted, store_sorted,
 };
 use ironcache_server::{Request, Value};
 
@@ -35,9 +35,11 @@ pub(crate) async fn sort(
         inbox: &inbox,
         ..shards
     };
-    let weights = look_up_all(shards, sort.weighed_by(), &elements.all).await?;
+    let room = sort.room_for_weights(&elements.all)?;
+    let weights = look_up_all(shards, sort.weighed_by(), &elements.all, room).await?;
     let elements = sort.order(elements, weights.into_iter().next())?;
-    let found = look_up_all(shards, sort.looks_up(), &elements).await?;
+    let room = sort.room_for_gets(&elements)?;
+    let found = look_up_all(shards, sort.looks_up(), &elements, room).await?;
     let result = sort.result(elements, found);
     match &sort.destination {
         None => Ok(reply_sorted(result)),
@@ -50,11 +52,12 @@ pub(crate) async fn sort(
     }
 }
 
-/// Look up what each of `patterns` leads to from each of `elements`.
+/// Look up what each of `patterns` leads to from each of `elements`, as long as there is `room`.
 async fn look_up_all(
     shards: Shards<'_>,
     patterns: impl IntoIterator<Item = &Pattern>,
     elements: &[Vec<u8>],
+    room: Room,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, ErrorReply> {
     let patterns: Vec<&Pattern> = patterns.into_iter().collect();
     let mut keys = Vec::with_capacity(patterns.len() * elements.len());
@@ -64,10 +67,11 @@ async fn look_up_all(
             keys.push((key, pattern.field().cloned()));
         }
     }
-    let read = |here: &mut Here<'_>, key: &Bytes, field: &Option<Bytes>| {
-        look_up(here.store, here.db, here.now, key, field.as_deref())
+    let read = move |here: &mut Here<'_>, key: &Bytes, field: &Option<Bytes>| {
+        look_up(here.store, here.db, here.now, key, field.as_deref(), &room)
     };
-    let mut found = shards.read_each(keys, read).await?.into_iter();
+    let found = shards.read_each(keys, read).await?.into_iter();
+    let mut found = found.collect::<Result<Vec<_>, _>>()?.into_iter();
     Ok(patterns
         .iter()
         .map(|_| found.by_ref().take(elements.len()).collect())

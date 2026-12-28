@@ -29,8 +29,14 @@
 //!   they are in both when the weights are numbers.
 //!
 //! Text is compared byte by byte, which is what Redis does in the C locale.
+//!
+//! ## What it may take
+//!
+//! The elements of one key are not many times more than what is stored. What the patterns find can be: an element can
+//! be in a list a million times and lead to the same large value each time, and there can be a million `GET`s. So there
+//! is a limit for that ([`Room`]), and beyond it the command is refused. Redis has none.
 
-use crate::cmd_hash::value_of_field;
+use crate::cmd_hash::look_at_field;
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{ascii_upper, parse_i64, parse_score};
 use bytes::Bytes;
@@ -39,6 +45,41 @@ use ironcache_protocol::{ErrorReply, Request, Value, key_slot};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValueOwned, RmwAction, RmwStep, Store, UnixMillis,
 };
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// The most memory that a `SORT` may take for what its `BY` finds, and after that for what its `GET`s find.
+const MOST_FOUND: usize = 512 * 1024 * 1024;
+
+/// About what one thing that is found takes besides its own bytes, until it has been sent.
+const PER_THING: usize = 128;
+
+/// How much more a `SORT` may find. All shards that look something up for it at the same time share this.
+#[derive(Debug, Clone)]
+pub struct Room(Arc<AtomicUsize>);
+
+/// It has found more than it may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooMuch;
+
+impl From<TooMuch> for ErrorReply {
+    fn from(_: TooMuch) -> Self {
+        ErrorReply::sort_finds_too_much(MOST_FOUND / 1024 / 1024)
+    }
+}
+
+impl Room {
+    fn new(bytes: usize) -> Self {
+        Room(Arc::new(AtomicUsize::new(bytes)))
+    }
+
+    /// Take so many bytes of it, before they are used.
+    fn take(&self, bytes: usize) -> Result<(), TooMuch> {
+        let take = |left: usize| left.checked_sub(bytes);
+        let taken = (self.0).fetch_update(Ordering::Relaxed, Ordering::Relaxed, take);
+        taken.map(|_| ()).map_err(|_| TooMuch)
+    }
+}
 
 /// A `BY` or `GET` pattern that leads from an element to a key: the element takes the place of the first
 /// `*`.
@@ -94,11 +135,12 @@ impl Pattern {
         db: u32,
         now: UnixMillis,
         elements: &[Vec<u8>],
-    ) -> Vec<Option<Vec<u8>>> {
+        room: &Room,
+    ) -> Result<Vec<Option<Vec<u8>>>, TooMuch> {
         let field = self.field.as_deref();
         elements
             .iter()
-            .map(|element| look_up(store, db, now, &self.key_for(element), field))
+            .map(|element| look_up(store, db, now, &self.key_for(element), field, room))
             .collect()
     }
 }
@@ -140,6 +182,8 @@ pub struct Sort {
     limit: (i64, i64),
     descending: bool,
     alpha: bool,
+    /// [`MOST_FOUND`]
+    most_found: usize,
 }
 
 /// The elements to sort, in the order in which their key has them.
@@ -168,6 +212,7 @@ impl Sort {
             limit: (0, -1),
             descending: false,
             alpha: false,
+            most_found: MOST_FOUND,
         };
         let stays_in_slot = |option, target: &Target| match target.pattern() {
             Some(pattern) if in_cluster && pattern.slot() != Some(key_slot(source)) => {
@@ -216,6 +261,34 @@ impl Sort {
     /// The patterns of all `GET`s that lead somewhere, in their order.
     pub fn looks_up(&self) -> impl Iterator<Item = &Pattern> {
         self.gets.iter().filter_map(Target::pattern)
+    }
+
+    /// The room for what [`Self::weighed_by`] finds for `elements`.
+    pub fn room_for_weights(&self, elements: &[Vec<u8>]) -> Result<Room, TooMuch> {
+        let by = self.weighed_by().map(|_| &self.by);
+        self.room_for(by, elements)
+    }
+
+    /// The room for what the `GET`s find for `elements`.
+    pub fn room_for_gets(&self, elements: &[Vec<u8>]) -> Result<Room, TooMuch> {
+        self.room_for(&self.gets, elements)
+    }
+
+    /// The room for what `targets` find for each of `elements`. What does not depend on the values is taken already.
+    fn room_for<'a>(
+        &self,
+        targets: impl IntoIterator<Item = &'a Target>,
+        elements: &[Vec<u8>],
+    ) -> Result<Room, TooMuch> {
+        let room = Room::new(self.most_found);
+        let bytes: usize = elements.iter().map(Vec::len).sum();
+        for target in targets {
+            // The element is in the name of a key, or in the result.
+            let around = (target.pattern()).map_or(0, |its| its.before.len() + its.after.len());
+            let without = elements.len().saturating_mul(PER_THING + around);
+            room.take(without.saturating_add(bytes))?;
+        }
+        Ok(room)
     }
 
     /// Sort the elements and apply the `LIMIT`. `weights` is what [`look_up`] found for
@@ -283,7 +356,7 @@ impl Sort {
     }
 
     /// Put the result together: what each `GET` finds for each element, or without any the elements.
-    /// `found` is what [`look_up`] found for each pattern of [`Self::looks_up`].
+    /// `found` is what [`look_up`] found for each pattern of [`Self::looks_up`], within [`Self::room_for_gets`].
     #[must_use]
     pub fn result(
         &self,
@@ -344,21 +417,25 @@ pub fn read_elements<S: Store>(
 }
 
 /// Find the value of `key`: that of a string, or with a `field` that of the field of a hash. A key that
-/// does not exist has none, and neither has one that holds something else.
+/// does not exist has none, and neither has one that holds something else. It is only copied if there is `room`.
 pub fn look_up<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     key: &[u8],
     field: Option<&[u8]>,
-) -> Option<Vec<u8>> {
-    match field {
+    room: &Room,
+) -> Result<Option<Vec<u8>>, TooMuch> {
+    let copy = |value: &[u8]| room.take(value.len()).map(|()| value.to_vec());
+    let found = match field {
         None => {
-            let value = store.read(db, key, now)?;
-            (value.data_type() == DataType::String).then(|| value.as_bytes().to_vec())
+            let value = store.read(db, key, now);
+            let value = value.filter(|value| value.data_type() == DataType::String);
+            value.map(|value| copy(value.as_bytes()))
         }
-        Some(field) => value_of_field(store, db, now, key, field),
-    }
+        Some(field) => look_at_field(store, db, now, key, field, copy),
+    };
+    found.transpose()
 }
 
 /// The reply of a `SORT` without `STORE`.
@@ -407,14 +484,17 @@ fn sort_here<S: Store>(
     sort: &Sort,
 ) -> Result<Value, ErrorReply> {
     let elements = read_elements(store, db, now, &sort.source)?;
-    let weights = sort
-        .weighed_by()
-        .map(|pattern| pattern.look_up(store, db, now, &elements.all));
-    let elements = sort.order(elements, weights)?;
-    let found = sort.looks_up();
-    let found = found
-        .map(|pattern| pattern.look_up(store, db, now, &elements))
-        .collect();
+    let mut look_up_all =
+        |patterns: &mut dyn Iterator<Item = &Pattern>, elements: &[_], room: &_| {
+            patterns
+                .map(|pattern| pattern.look_up(store, db, now, elements, room))
+                .collect::<Result<Vec<_>, _>>()
+        };
+    let room = sort.room_for_weights(&elements.all)?;
+    let weights = look_up_all(&mut sort.weighed_by().into_iter(), &elements.all, &room)?;
+    let elements = sort.order(elements, weights.into_iter().next())?;
+    let room = sort.room_for_gets(&elements)?;
+    let found = look_up_all(&mut sort.looks_up(), &elements, &room)?;
     let result = sort.result(elements, found);
     Ok(match &sort.destination {
         Some(destination) => store_sorted(store, db, now, destination, result),
@@ -719,5 +799,61 @@ mod tests {
             [None, some("2"), None, some("b2")],
         ];
         assert_eq!(result, expected.concat());
+    }
+
+    #[test]
+    fn all_shards_take_from_the_same_room() {
+        let room = Room::new(10);
+        let of_another_shard = room.clone();
+        assert_eq!(of_another_shard.take(6), Ok(()));
+        assert_eq!(room.take(5), Err(TooMuch));
+        assert_eq!(room.take(4), Ok(()));
+        assert_eq!(of_another_shard.take(1), Err(TooMuch));
+    }
+
+    /// One element that is in a list a hundred times, and leads to a thousand bytes each time.
+    #[test]
+    fn what_the_patterns_find_has_a_limit() {
+        let (mut store, now) = (ironcache_store::ShardStore::new(1), UnixMillis(0));
+        for (key, value) in [
+            ("l", NewValueOwned::list(vec![b"1".to_vec(); 100])),
+            (
+                "h_1",
+                NewValueOwned::hash(vec![(b"f".to_vec(), vec![b'v'; 1000])]),
+            ),
+            ("big_1", NewValueOwned::bytes(vec![b'v'; 1000])),
+        ] {
+            store.rmw(0, key.as_bytes(), now, |_| RmwStep {
+                action: RmwAction::Replace(value),
+                expire: ExpireWrite::Clear,
+                reply: (),
+            });
+        }
+
+        // For each of a hundred: the room for a thing, the element, what is around it in the name of the key, and the
+        // value that is found.
+        let hundred = |around: usize, value: usize| 100 * (PER_THING + 1 + around + value);
+        for (command, needs) in [
+            ("SORT l GET big_*", hundred(4, 1000)),
+            ("SORT l GET h_*->f", hundred(2, 1000)),
+            ("SORT l GET none_*", hundred(5, 0)),
+            ("SORT l BY big_* ALPHA", hundred(4, 1000)),
+            ("SORT l BY big_* ALPHA GET #", hundred(4, 1000)),
+            ("SORT l GET # GET #", 2 * hundred(0, 0)),
+            ("SORT l GET big_* GET x", hundred(4, 1000) + hundred(0, 0)),
+            ("SORT l LIMIT 5 10 GET big_*", hundred(4, 1000) / 10),
+            // This is no more than what there is anyway.
+            ("SORT l", 0),
+            ("SORT l BY x STORE d", 0),
+        ] {
+            let mut sort = Sort::parse(&request(command), true, false).unwrap();
+            sort.most_found = needs;
+            assert!(sort_here(&mut store, 0, now, &sort).is_ok(), "{command}");
+            if needs > 0 {
+                sort.most_found -= 1;
+                let refused = sort_here(&mut store, 0, now, &sort).unwrap_err();
+                assert_eq!(refused, TooMuch.into(), "{command}");
+            }
+        }
     }
 }
