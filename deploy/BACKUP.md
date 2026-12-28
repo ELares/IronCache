@@ -287,8 +287,10 @@ backups tagged with the IronCache version that produced them.
 
 The start says so in the log and in INFO (`snapshot_load_status:incomplete`), and serves what it could
 load. Most often a file was not copied, or was cut off. Nothing is lost by this: what you have restored is
-kept in a folder in the `data_dir`. Stop the server with `SHUTDOWN NOSAVE`, delete `dump.manifest` and
-`dump-shard-*`, and restore again.
+kept in a folder in the `data_dir`. Stop the server so that nothing starts it again (`kubectl scale` to 0
+pods, `docker compose stop`, or `systemctl stop ironcache.socket ironcache.service`), delete `dump.manifest`
+and `dump-shard-*` after that, and restore again. After a `SHUTDOWN` it would be back before you have
+copied the first file.
 
 ---
 

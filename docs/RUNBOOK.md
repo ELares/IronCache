@@ -761,10 +761,12 @@ restart than before.
      [below](#failed-upgrade-rollback--empty-boot).
    - `has keys in databases that this server does not have` -> set `databases` to what it was.
    - `cannot be read` -> the error of the operating system says why.
-4. To load it, stop the node with `SHUTDOWN NOSAVE`, delete `dump.manifest` and `dump-shard-*` in the
-   data dir, copy those of the folder and the good files there, and start. What clients have written
-   since the damaged start is not in it. If you need both, start a second node on a copy and move the
-   missing keys (`SCAN`, `DUMP`, `RESTORE`).
+4. To load it, stop the node so that nothing starts it again: `systemctl stop ironcache.socket
+   ironcache.service`, `docker compose stop`, or in Kubernetes no pods for the StatefulSet. (`SHUTDOWN` is
+   not enough: systemd starts it again when a client comes, and the others do it at once.) Then delete
+   `dump.manifest` and `dump-shard-*` in the data dir, copy those of the folder and the good files there,
+   and start. What clients have written since the damaged start is not in it. If you need both, start a
+   second node on a copy and move the missing keys (`SCAN`, `DUMP`, `RESTORE`).
 5. A file that has changed on its own points to a failing disk. A missing or shorter one is more often
    a copy that was not finished.
 6. Delete the folder when you do not need it any more. The alert ends after the next save.
@@ -775,7 +777,8 @@ keyspace, or refuses to boot.
 1. Look for the ERROR `THE SNAPSHOT CANNOT BE LOADED AS A WHOLE` with the problem `a newer version of
    IronCache has written it ...`.
 2. The node started EMPTY, and keeps the newer snapshot in `<data_dir>/snapshot-set-aside-<id>/`, so
-   no save overwrites it.
+   no save overwrites it. A version before 2026.1224 does not do that: its next save overwrites the
+   snapshot, also the one when it is stopped. Then copy the files in the `data_dir` before anything else.
 3. Roll FORWARD to the version that wrote it, with the files from the folder back in the data dir
    ([Damaged snapshot](#damaged-snapshot), step 4). Or delete the folder if you accept the loss.
 4. To make this fail-closed in future, set `refuse_empty_start_on_version_mismatch = true`
