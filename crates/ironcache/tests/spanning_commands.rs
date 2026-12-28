@@ -622,3 +622,32 @@ fn over_the_memory_limit_nothing_adds_data() {
         }
     });
 }
+
+/// Three thousand elements and two thousand `GET`s are six million results, and a long pattern is as long in the name
+/// of each key.
+#[test]
+fn a_sort_does_not_take_all_the_memory() {
+    run(async {
+        let gets = ["GET #", "GET v_*", "GET v_*->f", "GET x"];
+        let mut options = gets.map(|get| vec![get; 2_000].join(" ")).to_vec();
+        options.push(format!("BY {}*", "v".repeat(200_000)));
+        for shards in [1, SHARDS] {
+            let (server, port) = boot(shards);
+            let mut client = Client::connect(port).await;
+            let numbers: Vec<String> = (0..3_000).map(|n| n.to_string()).collect();
+            let push = format!("RPUSH l {}", numbers.join(" "));
+            assert_eq!(client.ask(push).await, ":3000");
+            for options in &options {
+                for sort in ["SORT_RO l", "SORT l STORE d"] {
+                    let reply = client.ask(format!("{sort} {options}")).await;
+                    let expected =
+                        "-ERR What the BY or the GETs of this SORT find takes more than 512 MB";
+                    assert_eq!(reply, expected, "{sort} {}", &options[..10]);
+                }
+            }
+            assert_eq!(client.ask("SORT l GET # LIMIT 7 1").await, "[$7]");
+            drop(client);
+            server.shutdown_and_join().unwrap();
+        }
+    });
+}

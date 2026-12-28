@@ -220,7 +220,9 @@ these three:
 ### Fixed: commands
 
 - Short commands with extreme numbers (a count of -9223372036854775808, an offset near the end of
-  the range) could stop the server. They are errors now, as in Redis.
+  the range) could stop the server. They are errors now, as in Redis. So could a `SORT` with many
+  `GET`s, or one that finds the same large value again and again: what its patterns find may take
+  512 MB now.
 - The keyspace events of `notify-keyspace-events` are those of Redis for every command. 41 commands
   made none, and some made one although they had changed nothing. `expired` and `evicted` events are
   sent at once.
