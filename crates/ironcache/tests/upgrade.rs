@@ -7,14 +7,15 @@ mod common;
 use ironcache::client::{AskError, Connection, Server, tls_for, within};
 use ironcache::upgrade::health::LoopbackProbe;
 use ironcache::upgrade::pause::LoopbackPauser;
-use ironcache::upgrade::save::LoopbackSaver;
+use ironcache::upgrade::save::{LoopbackSaver, SaveError, SaveOutcome, SaveTarget, Saver};
 use ironcache::upgrade::service::{ServiceError, ServiceManager};
 use ironcache::upgrade::source::LocalFile;
+use ironcache::upgrade::stop::Stop;
 use ironcache::upgrade::verify::{Verifier, VerifyError, probe_binary_version};
 use ironcache::upgrade::{
     Confirm, UpgradeArgs, UpgradeDeps, UpgradeError, UpgradeOutcome, run_with,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs::{File, Permissions};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,8 @@ struct Service {
     port: u16,
     metrics_port: u16,
     process: RefCell<Option<Child>>,
+    /// During this step of the upgrade comes this signal.
+    signal: Cell<Option<(&'static str, &'static str)>>,
 }
 
 impl Service {
@@ -54,6 +57,7 @@ impl Service {
             port: common::free_port(),
             metrics_port: common::free_port(),
             process: RefCell::new(None),
+            signal: Cell::new(None),
             dir,
         };
         let users = format!(
@@ -216,10 +220,42 @@ impl Service {
             verifier: Unsigned,
             service: self,
             probe: LoopbackProbe,
-            saver: LoopbackSaver,
+            saver: self,
             pauser: LoopbackPauser,
+            // Such a signal reaches everybody in this process, and that can be other tests.
+            stop: if self.signal.get().is_none() {
+                Stop::default()
+            } else {
+                Stop::on_signals()
+            },
         };
         run_with(&args, deps, &mut Yes)
+    }
+
+    fn step(&self, step: &str) {
+        let Some((_, signal)) = self.signal.get().filter(|(during, _)| *during == step) else {
+            return;
+        };
+        let id = std::process::id().to_string();
+        let sent = Command::new("kill").args([signal, &id]).status().unwrap();
+        assert!(sent.success());
+        // The upgrade hears of it a moment later.
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+impl Saver for &Service {
+    fn save_first(&self, target: &SaveTarget) -> Result<SaveOutcome, SaveError> {
+        self.step("save");
+        LoopbackSaver.save_first(target)
+    }
+
+    fn stop_saves(&self, target: &SaveTarget) -> Result<Option<String>, SaveError> {
+        LoopbackSaver.stop_saves(target)
+    }
+
+    fn resume_saves(&self, target: &SaveTarget, policy: &str) -> Result<(), SaveError> {
+        LoopbackSaver.resume_saves(target, policy)
     }
 }
 
@@ -228,6 +264,7 @@ impl ServiceManager for &Service {
     fn restart(&self, unit: &str) -> Result<(), ServiceError> {
         match unit {
             "ironcache" => {
+                self.step("restart");
                 self.stop();
                 self.start();
                 Ok(())
@@ -331,6 +368,37 @@ fn a_version_that_does_not_start_is_taken_back() {
     let failed = service.upgrade(&broken, |_| ()).unwrap_err().to_string();
     let expected = "auto-rolled back to the prior binary, which is back and healthy";
     assert!(failed.contains(expected), "{failed}");
+    service.is_as_before();
+}
+
+/// Ctrl-C, or an SSH session that is gone.
+#[test]
+fn a_signal_does_not_leave_the_server_half_way() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // Whoever runs this test may ignore them (`nohup`), and the upgrade would do so, too.
+        // SAFETY: this takes away no handler of anybody.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+    let service = Service::new("signal");
+    let new = service.write_version("new", "0.1.0", true);
+    let process = service.process_id();
+
+    for signal in ["-INT", "-TERM", "-HUP"] {
+        // The server holds up its writes by now.
+        service.signal.set(Some(("save", signal)));
+        let stopped = service.upgrade(&new, |_| ()).unwrap_err();
+        let is_right = matches!(stopped, UpgradeError::Stopped { .. });
+        assert!(is_right, "{stopped}");
+        assert_eq!(service.process_id(), process);
+        assert_eq!(service.version_of("ironcache"), "1.0.0");
+        service.is_as_before();
+    }
+
+    // Now the new version is in its place, and somebody has to see whether it runs.
+    service.signal.set(Some(("restart", "-HUP")));
+    let upgraded = service.upgrade(&new, |_| ()).unwrap();
+    assert_eq!(upgraded.installed_version, "0.1.0");
+    assert_ne!(service.process_id(), process);
     service.is_as_before();
 }
 

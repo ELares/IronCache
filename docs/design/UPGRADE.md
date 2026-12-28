@@ -147,6 +147,16 @@ binary and discards the `.old` slot. After a rollback the failed new artifact is
 discarded (not retained as `.old`); the `.old` slot always holds the
 last-known-good binary.
 
+### Interrupted
+
+A signal (Ctrl-C, `kill`, or the end of the terminal) must not leave the node with
+its writes held up and its save policy switched off. Until the swap it calls the
+upgrade off, and the server gets both back at once, even in the middle of a long
+SAVE. From the swap on, nobody but this command looks after the new binary, so it
+goes on until one of them runs as it should. A second Ctrl-C ends it at once.
+`systemctl` runs in a process group of its own, because Ctrl-C at a terminal goes
+to the whole group.
+
 ### State directory is untouched
 
 Rollback never writes to or depends on the state directory. The `.old` slot

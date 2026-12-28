@@ -13,6 +13,7 @@ use ironcache::test_support::{
     run_persist_server_with_deltas_for_test, run_server_for_test,
 };
 use ironcache::upgrade::save::{LoopbackSaver, SaveError, SaveOutcome, SaveTarget, Saver};
+use ironcache::upgrade::stop::Stop;
 use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1178,6 +1179,7 @@ async fn the_upgrade_saves_once_and_then_holds_the_save_policy() {
         let target = SaveTarget {
             server: Server::at(&format!("127.0.0.1:{port}")),
             save_timeout: Duration::from_secs(20),
+            stop: Stop::default(),
         };
         tokio::task::spawn_blocking(move || f(&target))
             .await

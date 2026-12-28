@@ -163,12 +163,16 @@ async fn spawn_with_etxtbsy_retry(
     prog_name: &str,
 ) -> Result<std::process::Child, BoundedError> {
     use ironcache_runtime::Runtime as _;
+    use std::os::unix::process::CommandExt as _;
     use std::process::Stdio;
     let rt = ironcache_runtime::TokioRuntime::new();
     let mut attempt: u32 = 0;
     loop {
         match Command::new(program)
             .args(args)
+            // Ctrl-C goes to all processes of a group. It is meant for this command, which knows what to do then
+            // (`super::stop`), and not for the `systemctl` that it waits for.
+            .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -269,6 +273,16 @@ mod tests {
         write_script(&script, "#!/bin/sh\nsleep 30\n");
         let err = run_bounded(&script, &[], Duration::from_millis(300)).expect_err("times out");
         assert!(matches!(err, BoundedError::Timeout { .. }), "{err:?}");
+    }
+
+    /// So that Ctrl-C does not reach a `systemctl` that is waiting for the server.
+    #[test]
+    fn a_command_is_in_a_group_of_its_own() {
+        let ask = ["-c", "echo $$ $(ps -o pgid= -p $$)"];
+        let out = run_bounded(Path::new("/bin/sh"), &ask, Duration::from_secs(5)).unwrap();
+        let said = String::from_utf8(out.stdout).unwrap();
+        let (process, group) = said.trim().split_once(' ').unwrap();
+        assert_eq!(process, group);
     }
 
     #[test]

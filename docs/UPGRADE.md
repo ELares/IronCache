@@ -292,6 +292,11 @@ and `./ironcache check --config ...`), put it in the place of the old one, and s
 > TLS: a server with `tls = on` needs `--tls-ca`. If its certificate is not for the host in
 > `--resp-addr`, which is `127.0.0.1` by default, say in `--tls-name` for what name it is.
 
+> CTRL-C, `kill`, or an SSH session that breaks off: until the programs are swapped, this calls the
+> upgrade off, and the server goes on with its writes and its save policy. After that the command goes
+> on by itself until the new version runs as it should, or the old one again. A second Ctrl-C ends it
+> all the same: then see for yourself whether the server is well.
+
 > SIGNED RELEASES ONLY: nothing is installed without a valid signature. The formal releases
 > have one, the rolling builds do not have one yet. Install those
 > [by hand](#from-an-older-release-or-by-hand).

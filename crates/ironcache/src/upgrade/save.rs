@@ -33,6 +33,7 @@
 use std::io::{self, ErrorKind};
 use std::time::Duration;
 
+use super::stop::Stop;
 use crate::client::{AskError, Connection, Server, within};
 
 /// How long reading and changing the save policy may take (connect + AUTH + the commands).
@@ -52,6 +53,9 @@ pub enum SaveError {
     /// The save takes too long.
     #[error("{0} (with --save-timeout a save may take longer)")]
     Timeout(io::Error),
+    /// Somebody wants the upgrade to stop. The server may go on with its save, which does no harm.
+    #[error("stopped by a signal")]
+    Stopped,
     /// The server could not save, because the disk is full, for example.
     #[error("the running server could not save: {0}")]
     Failed(String),
@@ -108,6 +112,8 @@ pub struct SaveTarget {
     /// take. A real `SAVE` blocks for the dump; this is bounded so a wedged server does not hang the
     /// upgrade indefinitely (the operator can re-run).
     pub save_timeout: Duration,
+    /// Whoever does not want to wait for the save.
+    pub stop: Stop,
 }
 
 /// The SAVE-first seam, so the orchestrator's data-safety step is unit-testable with a mock (a real
@@ -147,7 +153,12 @@ pub struct LoopbackSaver;
 
 impl Saver for LoopbackSaver {
     fn save_first(&self, target: &SaveTarget) -> Result<SaveOutcome, SaveError> {
-        let saved = within(target.save_timeout, save_exchange(&target.server));
+        let saved = within(target.save_timeout, async {
+            tokio::select! {
+                saved = save_exchange(&target.server) => saved,
+                () = target.stop.asked() => Err(SaveError::Stopped),
+            }
+        });
         saved.map_err(|e| match e {
             SaveError::Server(AskError::Connection(e)) if e.kind() == ErrorKind::TimedOut => {
                 SaveError::Timeout(e)
@@ -306,6 +317,7 @@ mod tests {
         let target = SaveTarget {
             server,
             save_timeout: Duration::from_secs(20),
+            stop: Stop::default(),
         };
         (target, commands)
     }
@@ -441,6 +453,22 @@ mod tests {
         target.save_timeout = Duration::from_millis(200);
         let err = LoopbackSaver.save_first(&target).expect_err("must error");
         assert!(err.to_string().contains("--save-timeout"), "{err}");
+    }
+
+    /// Meanwhile the clients can't write.
+    #[test]
+    fn nobody_has_to_wait_for_a_long_save() {
+        let (target, _) = fake_server(vec![vec![info(1), line(":100"), Vec::new(), Vec::new()]]);
+        let stop = target.stop.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                stop.ask("SIGINT");
+            });
+            // The server would have 20 seconds.
+            let err = LoopbackSaver.save_first(&target).expect_err("stopped");
+            assert!(matches!(err, SaveError::Stopped), "{err:?}");
+        });
     }
 
     #[test]
