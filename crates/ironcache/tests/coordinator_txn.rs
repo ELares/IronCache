@@ -624,8 +624,8 @@ fn a_transaction_cannot_take_any_amount_of_memory() {
     run(async {
         let (server, port) = boot(2);
         let mut client = Client::connect(port).await;
-        client.ask("CONFIG SET query-buffer-limit 5000").await;
-        let set = format!("SET key {}", "x".repeat(400));
+        client.ask("CONFIG SET query-buffer-limit 1mb").await;
+        let set = format!("SET key {}", "x".repeat(100_000));
         client.ask("MULTI").await;
         let mut queued = 0;
         let refusal = loop {

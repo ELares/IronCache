@@ -157,13 +157,24 @@ pub const DEFAULT_PROTO_MAX_BULK_LEN: u64 = 512 * 1024 * 1024;
 /// of memory whose length has 32 bits, so the two of them together have to stay below 4 GiB.
 pub const MAX_PROTO_MAX_BULK_LEN: u64 = 1024 * 1024 * 1024;
 
+/// The lowest limit there can be for what a client sends, or for what it is sent: 1 MiB, as in Redis. With one of
+/// a few bytes nobody could talk to the server any more, and so nobody could change it back.
+const LEAST_CLIENT_LIMIT: u64 = 1024 * 1024;
+
 /// Check a `proto-max-bulk-len` from the configuration or from a `CONFIG SET`. The error says what is wrong
-/// with it. With 0 the decoder would reject every command.
+/// with it.
 pub(crate) fn check_proto_max_bulk_len(bytes: u64) -> Result<(), &'static str> {
     match bytes {
-        0 => Err("must be greater than 0"),
-        1..=MAX_PROTO_MAX_BULK_LEN => Ok(()),
-        _ => Err("must be at most 1gb"),
+        LEAST_CLIENT_LIMIT..=MAX_PROTO_MAX_BULK_LEN => Ok(()),
+        _ => Err("must be between 1mb and 1gb"),
+    }
+}
+
+/// The same for a `query-buffer-limit` and an `output-buffer-limit`, where 0 is no limit.
+pub(crate) fn check_buffer_limit(bytes: u64) -> Result<(), &'static str> {
+    match bytes {
+        0 | LEAST_CLIENT_LIMIT.. => Ok(()),
+        _ => Err("must be at least 1mb, or 0 for no limit"),
     }
 }
 
@@ -1304,18 +1315,25 @@ impl Config {
             });
         }
         self.validate_tables()?;
-        // The inbound bulk-string ceiling (Redis `proto-max-bulk-len`, #527) must be NON-ZERO at
-        // boot. A `0` ceiling makes the decoder reject EVERY bulk string (`invalid bulk length` on
-        // the first `$`-prefixed argument -- the whole RESP array form), a self-inflicted DoS from a
-        // single mistyped TOML/env value. `CONFIG SET proto-max-bulk-len 0` is already rejected at
-        // runtime (registry.rs); this makes the BOOT path agree, so the two entry points share one
-        // rule. `query_buffer_limit` deliberately has NO such guard: `0` there is the legal Redis
-        // "disabled" sentinel (the inbound query buffer stays uncapped), not a malformed value.
-        if let Err(reason) = check_proto_max_bulk_len(self.proto_max_bulk_len) {
-            return Err(ConfigError::Invalid {
-                field: "proto-max-bulk-len",
-                reason: reason.to_owned(),
-            });
+        // The same rules as for a `CONFIG SET`.
+        for (field, checked) in [
+            (
+                "proto-max-bulk-len",
+                check_proto_max_bulk_len(self.proto_max_bulk_len),
+            ),
+            (
+                "query-buffer-limit",
+                check_buffer_limit(self.query_buffer_limit),
+            ),
+            (
+                "output-buffer-limit",
+                check_buffer_limit(self.output_buffer_limit),
+            ),
+        ] {
+            if let Err(reason) = checked {
+                let reason = reason.to_owned();
+                return Err(ConfigError::Invalid { field, reason });
+            }
         }
         // maxmemory-policy must be one of the eight Redis names (case-insensitive),
         // EVICTION.md #50. An unknown name hard-fails boot rather than silently
@@ -3191,48 +3209,40 @@ mod tests {
         c.validate().unwrap();
     }
 
+    /// Each of them at its lowest value but one would lock out everybody, and 0 is none at all for two of them.
     #[test]
-    fn proto_max_bulk_len_is_checked_at_boot() {
-        // #527: a `0` inbound bulk-string ceiling would make the decoder reject EVERY bulk string,
-        // a self-DoS. Boot validation must reject it with a precise field error, matching the
-        // `CONFIG SET proto-max-bulk-len 0` runtime guard so the two entry points agree.
-        let bad = Config {
-            proto_max_bulk_len: 0,
-            ..Config::default()
-        };
-        assert!(matches!(
-            bad.validate().unwrap_err(),
-            ConfigError::Invalid {
-                field: "proto-max-bulk-len",
-                ..
+    fn the_limits_for_a_client_are_checked_at_the_start() {
+        type Limit = fn(&mut Config) -> &mut u64;
+        let limits: [(Limit, [bool; 2]); 3] = [
+            (|config| &mut config.proto_max_bulk_len, [false, false]),
+            (|config| &mut config.query_buffer_limit, [true, true]),
+            (|config| &mut config.output_buffer_limit, [true, true]),
+        ];
+        for (limit, [zero, over_a_gigabyte]) in limits {
+            for (bytes, is_right) in [
+                (0, zero),
+                (1, false),
+                ((1 << 20) - 1, false),
+                (1 << 20, true),
+                (1 << 30, true),
+                ((1 << 30) + 1, over_a_gigabyte),
+                (u64::MAX, over_a_gigabyte),
+            ] {
+                let mut config = Config::default();
+                *limit(&mut config) = bytes;
+                assert_eq!(config.validate().is_ok(), is_right, "{bytes}");
             }
-        ));
-        // A non-zero ceiling (here 1 byte, the smallest legal value; `CONFIG SET` likewise accepts
-        // any value > 0) passes: the guard rejects ONLY the zero footgun, not a small-but-valid cap.
-        let ok = Config {
-            proto_max_bulk_len: 1,
+        }
+        let of_one_byte = Config {
+            output_buffer_limit: 1,
             ..Config::default()
         };
-        ok.validate().unwrap();
-        // The store cannot hold a string of more than 1 GiB for sure.
-        let config = |proto_max_bulk_len| Config {
-            proto_max_bulk_len,
-            ..Config::default()
-        };
-        config(MAX_PROTO_MAX_BULK_LEN).validate().unwrap();
-        config(MAX_PROTO_MAX_BULK_LEN + 1).validate().unwrap_err();
-        // The default ceiling is the Redis-compatible 512 MB and validates.
-        let d = Config::default();
-        assert_eq!(d.proto_max_bulk_len, DEFAULT_PROTO_MAX_BULK_LEN);
-        assert_eq!(d.proto_max_bulk_len, 512 * 1024 * 1024);
-        d.validate().unwrap();
-        // `query_buffer_limit = 0` is the LEGAL "disabled" sentinel (Redis parity), NOT a malformed
-        // value: it must still validate (the inbound query buffer is simply left uncapped).
-        let qbuf_off = Config {
-            query_buffer_limit: 0,
-            ..Config::default()
-        };
-        qbuf_off.validate().unwrap();
+        let refused = of_one_byte.validate().unwrap_err().to_string();
+        assert!(
+            refused.contains("output-buffer-limit")
+                && refused.contains("must be at least 1mb, or 0 for no limit"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -4736,17 +4746,17 @@ mod tests {
         use crate::runtime::RuntimeConfig;
 
         // TOML overlay sets all four; the resolved Config carries them (overriding the defaults).
-        let toml = "maxclients = 250\ntimeout = 45\noutput_buffer_limit = 65536\nquery_buffer_limit = 32768\n";
+        let toml = "maxclients = 250\ntimeout = 45\noutput_buffer_limit = 2097152\nquery_buffer_limit = 1048576\n";
         let overlay = ConfigOverlay::from_toml_str(toml).unwrap();
         assert_eq!(overlay.maxclients, Some(250));
         assert_eq!(overlay.timeout, Some(45));
-        assert_eq!(overlay.output_buffer_limit, Some(65536));
-        assert_eq!(overlay.query_buffer_limit, Some(32768));
+        assert_eq!(overlay.output_buffer_limit, Some(2_097_152));
+        assert_eq!(overlay.query_buffer_limit, Some(1_048_576));
         let cfg = Config::resolve(&[overlay]).unwrap();
         assert_eq!(cfg.maxclients, 250);
         assert_eq!(cfg.timeout_secs, 45);
-        assert_eq!(cfg.output_buffer_limit, 65536);
-        assert_eq!(cfg.query_buffer_limit, 32768);
+        assert_eq!(cfg.output_buffer_limit, 2_097_152);
+        assert_eq!(cfg.query_buffer_limit, 1_048_576);
         cfg.validate().unwrap();
 
         // The CONFIG registry knows the runtime-settable names and reports the boot values.
@@ -4760,15 +4770,15 @@ mod tests {
         );
         assert_eq!(
             effective_value("output-buffer-limit", &runtime, &cfg).as_deref(),
-            Some("65536")
+            Some("2097152")
         );
         assert_eq!(
             effective_value("query-buffer-limit", &runtime, &cfg).as_deref(),
-            Some("32768")
+            Some("1048576")
         );
         assert_eq!(runtime.maxclients(), 250);
-        assert_eq!(runtime.output_buffer_limit(), 65536);
-        assert_eq!(runtime.query_buffer_limit(), 32768);
+        assert_eq!(runtime.output_buffer_limit(), 2_097_152);
+        assert_eq!(runtime.query_buffer_limit(), 1_048_576);
 
         // `CONFIG SET maxclients` updates the live ceiling the accept path reads; `0` disables it.
         assert_eq!(apply_set("maxclients", "9", &runtime), SetOutcome::Applied);
@@ -4792,10 +4802,13 @@ mod tests {
             SetOutcome::Applied
         );
         assert_eq!(runtime.output_buffer_limit(), 0);
-        assert!(matches!(
-            apply_set("output-buffer-limit", "1.5gb", &runtime),
-            SetOutcome::InvalidValue(_)
-        ));
+        for wrong in ["1.5gb", "1", "1023kb"] {
+            assert!(matches!(
+                apply_set("output-buffer-limit", wrong, &runtime),
+                SetOutcome::InvalidValue(_)
+            ));
+        }
+        assert_eq!(runtime.output_buffer_limit(), 0);
 
         // `CONFIG SET query-buffer-limit` (#528) accepts a human size; `0` disables it; garbage is
         // rejected. Mirrors the output-buffer-limit setter on the inbound side.
@@ -4809,10 +4822,13 @@ mod tests {
             SetOutcome::Applied
         );
         assert_eq!(runtime.query_buffer_limit(), 0);
-        assert!(matches!(
-            apply_set("query-buffer-limit", "1.5gb", &runtime),
-            SetOutcome::InvalidValue(_)
-        ));
+        for wrong in ["1.5gb", "1", "1023kb"] {
+            assert!(matches!(
+                apply_set("query-buffer-limit", wrong, &runtime),
+                SetOutcome::InvalidValue(_)
+            ));
+        }
+        assert_eq!(runtime.query_buffer_limit(), 0);
     }
 
     #[test]

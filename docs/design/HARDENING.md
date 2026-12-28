@@ -18,7 +18,9 @@ Each limit is a config knob (#85) with a safe default and a defined failure mode
 
 - **`proto-max-bulk-len`** (default 512 MB [bulk-string-max-512mb]): max single
   bulk-string length. Exceeding it is an `ERR` protocol error and the connection
-  is closed.
+  is closed. It can be between 1 MiB and 1 GiB. This limit and the two for the
+  buffers of a connection (below) can't be set lower than 1 MiB, as in Redis: with one
+  of a few bytes nobody could talk to the server any more, also not to change it back.
 - **Multibulk element cap:** at most 1,048,576 elements in one request array, as in
   older versions of Redis (7.4 takes any number). Bounds the `*<huge>` announcement
   vector. Exceeding closes the connection.
