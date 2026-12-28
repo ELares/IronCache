@@ -10,7 +10,7 @@ use ironcache::upgrade::pause::LoopbackPauser;
 use ironcache::upgrade::save::LoopbackSaver;
 use ironcache::upgrade::service::{ServiceError, ServiceManager};
 use ironcache::upgrade::source::LocalFile;
-use ironcache::upgrade::verify::{Verifier, VerifyError};
+use ironcache::upgrade::verify::{Verifier, VerifyError, probe_binary_version};
 use ironcache::upgrade::{
     Confirm, UpgradeArgs, UpgradeDeps, UpgradeError, UpgradeOutcome, run_with,
 };
@@ -84,7 +84,8 @@ impl Service {
         service
     }
 
-    /// A program with this version. It is the one of this test, or one that does not start.
+    /// A program that says this version when it is asked with `--version`, and does not start, or is the program of this
+    /// build. In `INFO` that one says `0.0.0`, as 0.1.0 does, so it can only pass for 0.1.0.
     fn write_version(&self, file: &str, version: &str, starts: bool) -> PathBuf {
         let path = self.dir.join(file);
         let run = if starts {
@@ -163,6 +164,18 @@ impl Service {
         within::<_, AskError>(Duration::from_secs(5), ask).unwrap()
     }
 
+    fn process_id(&self) -> String {
+        let info = self.ask("INFO server");
+        let mut lines = info.lines();
+        let id = lines.find_map(|line| line.strip_prefix("process_id:"));
+        id.unwrap().to_owned()
+    }
+
+    /// What the program in this file says.
+    fn version_of(&self, file: &str) -> String {
+        probe_binary_version(&self.dir.join(file)).unwrap()
+    }
+
     /// The server is what it was before the upgrade: it has all its keys, saves on its own, and takes writes.
     fn is_as_before(&self) {
         assert_eq!(self.ask("DBSIZE"), "1000");
@@ -211,10 +224,21 @@ impl Service {
 }
 
 impl ServiceManager for &Service {
-    fn restart(&self, _unit: &str) -> Result<(), ServiceError> {
-        self.stop();
-        self.start();
-        Ok(())
+    /// This server has the unit `ironcache`, and there is one of another server, `other`.
+    fn restart(&self, unit: &str) -> Result<(), ServiceError> {
+        match unit {
+            "ironcache" => {
+                self.stop();
+                self.start();
+                Ok(())
+            }
+            "other" => Ok(()),
+            _ => Err(ServiceError::CommandFailed {
+                tool: "systemctl".to_owned(),
+                status: "5".to_owned(),
+                stderr: format!("Unit {unit}.service not found."),
+            }),
+        }
     }
 }
 
@@ -269,7 +293,7 @@ fn count(server: &Server, stop: &AtomicBool) -> u64 {
 #[test]
 fn an_upgrade_loses_nothing_that_a_client_was_told_is_done() {
     let service = Service::new("counts");
-    let version_2 = service.write_version("new", "2.0.0", true);
+    let version_2 = service.write_version("new", "0.1.0", true);
 
     // This is the port for the clients. Nobody there could say whether the new version is ready.
     let wrong_port = |args: &mut UpgradeArgs| args.readyz_addr = args.server.address.clone();
@@ -286,7 +310,7 @@ fn an_upgrade_loses_nothing_that_a_client_was_told_is_done() {
         std::thread::sleep(Duration::from_millis(200));
         stop.store(true, Ordering::Relaxed);
         let upgraded = upgraded.unwrap();
-        assert_eq!(upgraded.installed_version, "2.0.0");
+        assert_eq!(upgraded.installed_version, "0.1.0");
         assert_eq!(upgraded.previous_version.as_deref(), Some("1.0.0"));
         assert!(upgraded.save_confirmed);
         counts.join().unwrap()
@@ -307,5 +331,53 @@ fn a_version_that_does_not_start_is_taken_back() {
     let failed = service.upgrade(&broken, |_| ()).unwrap_err().to_string();
     let expected = "auto-rolled back to the prior binary, which is back and healthy";
     assert!(failed.contains(expected), "{failed}");
+    service.is_as_before();
+}
+
+#[test]
+fn a_wrong_unit_does_not_look_like_a_new_version() {
+    let service = Service::new("unit");
+    let new = service.write_version("new", "0.1.0", true);
+    let process = service.process_id();
+    for (unit, why) in [
+        // Nothing is wrong with this one, except that the server is another one.
+        ("other", "the same process still answers"),
+        ("missing", "Unit missing.service not found."),
+    ] {
+        let failed = service.upgrade(&new, |args| unit.clone_into(&mut args.unit));
+        let failed = failed.unwrap_err().to_string();
+        assert!(failed.contains(why), "{failed}");
+        let goes_on = "the old server has been running all the time";
+        assert!(failed.contains(goes_on), "{failed}");
+        assert_eq!(service.process_id(), process);
+        assert_eq!(service.version_of("ironcache"), "1.0.0");
+        service.is_as_before();
+    }
+}
+
+#[test]
+fn a_target_that_the_unit_does_not_run_is_not_upgraded() {
+    let service = Service::new("target");
+    let new = service.write_version("new", "2.0.0", true);
+    let missing = service.dir.join("missing");
+    let process = service.process_id();
+    let refused = service.upgrade(&new, |args| args.target.clone_from(&missing));
+    let refused = refused.unwrap_err();
+    assert!(
+        matches!(refused, UpgradeError::NoTarget { .. }),
+        "{refused}"
+    );
+    assert!(!missing.exists());
+    assert_eq!(service.process_id(), process);
+
+    let another = service.write_version("another", "1.5.0", true);
+    let failed = service.upgrade(&new, |args| args.target.clone_from(&another));
+    let failed = failed.unwrap_err().to_string();
+    let why =
+        "the server says that its version is 0.0.0. --target has to be the file that the unit runs";
+    assert!(failed.contains(why), "{failed}");
+    assert_eq!(service.version_of("another"), "1.5.0");
+    // It was restarted once, and has all its data again.
+    assert_ne!(service.process_id(), process);
     service.is_as_before();
 }

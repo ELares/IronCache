@@ -225,8 +225,8 @@ pub struct UpgradeArgs {
     #[arg(long, value_name = "OWNER/REPO")]
     pub repo: Option<String>,
 
-    /// The live binary path to swap onto (the `.new`/`.old` slots live alongside it on the SAME
-    /// filesystem). Defaults to the systemd unit's `ExecStart` path.
+    /// The program to replace, which has to be the one that the unit runs (`ExecStart`). The old one
+    /// is kept next to it, with `.old` at the end of its name.
     #[arg(long, value_name = "PATH", default_value = "/usr/local/bin/ironcache")]
     pub target: PathBuf,
 
@@ -255,8 +255,8 @@ pub struct UpgradeArgs {
     #[command(flatten)]
     pub tls: TlsArgs,
 
-    /// How long (seconds) to wait for the restarted server to come back ready + on the expected
-    /// version before failing the upgrade (and, by default, auto-rolling-back).
+    /// How long (seconds) the new server may take until it is ready. Then it has to stay up for five
+    /// seconds more. If it does not, the old version is put back.
     #[arg(long, value_name = "SECS", default_value_t = 30)]
     pub health_timeout: u64,
 

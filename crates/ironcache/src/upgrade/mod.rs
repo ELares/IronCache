@@ -1,37 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! `ironcache upgrade`: the operator-run, verified, data-safe, health-gated, auto-rolling-back
-//! binary self-updater (#387, "mechanism first, sign next" / docs/design/UPGRADE.md).
+//! `ironcache upgrade`: put a new version in the place of the one that runs, and go back if it does not run as it
+//! should (docs/design/UPGRADE.md).
 //!
-//! This is the Phase 0-1 MVP MECHANISM. It swaps the on-disk binary to a new version and restarts
-//! the systemd-managed server onto it, DATA-SAFELY (it triggers a synchronous fsync'd `SAVE` first
-//! so the in-memory working set survives the restart) and SAFELY (it verifies the new artifact's
-//! sha256 against a `SHA256SUMS`, sanity-checks the new binary runs and reports its version,
-//! swaps atomically while keeping exactly one rollback slot, health-gates the restarted server,
-//! and auto-rolls-back on any miss).
+//! An operator runs this command on the machine of the server. The server has no part in it: the command talks to it as
+//! any client does, and has systemd restart it (which is no `fork` of the server, invariant 4).
 //!
-//! ## Seams left for the EXPLICIT follow-ups
+//! 1. Get the new program ([`source`], [`fetch`]) and check it ([`verify`]): its checksum, the signature of the
+//!    checksums, and that it runs on this machine.
+//! 2. Look at the server that runs ([`health`]), and ask the operator. Nobody has noticed anything so far, and what can't
+//!    work should have come to light by now.
+//! 3. Hold up the writes ([`pause`]), so that nothing gets lost that a client was told is done.
+//! 4. Have the server save ([`save`]).
+//! 5. Swap the programs ([`swap`]). The old one stays next to the new one.
+//! 6. Restart the unit ([`service`]).
+//! 7. See whether the new version runs, and is well ([`health`]). If not, put the old program back.
 //!
-//! - The CRYPTOGRAPHIC SIGNATURE ANCHOR (#386): the [`Verifier`] trait is where minisign/sigstore
-//!   slots in. v1 ships only [`verify::Sha256Verifier`] (integrity, not authenticity); a
-//!   `MinisignVerifier` implementing the SAME trait lands in #386 with NO change to the
-//!   orchestrator.
-//! - HTTPS / GitHub-latest AUTO-FETCH (#387 follow-up): the [`source::BinarySource`] trait is the
-//!   fetch seam. v1 ships only [`source::LocalFile`] (the operator supplies the new binary on
-//!   disk); `HttpsUrl` / `GithubLatest` land later behind the same trait.
-//! - The LOSSLESS WRITE-FREEZE (#388, SHIPPED): before the final `SAVE`, the orchestrator issues a
-//!   node-wide `CLIENT PAUSE <ms> WRITE` (the [`pause`] seam) and lets in-flight writes drain, so the
-//!   snapshot captures a state after which NO acknowledged write is lost across the restart. It is
-//!   default-ON (losslessness is the point) with a `--no-freeze` escape hatch that restores v1's
-//!   SAVE-first-only behavior. A server can also be replaced while it runs, without any of this
-//!   ([`crate::live_upgrade`]).
+//! However this ends, the old server gets back what was taken from it if it is still there: its writes, and its save
+//! policy.
 //!
-//! ## Not a server surface
-//!
-//! Upgrade is a PRIVILEGED, OPERATOR-RUN subcommand of the short-lived CLI process. It is NEVER
-//! exposed over RESP and never mutates a running server implicitly (it connects to the running
-//! server only to trigger the `SAVE` and to health-probe the restarted one). `systemctl` is invoked
-//! via [`std::process::Command`] from THIS short-lived process (not the server), which is NOT a
-//! `fork` syscall and respects the no-fork invariant (invariant 4).
+//! A server can also be replaced while it runs, without any of this ([`crate::live_upgrade`]).
 
 pub mod fetch;
 pub mod health;
@@ -48,196 +35,143 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::client::{AskError, Server};
-use health::{HealthProbe, HealthTarget, LoopbackProbe};
+use health::{HealthProbe, HealthTarget, LoopbackProbe, Running};
 use pause::{LoopbackPauser, PauseTarget, Pauser};
 use save::{LoopbackSaver, SaveError, SaveTarget, Saver};
-use service::{ServiceManager, SystemdManager};
+use service::{ServiceError, ServiceManager, SystemdManager};
 use source::{BinarySource, LocalFile};
 use swap::SwapError;
 use verify::{MinisignVerifier, Sha256Verifier, Verifier, VerifyError};
 
-/// The default live binary path the swap targets when neither `--target` nor a unit `ExecStart`
-/// override is given (matches `packaging/ironcache.service`'s `ExecStart`).
-pub const DEFAULT_TARGET: &str = "/usr/local/bin/ironcache";
-
-/// The default systemd unit name (`systemctl restart ironcache`).
-pub const DEFAULT_UNIT: &str = "ironcache";
-
-/// The default health-gate budget: how long, after the restart, the orchestrator polls for the new
-/// server to come back ready + on the expected version before declaring the upgrade failed (and, by
-/// default, auto-rolling-back). UPGRADE.md's resolved default.
-pub const DEFAULT_HEALTH_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The default ops endpoint the health gate probes `/readyz` on, and the RESP port it `PING`s
-/// (host shared). The metrics endpoint is `127.0.0.1:9121` by convention; the RESP port defaults to
-/// the cache's `6379`. Both overridable via [`UpgradeArgs`].
-pub const DEFAULT_READYZ_ADDR: &str = "127.0.0.1:9121";
-
-/// The resolved, validated arguments for one `ironcache upgrade` run. Built from the clap surface
-/// (see `cli::UpgradeArgs`) by [`UpgradeArgs::from_cli`]; kept as a plain owned struct so the
-/// orchestrator is testable without clap.
-// A CLI argument bag: the four independent boolean operator flags (`no_rollback`, `yes`,
-// `allow_same`, `no_freeze`) are orthogonal toggles, not a state machine, so the bool fields mirror
-// the clap surface 1:1; a two-variant-enum refactor would not improve clarity here.
-#[allow(clippy::struct_excessive_bools)]
+/// What to upgrade, and how. `cli::UpgradeArgs` has the defaults.
+#[allow(clippy::struct_excessive_bools)] // One for each switch of the command, and they have nothing to do with each other.
 #[derive(Debug, Clone)]
 pub struct UpgradeArgs {
-    /// The new ironcache binary to install (REQUIRED for v1: the local source). Its sha256 must
-    /// match its entry in `sha256sums`, and it must run + report a version.
+    /// The new program.
     pub binary: PathBuf,
-    /// The release `SHA256SUMS` to verify `binary` against (its sha256 must equal the entry whose
-    /// filename matches `binary`'s file name).
+    /// The `SHA256SUMS` of its release, with an entry for the name of that file.
     pub sha256sums: PathBuf,
-    /// The live binary path to swap onto (default [`DEFAULT_TARGET`]). The `.new`/`.old` slots live
-    /// alongside it on the SAME filesystem.
+    /// The program that is replaced: the one that the unit runs. Its `.new` and `.old` are next to it.
     pub target: PathBuf,
-    /// The systemd unit to restart (default [`DEFAULT_UNIT`]).
+    /// The systemd unit of the server.
     pub unit: String,
-    /// The ops endpoint the health gate probes `/readyz` on (default [`DEFAULT_READYZ_ADDR`]).
+    /// Where the server answers for `/readyz`: its `--metrics-addr`.
     pub readyz_addr: String,
-    /// Where the server serves clients, for the save, the write-freeze and the `PING` health probe.
+    /// Where the server serves its clients.
     pub server: Server,
-    /// The health-gate budget (default [`DEFAULT_HEALTH_TIMEOUT`]).
+    /// How long the new server may take until it is ready.
     pub health_timeout: Duration,
     /// How long the old server may take for the SAVE before the upgrade is called off.
     pub save_timeout: Duration,
-    /// Skip auto-rollback on a failed health gate (leave the new binary in place + report failure).
+    /// Leave the new program in its place even if it does not run as it should.
     pub no_rollback: bool,
-    /// Skip the interactive confirm prompt (operator-asserted go-ahead). Also permits proceeding
-    /// with NO persistence configured (accepting the in-memory data loss) and with a SAME-version
-    /// target.
+    /// Do not ask the operator. It is also all right if the server cannot save, because it has no `data_dir`, or if the
+    /// version is the one that is installed already.
     pub yes: bool,
-    /// Permit upgrading to the SAME version already installed (a re-install / repair) without
-    /// `--yes`. Off by default (a same-version upgrade is usually an operator mistake).
+    /// Install the version that is installed already once more.
     pub allow_same: bool,
-    /// Opt OUT of the lossless write-freeze (#388): when set, behave exactly as v1 (SAVE-first only,
-    /// accepting the tiny window where the old process can ack a write not in the snapshot). Off by
-    /// default -- the freeze is on, because losslessness is the point. An operator who accepts the
-    /// window (a read-mostly or rebuildable cache) can set this. The freeze only matters when
-    /// persistence is ON; with no persistence the restart loses data regardless, so the freeze is
-    /// skipped there irrespective of this flag.
+    /// Do not hold up the writes. What the old server still acknowledges after its SAVE is lost then.
     pub no_freeze: bool,
 }
 
-/// A typed upgrade failure (ERRORS.md: no stringly-typed errors). Each variant pins WHICH stage
-/// failed so the operator log + the exit code are unambiguous; none of these are panics (every IO /
-/// parse error is mapped here).
+/// Why there is no new version. In every case but [`Self::HealthGate`] the old program has never left its place.
 #[derive(Debug, thiserror::Error)]
 pub enum UpgradeError {
-    /// Resolving / fetching the new binary failed (the [`BinarySource`] seam).
+    /// There is no new program.
     #[error("resolving the new binary: {0}")]
     Source(#[from] source::SourceError),
-    /// Verification failed: a sha256 mismatch, a missing/malformed `SHA256SUMS` entry, or the new
-    /// binary failed to run / report a version (the [`Verifier`] seam).
+    /// The new program is not what it should be: its checksum or a signature is wrong, or it does not run.
     #[error("verifying the new binary: {0}")]
     Verify(#[from] VerifyError),
-    /// The new binary reports the SAME version already installed and neither `--allow-same` nor
-    /// `--yes` was given (a same-version upgrade is refused as a likely mistake).
+    /// This version is installed already, which is probably a mistake.
     #[error(
         "the new binary reports version {version}, which is already installed; \
          pass --allow-same (or --yes) to re-install the same version"
     )]
     SameVersion {
-        /// The version both the on-disk current binary and the new binary report.
+        /// The version of both programs.
         version: String,
     },
-    /// Persistence is NOT configured (no reachable server / no `data_dir`), so the restart would
-    /// lose the in-memory working set, and `--yes` was not given to accept that.
+    /// The server that runs has to come from another file.
     #[error(
-        "SAVE-first could not confirm a persisted snapshot ({reason}); the restart would lose \
-         in-memory data. Configure a data_dir (persistence), or pass --yes to accept the loss \
-         (the lossless write-freeze is the #388 follow-up)"
+        "there is no program at {} (--target). It has to be the file that the server runs, and \
+         `systemctl show --property=ExecStart {unit}` says which one that is. Nothing was changed",
+        target.display()
     )]
-    NoPersistence {
-        /// Why SAVE-first could not confirm a current snapshot.
+    NoTarget {
+        /// Where it should be.
+        target: PathBuf,
+        /// The unit of the server.
+        unit: String,
+    },
+    /// Nobody answers for `/readyz`, so nobody could say whether the new version is ready.
+    #[error(
+        "there is no /readyz at {addr}, so nobody could say whether the new version is ready. \
+         --readyz-addr has to be the `--metrics-addr` in the unit's ExecStart. Nothing was changed: \
+         {reason}"
+    )]
+    ReadyzPreflight {
+        /// Where it should be.
+        addr: String,
+        /// What is there.
         reason: String,
     },
-    /// The SAVE-first step failed for a reason OTHER than "no persistence" (e.g. a connect/auth/IO
-    /// error, a save that failed, or the server reported the save did not advance). This is FATAL (we
-    /// do not swap over an unconfirmed save) regardless of `--yes`, because it means we cannot reason
-    /// about data safety at all (distinct from the honest "no persistence configured" case). When the
-    /// write-freeze was already in place, the orchestrator UNPAUSEs the still-living old process
-    /// before returning this, so an aborted upgrade never leaves production write-frozen.
-    #[error("SAVE-first failed: {source}{unfreeze}")]
-    Save {
-        /// The underlying SAVE-first error.
-        #[source]
-        source: SaveError,
-        /// A human-readable suffix that says what became of the write-freeze and the save policy of
-        /// the old process, see [`release_on_abort`] (empty when there is nothing to say, e.g. under
-        /// `--no-freeze`).
-        unfreeze: String,
-    },
-    /// The lossless write-freeze (#388) could not be established. FATAL: we promised no acknowledged
-    /// write would be lost, and we could not freeze writes, so we refuse to swap (no on-disk change was
-    /// made). Use `--no-freeze` to accept the tiny window and proceed SAVE-first-only.
+    /// The server does not say who it is, so nobody could say whether the new version runs.
+    #[error("the running server does not answer `INFO server`. Nothing was changed: {0}")]
+    NoInfo(AskError),
+    /// The operator said no.
+    #[error("upgrade aborted by the operator at the confirm prompt")]
+    Aborted,
+    /// The writes could not be held up, so some might be lost.
     #[error("the lossless write-freeze failed: {0}")]
     Freeze(#[source] AskError),
-    /// The atomic swap (or its rollback) hit a filesystem error: a cross-device rename (EXDEV), a
-    /// permission error, or a missing slot (the [`swap`] seam). The swap runs AFTER the write-freeze,
-    /// while the old process is still alive, so on a failure the orchestrator UNPAUSEs it (best
-    /// effort) before returning -- a failed swap never leaves production write-frozen.
+    /// The server has no `data_dir`, so a restart would lose all data.
+    #[error(
+        "SAVE-first could not confirm a persisted snapshot ({reason}); the restart would lose \
+         in-memory data. Configure a data_dir (persistence), or pass --yes to accept the loss"
+    )]
+    NoPersistence {
+        /// How we know.
+        reason: String,
+    },
+    /// The server could not save, or we do not know whether it has. Not even `--yes` goes on then.
+    #[error("SAVE-first failed: {source}{unfreeze}")]
+    Save {
+        /// What went wrong.
+        #[source]
+        source: SaveError,
+        /// Whether the server has got everything back, see [`release`].
+        unfreeze: String,
+    },
+    /// The programs could not be swapped.
     #[error("swapping the binary: {source}{unfreeze}")]
     Swap {
-        /// The underlying filesystem error.
+        /// What went wrong.
         #[source]
         source: SwapError,
         /// As in [`Self::Save`].
         unfreeze: String,
     },
-    /// Restarting the unit via the [`ServiceManager`] failed. The restart is the step that would have
-    /// killed the old (frozen) process; on a failure the old process may still be alive AND frozen, so
-    /// the orchestrator UNPAUSEs it (best effort -- harmless if the process did die) before returning.
-    #[error("restarting unit {unit}: {source}{unfreeze}")]
-    Restart {
-        /// The unit that failed to restart.
-        unit: String,
-        /// The underlying service-manager error.
-        source: service::ServiceError,
-        /// As in [`Self::Save`].
-        unfreeze: String,
-    },
-    /// The health gate failed: the restarted server did not come back ready + on the expected
-    /// version within the budget. Carries the probe's reason and whether auto-rollback ran + its
-    /// outcome, so the final summary is self-describing.
-    #[error("health gate failed after the swap: {reason}{rollback}")]
+    /// The new version does not run, or it is not well.
+    #[error("the new version does not run as it should: {reason}{rollback}")]
     HealthGate {
-        /// Why the new server failed the health gate.
+        /// What is wrong.
         reason: String,
-        /// A human-readable suffix describing the rollback outcome (or that it was skipped).
+        /// What runs instead, see [`go_back`].
         rollback: String,
     },
-    /// The `/readyz` endpoint is not reachable BEFORE the swap, so the health gate could never run.
-    /// Failed early (no on-disk change) rather than swapping then auto-rolling-back a healthy binary.
-    #[error(
-        "there is no /readyz at {addr}, so the health gate cannot run -- --readyz-addr has to be the \
-         `--metrics-addr` in the unit's ExecStart (no on-disk change was made): {reason}{unfreeze}"
-    )]
-    ReadyzPreflight {
-        /// The readyz address that was unreachable.
-        addr: String,
-        /// The underlying probe reason.
-        reason: String,
-        /// As in [`Self::Save`].
-        unfreeze: String,
-    },
-    /// The operator declined the confirm prompt.
-    #[error("upgrade aborted by the operator at the confirm prompt")]
-    Aborted,
-    /// Reading the auth password file failed.
+    /// The file with the password cannot be read.
     #[error("reading --auth-file {path}: {source}")]
     AuthFile {
-        /// The auth file path.
+        /// The file.
         path: PathBuf,
-        /// The underlying IO error.
+        /// What went wrong.
         #[source]
         source: std::io::Error,
     },
 }
 
-/// The injected collaborators the orchestrator drives, so the flow is unit-testable with mocks. The
-/// production entry point [`run`] wires the concrete ([`Sha256Verifier`], [`LocalFile`],
-/// [`SystemdManager`], [`LoopbackProbe`]) implementations; tests inject fakes.
+/// Those that do the work. The tests have made-up ones.
 pub struct UpgradeDeps<S, V, M, P, Sv, Pz>
 where
     S: BinarySource,
@@ -247,70 +181,52 @@ where
     Sv: Saver,
     Pz: Pauser,
 {
-    /// Where the new binary bytes come from (LocalFile in v1).
+    /// Knows the new program.
     pub source: S,
-    /// What proves the new binary is the right one (sha256 in v1; minisign later, #386).
+    /// Checks it.
     pub verifier: V,
-    /// How the server process is restarted (systemd in v1).
+    /// Restarts the server.
     pub service: M,
-    /// How the restarted server's readiness + version is probed.
+    /// Says which server runs, and whether it is well.
     pub probe: P,
-    /// How the in-memory working set is made durable before the swap (loopback SAVE in v1).
+    /// Has the server save.
     pub saver: Sv,
-    /// How writes are FROZEN before the final SAVE so no acknowledged write is lost (#388): a
-    /// loopback `CLIENT PAUSE <ms> WRITE` in v1.
+    /// Holds up the writes.
     pub pauser: Pz,
 }
 
-/// The summary of a SUCCESSFUL upgrade, for the final structured log + the caller.
+/// The new version runs.
 #[derive(Debug, Clone)]
 pub struct UpgradeOutcome {
-    /// The version now installed + confirmed running.
+    /// Its version.
     pub installed_version: String,
-    /// The version that was installed before (the retained `.old` slot, for one-shot rollback).
+    /// The version of the program that was replaced, if that could say one. It is kept, with `.old` at the end of its name.
     pub previous_version: Option<String>,
-    /// Whether a SAVE-first snapshot was confirmed current before the swap (false only under
-    /// `--yes` with no persistence).
+    /// Whether the old server has saved everything. (With `--yes` it need not have a `data_dir`.)
     pub save_confirmed: bool,
 }
 
-/// PRODUCTION entry point: run the upgrade with the concrete collaborators. Called by
-/// `cmd_upgrade`. Confirms with the operator (unless `--yes`), then drives [`run_with`].
+/// Do an upgrade, with the signature of the release's `SHA256SUMS` checked if this program knows a key for that
+/// ([`verify::PINNED_UPGRADE_PUBLIC_KEY`]).
 ///
 /// # Errors
-///
-/// Returns an [`UpgradeError`] on any stage failure; the caller maps it to a nonzero exit.
+/// See [`UpgradeError`].
 pub fn run(args: &UpgradeArgs) -> Result<UpgradeOutcome, UpgradeError> {
-    // Select the verifier by the pinned minisign anchor (#386): if a public key is committed
-    // ([`verify::PINNED_UPGRADE_PUBLIC_KEY`]), upgrades REQUIRE a valid minisign signature over
-    // `SHA256SUMS` (authenticity); otherwise the integrity-only `Sha256Verifier` (the current default,
-    // until the key is committed + the release workflow signs). Both go through the SAME orchestrator.
     match verify::PINNED_UPGRADE_PUBLIC_KEY {
-        Some(pubkey) => run_with_verifier(args, MinisignVerifier::new(pubkey)?),
+        Some(key) => run_with_verifier(args, MinisignVerifier::new(key)?),
         None => run_with_verifier(args, Sha256Verifier),
     }
 }
 
-/// [`run`] with the INTEGRITY-ONLY verifier regardless of the pinned key -- for the FETCHED sources
-/// (`--from-url` / `--to`, #394), whose AUTHENTICITY was already verified AT FETCH TIME when a key is
-/// pinned ([`fetch::fetch_release`] downloads the real `SHA256SUMS.minisig` and verifies it
-/// fail-closed before extracting). The fetched flow hands the orchestrator a DERIVED per-binary
-/// manifest with no signature of its own, so the downstream check is the sha256 chain from that
-/// already-authenticated manifest; selecting [`MinisignVerifier`] here would wrongly demand a
-/// `.minisig` for the derived file. The LOCAL `--binary` flow (where the operator supplies the real
-/// `SHA256SUMS` + `.minisig` on disk) goes through [`run`], which enforces the signature when a key
-/// is pinned.
+/// The same for a program out of a release archive. [`fetch`] has checked the signature when it unpacked that. The
+/// `SHA256SUMS` that it has written for the program itself has none.
 ///
 /// # Errors
-///
-/// Exactly [`run`]'s errors.
+/// See [`UpgradeError`].
 pub fn run_integrity_only(args: &UpgradeArgs) -> Result<UpgradeOutcome, UpgradeError> {
     run_with_verifier(args, Sha256Verifier)
 }
 
-/// Build the production dependency set with the chosen `verifier` and drive the orchestrator. The
-/// verifier is the only production dependency that varies (by the pinned minisign anchor, #386); the
-/// rest are the fixed loopback/systemd implementations.
 fn run_with_verifier<V: Verifier>(
     args: &UpgradeArgs,
     verifier: V,
@@ -318,7 +234,7 @@ fn run_with_verifier<V: Verifier>(
     let deps = UpgradeDeps {
         source: LocalFile::new(args.binary.clone()),
         verifier,
-        service: SystemdManager,
+        service: SystemdManager::default(),
         probe: LoopbackProbe,
         saver: LoopbackSaver,
         pauser: LoopbackPauser,
@@ -326,16 +242,13 @@ fn run_with_verifier<V: Verifier>(
     run_with(args, deps, &mut StderrConfirm)
 }
 
-/// A yes/no confirm seam so the prompt is mockable in tests (the real one reads stdin). `confirm`
-/// returns `true` to proceed.
+/// Asks the operator.
 pub trait Confirm {
-    /// Ask the operator to proceed with the described upgrade; return `true` to go ahead.
+    /// Whether to go on with what `summary` describes.
     fn confirm(&mut self, summary: &str) -> bool;
 }
 
-/// The production confirm: print the summary to stderr and read a `y`/`yes` from stdin. A read
-/// error (no TTY) is treated as a decline (fail-safe), so a non-interactive invocation must pass
-/// `--yes`.
+/// Asks on the terminal. Without one the answer is no, so scripts need `--yes`.
 pub struct StderrConfirm;
 
 impl Confirm for StderrConfirm {
@@ -356,33 +269,10 @@ impl Confirm for StderrConfirm {
     }
 }
 
-/// The ORCHESTRATOR, generic over the collaborators so it is unit-testable with mocks. Drives the
-/// full UPGRADE.md flow:
-///
-/// 1. RESOLVE the new binary bytes ([`BinarySource`]).
-/// 2. VERIFY its sha256 against `SHA256SUMS` ([`Verifier`]), and sanity-check it RUNS + reports a
-///    version (the EXPECTED target version). Refuse on a mismatch, and refuse a same-version target
-///    unless `--allow-same`/`--yes`.
-/// 3. CONFIRM with the operator (unless `--yes`).
-/// 4. WRITE-FREEZE (#388, unless `--no-freeze` or no persistence): issue a node-wide
-///    `CLIENT PAUSE <ms> WRITE` and let in-flight writes drain, so the upcoming `SAVE` captures a
-///    state after which no acknowledged write is lost. On ANY abort after this point and before the
-///    restart, the old process is UNPAUSEd so production is never left frozen.
-/// 5. SAVE-FIRST: trigger a synchronous fsync'd `SAVE` and confirm `LASTSAVE` advanced, so the
-///    in-memory working set survives the restart. With NO persistence, require `--yes`. Then switch
-///    the old server's save policy off: the save that it would make when it is stopped can ruin the
-///    snapshot ([`save`]). On ANY abort after this point the policy is put back.
-/// 6. SWAP atomically (`target -> target.old`, `target.new -> target`), keeping one rollback slot.
-/// 7. RESTART the unit ([`ServiceManager`]): the old (frozen) process dies here, so the freeze needs
-///    no explicit unpause; the new process boots UNPAUSED from the complete snapshot.
-/// 8. HEALTH-GATE within the budget ([`HealthProbe`]: `/readyz` 200 + `PING -> PONG` + the on-disk
-///    `target --version` equals the expected target).
-/// 9. AUTO-ROLLBACK on any miss (unless `--no-rollback`): restore `.old`, restart, re-probe.
+/// Do an upgrade with these `deps`: the steps of the module docs.
 ///
 /// # Errors
-///
-/// Returns the first stage's [`UpgradeError`]; on a health-gate miss the error records the rollback
-/// outcome.
+/// See [`UpgradeError`].
 pub fn run_with<S, V, M, P, Sv, Pz>(
     args: &UpgradeArgs,
     deps: UpgradeDeps<S, V, M, P, Sv, Pz>,
@@ -405,292 +295,238 @@ where
         pauser,
     } = deps;
 
-    // 1. RESOLVE the new binary (its on-disk path + its file name, for the SHA256SUMS entry lookup).
     let resolved = source.resolve()?;
     tracing::info!(
         binary = %resolved.path.display(),
         name = %resolved.name,
         "upgrade: resolved the new binary"
     );
+    let versions = check_programs(&verifier, &resolved, args)?;
+    let before = look_at_the_server(&probe, args)?;
+    ask_the_operator(args, &versions, &before, confirm)?;
 
-    // 2. VERIFY + version-sanity, and 3. CONFIRM. Returns the expected target version + the current
-    // installed version (best-effort).
-    let (target_version, current_version) =
-        verify_and_confirm(&verifier, &resolved, args, confirm)?;
+    let (save_confirmed, held) = freeze_and_save(&pauser, &saver, args)?;
 
-    // 4 + 4b. WRITE-FREEZE -> SAVE-FIRST -> READYZ PRE-FLIGHT, in the lossless order. The freeze (a
-    // node-wide `CLIENT PAUSE WRITE`, unless `--no-freeze`) is issued BEFORE the SAVE so the SAVE
-    // captures a state after which no acknowledged write is lost; on ANY abort after the freeze and
-    // before the restart, the old process is UNPAUSEd so production is never left frozen. The
-    // pre-flight is inside the freeze window too: a pre-flight failure aborts before the swap, so the
-    // freeze must be lifted there as well. (When the SAVE then reports NO persistence, the freeze was
-    // a harmless no-op write-pause -- it cannot help a non-persisted cache -- cleared by the abort
-    // path or by the dying old process under `--yes`.)
-    // `held` says what the old process is kept from: writes, and saving on its own. That persists past
-    // this call, through the swap + restart, where the dying old process clears it, so the failure
-    // paths below -- which also run with the old process alive -- can give it back.
-    let (save_confirmed, held) = freeze_save_preflight(&pauser, &saver, &probe, args)?;
-
-    // 4c. Capture the PRE-RESTART uptime baseline U0 (review fix #2): the gate requires the
-    // post-restart uptime to be SMALL and STRICTLY BELOW this, so a no-op restart / stale process
-    // (large increasing uptime) cannot pass the gate.
-    let baseline_uptime = probe.baseline_uptime(&args.readyz_addr);
-    tracing::info!(
-        baseline_uptime = baseline_uptime.unwrap_or(0),
-        have_baseline = baseline_uptime.is_some(),
-        "upgrade: captured the pre-restart uptime baseline"
-    );
-
-    // 5. SWAP atomically (never-absent single-rename idiom): stage <target>.new, hard-link (or copy)
-    // the current target to <target>.old, then ONE atomic rename(.new -> target). target is NEVER
-    // absent; never opens the live executable for write (no ETXTBSY). A swap FAILURE returns while the
-    // old (frozen) process is still alive, so RELEASE it first -- a failed swap never leaves prod
-    // write-frozen, or without its periodic saves.
     if let Err(source) = swap::swap(&resolved.path, &args.target) {
-        return Err(release_on_abort(
-            &pauser,
-            &saver,
-            &held,
-            UpgradeError::Swap {
-                source,
-                unfreeze: String::new(),
-            },
-        ));
+        let unfreeze = release(&pauser, &saver, &held);
+        return Err(UpgradeError::Swap { source, unfreeze });
     }
     tracing::info!(target = %args.target.display(), "upgrade: atomic swap complete (.old retained)");
 
-    // 6. RESTART the unit onto the new binary. This is the step that KILLS the old (frozen) process,
-    // clearing the freeze on the happy path. A restart FAILURE may leave the old process alive AND
-    // frozen, so RELEASE it (best effort -- harmless if it actually did die) before returning.
-    if let Err(source) = service.restart(&args.unit) {
-        return Err(release_on_abort(
-            &pauser,
-            &saver,
-            &held,
-            UpgradeError::Restart {
-                unit: args.unit.clone(),
-                source,
-                unfreeze: String::new(),
-            },
-        ));
-    }
-    tracing::info!(unit = %args.unit, "upgrade: restart issued");
-
-    // 7. HEALTH-GATE: poll until the new server is restarted + stabilized + ready + on the expected
-    // version, or the budget elapses.
-    let htarget = HealthTarget {
+    let new = HealthTarget {
         readyz_addr: args.readyz_addr.clone(),
         server: args.server.clone(),
-        binary: args.target.clone(),
-        expected_version: target_version.clone(),
-        baseline_uptime,
+        before: Some(before),
+        version: Some(versions.new.clone()),
     };
-    match probe.gate(&htarget, args.health_timeout) {
-        Ok(()) => {
-            tracing::info!(
-                version = %target_version,
-                "upgrade: health gate PASSED -- new binary promoted (.old kept for one-shot rollback)"
-            );
-            Ok(UpgradeOutcome {
-                installed_version: target_version,
-                previous_version: current_version,
-                save_confirmed,
-            })
+    if let Err(reason) = restart(&service, &probe, args, &new) {
+        tracing::error!(%reason, "upgrade: the new version does not run as it should");
+        let runs = probe.who_runs(&args.server).ok();
+        let has_gone_on = matches!(
+            (&runs, &new.before), (Some(runs), Some(before)) if runs.is_same_process(before)
+        );
+        let mut rollback = if args.no_rollback {
+            " (--no-rollback: the new binary is left in place)".to_owned()
+        } else {
+            go_back(&service, &probe, args, &new, runs, has_gone_on)
+        };
+        // This comes last: if the old server ends only now, it must not save on its way out.
+        let given_back = release(&pauser, &saver, &held);
+        if has_gone_on {
+            rollback.push_str(&given_back);
         }
-        Err(reason) => {
-            // 8. AUTO-ROLLBACK on any miss (unless --no-rollback).
-            let reason = reason.to_string();
-            tracing::error!(%reason, "upgrade: health gate FAILED");
-            let rollback = if args.no_rollback {
-                " (--no-rollback: the new binary is left in place)".to_owned()
-            } else {
-                perform_rollback(&service, &probe, args, current_version.as_deref())
-            };
-            // If the restart has not done anything, the old process is still there. Release it only
-            // now: another restart, for the rollback, must not make it save on its way out.
-            release(&pauser, &saver, &held);
-            Err(UpgradeError::HealthGate { reason, rollback })
-        }
+        return Err(UpgradeError::HealthGate { reason, rollback });
     }
+    tracing::info!(version = %versions.new, "upgrade: the new version runs, and is well");
+    Ok(UpgradeOutcome {
+        installed_version: versions.new,
+        previous_version: versions.installed,
+        save_confirmed,
+    })
 }
 
-/// Steps 2-3: VERIFY the resolved binary's sha256, SANITY-check it runs + reports a version (the
-/// expected target version), refuse a same-version target (unless `--allow-same`/`--yes`), and
-/// CONFIRM with the operator (unless `--yes`). Returns `(target_version, current_version)` where the
-/// current version is `None` for a fresh install (no/unrunnable existing binary).
-fn verify_and_confirm<V: Verifier>(
+/// What the programs say about themselves.
+struct Versions {
+    new: String,
+    /// That of the one at `--target`, if it says one.
+    installed: Option<String>,
+}
+
+/// Whether the new program is what it should be, and there is one that it can replace.
+fn check_programs<V: Verifier>(
     verifier: &V,
     resolved: &source::ResolvedBinary,
     args: &UpgradeArgs,
-    confirm: &mut dyn Confirm,
-) -> Result<(String, Option<String>), UpgradeError> {
-    // 2a. Integrity: the binary's sha256 must match its SHA256SUMS entry.
+) -> Result<Versions, UpgradeError> {
     verifier.verify(&resolved.path, &resolved.name, &args.sha256sums)?;
     tracing::info!(name = %resolved.name, "upgrade: sha256 verified against SHA256SUMS");
+    // This also shows that it runs on this machine.
+    let new = verify::probe_binary_version(&resolved.path)?;
 
-    // 2b. Sanity: the new binary must RUN and report a version (the expected target version).
-    let target_version = verify::probe_binary_version(&resolved.path)?;
-    // The version currently installed. DISTINGUISH (review fix #8) a legit FRESH install (no binary
-    // at the target path) from a PRESENT-but-UNRUNNABLE binary: a probe failure on an existing file
-    // is NOT a fresh install (it would silently skip the same-version guard), so we warn loudly and
-    // still treat the current version as unknown (we cannot read it), rather than pretending it is
-    // absent.
-    let current_version = if args.target.exists() {
-        match verify::probe_binary_version(&args.target) {
-            Ok(v) => Some(v),
-            Err(e) => {
-                tracing::warn!(
-                    target = %args.target.display(),
-                    error = %e,
-                    "upgrade: the EXISTING target binary is present but did not report a version \
-                     (corrupt / incompatible?); proceeding, but the same-version guard cannot apply"
-                );
-                None
-            }
-        }
-    } else {
-        // No binary at the target path: a genuine fresh install.
-        None
-    };
-    tracing::info!(
-        target_version = %target_version,
-        current_version = current_version.as_deref().unwrap_or("(unknown)"),
-        "upgrade: version sanity"
-    );
-    if current_version.as_deref() == Some(target_version.as_str()) && !args.allow_same && !args.yes
-    {
-        return Err(UpgradeError::SameVersion {
-            version: target_version,
+    swap::refuse_symlink(&args.target).map_err(|source| UpgradeError::Swap {
+        source,
+        unfreeze: String::new(),
+    })?;
+    if !args.target.is_file() {
+        return Err(UpgradeError::NoTarget {
+            target: args.target.clone(),
+            unit: args.unit.clone(),
         });
     }
-
-    // 3. Confirm with the operator (unless --yes).
-    if !args.yes {
-        let summary = format!(
-            "ironcache upgrade:\n  target  = {}\n  unit    = {}\n  from    = {}\n  to      = {}\n  \
-             rollback= {}",
-            args.target.display(),
-            args.unit,
-            current_version.as_deref().unwrap_or("(unknown)"),
-            target_version,
-            if args.no_rollback {
-                "DISABLED (--no-rollback)"
-            } else {
-                "auto (restores the prior binary on a failed health gate)"
-            },
-        );
-        if !confirm.confirm(&summary) {
-            return Err(UpgradeError::Aborted);
+    let installed = match verify::probe_binary_version(&args.target) {
+        Ok(version) => Some(version),
+        Err(e) => {
+            tracing::warn!(
+                target = %args.target.display(),
+                error = %e,
+                "upgrade: the EXISTING target binary is present but did not report a version \
+                 (corrupt / incompatible?); proceeding, but the same-version guard cannot apply"
+            );
+            None
         }
+    };
+    tracing::info!(
+        target_version = %new,
+        current_version = installed.as_deref().unwrap_or("(unknown)"),
+        "upgrade: version sanity"
+    );
+    if installed.as_ref() == Some(&new) && !args.allow_same && !args.yes {
+        return Err(UpgradeError::SameVersion { version: new });
     }
-    Ok((target_version, current_version))
+    Ok(Versions { new, installed })
 }
 
-/// Steps 4 + 4b: the LOSSLESS pre-swap sequence. FREEZE writes (unless `--no-freeze`), SAVE-FIRST,
-/// then PRE-FLIGHT the health endpoint -- all inside the freeze window, so an abort in ANY of them
-/// (before any on-disk change) lifts the freeze. Returns `save_confirmed` (`true` when the snapshot
-/// is confirmed current, `false` when persistence is off and `--yes` accepts the loss).
-///
-/// ## Order (why it is lossless)
-///
-/// The freeze (`CLIENT PAUSE <ms> WRITE` + drain) is issued FIRST, so when the SAVE runs no further
-/// write can be acknowledged: the SAVE captures a state after which nothing acked exists outside it.
-/// On the happy path the old process later dies at the restart and the freeze evaporates with it (no
-/// explicit unpause). On ANY abort here (a failed SAVE, no persistence without `--yes`, or a failed
-/// pre-flight) the old process keeps running, so we put its save policy back and issue a best-effort
-/// `CLIENT UNPAUSE` before returning the error -- production is never left write-frozen.
-///
-/// ## When the freeze applies
-///
-/// Only when persistence is ON (the freeze is irrelevant otherwise: the restart loses the in-memory
-/// set regardless) and `--no-freeze` is not set. We do not know persistence is on until the SAVE
-/// runs, so we FREEZE first and, if the SAVE then reports no persistence, the freeze was a harmless
-/// no-op write-pause that the abort path (or the dying old process) clears.
-fn freeze_save_preflight<Pz: Pauser, Sv: Saver, P: HealthProbe>(
-    pauser: &Pz,
-    saver: &Sv,
+/// Which server runs, and whether we could see that a new one is well.
+fn look_at_the_server<P: HealthProbe>(
     probe: &P,
     args: &UpgradeArgs,
-) -> Result<(bool, Held), UpgradeError> {
-    let ptarget = PauseTarget {
-        server: args.server.clone(),
-        window_ms: pause::derive_pause_window(args.save_timeout, args.health_timeout),
+) -> Result<Running, UpgradeError> {
+    let no_readyz = |e: health::ProbeError| UpgradeError::ReadyzPreflight {
+        addr: args.readyz_addr.clone(),
+        reason: e.to_string(),
     };
+    probe.preflight(&args.readyz_addr).map_err(no_readyz)?;
+    probe.who_runs(&args.server).map_err(UpgradeError::NoInfo)
+}
 
-    // 4a. FREEZE writes BEFORE the SAVE (unless opted out). A freeze failure is FATAL and made BEFORE
-    // any on-disk change; the old process is not frozen then, so there is nothing to unpause.
-    let frozen = if args.no_freeze {
+/// Ask whether to go on, unless `--yes` was given.
+fn ask_the_operator(
+    args: &UpgradeArgs,
+    versions: &Versions,
+    before: &Running,
+    confirm: &mut dyn Confirm,
+) -> Result<(), UpgradeError> {
+    let installed = versions.installed.as_deref();
+    // It may be right all the same: somebody may have replaced the file, and not restarted the server.
+    let other = before.version().filter(|own| installed != Some(own));
+    if let Some(version) = other {
         tracing::warn!(
-            "upgrade: --no-freeze: skipping the lossless write-freeze; proceeding SAVE-first only \
-             (a write acked between the SAVE and the restart could be lost)"
+            runs = version,
+            at_target = installed.unwrap_or("(unknown)"),
+            "upgrade: the server that runs has another version than the program at --target, so it \
+             may run another file"
         );
-        false
+    }
+    if args.yes {
+        return Ok(());
+    }
+    let warning = other.map_or_else(String::new, |version| {
+        format!(
+            "\n  WARNING: the server that runs says that its version is {version}, so it may run \
+             another file than this target"
+        )
+    });
+    let summary = format!(
+        "ironcache upgrade:\n  target  = {}\n  unit    = {}\n  from    = {}\n  to      = {}\n  \
+         rollback= {}{warning}",
+        args.target.display(),
+        args.unit,
+        installed.unwrap_or("(unknown)"),
+        versions.new,
+        if args.no_rollback {
+            "DISABLED (--no-rollback)"
+        } else {
+            "auto (restores the prior binary on a failed health gate)"
+        },
+    );
+    if confirm.confirm(&summary) {
+        Ok(())
     } else {
-        pauser.freeze(&ptarget).map_err(UpgradeError::Freeze)?;
-        tracing::info!(
-            window_ms = ptarget.window_ms,
-            "upgrade: write-freeze engaged (CLIENT PAUSE WRITE); in-flight writes drained"
-        );
-        true
-    };
-    // The freeze remains ACTIVE on Ok return: it must persist through the swap + restart (the old
-    // process is killed by the restart, which clears it). The caller threads this state so the
-    // swap-failure / restart-failure paths -- which also run with the old process still alive -- can
-    // lift the freeze too (see `release_on_abort`).
+        Err(UpgradeError::Aborted)
+    }
+}
+
+/// What the old server has to do without until the restart ends it. If it does not, it gets it back ([`release`]).
+struct Held {
+    /// Whether its writes are held up.
+    frozen: bool,
+    ptarget: PauseTarget,
+    starget: SaveTarget,
+    /// Its save policy, if it had one.
+    save_policy: Option<String>,
+}
+
+/// Hold up the writes, and then have the server save, so that the snapshot has everything that a client was told is done.
+/// Returns whether it is saved. If this fails, the server has got everything back.
+fn freeze_and_save<Pz: Pauser, Sv: Saver>(
+    pauser: &Pz,
+    saver: &Sv,
+    args: &UpgradeArgs,
+) -> Result<(bool, Held), UpgradeError> {
     let mut held = Held {
-        frozen,
-        ptarget,
+        frozen: false,
+        ptarget: PauseTarget {
+            server: args.server.clone(),
+            window_ms: pause::derive_pause_window(args.save_timeout, args.health_timeout),
+        },
         starget: SaveTarget {
             server: args.server.clone(),
             save_timeout: args.save_timeout,
         },
         save_policy: None,
     };
-
-    // 4b. SAVE-FIRST, then 4c. PRE-FLIGHT -- both inside the freeze window. On any error, release the
-    // old process before surfacing the error, so an aborted upgrade never leaves prod write-frozen,
-    // or without its periodic saves.
-    match save_then_preflight(saver, probe, args, &mut held) {
-        Ok(save_confirmed) => Ok((save_confirmed, held)),
-        Err(err) => Err(release_on_abort(pauser, saver, &held, err)),
+    if args.no_freeze {
+        tracing::warn!(
+            "upgrade: --no-freeze: skipping the lossless write-freeze; proceeding SAVE-first only \
+             (a write acked between the SAVE and the restart could be lost)"
+        );
+    } else {
+        pauser.freeze(&held.ptarget).map_err(UpgradeError::Freeze)?;
+        held.frozen = true;
+        tracing::info!(
+            window_ms = held.ptarget.window_ms,
+            "upgrade: write-freeze engaged (CLIENT PAUSE WRITE); in-flight writes drained"
+        );
+    }
+    match save_everything(saver, args, &mut held) {
+        Ok(is_saved) => Ok((is_saved, held)),
+        Err(e) => {
+            let unfreeze = release(pauser, saver, &held);
+            Err(match e {
+                UpgradeError::Save { source, .. } => UpgradeError::Save { source, unfreeze },
+                other => other,
+            })
+        }
     }
 }
 
-/// What the old process is kept from until the restart ends it. Threaded out of
-/// [`freeze_save_preflight`] so that every abort while it is alive can give it back ([`release`]).
-struct Held {
-    /// Whether a freeze is actually in place (false under `--no-freeze`).
-    frozen: bool,
-    /// Where the writes are frozen, for an abort-time unpause.
-    ptarget: PauseTarget,
-    /// Where the save policy is switched off and put back.
-    starget: SaveTarget,
-    /// The save policy that was switched off, if there was one.
-    save_policy: Option<String>,
-}
-
-/// The SAVE-first + readyz pre-flight pair, factored so [`freeze_save_preflight`] can wrap it in the
-/// release-on-abort guard. Returns `save_confirmed`; any error is one the caller must release for.
-fn save_then_preflight<Sv: Saver, P: HealthProbe>(
+/// Have the server save. After that it must not touch the snapshot any more, least of all when it is stopped ([`save`]).
+fn save_everything<Sv: Saver>(
     saver: &Sv,
-    probe: &P,
     args: &UpgradeArgs,
     held: &mut Held,
 ) -> Result<bool, UpgradeError> {
-    let save_failed = |source| UpgradeError::Save {
+    let failed = |source| UpgradeError::Save {
         source,
         unfreeze: String::new(),
     };
-    // SAVE-FIRST (data safety): make the in-memory working set durable BEFORE the restart.
-    let save_confirmed = match saver.save_first(&held.starget) {
-        Ok(save::SaveOutcome::Confirmed { last_save }) => {
+    match saver.save_first(&held.starget).map_err(failed)? {
+        save::SaveOutcome::Confirmed { last_save } => {
             tracing::info!(
                 last_save,
                 "upgrade: SAVE-first confirmed (LASTSAVE advanced)"
             );
-            // Nothing may touch that snapshot any more, least of all the old server when it is
-            // stopped.
-            held.save_policy = saver.stop_saves(&held.starget).map_err(save_failed)?;
+            held.save_policy = saver.stop_saves(&held.starget).map_err(failed)?;
             if let Some(policy) = &held.save_policy {
                 tracing::info!(
                     %policy,
@@ -698,46 +534,23 @@ fn save_then_preflight<Sv: Saver, P: HealthProbe>(
                      again when it is stopped"
                 );
             }
-            true
+            Ok(true)
         }
-        Ok(save::SaveOutcome::NoPersistence { reason }) => {
-            if args.yes {
-                tracing::warn!(
-                    %reason,
-                    "upgrade: persistence is NOT configured; proceeding under --yes, the restart \
-                     WILL LOSE in-memory data (the write-freeze cannot help a non-persisted cache)"
-                );
-                false
-            } else {
-                return Err(UpgradeError::NoPersistence { reason });
-            }
+        save::SaveOutcome::NoPersistence { reason } if args.yes => {
+            tracing::warn!(
+                %reason,
+                "upgrade: persistence is NOT configured; proceeding under --yes, the restart WILL \
+                 LOSE in-memory data"
+            );
+            Ok(false)
         }
-        Err(source) => return Err(save_failed(source)),
-    };
-
-    // PRE-FLIGHT the health endpoint (review fix #3): if nothing is listening on the readyz addr, the
-    // health gate could NEVER pass, so we would swap-then-rollback a healthy binary. Fail EARLY with
-    // an actionable error BEFORE any on-disk change.
-    probe
-        .preflight(&args.readyz_addr)
-        .map_err(
-            |health::ProbeError::NotHealthy { reason }| UpgradeError::ReadyzPreflight {
-                addr: args.readyz_addr.clone(),
-                reason,
-                unfreeze: String::new(),
-            },
-        )?;
-
-    Ok(save_confirmed)
+        save::SaveOutcome::NoPersistence { reason } => Err(UpgradeError::NoPersistence { reason }),
+    }
 }
 
-/// Give the old process back what we [`Held`]: its save policy, and then its writes, so that the
-/// periodic save is on again before the first new write. Best effort. Returns what the operator has
-/// to know, to be appended to an error message, or an empty string.
-///
-/// If this fails because the old process already DIED (e.g. a partial restart then a failure --
-/// connection refused) that is harmless: the freeze and the policy died with it. So we attempt it on
-/// every abort path, including those where the process may be alive or dead.
+/// Give the old server back what was taken from it: its save policy, and then its writes, so that it saves again before
+/// the first new write. If it is gone, that does not work, and does not matter. Returns what the operator has to know, to
+/// be put behind an error message.
 fn release<Pz: Pauser, Sv: Saver>(pauser: &Pz, saver: &Sv, held: &Held) -> String {
     let mut note = String::new();
     if let Some(policy) = &held.save_policy {
@@ -764,9 +577,7 @@ fn release<Pz: Pauser, Sv: Saver>(pauser: &Pz, saver: &Sv, held: &Held) -> Strin
     note
 }
 
-/// Lift the write-freeze, for [`release`]. A failure is logged loudly and folded into the message; the
-/// window will still self-expire (and the old process keeps serving READS throughout), so it is not
-/// promoted to a different error.
+/// Let the writes go on, for [`release`]. If that fails, they do so by themselves after a while.
 fn unfreeze<Pz: Pauser>(pauser: &Pz, ptarget: &PauseTarget) -> String {
     match pauser.unfreeze(ptarget) {
         Ok(()) => {
@@ -793,51 +604,35 @@ fn unfreeze<Pz: Pauser>(pauser: &Pz, ptarget: &PauseTarget) -> String {
     }
 }
 
-/// On an abort while the old process is still alive (a failed SAVE / pre-flight BEFORE the swap, OR a
-/// failed swap / restart AFTER it), [`release`] it, then return the original abort `err` enriched with
-/// the outcome.
-fn release_on_abort<Pz: Pauser, Sv: Saver>(
-    pauser: &Pz,
-    saver: &Sv,
-    held: &Held,
-    err: UpgradeError,
-) -> UpgradeError {
-    let note = release(pauser, saver, held);
-    // Every variant that can be returned from an abort path after the SAVE carries an `{unfreeze}`
-    // slot the message renders; any other variant already renders fully and passes through (the
-    // outcome was still logged).
-    match err {
-        UpgradeError::Save { source, .. } => UpgradeError::Save {
-            source,
-            unfreeze: note,
-        },
-        UpgradeError::Swap { source, .. } => UpgradeError::Swap {
-            source,
-            unfreeze: note,
-        },
-        UpgradeError::Restart { unit, source, .. } => UpgradeError::Restart {
-            unit,
-            source,
-            unfreeze: note,
-        },
-        UpgradeError::ReadyzPreflight { addr, reason, .. } => UpgradeError::ReadyzPreflight {
-            addr,
-            reason,
-            unfreeze: note,
-        },
-        other => other,
-    }
-}
-
-/// Roll back to the prior binary after a failed health gate: restore `.old` onto `target`, restart
-/// the unit, and re-probe the restored binary (against the previous version, if known). Returns a
-/// human-readable suffix describing the outcome for the failure summary. Never panics: every error
-/// is folded into the returned string so the caller still reports the original health-gate failure.
-fn perform_rollback<M: ServiceManager, P: HealthProbe>(
+/// Restart the unit, and wait until the server that should run is well. Returns why it is not.
+fn restart<M: ServiceManager, P: HealthProbe>(
     service: &M,
     probe: &P,
     args: &UpgradeArgs,
-    previous_version: Option<&str>,
+    target: &HealthTarget,
+) -> Result<(), String> {
+    match service.restart(&args.unit) {
+        Ok(()) => tracing::info!(unit = %args.unit, "upgrade: restart issued"),
+        // It may have worked, and the server will show it.
+        Err(e @ ServiceError::Timeout { .. }) => {
+            tracing::warn!(unit = %args.unit, error = %e, "upgrade: restart issued");
+        }
+        Err(e) => return Err(format!("the restart of unit {} failed: {e}", args.unit)),
+    }
+    let gate = probe.gate(target, args.health_timeout);
+    gate.map_err(|e| e.to_string())
+}
+
+/// The `new` version does not run as it should. Put the old program back, and see to it that a server runs. `runs` is the
+/// one that runs now, and `has_gone_on` says whether that is the old one, which was not restarted. Returns what has become
+/// of it, to be put behind an error message.
+fn go_back<M: ServiceManager, P: HealthProbe>(
+    service: &M,
+    probe: &P,
+    args: &UpgradeArgs,
+    new: &HealthTarget,
+    runs: Option<Running>,
+    has_gone_on: bool,
 ) -> String {
     tracing::warn!(target = %args.target.display(), "upgrade: auto-rolling back to the prior binary");
     if let Err(e) = swap::rollback(&args.target) {
@@ -845,36 +640,28 @@ fn perform_rollback<M: ServiceManager, P: HealthProbe>(
             " (ROLLBACK FAILED restoring the prior binary: {e}; manual intervention required)"
         );
     }
-    // Capture a FRESH baseline before the rollback restart so the re-probe's restart-detection works
-    // (the failed new server's uptime is the baseline the restored binary must reset below).
-    let rollback_baseline = probe.baseline_uptime(&args.readyz_addr);
-    if let Err(e) = service.restart(&args.unit) {
-        return format!(
-            " (rolled back the binary, but RESTART FAILED: {e}; manual intervention required)"
-        );
+    if has_gone_on {
+        return " (rolled back the binary; the old server has been running all the time)"
+            .to_owned();
     }
-    // Re-probe the restored binary. If we know the previous version, gate on it; otherwise probe
-    // readiness only (the previous binary's version is whatever it was).
-    let htarget = HealthTarget {
-        readyz_addr: args.readyz_addr.clone(),
-        server: args.server.clone(),
-        binary: args.target.clone(),
-        expected_version: previous_version.unwrap_or_default().to_owned(),
-        baseline_uptime: rollback_baseline,
+    let is_new = |runs: &Running| {
+        let version = new.version.as_ref();
+        version.is_none_or(|version| runs.may_be(version))
     };
-    let reprobe = if previous_version.is_some() {
-        probe.gate(&htarget, args.health_timeout)
-    } else {
-        probe.gate_ready_only(&htarget, args.health_timeout)
+    if runs.as_ref().is_some_and(|runs| !is_new(runs)) {
+        // It does not come from this file, so there is no reason to restart it once more.
+        return " (rolled back the binary; the server that runs was left alone)".to_owned();
+    }
+    let old = HealthTarget {
+        before: runs,
+        version: None,
+        ..new.clone()
     };
-    match reprobe {
-        Ok(()) => {
-            tracing::info!("upgrade: rollback succeeded -- the prior binary is back and healthy");
-            " (auto-rolled back to the prior binary, which is back and healthy)".to_owned()
-        }
-        Err(e) => format!(
-            " (rolled back + restarted the prior binary, but it did not re-pass the health gate: {e}; \
-             manual intervention required)"
+    match restart(service, probe, args, &old) {
+        Ok(()) => " (auto-rolled back to the prior binary, which is back and healthy)".to_owned(),
+        Err(why) => format!(
+            " (rolled back the binary, but that does not run as it should, either: {why}; manual \
+             intervention required)"
         ),
     }
 }
@@ -903,1429 +690,581 @@ pub fn read_auth_file(path: Option<&Path>) -> Result<Option<String>, UpgradeErro
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upgrade::health::HealthTarget;
-    use crate::upgrade::service::ServiceError;
-    use crate::upgrade::source::ResolvedBinary;
-    use std::cell::RefCell;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::upgrade::source::{ResolvedBinary, SourceError};
+    use crate::upgrade::swap::old_path;
+    use std::cell::{Cell, RefCell};
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
 
-    // ---- test doubles ----
-
-    /// A source that returns a fixed already-on-disk path (the test writes the file).
-    struct FixedSource {
-        path: PathBuf,
-        name: String,
+    /// A server on a machine with systemd. Nothing of it is real but the files of the programs, each of which is a script
+    /// that says its version.
+    struct Machine {
+        dir: PathBuf,
+        /// What the unit runs.
+        unit_runs: PathBuf,
+        /// The steps that go wrong.
+        fails: &'static str,
+        /// This version runs, but it is not well.
+        broken: Cell<&'static str>,
+        /// Whether the server has a `data_dir`.
+        saves: bool,
+        /// The number of the process and its version, if there is one.
+        process: RefCell<Option<(u32, String)>>,
+        starts: Cell<u32>,
+        is_frozen: Cell<bool>,
+        has_policy: Cell<bool>,
+        /// What was done to the server.
+        steps: RefCell<Vec<&'static str>>,
+        /// What the operator was asked. They say yes unless it "confirm" fails.
+        asked: RefCell<String>,
     }
-    impl BinarySource for FixedSource {
-        fn resolve(&self) -> Result<ResolvedBinary, source::SourceError> {
+
+    impl Machine {
+        /// Version 1.0.0 is installed and runs. In `fails` the words are separated by commas.
+        fn new(name: &str, fails: &'static str) -> Self {
+            let name = format!("ic-upgrade-machine-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir).unwrap();
+            let machine = Self {
+                unit_runs: dir.join("ironcache"),
+                fails,
+                broken: Cell::new(""),
+                saves: true,
+                process: RefCell::new(None),
+                starts: Cell::new(0),
+                is_frozen: Cell::new(false),
+                has_policy: Cell::new(true),
+                steps: RefCell::default(),
+                asked: RefCell::default(),
+                dir,
+            };
+            machine.install("ironcache", "1.0.0");
+            machine.install("new", "2.0.0");
+            machine.start();
+            machine
+        }
+
+        fn install(&self, file: &str, version: &str) {
+            let path = self.dir.join(file);
+            std::fs::write(&path, format!("#!/bin/sh\necho ironcache {version}\n")).unwrap();
+            std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+        }
+
+        fn start(&self) {
+            self.starts.set(self.starts.get() + 1);
+            let version = verify::probe_binary_version(&self.unit_runs).unwrap();
+            *self.process.borrow_mut() = Some((self.starts.get(), version));
+            self.is_frozen.set(false);
+            self.has_policy.set(true);
+        }
+
+        /// Do this. `Err` if it goes wrong here.
+        fn step(&self, step: &'static str) -> Result<(), String> {
+            self.steps.borrow_mut().push(step);
+            self.may(step)
+        }
+
+        fn may(&self, step: &str) -> Result<(), String> {
+            if self.fails.split(", ").any(|one| one == step) {
+                Err(format!("no {step}"))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn upgrade(
+            &self,
+            change: impl FnOnce(&mut UpgradeArgs),
+        ) -> Result<UpgradeOutcome, UpgradeError> {
+            let mut args = UpgradeArgs {
+                binary: self.dir.join("new"),
+                sha256sums: self.dir.join("SHA256SUMS"),
+                target: self.dir.join("ironcache"),
+                unit: "ironcache".to_owned(),
+                readyz_addr: "127.0.0.1:1".to_owned(),
+                server: Server::at("127.0.0.1:1"),
+                health_timeout: Duration::from_secs(30),
+                save_timeout: Duration::from_secs(60),
+                no_rollback: false,
+                yes: false,
+                allow_same: false,
+                no_freeze: false,
+            };
+            change(&mut args);
+            let deps = UpgradeDeps {
+                source: self,
+                verifier: self,
+                service: self,
+                probe: self,
+                saver: self,
+                pauser: self,
+            };
+            run_with(&args, deps, &mut { self })
+        }
+
+        /// The version of the program with this name.
+        fn installed(&self, file: &str) -> String {
+            verify::probe_binary_version(&self.dir.join(file)).unwrap()
+        }
+
+        /// What was done, and what has become of it.
+        fn after(&self) -> String {
+            let steps = self.steps.borrow().join(", ");
+            let runs = self.process.borrow().as_ref().map_or_else(
+                || "nothing runs".to_owned(),
+                |(_, version)| format!("{version} runs"),
+            );
+            let writes = if self.is_frozen.get() {
+                ", but no writes"
+            } else {
+                ""
+            };
+            let saves = if self.has_policy.get() {
+                ""
+            } else {
+                ", but no saves"
+            };
+            format!(
+                "{steps}: {} is installed, {runs}{writes}{saves}",
+                self.installed("ironcache")
+            )
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.dir).ok();
+        }
+    }
+
+    impl BinarySource for &Machine {
+        fn resolve(&self) -> Result<ResolvedBinary, SourceError> {
             Ok(ResolvedBinary {
-                path: self.path.clone(),
-                name: self.name.clone(),
+                path: self.dir.join("new"),
+                name: "new".to_owned(),
             })
         }
     }
 
-    /// A verifier that always passes (the orchestration tests are about the FLOW, not sha256; the
-    /// sha256 path has its own unit tests in `verify`).
-    struct PassVerifier;
-    impl Verifier for PassVerifier {
-        fn verify(
-            &self,
-            _binary: &Path,
-            _name: &str,
-            _sha256sums: &Path,
-        ) -> Result<(), VerifyError> {
-            Ok(())
-        }
-    }
-
-    /// A mock service manager that records restart calls.
-    #[derive(Clone)]
-    struct MockService {
-        restarts: Arc<AtomicUsize>,
-        fail: bool,
-    }
-    impl ServiceManager for MockService {
-        fn restart(&self, _unit: &str) -> Result<(), ServiceError> {
-            self.restarts.fetch_add(1, Ordering::SeqCst);
-            if self.fail {
-                Err(ServiceError::CommandFailed {
-                    tool: "mock".to_owned(),
-                    status: "1".to_owned(),
-                    stderr: "forced".to_owned(),
+    impl Verifier for &Machine {
+        fn verify(&self, _: &Path, name: &str, sha256sums: &Path) -> Result<(), VerifyError> {
+            assert_eq!((name, sha256sums), ("new", &*self.dir.join("SHA256SUMS")));
+            self.may("checksum")
+                .map_err(|detail| VerifyError::VersionProbe {
+                    path: name.to_owned(),
+                    detail,
                 })
-            } else {
-                Ok(())
-            }
         }
     }
 
-    /// A mock probe driven by a scripted queue of outcomes (one per `gate`/`gate_ready_only` call).
-    /// `preflight_ok` controls the pre-flight gate; `baseline` is the captured baseline.
-    struct MockProbe {
-        results: RefCell<Vec<Result<(), String>>>,
-        preflight_ok: bool,
-        baseline: Option<u64>,
-    }
-    impl MockProbe {
-        /// The common case: pre-flight passes, no baseline.
-        fn new(results: Vec<Result<(), String>>) -> Self {
-            MockProbe {
-                results: RefCell::new(results),
-                preflight_ok: true,
-                baseline: None,
-            }
-        }
-    }
-    impl HealthProbe for MockProbe {
-        fn preflight(&self, _addr: &str) -> Result<(), health::ProbeError> {
-            if self.preflight_ok {
-                Ok(())
-            } else {
-                Err(health::ProbeError::NotHealthy {
-                    reason: "nothing listening on the readyz addr (mock)".to_owned(),
-                })
-            }
-        }
-        fn baseline_uptime(&self, _addr: &str) -> Option<u64> {
-            self.baseline
-        }
-        fn gate(&self, _t: &HealthTarget, _budget: Duration) -> Result<(), health::ProbeError> {
-            match self.results.borrow_mut().remove(0) {
-                Ok(()) => Ok(()),
-                Err(r) => Err(health::ProbeError::NotHealthy { reason: r }),
-            }
-        }
-        fn gate_ready_only(
-            &self,
-            t: &HealthTarget,
-            budget: Duration,
-        ) -> Result<(), health::ProbeError> {
-            self.gate(t, budget)
+    impl Confirm for &Machine {
+        fn confirm(&mut self, summary: &str) -> bool {
+            summary.clone_into(&mut self.asked.borrow_mut());
+            self.may("confirm").is_ok()
         }
     }
 
-    /// A mock saver returning a fixed outcome, so the orchestration tests do not need a live server.
-    struct MockSaver {
-        outcome: save::SaveOutcome,
-    }
-    impl Saver for MockSaver {
-        fn save_first(&self, _t: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
-            Ok(self.outcome.clone())
+    impl HealthProbe for &Machine {
+        fn preflight(&self, readyz_addr: &str) -> Result<(), health::ProbeError> {
+            assert_eq!(readyz_addr, "127.0.0.1:1");
+            self.may("readyz").map_err(health::ProbeError)
         }
-        fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
-            Ok(None)
-        }
-        fn resume_saves(&self, _t: &SaveTarget, _policy: &str) -> Result<(), SaveError> {
-            unreachable!("there was no policy")
-        }
-    }
-    /// A saver whose `SAVE` confirms a current snapshot (the persistence-on happy path).
-    fn confirming_saver() -> MockSaver {
-        MockSaver {
-            outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-        }
-    }
 
-    /// A no-op pauser for the tests that do not exercise the freeze ORDER (it records nothing and
-    /// always succeeds). The default-on freeze still runs through it, so these tests prove the freeze
-    /// step does not perturb the existing flow.
-    struct NoopPauser;
-    impl Pauser for NoopPauser {
-        fn freeze(&self, _t: &PauseTarget) -> Result<(), AskError> {
-            Ok(())
+        fn who_runs(&self, _: &Server) -> Result<Running, AskError> {
+            self.may("info").map_err(AskError::Refused)?;
+            let Some((number, version)) = &*self.process.borrow() else {
+                return Err(AskError::Refused("nobody is there".to_owned()));
+            };
+            let info = format!("process_id:{number}\nrun_id:0\nironcache_version:{version}\n");
+            Ok(Running::new(&info).unwrap())
         }
-        fn unfreeze(&self, _t: &PauseTarget) -> Result<(), AskError> {
-            Ok(())
-        }
-    }
-    fn noop_pauser() -> NoopPauser {
-        NoopPauser
-    }
 
-    /// A shared, ordered event log so the orchestration-ORDER tests can assert PAUSE-before-SAVE-
-    /// before-swap/restart. Each order-sensitive mock pushes its label here as it is invoked.
-    type Events = Arc<std::sync::Mutex<Vec<&'static str>>>;
-    fn events() -> Events {
-        Arc::new(std::sync::Mutex::new(Vec::new()))
-    }
-    fn record(ev: &Events, label: &'static str) {
-        ev.lock().unwrap().push(label);
-    }
-
-    /// An order-recording pauser: pushes `"pause"` on `freeze` and `"unpause"` on `unfreeze`.
-    /// `freeze_err` forces the freeze to fail (after recording the attempt) for the freeze-fatal test.
-    struct RecordingPauser {
-        ev: Events,
-        freeze_err: bool,
-    }
-    impl Pauser for RecordingPauser {
-        fn freeze(&self, _t: &PauseTarget) -> Result<(), AskError> {
-            record(&self.ev, "pause");
-            if self.freeze_err {
-                Err(AskError::Refused("forced freeze failure".to_owned()))
-            } else {
-                Ok(())
+        fn gate(&self, target: &HealthTarget, _: Duration) -> Result<(), health::ProbeError> {
+            let error = |why: &str| Err(health::ProbeError(why.to_owned()));
+            let Ok(runs) = self.who_runs(&target.server) else {
+                return error("nobody is there");
+            };
+            if target
+                .before
+                .as_ref()
+                .is_some_and(|it| it.is_same_process(&runs))
+            {
+                return error("not restarted");
             }
-        }
-        fn unfreeze(&self, _t: &PauseTarget) -> Result<(), AskError> {
-            record(&self.ev, "unpause");
+            if target.version.as_ref().is_some_and(|it| !runs.may_be(it)) {
+                return error("another version");
+            }
+            if runs.version() == Some(self.broken.get()) {
+                return error("not ready");
+            }
             Ok(())
         }
     }
 
-    /// An order-recording saver: pushes `"save"` then returns `outcome` (or an error when
-    /// `err` is set, for the abort-after-pause test). Its server has the save policy `900 1`;
-    /// switching that off and putting it back push `"stop saves"` and `"resume saves"`.
-    struct RecordingSaver {
-        ev: Events,
-        outcome: save::SaveOutcome,
-        err: bool,
-    }
-    impl Saver for RecordingSaver {
-        fn save_first(&self, _t: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
-            record(&self.ev, "save");
-            if self.err {
-                Err(SaveError::Failed("forced save failure".to_owned()))
-            } else {
-                Ok(self.outcome.clone())
+    impl ServiceManager for &Machine {
+        fn restart(&self, unit: &str) -> Result<(), ServiceError> {
+            let (tool, status) = ("systemctl".to_owned(), "1".to_owned());
+            if let Err(stderr) = self.step("restart") {
+                return Err(ServiceError::CommandFailed {
+                    tool,
+                    status,
+                    stderr,
+                });
             }
+            // The unit of another server.
+            if unit != "ironcache" {
+                return Ok(());
+            }
+            let timeout = Duration::from_secs(120);
+            // The second one is too much for systemd. Meanwhile, the new version has got well.
+            if self.starts.get() == 2 && self.may("second restart").is_err() {
+                self.broken.set("");
+                return Err(ServiceError::Timeout { tool, timeout });
+            }
+            *self.process.borrow_mut() = None;
+            let version = verify::probe_binary_version(&self.unit_runs).unwrap();
+            if let Err(stderr) = self.may(&format!("start {version}")) {
+                return Err(ServiceError::CommandFailed {
+                    tool,
+                    status,
+                    stderr,
+                });
+            }
+            self.start();
+            self.may("end")
+                .map_err(|_| ServiceError::Timeout { tool, timeout })
         }
-        fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
-            record(&self.ev, "stop saves");
+    }
+
+    impl Saver for &Machine {
+        fn save_first(&self, _: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
+            self.step("save").map_err(SaveError::Failed)?;
+            Ok(if self.saves {
+                save::SaveOutcome::Confirmed { last_save: 1 }
+            } else {
+                let reason = "no data_dir".to_owned();
+                save::SaveOutcome::NoPersistence { reason }
+            })
+        }
+
+        fn stop_saves(&self, _: &SaveTarget) -> Result<Option<String>, SaveError> {
+            self.step("stop saves").map_err(SaveError::Failed)?;
+            self.has_policy.set(false);
             Ok(Some("900 1".to_owned()))
         }
-        fn resume_saves(&self, _t: &SaveTarget, policy: &str) -> Result<(), SaveError> {
-            assert_eq!(policy, "900 1", "the policy that was switched off");
-            record(&self.ev, "resume saves");
+
+        fn resume_saves(&self, _: &SaveTarget, policy: &str) -> Result<(), SaveError> {
+            assert_eq!(policy, "900 1");
+            self.step("resume saves").map_err(SaveError::Failed)?;
+            self.has_policy.set(true);
             Ok(())
         }
     }
 
-    /// A server that saves, but refuses to `"stop saves"` or to `"resume saves"`.
-    struct RefusingSaver {
-        ev: Events,
-        refuses: &'static str,
-    }
-    impl RefusingSaver {
-        fn answer(&self, step: &'static str) -> Result<(), SaveError> {
-            record(&self.ev, step);
-            if step == self.refuses {
-                Err(SaveError::PolicyRefused {
-                    command: "CONFIG SET save",
-                    detail: "forced refusal".to_owned(),
-                })
-            } else {
-                Ok(())
-            }
+    impl Pauser for &Machine {
+        fn freeze(&self, target: &PauseTarget) -> Result<(), AskError> {
+            assert_eq!(target.window_ms, 100_000);
+            self.step("freeze").map_err(AskError::Refused)?;
+            self.is_frozen.set(true);
+            Ok(())
         }
-    }
-    impl Saver for RefusingSaver {
-        fn save_first(&self, _t: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
-            record(&self.ev, "save");
-            Ok(save::SaveOutcome::Confirmed { last_save: 1 })
-        }
-        fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
-            self.answer("stop saves").map(|()| Some("900 1".to_owned()))
-        }
-        fn resume_saves(&self, _t: &SaveTarget, _policy: &str) -> Result<(), SaveError> {
-            self.answer("resume saves")
+
+        fn unfreeze(&self, _: &PauseTarget) -> Result<(), AskError> {
+            self.step("unfreeze").map_err(AskError::Refused)?;
+            self.is_frozen.set(false);
+            Ok(())
         }
     }
 
-    /// An order-recording service manager: pushes `"restart"` on each restart, then optionally FAILS
-    /// (for the restart-failure unfreeze test). The record happens BEFORE the failure so the sequence
-    /// shows the restart was attempted.
-    struct RecordingService {
-        ev: Events,
-        fail: bool,
-    }
-    impl ServiceManager for RecordingService {
-        fn restart(&self, _unit: &str) -> Result<(), ServiceError> {
-            record(&self.ev, "restart");
-            if self.fail {
-                Err(ServiceError::CommandFailed {
-                    tool: "mock".to_owned(),
-                    status: "1".to_owned(),
-                    stderr: "forced restart failure".to_owned(),
-                })
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    struct AlwaysYes;
-    impl Confirm for AlwaysYes {
-        fn confirm(&mut self, _s: &str) -> bool {
-            true
-        }
-    }
-    struct AlwaysNo;
-    impl Confirm for AlwaysNo {
-        fn confirm(&mut self, _s: &str) -> bool {
-            false
-        }
-    }
-
-    /// A temp dir helper (no tempfile dep; mirrors persist.rs's pattern).
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "ic-upgrade-orch-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        dir
-    }
-
-    /// Build an `UpgradeArgs` for the orchestration tests. The SAVE step and the health gate are
-    /// BOTH injected as mocks, so these loopback addresses are never actually dialed; they are
-    /// placeholders. `--yes` is set so the confirm prompt is skipped by default (the decline test
-    /// flips it off).
-    fn args_in(dir: &Path, target: &Path, new_bin: &Path) -> UpgradeArgs {
-        UpgradeArgs {
-            binary: new_bin.to_path_buf(),
-            sha256sums: dir.join("SHA256SUMS"),
-            target: target.to_path_buf(),
-            unit: "ironcache".to_owned(),
-            readyz_addr: "127.0.0.1:9121".to_owned(),
-            server: Server::at("127.0.0.1:6379"),
-            health_timeout: Duration::from_millis(50),
-            save_timeout: Duration::from_secs(20),
-            no_rollback: false,
-            yes: true,
-            allow_same: false,
-            no_freeze: false,
-        }
-    }
-
-    /// Write a tiny Unix shell-script "binary" that answers `--version` with `version` (and is a
-    /// no-op otherwise). This is a REAL runnable program so `verify::probe_binary_version` works, but
-    /// without baking the test on the test harness binary's flags. Mode 0755.
-    #[cfg(unix)]
-    fn write_fake_binary(path: &Path, version: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
-        let body = format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"ironcache {version}\"; fi\nexit 0\n"
-        );
-        // `fs::write` opens, writes, and CLOSES the fd before returning, so the test holds NO writer
-        // fd by the time `run_with` exec's the binary -- the ETXTBSY race a lingering writer would
-        // cause is avoided test-side, and the `proc::run_bounded` retry covers any residual kernel-side
-        // ETXTBSY. (Do NOT switch this to a held `File` handle: that would re-introduce the writer.)
-        std::fs::write(path, body).expect("write fake binary");
-        let mut perm = std::fs::metadata(path).unwrap().permissions();
-        perm.set_mode(0o755);
-        std::fs::set_permissions(path, perm).unwrap();
-    }
-
-    /// The swap's `.new` staging path (`<target>.new`) -- must NOT exist after a successful swap (the
-    /// rename consumed it). Mirrors `swap::new_path` without exposing it.
-    fn staged_new(target: &Path) -> PathBuf {
-        let mut name = target.file_name().unwrap().to_os_string();
-        name.push(".new");
-        target.parent().unwrap().join(name)
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn healthy_probe_keeps_new_binary_and_old_slot() {
-        let dir = temp_dir("healthy");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        // Distinct versions: current=1.0.0, new=2.0.0 (a real upgrade, no --allow-same needed).
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: confirming_saver(),
-            pauser: noop_pauser(),
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        let out = run_with(&a, deps, &mut AlwaysYes).expect("healthy upgrade succeeds");
+    fn a_good_version_is_installed() {
+        let machine = Machine::new("good", "");
+        let done = machine.upgrade(|_| ()).unwrap();
+        assert_eq!(done.installed_version, "2.0.0");
+        assert_eq!(done.previous_version.as_deref(), Some("1.0.0"));
+        assert!(done.save_confirmed);
         assert_eq!(
-            out.installed_version, "2.0.0",
-            "the new version is installed"
+            machine.after(),
+            "freeze, save, stop saves, restart: 2.0.0 is installed, 2.0.0 runs"
         );
-        assert_eq!(
-            out.previous_version.as_deref(),
-            Some("1.0.0"),
-            "prior version recorded"
-        );
+        assert_eq!(machine.installed("ironcache.old"), "1.0.0");
+        let asked = machine.asked.borrow();
         assert!(
-            old_path_of(&target).exists(),
-            "the .old rollback slot is retained on success"
+            asked.contains("from    = 1.0.0\n  to      = 2.0.0\n"),
+            "{asked}"
         );
-        assert!(target.exists(), "the target binary is in place");
-        assert!(
-            !staged_new(&target).exists(),
-            "the .new staging file was consumed by the swap rename"
-        );
-        // The target now reports the NEW version (the swap moved the new bytes into place).
+        assert!(!asked.contains("WARNING"), "{asked}");
+
+        // systemctl does not come back, but it has done its work.
+        let machine = Machine::new("late", "end");
+        machine.upgrade(|_| ()).unwrap();
+        let machine = Machine::new("nofreeze", "freeze");
+        machine.upgrade(|args| args.no_freeze = true).unwrap();
         assert_eq!(
-            crate::upgrade::verify::probe_binary_version(&target).unwrap(),
-            "2.0.0"
-        );
-        assert_eq!(
-            restarts.load(Ordering::SeqCst),
-            1,
-            "one restart on the happy path"
-        );
-        assert!(
-            out.save_confirmed,
-            "the mock saver confirmed a current snapshot before the swap (data-safe)"
+            machine.after(),
+            "save, stop saves, restart: 2.0.0 is installed, 2.0.0 runs"
         );
     }
 
-    /// `old_path` is internal to `swap`; recompute the `.old` slot path the same way for assertions.
-    fn old_path_of(target: &Path) -> PathBuf {
-        let mut name = target.file_name().unwrap().to_os_string();
-        name.push(".old");
-        target.parent().unwrap().join(name)
-    }
-
-    #[cfg(unix)]
+    /// What can be found out without touching the server is found out first.
     #[test]
-    fn unhealthy_probe_auto_rolls_back() {
-        let dir = temp_dir("unhealthy");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        // Capture the original (v1) target bytes so we can assert the rollback restored them.
-        let original = std::fs::read(&target).expect("read original target");
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            // First gate (post-swap) FAILS -> rollback; the rollback re-probe (full gate, prev
-            // version known) then succeeds.
-            probe: MockProbe::new(vec![Err("readyz never 200".to_owned()), Ok(())]),
-            saver: confirming_saver(),
-            pauser: noop_pauser(),
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("unhealthy upgrade fails");
-        match &err {
-            UpgradeError::HealthGate { rollback, .. } => {
-                assert!(
-                    rollback.contains("back and healthy"),
-                    "rollback outcome reported: {rollback}"
-                );
-            }
-            other => panic!("expected HealthGate, got {other:?}"),
+    fn nothing_is_done_if_something_is_wrong_from_the_start() {
+        for (fails, why) in [
+            ("checksum", "could not check"),
+            ("readyz", "there is no /readyz at 127.0.0.1:1"),
+            ("info", "does not answer `INFO server`"),
+            ("confirm", "aborted by the operator"),
+        ] {
+            let machine = Machine::new("start", fails);
+            let refused = machine.upgrade(|_| ()).unwrap_err().to_string();
+            let is_right =
+                refused.contains(why) || (fails == "checksum" && refused.contains("no checksum"));
+            assert!(is_right, "{refused}");
+            assert_eq!(
+                machine.after(),
+                ": 1.0.0 is installed, 1.0.0 runs",
+                "{fails}"
+            );
+            assert!(!machine.dir.join("ironcache.old").exists());
         }
-        // The restored target equals the original v1 bytes (rollback put .old back).
-        let restored = std::fs::read(&target).expect("read restored target");
-        assert_eq!(
-            restored, original,
-            "rollback restored the prior binary bytes"
-        );
-        assert_eq!(
-            crate::upgrade::verify::probe_binary_version(&target).unwrap(),
-            "1.0.0",
-            "the restored binary reports the prior version"
-        );
-        assert_eq!(
-            restarts.load(Ordering::SeqCst),
-            2,
-            "one restart for the swap, one for the rollback"
-        );
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn no_rollback_leaves_new_binary_and_reports_failure() {
-        let dir = temp_dir("norollback");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Err("version mismatch".to_owned())]),
-            saver: confirming_saver(),
-            pauser: noop_pauser(),
-        };
-        let mut a = args_in(&dir, &target, &new_bin);
-        a.no_rollback = true;
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("fails");
-        match &err {
-            UpgradeError::HealthGate { rollback, .. } => {
-                assert!(
-                    rollback.contains("--no-rollback"),
-                    "no-rollback noted: {rollback}"
-                );
-            }
-            other => panic!("expected HealthGate, got {other:?}"),
-        }
-        // The new binary is LEFT in place (we did not roll back); the .old slot still exists.
-        assert_eq!(
-            crate::upgrade::verify::probe_binary_version(&target).unwrap(),
-            "2.0.0",
-            "the new (failed) binary is left in place under --no-rollback"
-        );
-        assert!(old_path_of(&target).exists(), "the .old slot still exists");
-        assert_eq!(
-            restarts.load(Ordering::SeqCst),
-            1,
-            "only the swap restart; no rollback restart"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn declining_the_prompt_aborts_before_any_change() {
-        let dir = temp_dir("decline");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: confirming_saver(),
-            pauser: noop_pauser(),
-        };
-        let mut a = args_in(&dir, &target, &new_bin);
-        a.yes = false; // so the prompt is asked
-        let err = run_with(&a, deps, &mut AlwaysNo).expect_err("declined");
-        assert!(matches!(err, UpgradeError::Aborted), "{err:?}");
+        let machine = Machine::new("target", "");
+        let refused = machine.upgrade(|args| args.target = machine.dir.join("other"));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("there is no program at"), "{refused}");
+        assert!(refused.contains("ExecStart ironcache"), "{refused}");
+        assert!(!machine.dir.join("other").exists());
+        let refused = machine.upgrade(|args| args.target.clone_from(&machine.dir));
         assert!(
-            !old_path_of(&target).exists(),
-            "no swap happened (no .old slot) when the operator declined"
+            matches!(refused, Err(UpgradeError::NoTarget { .. })),
+            "a folder"
         );
-        assert_eq!(restarts.load(Ordering::SeqCst), 0, "no restart on abort");
+        std::os::unix::fs::symlink(machine.dir.join("ironcache"), machine.dir.join("link"))
+            .unwrap();
+        let refused = machine.upgrade(|args| args.target = machine.dir.join("link"));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("is a symlink"), "{refused}");
+        assert_eq!(machine.after(), ": 1.0.0 is installed, 1.0.0 runs");
     }
 
-    /// A same-version target without --allow-same/--yes is refused (a likely mistake).
-    #[cfg(unix)]
     #[test]
-    fn same_version_without_allow_same_is_refused() {
-        let dir = temp_dir("same");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "3.3.3");
-        write_fake_binary(&new_bin, "3.3.3"); // same version
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: confirming_saver(),
-            pauser: noop_pauser(),
-        };
-        let mut a = args_in(&dir, &target, &new_bin);
-        a.yes = false; // not bypassed
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("same version refused");
-        assert!(matches!(err, UpgradeError::SameVersion { .. }), "{err:?}");
-        assert_eq!(
-            restarts.load(Ordering::SeqCst),
-            0,
-            "no restart: refused before the swap"
-        );
-        assert!(!old_path_of(&target).exists(), "no swap happened");
+    fn the_same_version_is_installed_only_on_request() {
+        let machine = Machine::new("same", "");
+        machine.install("new", "1.0.0");
+        let refused = machine.upgrade(|_| ()).unwrap_err();
+        assert!(matches!(&refused, UpgradeError::SameVersion { version } if version == "1.0.0"));
+        assert_eq!(machine.after(), ": 1.0.0 is installed, 1.0.0 runs");
+        machine.upgrade(|args| args.allow_same = true).unwrap();
+        assert!(machine.asked.borrow().contains("to      = 1.0.0"));
+        machine.asked.borrow_mut().clear();
+        machine.upgrade(|args| args.yes = true).unwrap();
+        assert_eq!(*machine.asked.borrow(), "", "--yes");
+
+        // It may well be another version, but the program does not say so.
+        let machine = Machine::new("noversion", "");
+        std::fs::write(machine.dir.join("ironcache"), "#!/bin/sh\nexit 1\n").unwrap();
+        let done = machine.upgrade(|_| ()).unwrap();
+        assert_eq!(done.previous_version, None);
+        assert!(machine.asked.borrow().contains("from    = (unknown)"));
     }
 
-    /// CRITICAL fix #3: when the readyz pre-flight fails (nothing listening), the upgrade aborts
-    /// BEFORE any on-disk change -- it does not swap-then-rollback a healthy binary.
-    #[cfg(unix)]
+    /// Until the restart the old server only has to get back what was taken from it.
     #[test]
-    fn readyz_preflight_failure_aborts_before_swap() {
-        let dir = temp_dir("preflight");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let original = std::fs::read(&target).unwrap();
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let mut probe = MockProbe::new(vec![Ok(())]);
-        probe.preflight_ok = false; // nothing listening on the readyz addr
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe,
-            saver: confirming_saver(),
-            pauser: noop_pauser(),
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("preflight failure aborts");
-        assert!(
-            matches!(err, UpgradeError::ReadyzPreflight { .. }),
-            "{err:?}"
-        );
-        assert_eq!(
-            restarts.load(Ordering::SeqCst),
-            0,
-            "no restart on a preflight abort"
-        );
-        assert!(!old_path_of(&target).exists(), "no swap happened");
-        assert_eq!(
-            std::fs::read(&target).unwrap(),
-            original,
-            "the target binary is untouched after a preflight abort"
-        );
-    }
-
-    /// MEDIUM fix #8: a PRESENT-but-UNRUNNABLE existing target is NOT silently treated as a fresh
-    /// install (which would skip the same-version guard). We assert the upgrade proceeds (current
-    /// version unknown) and the outcome records previous_version = None, while a real upgrade to a
-    /// different version still happens. The key behavior is that an unrunnable EXISTING binary does
-    /// not get mistaken for "no binary".
-    #[cfg(unix)]
-    #[test]
-    fn present_but_unrunnable_current_binary_is_not_a_fresh_install() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = temp_dir("unrunnable");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        // The current target is present but NOT executable / not a valid program (cannot report a
-        // version). The new binary is a valid versioned script.
-        std::fs::write(&target, b"not a runnable program").unwrap();
-        let mut perm = std::fs::metadata(&target).unwrap().permissions();
-        perm.set_mode(0o644); // not executable -> --version cannot run
-        std::fs::set_permissions(&target, perm).unwrap();
-        write_fake_binary(&new_bin, "2.0.0");
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: confirming_saver(),
-            pauser: noop_pauser(),
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        let out = run_with(&a, deps, &mut AlwaysYes).expect("upgrade proceeds");
-        assert_eq!(out.installed_version, "2.0.0");
-        // current_version is None (we could not read the present-but-unrunnable binary), but the
-        // swap still preserved the OLD bytes in .old (proving it was treated as an existing target,
-        // not a fresh install that would skip preserving a slot).
-        assert!(
-            out.previous_version.is_none(),
-            "unrunnable current -> version unknown"
-        );
-        assert!(
-            old_path_of(&target).exists(),
-            "the present (unrunnable) binary was preserved in .old, NOT treated as a fresh install"
-        );
-    }
-
-    /// No persistence configured: WITHOUT --yes the upgrade refuses (honest data-loss guard);
-    /// WITH --yes it proceeds (save_confirmed = false).
-    #[cfg(unix)]
-    #[test]
-    fn no_persistence_requires_yes() {
-        let dir = temp_dir("nopersist");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let no_persist = || MockSaver {
-            outcome: save::SaveOutcome::NoPersistence {
-                reason: "persistence disabled".to_owned(),
-            },
-        };
-
-        // Without --yes -> refused before any swap.
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: no_persist(),
-            pauser: noop_pauser(),
-        };
-        let mut a = args_in(&dir, &target, &new_bin);
-        a.yes = false;
-        // The operator CONFIRMS the prompt (AlwaysYes), but `yes=false` means the no-persistence
-        // data-loss gate is NOT bypassed, so SAVE-first's NoPersistence outcome aborts the upgrade.
-        let err =
-            run_with(&a, deps, &mut AlwaysYes).expect_err("no persistence + no --yes refuses");
-        assert!(matches!(err, UpgradeError::NoPersistence { .. }), "{err:?}");
-        assert_eq!(
-            restarts.load(Ordering::SeqCst),
-            0,
-            "refused before the swap"
-        );
-        assert!(!old_path_of(&target).exists(), "no swap happened");
-
-        // With --yes -> proceeds, save_confirmed = false (the honest data-loss acknowledgement).
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: no_persist(),
-            pauser: noop_pauser(),
-        };
-        let a = args_in(&dir, &target, &new_bin); // yes = true
-        let out = run_with(&a, deps, &mut AlwaysYes).expect("with --yes it proceeds");
-        assert!(
-            !out.save_confirmed,
-            "no persistence -> save not confirmed under --yes"
-        );
-        assert_eq!(
-            restarts.load(Ordering::SeqCst),
-            1,
-            "the swap restart happened"
-        );
-    }
-
-    /// A SAVE that errors (connect/auth/protocol) is FATAL even under --yes: we never swap over a
-    /// save we could not reason about.
-    #[cfg(unix)]
-    #[test]
-    fn fatal_save_error_aborts_even_with_yes() {
-        struct ErringSaver;
-        impl Saver for ErringSaver {
-            fn save_first(&self, _t: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
-                Err(AskError::Refused("NOAUTH".to_owned()).into())
-            }
-            fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
-                unreachable!("nothing was saved")
-            }
-            fn resume_saves(&self, _t: &SaveTarget, _policy: &str) -> Result<(), SaveError> {
-                unreachable!("nothing was saved")
-            }
-        }
-        let dir = temp_dir("savefail");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let restarts = Arc::new(AtomicUsize::new(0));
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: MockService {
-                restarts: Arc::clone(&restarts),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: ErringSaver,
-            pauser: noop_pauser(),
-        };
-        let a = args_in(&dir, &target, &new_bin); // yes = true, still fatal
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("a save error is fatal");
-        assert!(matches!(err, UpgradeError::Save { .. }), "{err:?}");
-        assert_eq!(
-            restarts.load(Ordering::SeqCst),
-            0,
-            "no swap over an unconfirmed save"
-        );
-        assert!(!old_path_of(&target).exists(), "no swap happened");
-    }
-
-    /// ORCHESTRATION ORDER (#388): with recording mocks, the freeze (PAUSE) happens BEFORE the SAVE,
-    /// which happens BEFORE the swap/restart. The recorded event sequence proves the lossless order.
-    #[cfg(unix)]
-    #[test]
-    fn freeze_happens_before_save_which_is_before_restart() {
-        let dir = temp_dir("order");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-                err: false,
-            },
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: false,
-            },
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        run_with(&a, deps, &mut AlwaysYes).expect("healthy upgrade with freeze succeeds");
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec!["pause", "save", "stop saves", "restart"],
-            "the lossless order is freeze -> save -> no further save -> restart (nothing is given \
-             back on the happy path)"
-        );
-    }
-
-    /// `--no-freeze` SKIPS the pause entirely: the recorded sequence is SAVE then restart, with NO
-    /// pause/unpause -- exactly v1's SAVE-first-only behavior.
-    #[cfg(unix)]
-    #[test]
-    fn no_freeze_skips_the_pause() {
-        let dir = temp_dir("nofreeze");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-                err: false,
-            },
-            // A pauser that would PANIC if freeze/unfreeze were ever called -- proving --no-freeze
-            // never touches it.
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: false,
-            },
-        };
-        let mut a = args_in(&dir, &target, &new_bin);
-        a.no_freeze = true;
-        run_with(&a, deps, &mut AlwaysYes).expect("no-freeze upgrade succeeds");
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec!["save", "stop saves", "restart"],
-            "--no-freeze: SAVE-first only, no pause, no unpause"
-        );
-    }
-
-    /// ABORT AFTER PAUSE (#388): a SAVE that fails AFTER the freeze must UNPAUSE the still-living old
-    /// process, so production is never left write-frozen. The recorded sequence is pause -> save ->
-    /// unpause, and NO restart happens (no swap over a failed save).
-    #[cfg(unix)]
-    #[test]
-    fn abort_after_pause_issues_unpause() {
-        let dir = temp_dir("abortunpause");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-                err: true, // the SAVE fails AFTER the freeze
-            },
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: false,
-            },
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("a save failure after the freeze");
-        match &err {
-            UpgradeError::Save { unfreeze, .. } => assert!(
-                unfreeze.contains("CLIENT UNPAUSE"),
-                "the unfreeze outcome is recorded on the error: {unfreeze}"
+    fn a_server_that_is_not_replaced_gets_everything_back() {
+        const SAME: &str = "1.0.0 is installed, 1.0.0 runs";
+        for (fails, why, steps) in [
+            (
+                "freeze",
+                "the lossless write-freeze failed: no freeze",
+                "freeze",
             ),
-            other => panic!("expected Save, got {other:?}"),
-        }
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec!["pause", "save", "unpause"],
-            "abort after the freeze: pause -> failed save -> unpause; NO restart"
-        );
-    }
-
-    /// A FREEZE that fails is FATAL and aborts BEFORE the SAVE / any on-disk change (the old process
-    /// was never frozen, so there is nothing to unpause). `--no-freeze` is the escape hatch.
-    #[cfg(unix)]
-    #[test]
-    fn freeze_failure_is_fatal_before_save() {
-        let dir = temp_dir("freezefail");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-                err: false,
-            },
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: true, // the freeze fails
-            },
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("a freeze failure is fatal");
-        assert!(matches!(err, UpgradeError::Freeze(_)), "{err:?}");
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec!["pause"],
-            "the freeze was ATTEMPTED then failed; no save, no restart, no unpause (never frozen)"
-        );
-        assert!(!old_path_of(&target).exists(), "no swap happened");
-    }
-
-    /// No persistence under `--yes`: the freeze is engaged first (we cannot know persistence is off
-    /// until the SAVE), but since the upgrade PROCEEDS to the restart, the old process dies and the
-    /// freeze evaporates -- NO unpause is issued (the recorded sequence is pause -> save -> restart).
-    #[cfg(unix)]
-    #[test]
-    fn no_persistence_with_yes_proceeds_without_unpause() {
-        let dir = temp_dir("nopersistyes");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::NoPersistence {
-                    reason: "persistence disabled".to_owned(),
-                },
-                err: false,
-            },
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: false,
-            },
-        };
-        let a = args_in(&dir, &target, &new_bin); // yes = true
-        let out = run_with(&a, deps, &mut AlwaysYes).expect("proceeds under --yes");
-        assert!(!out.save_confirmed, "no persistence -> save not confirmed");
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec!["pause", "save", "restart"],
-            "proceeds to the restart; the dying old process clears the freeze (no unpause)"
-        );
-    }
-
-    /// Make `target` a SYMLINK so `swap::swap` fails immediately with `SymlinkTarget` (a deterministic
-    /// swap failure that does not touch the filesystem), to exercise the swap-failure abort path.
-    #[cfg(unix)]
-    fn make_symlink_target(dir: &Path, target: &Path) {
-        // Point the symlink at some existing file in the dir; the swap refuses it as a symlink before
-        // ever following it.
-        let dangling = dir.join("link-dest");
-        std::fs::write(&dangling, b"x").unwrap();
-        std::os::unix::fs::symlink(&dangling, target).unwrap();
-    }
-
-    /// SWAP-FAILURE AFTER THE FREEZE (#388 review): the freeze persists past `freeze_save_preflight`
-    /// (it must, to survive swap+restart), but a swap FAILURE returns while the old (frozen) process
-    /// is still alive. The orchestrator must UNPAUSE it -- a failed swap never leaves prod write-
-    /// frozen. The recorded sequence is pause -> save -> unpause (NO restart: the swap failed), and the
-    /// error is a `Swap` carrying the unfreeze note.
-    #[cfg(unix)]
-    #[test]
-    fn swap_failure_after_freeze_issues_unpause() {
-        let dir = temp_dir("swapfail");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&new_bin, "2.0.0");
-        // target is a SYMLINK -> swap::swap refuses it -> SwapError::SymlinkTarget.
-        make_symlink_target(&dir, &target);
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-                err: false,
-            },
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: false,
-            },
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("a swap failure");
-        match &err {
-            UpgradeError::Swap { unfreeze, .. } => assert!(
-                unfreeze.contains("CLIENT UNPAUSE"),
-                "the swap error carries the unfreeze outcome: {unfreeze}"
-            ),
-            other => panic!("expected Swap, got {other:?}"),
-        }
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec!["pause", "save", "stop saves", "resume saves", "unpause"],
-            "swap failure after the freeze: the server gets its policy and its writes back; NO \
-             restart"
-        );
-    }
-
-    /// RESTART-FAILURE AFTER THE FREEZE (#388 review): the restart is the step that kills the old
-    /// (frozen) process; if it FAILS the old process may still be alive AND frozen, so the orchestrator
-    /// UNPAUSEs it (best effort). The recorded sequence is pause -> save -> restart -> unpause, and the
-    /// error is a `Restart` carrying the unfreeze note.
-    #[cfg(unix)]
-    #[test]
-    fn restart_failure_after_freeze_issues_unpause() {
-        let dir = temp_dir("restartfail");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: true, // the restart fails AFTER the swap
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-                err: false,
-            },
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: false,
-            },
-        };
-        let a = args_in(&dir, &target, &new_bin);
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("a restart failure");
-        match &err {
-            UpgradeError::Restart { unfreeze, .. } => assert!(
-                unfreeze.contains("CLIENT UNPAUSE"),
-                "the restart error carries the unfreeze outcome: {unfreeze}"
-            ),
-            other => panic!("expected Restart, got {other:?}"),
-        }
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec![
-                "pause",
+            (
                 "save",
+                "could not save: no save (the write-freeze was lifted: CLIENT UNPAUSE issued)",
+                "freeze, save, unfreeze",
+            ),
+            // It would save once more when it is stopped, so it is not stopped.
+            (
                 "stop saves",
-                "restart",
-                "resume saves",
-                "unpause"
-            ],
-            "restart failure after the freeze: the server gets its policy and its writes back"
-        );
-    }
-
-    /// Under `--no-freeze`, a swap failure does NOT unpause (no freeze was ever set). The recorded
-    /// sequence has no pause and no unpause, and the error is a bare `Swap`.
-    #[cfg(unix)]
-    #[test]
-    fn swap_failure_with_no_freeze_does_not_unpause() {
-        let dir = temp_dir("swapfailnofreeze");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&new_bin, "2.0.0");
-        make_symlink_target(&dir, &target);
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: false,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-                err: false,
-            },
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: false,
-            },
-        };
-        let mut a = args_in(&dir, &target, &new_bin);
-        a.no_freeze = true;
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("a swap failure");
-        match &err {
-            UpgradeError::Swap { unfreeze, .. } => assert!(
-                unfreeze.is_empty(),
-                "--no-freeze: no unfreeze note on the swap error: {unfreeze}"
+                "no stop saves (the write-freeze was lifted: CLIENT UNPAUSE issued)",
+                "freeze, save, stop saves, unfreeze",
             ),
-            other => panic!("expected Swap, got {other:?}"),
+        ] {
+            let machine = Machine::new("back", fails);
+            // Nobody can wish to go on without a snapshot that could be made.
+            let refused = machine
+                .upgrade(|args| args.yes = true)
+                .unwrap_err()
+                .to_string();
+            assert!(refused.ends_with(why), "{refused}");
+            assert_eq!(machine.after(), format!("{steps}: {SAME}"));
         }
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec!["save", "stop saves", "resume saves"],
-            "--no-freeze swap failure: no pause, no unpause"
-        );
-    }
 
-    /// Under `--no-freeze`, a restart failure does NOT unpause. The recorded sequence has no pause and
-    /// no unpause, and the error is a bare `Restart`.
-    #[cfg(unix)]
-    #[test]
-    fn restart_failure_with_no_freeze_does_not_unpause() {
-        let dir = temp_dir("restartfailnofreeze");
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let ev = events();
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(&ev),
-                fail: true,
-            },
-            probe: MockProbe::new(vec![Ok(())]),
-            saver: RecordingSaver {
-                ev: Arc::clone(&ev),
-                outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-                err: false,
-            },
-            pauser: RecordingPauser {
-                ev: Arc::clone(&ev),
-                freeze_err: false,
-            },
-        };
-        let mut a = args_in(&dir, &target, &new_bin);
-        a.no_freeze = true;
-        let err = run_with(&a, deps, &mut AlwaysYes).expect_err("a restart failure");
-        match &err {
-            UpgradeError::Restart { unfreeze, .. } => assert!(
-                unfreeze.is_empty(),
-                "--no-freeze: no unfreeze note on the restart error: {unfreeze}"
-            ),
-            other => panic!("expected Restart, got {other:?}"),
-        }
-        let seq = ev.lock().unwrap().clone();
-        assert_eq!(
-            seq,
-            vec!["save", "stop saves", "restart", "resume saves"],
-            "--no-freeze restart failure: no pause, no unpause"
-        );
-    }
-
-    /// Upgrade 1.0.0 to 2.0.0 with the given parts, which note their steps in `ev`. Also returns the
-    /// version that is installed afterwards.
-    #[cfg(unix)]
-    fn upgrade_with(
-        tag: &str,
-        ev: &Events,
-        saver: impl Saver,
-        probe: MockProbe,
-        no_rollback: bool,
-    ) -> (Result<UpgradeOutcome, UpgradeError>, String) {
-        let dir = temp_dir(tag);
-        let target = dir.join("ironcache");
-        let new_bin = dir.join("ironcache.new-src");
-        write_fake_binary(&target, "1.0.0");
-        write_fake_binary(&new_bin, "2.0.0");
-        let deps = UpgradeDeps {
-            source: FixedSource {
-                path: new_bin.clone(),
-                name: "ironcache".to_owned(),
-            },
-            verifier: PassVerifier,
-            service: RecordingService {
-                ev: Arc::clone(ev),
-                fail: false,
-            },
-            probe,
-            saver,
-            pauser: RecordingPauser {
-                ev: Arc::clone(ev),
-                freeze_err: false,
-            },
-        };
-        let mut args = args_in(&dir, &target, &new_bin);
-        args.no_rollback = no_rollback;
-        let result = run_with(&args, deps, &mut AlwaysYes);
-        let installed = verify::probe_binary_version(&target).unwrap();
-        (result, installed)
-    }
-
-    /// A saver whose steps all work.
-    fn recording_saver(ev: &Events) -> RecordingSaver {
-        RecordingSaver {
-            ev: Arc::clone(ev),
-            outcome: save::SaveOutcome::Confirmed { last_save: 1 },
-            err: false,
-        }
-    }
-
-    /// The pre-flight comes after the policy was switched off, and the server goes on when it fails.
-    #[cfg(unix)]
-    #[test]
-    fn preflight_failure_puts_the_save_policy_back() {
-        let ev = events();
-        let mut probe = MockProbe::new(Vec::new());
-        probe.preflight_ok = false;
-        let (result, installed) =
-            upgrade_with("policypreflight", &ev, recording_saver(&ev), probe, false);
-        let err = result.expect_err("a preflight failure");
+        let machine = Machine::new("noroom", "");
+        std::fs::create_dir(machine.dir.join("ironcache.new")).unwrap();
+        let refused = machine.upgrade(|_| ()).unwrap_err();
+        assert!(matches!(refused, UpgradeError::Swap { .. }), "{refused}");
         assert!(
-            matches!(&err, UpgradeError::ReadyzPreflight { unfreeze, .. }
-                if unfreeze.contains("CLIENT UNPAUSE")),
-            "{err:?}"
+            refused.to_string().contains("CLIENT UNPAUSE issued"),
+            "{refused}"
         );
-        assert_eq!(installed, "1.0.0");
+        let steps = "freeze, save, stop saves, resume saves, unfreeze";
+        assert_eq!(machine.after(), format!("{steps}: {SAME}"));
+
+        let machine = Machine::new("noroomnofreeze", "");
+        std::fs::create_dir(machine.dir.join("ironcache.new")).unwrap();
+        machine.upgrade(|args| args.no_freeze = true).unwrap_err();
         assert_eq!(
-            *ev.lock().unwrap(),
-            ["pause", "save", "stop saves", "resume saves", "unpause"]
+            machine.after(),
+            format!("save, stop saves, resume saves: {SAME}")
         );
     }
 
-    /// When the health gate fails, the old server may still be the one that runs: the restart may have
-    /// done nothing. It gets its policy back after the rollback, whose restart could otherwise make it
-    /// save on its way out.
-    #[cfg(unix)]
     #[test]
-    fn a_failed_health_gate_puts_the_save_policy_back() {
-        let unhealthy = || Err("restart not detected".to_owned());
-        let ev = events();
-        let probe = MockProbe::new(vec![unhealthy(), unhealthy()]);
-        let (result, installed) =
-            upgrade_with("policygate", &ev, recording_saver(&ev), probe, false);
-        let err = result.expect_err("a failed health gate");
-        assert!(matches!(err, UpgradeError::HealthGate { .. }), "{err:?}");
-        assert_eq!(installed, "1.0.0", "rolled back");
-        assert_eq!(
-            *ev.lock().unwrap(),
-            [
-                "pause",
-                "save",
-                "stop saves",
-                "restart",
-                "restart",
-                "resume saves",
-                "unpause"
-            ]
-        );
-
-        let ev = events();
-        let probe = MockProbe::new(vec![unhealthy()]);
-        let (result, installed) =
-            upgrade_with("policygatekeep", &ev, recording_saver(&ev), probe, true);
-        result.expect_err("a failed health gate");
-        assert_eq!(installed, "2.0.0", "--no-rollback");
-        assert_eq!(
-            *ev.lock().unwrap(),
-            [
-                "pause",
-                "save",
-                "stop saves",
-                "restart",
-                "resume saves",
-                "unpause"
-            ]
-        );
-    }
-
-    /// If the server would save again when it is stopped, it is not stopped, not even with `--yes`.
-    #[cfg(unix)]
-    #[test]
-    fn a_server_that_keeps_its_save_policy_is_not_upgraded() {
-        let ev = events();
-        let saver = RefusingSaver {
-            ev: Arc::clone(&ev),
-            refuses: "stop saves",
-        };
-        let (result, installed) = upgrade_with(
-            "policyrefused",
-            &ev,
-            saver,
-            MockProbe::new(Vec::new()),
-            false,
-        );
-        let err = result.expect_err("refused");
+    fn without_a_data_dir_it_needs_a_yes() {
+        let mut machine = Machine::new("nodata", "");
+        machine.saves = false;
+        let refused = machine.upgrade(|_| ()).unwrap_err();
         assert!(
-            matches!(
-                &err,
-                UpgradeError::Save {
-                    source: SaveError::PolicyRefused { .. },
-                    unfreeze,
-                } if unfreeze.contains("CLIENT UNPAUSE")
-            ),
-            "{err:?}"
+            matches!(refused, UpgradeError::NoPersistence { .. }),
+            "{refused}"
         );
-        assert_eq!(installed, "1.0.0");
+        let after = "freeze, save, unfreeze: 1.0.0 is installed, 1.0.0 runs";
+        assert_eq!(machine.after(), after);
+        machine.steps.borrow_mut().clear();
+        let done = machine.upgrade(|args| args.yes = true).unwrap();
+        assert!(!done.save_confirmed);
+        let after = "freeze, save, restart: 2.0.0 is installed, 2.0.0 runs";
+        assert_eq!(machine.after(), after);
+    }
+
+    /// Whatever goes wrong with the restart: afterwards the old version runs, and lacks nothing.
+    #[test]
+    fn a_new_version_that_does_not_run_is_taken_back() {
+        const HELD: &str = "freeze, save, stop saves, restart";
+        const SAME: &str = "resume saves, unfreeze: 1.0.0 is installed, 1.0.0 runs";
+        let gone_on = "(rolled back the binary; the old server has been running all the time) (the \
+                       write-freeze was lifted: CLIENT UNPAUSE issued)";
+        let is_back = "(auto-rolled back to the prior binary, which is back and healthy)";
+
+        // Nobody may restart it, or there is no such unit.
+        let machine = Machine::new("restart", "restart");
+        let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+        let why = "the restart of unit ironcache failed: systemctl failed (status 1): no restart";
+        assert!(failed.ends_with(&format!("{why} {gone_on}")), "{failed}");
+        assert_eq!(machine.after(), format!("{HELD}, {SAME}"));
+
+        // This unit is another server's.
+        let machine = Machine::new("unit", "");
+        let failed = machine.upgrade(|args| args.unit = "other".to_owned());
+        let failed = failed.unwrap_err().to_string();
+        assert!(
+            failed.ends_with(&format!("not restarted {gone_on}")),
+            "{failed}"
+        );
+        assert_eq!(machine.after(), format!("{HELD}, {SAME}"));
+
+        // The new version does not start at all, or never gets well.
+        let machine = Machine::new("nostart", "start 2.0.0");
+        let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+        assert!(
+            failed.ends_with(&format!("no start 2.0.0 {is_back}")),
+            "{failed}"
+        );
+        assert_eq!(machine.after(), format!("{HELD}, restart, {SAME}"));
+        let machine = Machine::new("broken", "");
+        machine.broken.set("2.0.0");
+        let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+        assert!(
+            failed.ends_with(&format!("not ready {is_back}")),
+            "{failed}"
+        );
+        assert_eq!(machine.after(), format!("{HELD}, restart, {SAME}"));
+        assert_eq!(machine.installed("ironcache.old"), "1.0.0");
+
+        // It is still the new one that runs, however well.
+        let machine = Machine::new("stays", "second restart");
+        machine.broken.set("2.0.0");
+        let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+        let why = "does not run as it should, either: not restarted; manual intervention required)";
+        assert!(failed.ends_with(why), "{failed}");
+
+        // Not even the old one starts any more.
+        let machine = Machine::new("neither", "start 2.0.0, start 1.0.0");
+        let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+        assert!(
+            failed.contains("does not run as it should, either: the restart"),
+            "{failed}"
+        );
+        assert!(failed.contains("no start 1.0.0"), "{failed}");
+        assert_eq!(machine.installed("ironcache"), "1.0.0");
+        assert!(machine.process.borrow().is_none());
+    }
+
+    /// The unit runs another file. The old version is restarted then, and nobody could tell without asking it.
+    #[test]
+    fn a_target_that_the_unit_does_not_run_is_found_out() {
+        let mut machine = Machine::new("other", "");
+        machine.unit_runs = machine.dir.join("elsewhere");
+        machine.install("elsewhere", "0.9.0");
+        machine.start();
+        let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+        let why = "another version (rolled back the binary; the server that runs was left alone)";
+        assert!(failed.ends_with(why), "{failed}");
+        let asked = machine.asked.borrow();
+        assert!(asked.contains("WARNING: the server that runs says that its version is 0.9.0"));
         assert_eq!(
-            *ev.lock().unwrap(),
-            ["pause", "save", "stop saves", "unpause"]
+            machine.after(),
+            "freeze, save, stop saves, restart, resume saves, unfreeze: 1.0.0 is installed, 0.9.0 runs"
         );
     }
 
-    /// If the policy cannot be put back, the error says what to do. The writes are released anyway.
-    #[cfg(unix)]
     #[test]
-    fn a_save_policy_that_stays_off_is_reported() {
-        let ev = events();
-        let saver = RefusingSaver {
-            ev: Arc::clone(&ev),
-            refuses: "resume saves",
-        };
-        let mut probe = MockProbe::new(Vec::new());
-        probe.preflight_ok = false;
-        let (result, _) = upgrade_with("policylost", &ev, saver, probe, false);
-        let message = result.expect_err("a preflight failure").to_string();
-        assert!(message.contains("CONFIG SET save \"900 1\""), "{message}");
-        assert_eq!(ev.lock().unwrap().last(), Some(&"unpause"));
+    fn the_new_program_can_be_left_in_its_place() {
+        let machine = Machine::new("keep", "");
+        machine.broken.set("2.0.0");
+        let failed = machine.upgrade(|args| args.no_rollback = true);
+        let failed = failed.unwrap_err().to_string();
+        assert!(failed.ends_with("not ready (--no-rollback: the new binary is left in place)"));
+        let steps = "freeze, save, stop saves, restart, resume saves, unfreeze";
+        assert_eq!(
+            machine.after(),
+            format!("{steps}: 2.0.0 is installed, 2.0.0 runs")
+        );
+        assert!(old_path(&machine.dir.join("ironcache")).exists());
+        assert!(machine.asked.borrow().contains("rollback= DISABLED"));
+    }
+
+    /// If the server can't get everything back, the operator has to know what to do.
+    #[test]
+    fn what_could_not_be_given_back_is_said() {
+        let machine = Machine::new("lost", "restart, resume saves, unfreeze");
+        let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+        assert!(
+            failed.contains("run CONFIG SET save \"900 1\")"),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("writes resume when the 100000ms pause window expires"),
+            "{failed}"
+        );
     }
 
     #[test]
-    fn read_auth_file_trims_trailing_newline() {
-        let dir = temp_dir("auth");
-        let f = dir.join("pw");
-        std::fs::write(&f, "s3cr3t\n").unwrap();
-        let pw = read_auth_file(Some(&f)).unwrap();
-        assert_eq!(pw.as_deref(), Some("s3cr3t"));
-        // An empty file -> None.
-        std::fs::write(&f, "\n").unwrap();
-        assert_eq!(read_auth_file(Some(&f)).unwrap(), None);
-        // No path -> None.
+    fn the_password_is_the_first_line_of_its_file() {
+        let machine = Machine::new("auth", "");
+        let file = machine.dir.join("password");
+        for (text, password) in [
+            ("s3cr3t\n", Some("s3cr3t")),
+            (" with spaces \r\n", Some(" with spaces ")),
+            ("\n", None),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read_auth_file(Some(&file)).unwrap().as_deref(), password);
+        }
         assert_eq!(read_auth_file(None).unwrap(), None);
-        // A missing file -> typed error, not a panic.
-        let missing = dir.join("nope");
-        assert!(matches!(
-            read_auth_file(Some(&missing)),
-            Err(UpgradeError::AuthFile { .. })
-        ));
+        let missing = read_auth_file(Some(&machine.dir.join("nope")));
+        assert!(matches!(missing, Err(UpgradeError::AuthFile { .. })));
     }
 }

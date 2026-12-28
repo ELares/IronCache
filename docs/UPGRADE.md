@@ -115,8 +115,8 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    `crates/ironcache-observe/src/lib.rs`; #549). `ironcache_replication_lag_offset` is the number
    of changes that a replica lacks, as far as it knows.
 
-4. **The ops endpoint is reachable.** `ironcache upgrade`'s health gate probes `/readyz`
-   and the RESP `PING`; the packaged unit exposes the endpoint on `127.0.0.1:9121`
+4. **The ops endpoint is reachable.** `ironcache upgrade` asks `/readyz` whether the new
+   version is ready; the packaged unit exposes the endpoint on `127.0.0.1:9121`
    (`packaging/ironcache.service` `ExecStart ... --metrics-addr 127.0.0.1:9121`). Confirm
    it answers now:
 
@@ -127,9 +127,9 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    > PORT MISMATCH TRAP: `ironcache upgrade`'s `--readyz-addr` DEFAULTS to
    > `127.0.0.1:9121` -- the PACKAGED unit's `--metrics-addr` -- but a server booted
    > WITHOUT an explicit `--metrics-addr` serves the ops endpoint on `127.0.0.1:9091`
-   > (`DEFAULT_METRICS_ADDR` in `crates/ironcache/src/cli.rs`). On such a node the health
-   > gate can never turn green and a HEALTHY upgrade would be auto-rolled-back at the
-   > `--health-timeout`; pass `--readyz-addr 127.0.0.1:9091` (or whatever your unit binds).
+   > (`DEFAULT_METRICS_ADDR` in `crates/ironcache/src/cli.rs`). On such a node the upgrade
+   > stops before it changes anything, with `there is no /readyz at 127.0.0.1:9121`; pass
+   > `--readyz-addr 127.0.0.1:9091` (or whatever your unit binds).
 
 5. **The users have the rights you expect.** Every command and subcommand is in the ACL
    categories that it has in Redis 7.4. 0.1.0 and the rolling builds before 2026.1224 have some
@@ -247,16 +247,16 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 | `--binary` + `--sha256sums` | -- | LOCAL release archive + its signed checksum manifest |
 | `--from-url` + `--sums-url` | -- | REMOTE tarball + its `SHA256SUMS` URL (#394) |
 | `--to <TAG\|latest>` `--repo <owner/repo>` | repo `ELares/IronCache` | fetch a GitHub release tag |
-| `--target` | `/usr/local/bin/ironcache` | live binary path to swap onto (`.new`/`.old` live beside it) |
+| `--target` | `/usr/local/bin/ironcache` | the program to replace, which has to be the one that the unit runs: `systemctl show --property=ExecStart ironcache` says it (`.new`/`.old` live beside it) |
 | `--unit` | `ironcache` | systemd unit to restart |
-| `--readyz-addr` | `127.0.0.1:9121` | ops endpoint the health gate probes `/readyz` on |
-| `--resp-addr` | `127.0.0.1:6379` | RESP addr for the SAVE-first + `PING` probe |
+| `--readyz-addr` | `127.0.0.1:9121` | where the server answers for `/readyz`: its `--metrics-addr` |
+| `--resp-addr` | `127.0.0.1:6379` | where the server serves its clients, for the SAVE, and to ask which version runs |
 | `--user` | `default` | the user to log in as, see LOGIN below |
 | `--auth-file` | -- | file holding the password of this user (kept out of argv/logs) |
 | `--tls-ca` | -- | for a server with `tls = on`: connect with TLS, and check its certificate with the one in this PEM file, which is the same one or that of the authority that has signed it |
 | `--tls-name` | the host in `--resp-addr` | with `--tls-ca`: the name or the IP address that the certificate is for |
 | `--tls-insecure-skip-verify` | off | connect with TLS, and take any certificate |
-| `--health-timeout` | `30` (s) | how long to wait for the restarted server before failing/rolling back |
+| `--health-timeout` | `30` (s) | how long the new version may take until it is ready, before the old one is put back |
 | `--save-timeout` | `60` (s) | how long the SAVE may take before the upgrade is called off; writes wait meanwhile, and a large data set on a slow disk needs more |
 | `--no-rollback` | off | leave the new binary in place on a failed gate (debug in situ) |
 | `--yes` | off | skip the confirm prompt; also allow persistence-off + same-version |
@@ -266,6 +266,10 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 Exactly one source (`--binary`, `--from-url`, or `--to`) must be given. If persistence is
 NOT configured, `ironcache upgrade` refuses unless `--yes` (you are accepting a cold
 restart).
+
+The server has to be running, because the command asks it to save, and compares it with the one that
+comes after the restart. One that is stopped has nothing to lose: check the new program (its signature,
+and `./ironcache check --config ...`), put it in the place of the old one, and start the unit.
 
 > LOGIN: without `--user` the command logs in as the `default` user, to the old server and to the
 > new one. `requirepass` is that user's password unless the `aclfile` says otherwise, because the
@@ -847,9 +851,10 @@ lose the writes of the last moment. It does not wait for them: `WAIT` does.
 
 After any upgrade, confirm the NEW binary is the one serving:
 
-1. **Version.** `INFO server` reports `ironcache_version:<real>` (the load-bearing field,
-   from the build's `CARGO_PKG_VERSION`) alongside a fixed `redis_version:7.4.0`
-   compatibility tag (`build_info` in `crates/ironcache-observe/src/lib.rs`). Check the REAL one:
+1. **Version.** `INFO server` reports `ironcache_version:<real>` (the load-bearing field, the
+   same as `ironcache --version`; 0.1.0 and the builds before 2026.0720.9 say `0.0.0` there)
+   alongside a fixed `redis_version:7.4.0` compatibility tag (`build_info` in
+   `crates/ironcache-observe/src/lib.rs`). Check the REAL one:
 
    ```sh
    redis-cli INFO server | grep -E 'ironcache_version|redis_version|uptime_in_seconds'
@@ -897,13 +902,19 @@ After any upgrade, confirm the NEW binary is the one serving:
 
 ### Automatic (the default)
 
-`ironcache upgrade` is the primary rollback path: it health-gates the restarted server for
-`--health-timeout` seconds and, on ANY miss (process down, `/readyz` never green, `PING`
-fails, or the reported version is not exactly the requested target), it AUTO-RESTORES the
-retained `.old` binary, restarts, and re-probes -- with no operator action, so a bad build
-never strands the node (`docs/design/UPGRADE.md` "Auto-rollback on any miss";
-`UpgradeArgs::no_rollback` in `crates/ironcache/src/cli.rs` to opt OUT). The state directory is
-never written during a rollback; the working set comes back through the normal load path.
+`ironcache upgrade` is the primary rollback path. Within `--health-timeout` seconds after the
+restart there has to be another process than before (`process_id` and `run_id` in `INFO`), which says
+in `ironcache_version` that it is the new version, and `/readyz` has to say 200. Then it has to stay
+like that for 5 seconds. If any of this does not come true, the command puts the retained `.old`
+binary back, restarts the unit, and looks at it in the same way, with no operator action, so a bad
+build never strands the node (`docs/design/UPGRADE.md` "Auto-rollback on any miss"; `--no-rollback`
+opts OUT). The state directory is never written during a rollback; the working set comes back
+through the normal load path.
+
+The error says what has become of it. If the server was not restarted at all, because systemd has
+refused it or `--unit` is another server's, only the file is put back, and the old server goes on
+with its writes and its save policy. If the old version runs again after the restart, the unit runs
+another file than `--target`; that one is put back as well.
 
 A node of a Raft cluster that comes from an older release must not go back alone. Opt out there:
 [From an older release](#from-an-older-release-all-nodes-at-once).

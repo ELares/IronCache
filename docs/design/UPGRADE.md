@@ -97,13 +97,15 @@ After the swap, the new process must clear a health bar before `ironcache.old`
 is retired. The probe is the sole arbiter of "good"; assuming success is
 rejected. The new process must, within a bounded `--health-timeout`:
 
-1. Start and stay up past a stabilization window (it must not crash-loop
-   immediately after exec).
-2. Report a `--version` string exactly equal to the requested upgrade target.
+1. Be another process than the one before, and stay up past a stabilization
+   window (it must not crash-loop immediately after exec).
+2. Say in `INFO` that it is exactly the requested version. The `--version` of the
+   file proves nothing: the unit may run another file, and then the old version
+   comes back up.
 3. Answer a readiness check confirming it has reattached the handed-off working
    set and is accepting connections.
 
-Resolved decision (`--version` match): exact equality to the requested target,
+Resolved decision (version match): exact equality to the requested target,
 not a compat range. An exact match keeps the probe unambiguous: the operator
 asked for version X, and the running process must report exactly X or the
 upgrade is treated as failed. A compat-range allowance would let a silently
@@ -124,10 +126,12 @@ against the recovery-time measurements from #62 once they exist.
 
 ### Auto-rollback on any miss
 
-Any missed probe condition (process down, `--version` mismatch, readiness not
+Any missed probe condition (process down, version mismatch, readiness not
 reached within `--health-timeout`) triggers automatic rollback with no operator
 action: restore `ironcache.old` onto `ironcache` (the same atomic rename, in
-reverse), re-exec, and re-probe the restored binary. Auto-rollback keeps the
+reverse), re-exec, and re-probe the restored binary. If the server that runs has
+nothing to do with the new binary, because it was not restarted or comes from
+another file, it is left alone. Auto-rollback keeps the
 node serving rather than leaving a dead binary and paging a human, so a failed
 upgrade never strands the node. A successful probe instead promotes the new
 binary and discards the `.old` slot. After a rollback the failed new artifact is

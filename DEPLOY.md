@@ -250,8 +250,8 @@ it.
 `127.0.0.1:9091` (`DEFAULT_METRICS_ADDR`), but `ironcache upgrade` health-gates
 against `127.0.0.1:9121` by default (its `--readyz-addr` default). The shipped unit
 already runs `--metrics-addr 127.0.0.1:9121` for exactly this reason; if you run
-the server with default flags instead, every default-flags upgrade fails its
-pre-flight with connection-refused. Either keep the server on
+the server with default flags instead, every default-flags upgrade stops at once,
+with `there is no /readyz at 127.0.0.1:9121`. Either keep the server on
 `--metrics-addr 127.0.0.1:9121` or pass `--readyz-addr 127.0.0.1:9091` to
 `ironcache upgrade`.
 

@@ -36,10 +36,10 @@
 //!
 //! On a normal upgrade the old process DIES at the restart, so its pause state evaporates with it and
 //! the fresh new process boots unpaused -- NO explicit unpause is needed. But if the upgrade ABORTS
-//! AFTER the freeze and BEFORE the restart (e.g. the final `SAVE` fails, or a preflight fails), the
-//! old process keeps running, and leaving it WRITE-frozen would wedge production until the window
-//! elapses. So the orchestrator issues a best-effort `CLIENT UNPAUSE` on any abort-after-pause (see
-//! [`Pauser::unfreeze`]).
+//! AFTER the freeze and BEFORE the restart (e.g. the final `SAVE` fails), or if the restart does not
+//! reach the old process (another server's unit), that keeps running, and leaving it WRITE-frozen
+//! would wedge production until the window elapses. So the orchestrator issues a best-effort `CLIENT
+//! UNPAUSE` whenever the upgrade fails after the freeze (see [`Pauser::unfreeze`]).
 
 use std::time::Duration;
 
@@ -97,10 +97,9 @@ pub trait Pauser {
     /// swap over a server we could not freeze). The server is not frozen then.
     fn freeze(&self, target: &PauseTarget) -> Result<(), AskError>;
 
-    /// UN-FREEZE writes node-wide: issue `CLIENT UNPAUSE`. Called ONLY on an abort-after-freeze (the
-    /// upgrade gave up before the restart), so the still-living old process is not left write-frozen.
-    /// On a NORMAL upgrade this is never called -- the old process dies at the restart and its pause
-    /// state dies with it.
+    /// UN-FREEZE writes node-wide: issue `CLIENT UNPAUSE`. Called ONLY if the upgrade fails after the
+    /// freeze, so that an old process that is still there is not left write-frozen. On a NORMAL upgrade
+    /// this is never called -- the old process dies at the restart and its pause state dies with it.
     ///
     /// # Errors
     ///

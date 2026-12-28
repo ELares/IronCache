@@ -1,18 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The SERVICE-MANAGER seam for `ironcache upgrade`.
+//! How `ironcache upgrade` restarts the server: with `systemctl`, which stops the old process, waits until it has ended,
+//! and starts the unit again, with the program that is in its place by then.
 //!
-//! After the atomic swap, the server process must be restarted onto the new binary. v1 ships
-//! [`SystemdManager`] (`systemctl restart <unit>`), matching `packaging/ironcache.service`
-//! (`Type=simple`, `Restart=on-failure`). The orchestrator depends only on the [`ServiceManager`]
-//! trait, so a non-systemd manager (a direct signal + re-exec for a foreground/dev deployment, or a
-//! launchd/openrc adapter) drops in without touching the flow; tests inject a mock.
-//!
-//! `systemctl` is invoked via [`std::process::Command`] from THIS short-lived, operator-run CLI
-//! process. That is NOT a `fork` syscall (the no-fork invariant 4 forbids the SERVER forking; an
-//! operator CLI spawning `systemctl` is the sanctioned restart path) and does not run inside the
-//! server.
+//! Whether the new version runs is another question ([`super::health`]): a unit of `Type=simple`, as ours is, counts as
+//! started as soon as there is a process.
 
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use super::proc::{BoundedError, run_bounded};
@@ -63,47 +56,49 @@ pub trait ServiceManager {
     fn restart(&self, unit: &str) -> Result<(), ServiceError>;
 }
 
-/// The v1 manager: `systemctl restart <unit>`. With `Type=simple` + `Restart=on-failure` (the
-/// shipped unit), `systemctl restart` stops the old process and starts the new one onto the
-/// now-swapped binary; the post-restart health gate (not this call) decides success.
-pub struct SystemdManager;
+/// systemd.
+pub struct SystemdManager {
+    /// The program that talks to it.
+    systemctl: PathBuf,
+}
 
-impl ServiceManager for SystemdManager {
-    fn restart(&self, unit: &str) -> Result<(), ServiceError> {
-        run_systemctl(&["restart", unit])
+impl Default for SystemdManager {
+    fn default() -> Self {
+        Self {
+            systemctl: "systemctl".into(),
+        }
     }
 }
 
-/// Run `systemctl <args...>` BOUNDED by [`SYSTEMCTL_TIMEOUT`] and map the result to a typed error.
-/// Captures stderr so a failure is reportable; a hung systemctl is killed and surfaced as
-/// [`ServiceError::Timeout`] rather than hanging the upgrade (review fix #7).
-fn run_systemctl(args: &[&str]) -> Result<(), ServiceError> {
-    let output = match run_bounded(Path::new("systemctl"), args, SYSTEMCTL_TIMEOUT) {
-        Ok(output) => output,
-        Err(BoundedError::Timeout { timeout, .. }) => {
-            return Err(ServiceError::Timeout {
-                tool: "systemctl".to_owned(),
-                timeout,
-            });
+impl ServiceManager for SystemdManager {
+    fn restart(&self, unit: &str) -> Result<(), ServiceError> {
+        // systemd starts a unit only so many times in a while (`StartLimitBurst=`). A new version that has crashed at every
+        // start may have used them up, and the old one needs one more. If this fails, so does the next command, and says why.
+        let _ = self.run(&["reset-failed", unit]);
+        self.run(&["restart", unit])
+    }
+}
+
+impl SystemdManager {
+    /// Run `systemctl` with these words, for [`SYSTEMCTL_TIMEOUT`] at most.
+    fn run(&self, words: &[&str]) -> Result<(), ServiceError> {
+        let tool = "systemctl".to_owned();
+        let output = match run_bounded(&self.systemctl, words, SYSTEMCTL_TIMEOUT) {
+            Ok(output) => output,
+            Err(BoundedError::Timeout { timeout, .. }) => {
+                return Err(ServiceError::Timeout { tool, timeout });
+            }
+            Err(BoundedError::Spawn { detail, .. } | BoundedError::Wait { detail, .. }) => {
+                return Err(ServiceError::Spawn { tool, detail });
+            }
+        };
+        if output.status.success() {
+            return Ok(());
         }
-        // A spawn failure (systemctl not found) and a wait/IO failure both mean we could not run the
-        // tool to completion; surface them as Spawn with their detail.
-        Err(BoundedError::Spawn { detail, .. } | BoundedError::Wait { detail, .. }) => {
-            return Err(ServiceError::Spawn {
-                tool: "systemctl".to_owned(),
-                detail,
-            });
-        }
-    };
-    if output.status.success() {
-        Ok(())
-    } else {
+        let code = output.status.code();
         Err(ServiceError::CommandFailed {
-            tool: "systemctl".to_owned(),
-            status: output
-                .status
-                .code()
-                .map_or_else(|| "a signal".to_owned(), |c| c.to_string()),
+            tool,
+            status: code.map_or_else(|| "a signal".to_owned(), |code| code.to_string()),
             stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         })
     }
@@ -112,46 +107,38 @@ fn run_systemctl(args: &[&str]) -> Result<(), ServiceError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-
-    /// A mock that records the restarted units and can be scripted to fail. Demonstrates the seam is
-    /// cleanly mockable (the orchestration tests use their own copy of this shape).
-    struct RecordingManager {
-        units: RefCell<Vec<String>>,
-        fail: bool,
-    }
-    impl ServiceManager for RecordingManager {
-        fn restart(&self, unit: &str) -> Result<(), ServiceError> {
-            self.units.borrow_mut().push(unit.to_owned());
-            if self.fail {
-                Err(ServiceError::CommandFailed {
-                    tool: "systemctl".to_owned(),
-                    status: "1".to_owned(),
-                    stderr: "Unit not found".to_owned(),
-                })
-            } else {
-                Ok(())
-            }
-        }
-    }
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
-    fn mock_records_the_restarted_unit() {
-        let m = RecordingManager {
-            units: RefCell::new(Vec::new()),
-            fail: false,
-        };
-        m.restart("ironcache").expect("ok");
-        assert_eq!(m.units.borrow().as_slice(), ["ironcache"]);
-    }
+    fn a_unit_is_restarted_even_if_it_has_crashed_too_often() {
+        let dir = std::env::temp_dir().join(format!("ic-upgrade-systemctl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let asked = dir.join("asked");
+        // It knows only one unit.
+        let script = format!(
+            "#!/bin/sh\necho \"$@\" >> '{}'\n[ \"$2\" = cache ] && exit\n\
+             echo \"Unit $2.service not found.\" >&2\nexit 5\n",
+            asked.display()
+        );
+        let systemctl = dir.join("systemctl");
+        std::fs::write(&systemctl, script).unwrap();
+        std::fs::set_permissions(&systemctl, Permissions::from_mode(0o755)).unwrap();
+        let systemd = SystemdManager { systemctl };
+        systemd.restart("cache").unwrap();
+        let refused = systemd.restart("cash").unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "systemctl failed (status 5): Unit cash.service not found."
+        );
+        assert_eq!(
+            std::fs::read_to_string(asked).unwrap(),
+            "reset-failed cache\nrestart cache\nreset-failed cash\nrestart cash\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
 
-    #[test]
-    fn mock_failure_is_typed() {
-        let m = RecordingManager {
-            units: RefCell::new(Vec::new()),
-            fail: true,
-        };
-        let err = m.restart("ironcache").expect_err("scripted failure");
-        assert!(matches!(err, ServiceError::CommandFailed { .. }), "{err:?}");
+        // On a machine without systemd.
+        let refused = systemd.restart("cache").unwrap_err();
+        assert!(matches!(refused, ServiceError::Spawn { .. }), "{refused}");
     }
 }
