@@ -132,6 +132,9 @@ a wait ends early. Out of scope: the connection-lifecycle reaper itself
   (ADMISSION.md #137) nor holds up a stop (SHUTDOWN.md).
 - The idle `timeout` does not count for it (CONNECTION_LIFECYCLE.md).
 - `blocked_clients` in INFO counts the clients of all shards that wait (METRICS.md).
+- When its slot moves to another node, the client gets `-MOVED`, as in Redis (REPLICATION.md). If
+  an element comes at that very moment, the new node has it, too. So before the old one hands out
+  anything, it looks once more whether the slot is still its own.
 
 ### Differences from Redis
 
@@ -149,11 +152,6 @@ And wherever the keys are:
   Redis only notices a list where there was nothing.
 - A timeout that is negative is an error, however small it is. In Redis `-0.0001` is rounded
   to 0, which means forever.
-
-## Open questions
-
-- What a client should be told when the slot of its key moves to another node while it waits. Redis
-  ends the wait with an error.
 
 ## Acceptance and test hooks
 
