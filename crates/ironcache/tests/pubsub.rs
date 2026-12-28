@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Pub/Sub acceptance tests (SERVER_PUSH.md #20, PR 91a exact channels + PR 91b glob patterns).
-//!
-//! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
-//! thread-per-core topology + cross-shard coordinator) and drive it over real
-//! sockets, so they exercise the whole path: the serve-layer pub/sub interception (SUBSCRIBE,
-//! PSUBSCRIBE, UNSUBSCRIBE, PUNSUBSCRIBE, PUBLISH, PUBSUB), the per-shard subscription tables,
-//! the cross-shard `__ICPUBLISH` fan-out plus the `__ICPUBSUB` introspection gather, the
-//! per-connection push channel plus the `select!` idle wait, the RESP3 `>` and RESP2 `*` framing,
-//! the subscribe-mode gate, PING-while-subscribed, back-pressure shedding, and disconnect
-//! cleanup. With shards=4 a publisher and a subscriber land on (likely) different cores, so the
-//! cross-shard fan-out and the per-shard-gather introspection are genuinely exercised.
+//! What the commands of Pub/Sub do (SERVER_PUSH.md): who gets a message, in which form, and what else a client may do
+//! that listens. With several shards, whoever publishes is usually on another one than those who listen. How much may
+//! be published is tested in `listeners.rs`.
 
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::bootstrap::ShardSet;
@@ -29,9 +21,7 @@ ironcache::also_with_io_uring!(
     subscribe_mode_gate_resp2_blocks_other_commands_resp3_allows,
     subscribe_reply_shape_and_unsubscribe_all,
     resp3_push_frame_vs_resp2_array_frame,
-    disconnect_cleanup_leaves_no_leak,
     ping_while_subscribed_resp2_is_pong_array,
-    back_pressure_sheds_slow_consumer_and_publisher_stays_responsive,
     single_shard_subscribe_publish_parity,
     non_subscriber_hot_path_get_set_unchanged,
     pattern_delivery_cross_shard,
@@ -46,7 +36,6 @@ ironcache::also_with_io_uring!(
     fix_a_reset_clears_subscriptions_from_the_shard_table,
     fix_b_resp2_subscriber_publish_and_pubsub_are_subscribe_mode_errors,
     fix_c_subscribing_in_multi_is_rejected_and_execabort,
-    fix_d_flooded_non_reading_subscriber_is_disconnected,
     fix_f_client_internal_verb_in_multi_dirties_and_execaborts,
     fix_g_bare_pubsub_is_wrong_arity,
     fix_h_pubsub_channels_and_numpat_reject_extra_args,
@@ -465,40 +454,6 @@ fn resp3_push_frame_vs_resp2_array_frame() {
 }
 
 #[test]
-fn disconnect_cleanup_leaves_no_leak() {
-    // A subscriber drops its socket; a later PUBLISH returns 0 (the subscription was pruned).
-    let runtime = rt();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, async {
-        let (_server, port) = boot(4);
-
-        // We need the publisher to land on the SAME shard the subscriber used so the
-        // disconnect cleanup is observable as a 0-count publish on that channel regardless of
-        // shard. Since channels are not slotted, a PUBLISH fans out to ALL shards, so a single
-        // publisher observes the global count: after the subscriber disconnects, that is 0.
-        {
-            let mut s = connect_retry(port).await;
-            let mut sb = Vec::new();
-            let _ = send_and_read(&mut s, &mut sb, &[b"SUBSCRIBE", b"gone"]).await;
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            // Drop the socket (s goes out of scope) -> the serve loop's disconnect cleanup
-            // deregisters the subscription from its home shard's table.
-        }
-        // Give the server a moment to observe the close + run cleanup.
-        tokio::time::sleep(Duration::from_millis(150)).await;
-
-        let mut p = connect_retry(port).await;
-        let mut pb = Vec::new();
-        let n = send_and_read(&mut p, &mut pb, &[b"PUBLISH", b"gone", b"x"]).await;
-        assert_eq!(
-            n,
-            Resp::Integer(0),
-            "a disconnected subscriber leaves no leak"
-        );
-    });
-}
-
-#[test]
 fn ping_while_subscribed_resp2_is_pong_array() {
     // PING while subscribed (RESP2) -> the ["pong", ""] (or ["pong", arg]) array, not +PONG.
     let runtime = rt();
@@ -525,61 +480,6 @@ fn ping_while_subscribed_resp2_is_pong_array() {
         };
         assert_eq!(items[0], Resp::Bulk(Some(b"pong".to_vec())));
         assert_eq!(items[1], Resp::Bulk(Some(b"hi".to_vec())));
-    });
-}
-
-#[test]
-fn back_pressure_sheds_slow_consumer_and_publisher_stays_responsive() {
-    // A subscriber that NEVER reads is flooded past the push-channel bound; it is shed
-    // (disconnected), and the publisher never blocks (it stays responsive throughout).
-    let runtime = rt();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, async {
-        let (_server, port) = boot(2);
-
-        // The slow consumer subscribes, reads ONLY its subscribe confirmation, then never
-        // reads again.
-        let mut slow = connect_retry(port).await;
-        let mut slowb = Vec::new();
-        let _ = send_and_read(&mut slow, &mut slowb, &[b"SUBSCRIBE", b"flood"]).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // The publisher floods well past PUSH_CHANNEL_BOUND (1024). The serve loop drains the
-        // push channel into the consumer's KERNEL socket buffer; since the consumer never reads,
-        // that socket buffer fills, the serve loop's `rt.send` then blocks, the channel stops
-        // draining and fills to the bound, and the next delivery's `try_send` SHEDS the
-        // consumer. A LARGE payload (8 KiB) fills both buffers quickly + deterministically.
-        // Every PUBLISH must return promptly (never block on the slow consumer).
-        let big = vec![b'x'; 8 * 1024];
-        let mut p = connect_retry(port).await;
-        let mut pb = Vec::new();
-        let mut saw_zero_after_full = false;
-        for _ in 0..6000u32 {
-            // Each PUBLISH is awaited with a generous timeout; a hang here (blocked on the
-            // slow consumer) would fail the test by timing out.
-            let n = tokio::time::timeout(
-                Duration::from_secs(2),
-                send_and_read(&mut p, &mut pb, &[b"PUBLISH", b"flood", &big]),
-            )
-            .await
-            .expect("PUBLISH must never block on a slow consumer");
-            if n == Resp::Integer(0) {
-                saw_zero_after_full = true;
-                break;
-            }
-        }
-        assert!(
-            saw_zero_after_full,
-            "the slow consumer must be shed (count drops to 0) once its push channel overflows"
-        );
-
-        // The publisher is still fully responsive after the shed.
-        let still = send_and_read(&mut p, &mut pb, &[b"PUBLISH", b"flood", b"x"]).await;
-        assert_eq!(
-            still,
-            Resp::Integer(0),
-            "publisher responsive; consumer gone"
-        );
     });
 }
 
@@ -613,8 +513,7 @@ fn single_shard_subscribe_publish_parity() {
 
 #[test]
 fn non_subscriber_hot_path_get_set_unchanged() {
-    // A normal (non-subscriber) connection's GET/SET still works -- the select! idle wait is
-    // bypassed when not subscribed, so the common hot path is unchanged.
+    // A normal (non-subscriber) connection's GET/SET still works.
     let runtime = rt();
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
@@ -632,7 +531,7 @@ fn non_subscriber_hot_path_get_set_unchanged() {
 }
 
 // ---------------------------------------------------------------------------
-// PR 91b: PSUBSCRIBE / PUNSUBSCRIBE (glob pattern subscriptions) + PUBSUB
+// PSUBSCRIBE / PUNSUBSCRIBE (glob pattern subscriptions) + PUBSUB
 // CHANNELS / NUMSUB / NUMPAT introspection.
 // ---------------------------------------------------------------------------
 
@@ -683,7 +582,7 @@ fn exact_and_pattern_double_delivery_and_double_count() {
         let mut a = connect_retry(port).await;
         let mut abuf = Vec::new();
 
-        // Both subscriptions on the SAME connection (so they share a home shard + push channel).
+        // Both subscriptions on the SAME connection.
         let _ = send_and_read(&mut a, &mut abuf, &[b"SUBSCRIBE", b"news.tech"]).await;
         let _ = send_and_read(&mut a, &mut abuf, &[b"PSUBSCRIBE", b"news.*"]).await;
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1044,12 +943,12 @@ fn fix_a_reset_clears_subscriptions_from_the_shard_table() {
             "fresh SUBSCRIBE re-registers at count 1"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-        // The re-subscribe registered the NEW push channel: a PUBLISH now counts + delivers.
+        // The client is there again: a PUBLISH counts + delivers.
         let n2 = send_and_read(&mut p, &mut pb, &[b"PUBLISH", b"ch", b"again"]).await;
         assert_eq!(n2, Resp::Integer(1), "re-subscribe after RESET delivers");
         let msg = read_with_timeout(&mut a, &mut ab, 1000)
             .await
-            .expect("re-subscribed connection must receive on its fresh push channel");
+            .expect("re-subscribed connection must receive again");
         assert_message(&msg, b"ch", b"again");
     });
 }
@@ -1144,79 +1043,6 @@ fn fix_c_subscribing_in_multi_is_rejected_and_execabort() {
             getr,
             Resp::Bulk(None),
             "the rejected SUBSCRIBE did not subscribe"
-        );
-    });
-}
-
-#[test]
-fn fix_d_flooded_non_reading_subscriber_is_disconnected() {
-    // FIX D: a subscriber that never reads is flooded past the push-channel bound; it is shed
-    // AND its socket is actively CLOSED (read returns 0 = EOF), and the publisher stays
-    // responsive. The active disconnect (not just table removal) is the fix: the serve loop
-    // holds its own push_tx clone, so the shed signal -- not push_rx closing -- drives the close.
-    let runtime = rt();
-    let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, async {
-        let (_server, port) = boot(2);
-
-        // The slow consumer subscribes, reads only its confirmation, then never reads again.
-        let mut slow = connect_retry(port).await;
-        let mut slowb = Vec::new();
-        let _ = send_and_read(&mut slow, &mut slowb, &[b"SUBSCRIBE", b"flood"]).await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        // Flood well past the bound with a large payload, like the existing back-pressure test,
-        // until the publisher observes the shed (count 0). Every PUBLISH must return promptly.
-        let big = vec![b'x'; 8 * 1024];
-        let mut p = connect_retry(port).await;
-        let mut pb = Vec::new();
-        let mut shed = false;
-        for _ in 0..6000u32 {
-            let n = tokio::time::timeout(
-                Duration::from_secs(2),
-                send_and_read(&mut p, &mut pb, &[b"PUBLISH", b"flood", &big]),
-            )
-            .await
-            .expect("PUBLISH must never block on a slow consumer");
-            if n == Resp::Integer(0) {
-                shed = true;
-                break;
-            }
-        }
-        assert!(
-            shed,
-            "the slow consumer must be shed once its push channel overflows"
-        );
-
-        // FIX D: the shed connection's SOCKET is actively closed. A read on it returns 0 (EOF)
-        // promptly (the serve loop observed the shed signal and broke its loop). Drain any
-        // buffered pushes first, then assert EOF within a bounded wait. The read buffer is a
-        // heap Vec (not a 16 KiB stack array) so the awaited future stays small.
-        let eof = tokio::time::timeout(Duration::from_secs(3), async {
-            let mut chunk = vec![0u8; 16 * 1024];
-            loop {
-                // Ok(0) is a clean EOF (the server closed the socket); Err is a reset/error.
-                // Both mean the connection is gone -> return true. Ok(n>0) is buffered push
-                // bytes: keep draining.
-                match slow.read(&mut chunk).await {
-                    Ok(0) | Err(_) => return true,
-                    Ok(_) => {}
-                }
-            }
-        })
-        .await
-        .expect("the shed subscriber's socket must close (EOF) within the timeout");
-        assert!(
-            eof,
-            "the flooded non-reading subscriber is disconnected (EOF)"
-        );
-
-        // The publisher is still fully responsive after the shed + disconnect.
-        let still = send_and_read(&mut p, &mut pb, &[b"PUBLISH", b"flood", b"x"]).await;
-        assert_eq!(
-            still,
-            Resp::Integer(0),
-            "publisher responsive; consumer gone"
         );
     });
 }

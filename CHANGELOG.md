@@ -198,6 +198,11 @@ these three:
 - **A client with `CLIENT TRACKING` hears of every change.** With 8 shards it heard of 8 of 64
   changes, and went on with its old values. Expired and evicted keys, transactions and moved slots
   were not told either.
+- **A client that listens to channels is only cut off if it does not keep up.** Before, more than
+  1,024 messages at once were enough, whatever their size: from a pipeline, a transaction, or a
+  `DEL` of some thousand keys with keyspace events. Now the size of what waits for it counts
+  (`pubsub-output-buffer-limit`). A subscription also kept everything in memory that the client had
+  sent together with it.
 - `RENAME`, `RENAMENX`, `COPY`, `LMPOP`, `ZMPOP` and `MSETEX` work with keys on different shards.
   `SMOVE`, `LMOVE`, `MSETNX`, `SORT ... STORE` and all commands that store a combination are atomic
   there: two clients could both move the same member. `SWAPDB` swapped the databases of one shard
@@ -211,8 +216,7 @@ these three:
   `USER` and `MAXAGE` were ignored. A killed client is gone at once, and what a `CLIENT PAUSE` had
   held up for it does not run any more. `CLIENT LIST` has all fields of Redis 7.4.
 - Large replies over TLS no longer hang. Idle connections no longer keep the memory of their last
-  large command. A subscriber that does not read is closed at once, and the `timeout` also counts
-  for clients that take nothing of their replies.
+  large command. The `timeout` also counts for clients that take nothing of their replies.
 - With `--runtime io_uring` or `io_uring_raw`: blocking commands wait, a client that has got a
   message while it was idle gets the reply to its next command, and one client that does not read
   can't use up the buffers of the others.
@@ -307,7 +311,11 @@ these three:
   `PUBSUB` and `SLOWLOG`, like `+slowlog|get` (#367). So a user can be allowed to read everything
   that the console shows, and to change nothing.
 - Settings: `shutdown_save_timeout_secs` (45), `shutdown_failover_timeout_secs` (10),
-  `failover_max_age_secs` (60), `tracking-table-max-keys` (1,000,000).
+  `failover_max_age_secs` (60), `tracking-table-max-keys` (1,000,000),
+  `pubsub-output-buffer-limit` (32 MiB, how much may wait for a client that listens to channels).
+- `CLIENT LIST` shows how many messages wait for a client, and how much memory they take (`oll`,
+  `omem`). `INFO stats` counts the clients that were cut off because they did not read
+  (`client_output_buffer_limit_disconnections`).
 - `/readyz` of a replica waits until it has everything from its primary. `/readyz?exclude=copy`, for
   startup probes, does not.
 - `ironcache upgrade` has `--save-timeout`, `--user`, `--tls-ca`, `--tls-name` and
@@ -318,7 +326,8 @@ these three:
   `console.historyEmbeddedHours`, `console.extraEnv`. Without `console.seeds` the console watches
   the nodes of its own release.
 - Metrics and alerts: `ironcache_persistence_last_save_ok`,
-  `ironcache_persistence_snapshots_set_aside`, `ironcache_error_replies_total`;
+  `ironcache_persistence_snapshots_set_aside`, `ironcache_error_replies_total`,
+  `ironcache_client_output_buffer_limit_disconnections_total`;
   `IronCacheSaveFailed`, `IronCacheSnapshotSetAside`, `IronCacheNotScraped`.
 - `packaging/ironcache.socket` names its socket (`FileDescriptorName=resp`), so that a unit can have
   several (#389). DEPLOY.md describes socket activation.

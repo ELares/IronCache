@@ -32,7 +32,7 @@ use crate::subcommands::{SubcommandSpec, full_name, no_such, subcommand_spec, su
 use ironcache_protocol::{ErrorReply, Request, parse_i64};
 
 /// The INTERNAL token the cross-shard coordinator uses to fan a PUBLISH out to every shard's
-/// LOCAL subscriber table (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91a). NOT a client
+/// LOCAL subscriber table (SERVER_PUSH.md #20 / COORDINATOR.md #107). NOT a client
 /// command: a client sending it gets `unknown command` ([`check`]); only
 /// the coordinator issues it (broadcasting `__ICPUBLISH <channel> <payload>` to peer shards, each
 /// of which delivers to its local
@@ -51,7 +51,7 @@ pub const ICPUBLISH: &[u8] = b"__ICPUBLISH";
 pub const ICSPUBLISH: &[u8] = b"__ICSPUBLISH";
 
 /// The INTERNAL token the cross-shard coordinator uses to gather PUBSUB introspection from every
-/// shard's LOCAL subscription table (SERVER_PUSH.md #20 / COORDINATOR.md #107, PR 91b). NOT a
+/// shard's LOCAL subscription table (SERVER_PUSH.md #20 / COORDINATOR.md #107). NOT a
 /// client command: like for `__ICPUBLISH`, a client sending it
 /// gets `unknown command`; only the coordinator issues it (broadcasting
 /// `__ICPUBSUB <subcommand> [args]` to peer shards, each of which returns its LOCAL partial --
@@ -2420,7 +2420,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: false,
         },
-        // -- Pub/Sub (SERVER_PUSH.md #20, PR 91a; handled in the SERVE layer, NOT
+        // -- Pub/Sub (SERVER_PUSH.md #20; handled in the SERVE layer, NOT
         // `dispatch_inner`). SUBSCRIBE/UNSUBSCRIBE/PUBLISH are AlwaysHome (no routable key:
         // they register/look-up the per-shard subscription table on the connection's home
         // shard, and PUBLISH fans out via the coordinator), control: false, denyoom: false.
@@ -2445,7 +2445,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: false,
         },
-        // -- Pattern Pub/Sub + introspection (SERVER_PUSH.md #20, PR 91b; also SERVE-layer
+        // -- Pattern Pub/Sub + introspection (SERVER_PUSH.md #20; also SERVE-layer
         // routed, NOT `dispatch_inner`). PSUBSCRIBE (arity Min 2) / PUNSUBSCRIBE (arity Min 1,
         // zero-pattern unsubscribe-all) register/look-up the per-shard `patterns` table on the
         // home shard; PUBSUB (arity Min 2: a subcommand is required) fans the introspection
@@ -2537,7 +2537,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             is_write: true,
         },
         // -- INTERNAL cross-shard pub/sub fan-out verb (SERVER_PUSH.md #20 / COORDINATOR.md
-        // #107, PR 91a). `__ICPUBLISH <channel> <payload>` delivers to a shard's LOCAL
+        // #107). `__ICPUBLISH <channel> <payload>` delivers to a shard's LOCAL
         // subscribers and returns the local receiver count. AlwaysHome (no routable key);
         // CLIENT-UNREACHABLE ([`check`] does not know it); only the coordinator
         // issues it. Arity Exact(3) (token + channel + payload). It is handled by the
@@ -2552,7 +2552,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             is_write: true,
         },
         // -- INTERNAL cross-shard PUBSUB-introspection gather verb (SERVER_PUSH.md #20 /
-        // COORDINATOR.md #107, PR 91b). `__ICPUBSUB <subcommand> [args]` returns a shard's LOCAL
+        // COORDINATOR.md #107). `__ICPUBSUB <subcommand> [args]` returns a shard's LOCAL
         // introspection partial. AlwaysHome (no routable key); CLIENT-UNREACHABLE ([`check`] does
         // not know it); only the coordinator issues it.
         // Arity Min(2) (token + subcommand; NUMSUB carries channels after). It is handled by the

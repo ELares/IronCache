@@ -107,6 +107,8 @@ pub struct RuntimeConfig {
     /// load) after each batch is rendered, so a `CONFIG SET` takes effect for subsequent batches.
     /// Seeded from the boot config.
     output_buffer_limit: AtomicU64,
+    /// See [`crate::Config::pubsub_output_buffer_limit`].
+    pubsub_output_buffer_limit: AtomicU64,
     /// The #515 zero-copy GET size floor in bytes (`0` DISABLES zero-copy: every GET copies). A home
     /// GET whose present String value is at least this large, on the io_uring datapath, is SPLICED
     /// straight from the store into the socket write instead of copied into the reply buffer.
@@ -242,6 +244,7 @@ impl RuntimeConfig {
             // live (the serve loop re-reads it each connection-loop iteration).
             timeout_secs: AtomicU64::new(cfg.timeout_secs),
             output_buffer_limit: AtomicU64::new(cfg.output_buffer_limit),
+            pubsub_output_buffer_limit: AtomicU64::new(cfg.pubsub_output_buffer_limit),
             zero_copy_get_threshold: AtomicU64::new(cfg.zero_copy_get_threshold),
             // The per-connection query-buffer cap (#528), seeded from the boot config; a later
             // `CONFIG SET query-buffer-limit` overrides it live (the serve loop reads it after each
@@ -447,6 +450,18 @@ impl RuntimeConfig {
     /// after each rendered batch, so the new value applies to subsequent batches (PROD-SAFETY #5).
     pub fn set_output_buffer_limit(&self, bytes: u64) {
         self.output_buffer_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// How many bytes of messages may wait for a client that listens to channels. 0 is no limit.
+    #[must_use]
+    pub fn pubsub_output_buffer_limit(&self) -> u64 {
+        self.pubsub_output_buffer_limit.load(Ordering::Relaxed)
+    }
+
+    /// `CONFIG SET pubsub-output-buffer-limit`. It counts from the next message on.
+    pub fn set_pubsub_output_buffer_limit(&self, bytes: u64) {
+        self.pubsub_output_buffer_limit
+            .store(bytes, Ordering::Relaxed);
     }
 
     /// The current effective #515 zero-copy GET size floor in bytes (`0` DISABLES zero-copy). A

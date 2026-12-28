@@ -9,8 +9,8 @@ Related: #138 (per-frame parser limits), #51 (reclamation pressure), #86 (metric
 ## Goal and scope
 
 This bounds aggregate inbound and buffer pressure: a `maxclients` cap, the memory
-limit and what happens to a write that finds it reached, and per-class client
-output-buffer limits. It complements per-frame hardening (#138): that bounds a
+limit and what happens to a write that finds it reached, and how much a client may
+leave unread. It complements per-frame hardening (#138): that bounds a
 single request, this bounds connections and buffers in aggregate.
 
 ## Design
@@ -72,38 +72,35 @@ single request, this bounds connections and buffers in aggregate.
   refuses. So neither of them ends halfway, and both can go over the limit by what they
   add, as any single write can. The next write makes up for it.
 
-### Per-class client output-buffer limits
+### What a client may leave unread
 
-- Each connection class (normal, replica, pubsub) has an output-buffer soft/hard
-  limit: a slow consumer whose unsent reply buffer exceeds the hard limit (or the
-  soft limit for a sustained window) is disconnected, so one slow client cannot
-  grow unbounded memory and threaten the shard (the slow-consumer OOM vector).
-  Defaults follow Redis's class-based limits; pubsub and replica get larger
-  budgets than normal.
-- Beyond the per-connection class limits, a `maxmemory-clients` aggregate cap
-  (#137) bounds the total memory of all client buffers together (configurable as
-  an absolute size or a percentage of `maxmemory`). When the aggregate is exceeded
-  the largest-buffer consumers are disconnected first, so many individually
-  under-limit slow clients cannot collectively exhaust memory. Buffers live
-  per-core (shared-nothing, ADR-0002), so the aggregate is enforced from the same
-  relaxed per-core accounting summed at the decision point, not a hot-path shared
-  counter.
+- If there is more for a client than it may leave unread, its connection is closed. So
+  one that does not read cannot use up the memory of the node. There are two limits,
+  because this can be about two things. Both are settings that `CONFIG SET` can change:
+  `output-buffer-limit` (1 GiB) is for replies (HARDENING.md), and
+  `pubsub-output-buffer-limit` (32 MiB) is for the messages of channels that the client
+  listens to (SERVER_PUSH.md). In Redis both are part of `client-output-buffer-limit`,
+  as the hard limits of the classes `normal` (which has none by default) and `pubsub`.
+  There are no soft limits here. What a replica may lag behind is bounded in another way
+  (REPLICATION.md).
+- There is no limit for all clients together (`maxmemory-clients` in Redis, #137). Their
+  buffers count as used memory, so a node in cache mode evicts keys to make room for
+  them.
 
-### Backpressure composition
+### What can be seen
 
-- Reclamation pressure (#51, the background free queue backing up) and the memory
-  ceiling feed admission: as the shard approaches the ceiling with reclamation
-  behind, write admission tightens before a hard `-OOM`. This keeps tail latency
-  bounded instead of cliff-edging. Every rejection (connection refused, `-OOM`
-  write, output-buffer trim) increments a metric (#86) so the pressure is visible.
+- `rejected_connections` in `INFO stats` counts the clients that `maxclients` has refused.
+- An `-OOM` is among the errors (`errorstat_OOM` in `INFO errorstats`), and
+  `evicted_keys` tells how many keys had to go.
+- `client_output_buffer_limit_disconnections` in `INFO stats` counts the clients that were
+  cut off because they left too much unread. The log names each of them.
 
 ## Open questions
 
-- Default numeric values: `maxclients`, the per-class output-buffer soft/hard
-  limits and the soft window, tuned against real client behavior so no legitimate
-  client trips a default.
-- Whether write admission should tighten gradually (a CoDel-style shed) when
-  reclamation falls behind (latency vs simplicity), measured on the harness (#8).
+- A limit for the buffers of all clients together, which closes the connections with the
+  largest ones first.
+- Whether writes should be slowed down before they are refused (latency vs simplicity),
+  measured on the harness (#8).
 
 ## Acceptance and test hooks
 
@@ -116,11 +113,9 @@ single request, this bounds connections and buffers in aggregate.
   Strict mode `-OOM`s at capacity while `GET`/`DEL`/`EXPIRE` still succeed.
 - What a shard counts is what the allocator gave it, whatever is done to the data
   (`crates/ironcache-store/tests/memory_count.rs`).
-- A slow consumer exceeding its class output-buffer hard limit is disconnected and
-  memory stays bounded (a slow-consumer test); each rejection bumps its metric.
-- With `maxmemory-clients` set, many individually under-limit slow clients are
-  collectively bounded: the aggregate cap disconnects the largest buffers and
-  total client-buffer memory stays under the cap (an aggregate-buffer test).
+- A client that does not read is cut off when its limit is reached, for replies
+  (`crates/ironcache/tests/conn_limits.rs`) and for messages
+  (`crates/ironcache/tests/listeners.rs`).
 
 ## References
 

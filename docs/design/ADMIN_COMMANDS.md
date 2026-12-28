@@ -65,8 +65,9 @@ It also resolves the RESET semantics #15 left open.
   | `multi-mem` | the commands that are queued in a `MULTI` |
   | `rbs`, `rbp` | the size of the buffer for replies, and how much of it the last replies have taken |
   | `obl` | the bytes that are being sent. If it does not go down, the client is not reading |
-  | `argv-mem`, `oll`, `omem` | always 0, since there is nothing here that they could be about |
-  | `tot-mem` | the sum of `qbuf`, `qbuf-free`, `multi-mem` and `rbs` |
+  | `oll`, `omem` | how many messages wait for the client, because it listens to channels, and how much memory they take. Replies are not in here |
+  | `argv-mem` | always 0, since there is nothing here that it could be about |
+  | `tot-mem` | the sum of `qbuf`, `qbuf-free`, `multi-mem`, `rbs` and `omem` |
   | `events` | `r`, or `rw` while something is being sent |
   | `cmd` | the last command, with its subcommand if it has one (`config\|get`), or `NULL` if there is no such command. For a client that waits, the command that it waits for |
 
@@ -133,7 +134,7 @@ It also resolves the RESET semantics #15 left open.
 - `CLIENT NO-EVICT ON|OFF` is for the `maxmemory-clients` limit of Redis, which closes the
   connections with the largest buffers [redis-client-no-evict-no-touch]. There is no such
   limit here yet (#137), so no connection is ever evicted. Each has limits of its own
-  instead (`query-buffer-limit`, `client-output-buffer-limit`).
+  instead (`query-buffer-limit`, `output-buffer-limit`, `pubsub-output-buffer-limit`).
 - `CLIENT NO-TOUCH ON|OFF` is to keep the commands of a connection from counting as a use of
   the keys, so that a scan by an operator does not disturb the eviction
   [redis-client-no-evict-no-touch]. That would be the usage counter of ADR-0032.

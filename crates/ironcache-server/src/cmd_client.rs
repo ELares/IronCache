@@ -218,6 +218,7 @@ fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
     let waits = client.is_waiting();
     let activity = client.activity();
     let buffers = client.buffers();
+    let messages = client.messages();
     let names = client.names().clone();
     let unsent = client.unsent();
     let has = |flag| activity.flags & flag != 0;
@@ -237,7 +238,8 @@ fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
     .filter_map(|&(is_set, letter)| is_set.then_some(letter))
     .collect();
     let seconds_since = |then_ms: u64| now_ms.saturating_sub(then_ms) / 1000;
-    let memory = buffers.qbuf + buffers.qbuf_free + activity.multi_mem + buffers.rbs;
+    let memory =
+        buffers.qbuf + buffers.qbuf_free + activity.multi_mem + buffers.rbs + messages.bytes;
     let redir = if has(flag::TRACKING) {
         activity.redir as i64
     } else {
@@ -265,7 +267,7 @@ fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
     );
     let _ = writeln!(
         lines,
-        " qbuf={} qbuf-free={} argv-mem=0 multi-mem={} rbs={} rbp={} obl={} oll=0 omem=0 tot-mem={} \
+        " qbuf={} qbuf-free={} argv-mem=0 multi-mem={} rbs={} rbp={} obl={} oll={} omem={} tot-mem={} \
          events={} cmd={} user={} redir={} resp={} lib-name={} lib-ver={}",
         buffers.qbuf,
         buffers.qbuf_free,
@@ -273,6 +275,8 @@ fn describe(lines: &mut String, client: &ClientHandle, now_ms: u64) {
         buffers.rbs,
         buffers.rbp,
         unsent,
+        messages.count,
+        messages.bytes,
         memory,
         if unsent > 0 { "rw" } else { "r" },
         command_name(activity.cmd as usize),

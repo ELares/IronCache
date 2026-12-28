@@ -1,692 +1,489 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Pub/Sub: the server-push substrate (SERVER_PUSH.md #20/#108, PR 91a exact channels +
-//! PR 91b glob patterns).
+//! Who listens to what on a shard ([`ShardPubSub`]), and what there is for each of these clients ([`Listener`]).
+//! See docs/design/SERVER_PUSH.md.
 //!
-//! Four Redis features deliver data OUTSIDE the request/reply flow (classic Pub/Sub,
-//! sharded Pub/Sub, keyspace notifications, CSC invalidations); on the wire they are ONE
-//! shape, a RESP3 push frame (`>`) on RESP3 and a multi-bulk array (`*`) on RESP2
-//! (SERVER_PUSH.md). This module implements the FIRST of those (classic + pattern SUBSCRIBE /
-//! PSUBSCRIBE / UNSUBSCRIBE / PUNSUBSCRIBE / PUBLISH) and lays the substrate the other three
-//! slot into:
+//! A shard only knows the clients whose connections it has. A `PUBLISH` goes to all shards, and so does an event of
+//! the keyspace ([`crate::coordinator`]). So everything here belongs to one thread, and nothing is locked.
 //!
-//! - [`ServerPush`] + [`render`]: the one internal push value and its per-connection
-//!   renderer. Framing is written ONCE (via [`ironcache_protocol::Value::Push`], which the
-//!   encoder maps to `>` under RESP3 / `*` under RESP2), so the four features cannot drift.
-//!   [`ServerPush::PMessage`] carries a PSUBSCRIBE pattern delivery (PR 91b).
-//! - [`ShardPubSub`]: the PER-SHARD subscription table (channel/pattern -> {conn id -> push
-//!   sender}). Subscription state is per-shard, NOT a global registry: under shared-nothing
-//!   thread-per-core (ADR-0002) a global subscriber table would be a cross-core hot
-//!   structure on every PUBLISH. It is a core-local thread-local with NO lock; the only
-//!   cross-core handle it stores is the `Send` [`mpsc::Sender<ServerPush>`] of each
-//!   subscriber connection (the connection lives on its home shard, but a PUBLISH that
-//!   fans out reaches this table on every shard, so the senders must cross cores). The
-//!   `patterns` map holds PSUBSCRIBE glob-pattern subscriptions (PR 91b); a PUBLISH delivers
-//!   to BOTH the exact `channels` map ([`ShardPubSub::deliver`]) AND every matching pattern
-//!   ([`ShardPubSub::deliver_patterns`]).
-//!
-//! ## Back-pressure (SERVER_PUSH.md)
-//!
-//! Delivery uses [`mpsc::Sender::try_send`], NEVER `send().await`: a push must never block
-//! the publishing shard. A subscriber whose bounded push channel ([`PUSH_CHANNEL_BOUND`])
-//! is FULL (a slow consumer) is DEREGISTERED from the shard table on the spot (its sender
-//! is dropped) AND its per-connection shed signal ([`Subscriber::shed`]) is flipped, so its
-//! serve loop's idle wait observes the kill flag and CLOSES the connection (it does not rely
-//! on `push_rx` returning `None`: the serve loop holds its OWN `push_tx` clone, which would
-//! keep the channel open). Disconnecting the slow consumer keeps shard memory bounded
-//! (SERVER_PUSH.md "a slow pubsub consumer over its hard limit is disconnected").
+//! Nobody who publishes waits for those who listen. What a client has not been sent yet stays here, and its connection
+//! fetches it once the client has taken what came before. If more is left there than `pubsub-output-buffer-limit`
+//! allows, the connection is closed. A client notices that. It would not notice that messages are missing.
 
+use crate::serve::cut_off;
 use bytes::Bytes;
-use ironcache_protocol::{ProtoVersion, Value};
-use std::collections::HashMap;
+use ironcache_config::RuntimeConfig;
+use ironcache_observe::clients::Messages;
+use ironcache_observe::{ClientHandle, ShardCounters};
+use ironcache_protocol::{ProtoVersion, encode_push_ref, push_marker};
+use ironcache_server::glob::glob_match;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{Notify, mpsc};
 
-/// The per-connection SHED/kill signal (SERVER_PUSH.md #20, FIX D): a one-shot latch the
-/// publisher trips when it sheds a slow consumer (its bounded push channel overflowed past
-/// [`PUSH_CHANNEL_BOUND`]). The consumer's serve-loop idle wait holds a clone (registered into
-/// the shard table via [`Subscriber::shed`]) and CLOSES the connection once tripped. This is
-/// necessary because the serve loop holds its OWN `push_tx` clone, so `push_rx.recv()` would NOT
-/// return `None` on a shed alone -- the latch is the disconnect trigger.
-///
-/// It pairs an [`AtomicBool`] (the observable, idempotent latch state, so the table side / a
-/// pre-check / a test can read whether the connection was shed) with a [`Notify`] (a SPIN-FREE
-/// wake, so the idle-wait `select!` arm `await`s rather than busy-polling). [`Self::trip`] sets
-/// the flag and wakes the waiter; [`Self::wait`] resolves once tripped (immediately if already
-/// tripped, via the permit `Notify::notify_one` leaves). Shared cross-core (the publisher runs on
-/// any shard), so it lives behind an [`Arc`].
-#[derive(Debug, Default)]
-pub struct ShedSignal {
-    flagged: AtomicBool,
-    wake: Notify,
-}
-
-impl ShedSignal {
-    /// Trip the latch: mark it shed and WAKE any waiter (the consumer's idle-wait shed arm).
-    /// Idempotent -- a second trip is a no-op latch-wise and just re-wakes (harmless). Called by
-    /// the publisher inside [`ShardPubSub::deliver`] / [`ShardPubSub::deliver_patterns`] on a
-    /// `Full`/`Closed` send.
-    pub fn trip(&self) {
-        self.flagged.store(true, Ordering::Relaxed);
-        // Wake the (single) waiter; `notify_one` leaves a permit if no waiter is parked yet, so a
-        // `wait()` that starts AFTER the trip still returns immediately (no lost wakeup).
-        self.wake.notify_one();
-    }
-
-    /// Whether the latch is tripped (the connection was shed). A relaxed load: the latch is a
-    /// one-shot monotonic signal; no ordering with other state is needed to decide to disconnect.
-    #[must_use]
-    pub fn is_tripped(&self) -> bool {
-        self.flagged.load(Ordering::Relaxed)
-    }
-
-    /// Resolve once the latch is tripped, WITHOUT busy-spinning (the idle-wait `select!` arm).
-    /// Returns immediately if already tripped (re-checking the flag after registering interest,
-    /// so a trip that races the registration is not missed); otherwise parks on the [`Notify`]
-    /// until [`Self::trip`] wakes it.
-    pub async fn wait(&self) {
-        loop {
-            if self.flagged.load(Ordering::Relaxed) {
-                return;
-            }
-            // Register interest BEFORE the re-check so a trip between the check above and the
-            // await below leaves a permit that makes `notified()` return at once (no lost wakeup).
-            let notified = self.wake.notified();
-            if self.flagged.load(Ordering::Relaxed) {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-/// The bounded depth of each subscriber connection's per-connection push channel
-/// (SERVER_PUSH.md back-pressure). A push is `try_send`'d into this channel by the
-/// publishing shard and drained by the subscriber's serve loop. The bound is the
-/// back-pressure knob: once a slow consumer's undrained pushes reach it, the publisher's
-/// `try_send` returns [`mpsc::error::TrySendError::Full`] and the subscriber is shed
-/// (deregistered + disconnected) rather than allowed to grow shard memory unbounded. 1024
-/// mirrors the cross-shard [`crate::coordinator::INBOX_DEPTH`] first cut: deep enough that
-/// a burst coalesces, shallow enough to bound memory.
-pub const PUSH_CHANNEL_BOUND: usize = 1024;
-
-/// One internal server-push value (SERVER_PUSH.md). It carries every out-of-band frame so
-/// framing is written ONCE by [`render`]: [`ServerPush::Message`] (classic Pub/Sub) and
-/// [`ServerPush::PMessage`] (PSUBSCRIBE pattern Pub/Sub, PR 91b).
-///
-/// All fields are [`Bytes`] (refcounted, `Send`), so a `ServerPush` crosses the
-/// thread boundary from the publishing shard to a subscriber on another core.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServerPush {
-    /// A classic Pub/Sub message: `channel` + `payload` (the SUBSCRIBE delivery shape).
-    Message {
-        /// The channel the message was published to.
-        channel: Bytes,
-        /// The published payload.
-        payload: Bytes,
-    },
-    /// A pattern Pub/Sub message: `pattern` (the matched PSUBSCRIBE pattern) + `channel`
-    /// (the concrete channel) + `payload` (PSUBSCRIBE delivery, PR 91b).
-    PMessage {
-        /// The PSUBSCRIBE pattern that matched.
-        pattern: Bytes,
-        /// The concrete channel the message was published to.
-        channel: Bytes,
-        /// The published payload.
-        payload: Bytes,
-    },
-    /// A SHARDED Pub/Sub message (#410): `channel` + `payload`, delivered to SSUBSCRIBE
-    /// subscribers of a SHARD channel. Distinct from [`ServerPush::Message`] so a client can
-    /// tell a sharded delivery (`smessage`) apart from a regular one (`message`); the shard
-    /// channel namespace is separate from the regular channel namespace (an SPUBLISH never
-    /// reaches a SUBSCRIBE subscriber and vice versa).
-    SMessage {
-        /// The shard channel the message was published to.
-        channel: Bytes,
-        /// The published payload.
-        payload: Bytes,
-    },
-}
-
-impl ServerPush {
-    /// Render this push into a [`Value::Push`] (SERVER_PUSH.md): the encoder writes the
-    /// RESP3 push type `>` when `proto == Resp3` and the equivalent multi-bulk array `*`
-    /// when `proto == Resp2` (ADR-0019), so the framing is chosen at the connection writer
-    /// from the per-connection negotiated proto, not by the publisher. The element order is
-    /// the canonical Redis shape: `["message", channel, payload]` for a classic message and
-    /// `["pmessage", pattern, channel, payload]` for a pattern message.
-    ///
-    /// `proto` is accepted (not yet branched on) so this signature is stable when later
-    /// push kinds need proto-specific shaping; `Value::Push` already carries the RESP2/RESP3
-    /// split, so the renderer itself is proto-agnostic this pass.
-    #[must_use]
-    pub fn render(&self, _proto: ProtoVersion) -> Value {
-        match self {
-            ServerPush::Message { channel, payload } => Value::Push(vec![
-                Value::bulk_str("message"),
-                Value::bulk(channel.clone()),
-                Value::bulk(payload.clone()),
-            ]),
-            ServerPush::PMessage {
-                pattern,
-                channel,
-                payload,
-            } => Value::Push(vec![
-                Value::bulk_str("pmessage"),
-                Value::bulk(pattern.clone()),
-                Value::bulk(channel.clone()),
-                Value::bulk(payload.clone()),
-            ]),
-            // Sharded delivery (#410): the canonical Redis shape `["smessage", channel, payload]`.
-            ServerPush::SMessage { channel, payload } => Value::Push(vec![
-                Value::bulk_str("smessage"),
-                Value::bulk(channel.clone()),
-                Value::bulk(payload.clone()),
-            ]),
-        }
-    }
-}
-
-/// A single LOCAL subscriber's delivery handles in the per-shard table (SERVER_PUSH.md #20).
-/// Bundles the `Send` push `sender` with a per-connection `shed` kill-signal so the publisher,
-/// when it SHEDS a slow consumer (its bounded push channel is `Full`), can both drop the table
-/// entry AND trip the signal the consumer's serve loop awaits, so the shed connection is actively
-/// DISCONNECTED rather than left as a zombie (FIX D). Both halves are `Send` so the subscriber
-/// struct crosses the publishing-shard -> consumer-core boundary.
+/// A message, in the form in which a client without RESP3 gets it. Everybody whom it is for shares it.
 #[derive(Debug, Clone)]
-pub struct Subscriber {
-    /// The connection's bounded push channel sender. A push is `try_send`'d here (never
-    /// blocking); a `Full`/`Closed` result sheds the subscriber.
-    pub sender: mpsc::Sender<ServerPush>,
-    /// The connection's shared shed/kill signal ([`ShedSignal`]). Tripped by
-    /// [`ShardPubSub::deliver`] / [`ShardPubSub::deliver_patterns`] when this subscriber is shed
-    /// for back-pressure (`Full`); the consumer's serve-loop idle wait also holds a clone and
-    /// CLOSES the connection when it observes the trip (spin-free, via the signal's `Notify`).
-    /// Shared cross-core (the connection lives on one core, but the publisher may run on another).
-    pub shed: Arc<ShedSignal>,
+struct Message(Rc<Vec<u8>>);
+
+impl Message {
+    fn new(words: &[&[u8]]) -> Self {
+        let digits = |n: usize| n.checked_ilog10().map_or(1, |more| 1 + more as usize);
+        let of_word = |word: &&[u8]| b"$\r\n\r\n".len() + digits(word.len()) + word.len();
+        let of_words: usize = words.iter().map(of_word).sum();
+        let mut bytes = Vec::with_capacity(b"*\r\n".len() + digits(words.len()) + of_words);
+        encode_push_ref(&mut bytes, words, ProtoVersion::Resp2);
+        Message(Rc::new(bytes))
+    }
+
+    /// How much memory it takes, also in a queue.
+    fn size(&self) -> usize {
+        const COUNTS_OF_RC: usize = 2 * size_of::<usize>();
+        size_of::<Self>() + COUNTS_OF_RC + size_of::<Vec<u8>>() + self.0.capacity()
+    }
+
+    /// Put it behind what is in `out`.
+    fn add_to(&self, out: &mut Vec<u8>, proto: ProtoVersion) {
+        let begin = out.len();
+        out.extend_from_slice(&self.0);
+        // Nothing else about it is different.
+        out[begin] = push_marker(proto);
+    }
 }
 
-/// The PER-SHARD subscription table (SERVER_PUSH.md routing tables). Maps a channel (and a
-/// PSUBSCRIBE glob pattern, PR 91b) to the set of LOCAL subscriber connections by connection
-/// id, each carrying that connection's delivery handles ([`Subscriber`]: the `Send` push
-/// sender + the shared shed signal).
-///
-/// Core-local (a thread-local in [`crate::serve`]); NO lock (ADR-0002 shared-nothing). The
-/// only cross-core handles stored are the `Send` [`mpsc::Sender<ServerPush>`] and the shed
-/// `Arc<AtomicBool>`: a PUBLISH that fans out to every shard reaches each shard's own
-/// `ShardPubSub` (via the cross-shard coordinator), so each shard renders to ITS connections
-/// from ITS table with no shared lock. The `patterns` map holds PSUBSCRIBE subscriptions; one
-/// PUBLISH delivers to BOTH the exact `channels` entry AND every matching pattern (no dedup,
-/// Redis semantics).
+/// What there is for a client, because it listens to something. Its connection has this, and so has each of its entries
+/// in [`ShardPubSub`].
+#[derive(Debug, Clone)]
+pub(crate) struct Listener(Rc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    client: Arc<ClientHandle>,
+    runtime: Arc<RuntimeConfig>,
+    counters: ShardCounters,
+    waiting: RefCell<Waiting>,
+}
+
 #[derive(Debug, Default)]
-pub struct ShardPubSub {
-    /// channel -> {conn id -> subscriber}. A channel with no subscribers is absent (the
-    /// last UNSUBSCRIBE / disconnect removes the empty inner map).
-    pub channels: HashMap<Bytes, HashMap<u64, Subscriber>>,
-    /// pattern -> {conn id -> subscriber} (PSUBSCRIBE, PR 91b). A pattern with no subscribers
-    /// is absent (the last PUNSUBSCRIBE / disconnect removes the empty inner map). A PUBLISH
-    /// iterates these and `glob_match`es each pattern against the published channel.
-    pub patterns: HashMap<Bytes, HashMap<u64, Subscriber>>,
-    /// shard channel -> {conn id -> subscriber} (SSUBSCRIBE, #410). A SEPARATE namespace from
-    /// `channels`: an SPUBLISH delivers ONLY to this table, a PUBLISH only to `channels`, so the
-    /// two never cross. Sharded Pub/Sub has NO pattern form (Redis: no PSSUBSCRIBE), so there is
-    /// no shard analog of `patterns`. A shard channel with no subscribers is absent.
-    pub shard_channels: HashMap<Bytes, HashMap<u64, Subscriber>>,
+struct Waiting {
+    messages: VecDeque<Message>,
+    /// How much memory they take.
+    bytes: usize,
+    /// How much of what the connection sends next are messages.
+    on_the_way: usize,
+}
+
+impl Waiting {
+    fn publish(&self, client: &ClientHandle) {
+        client.publish_messages(Messages {
+            count: self.messages.len() as u64,
+            bytes: self.bytes as u64,
+        });
+    }
+}
+
+impl Listener {
+    pub(crate) fn new(
+        client: Arc<ClientHandle>,
+        runtime: Arc<RuntimeConfig>,
+        counters: ShardCounters,
+    ) -> Self {
+        Listener(Rc::new(Inner {
+            client,
+            runtime,
+            counters,
+            waiting: RefCell::default(),
+        }))
+    }
+
+    /// How many messages wait for the client.
+    pub(crate) fn count(&self) -> usize {
+        self.0.waiting.borrow().messages.len()
+    }
+
+    /// Put the next messages behind what is in `out`: the first `due` of them, but no more once there are `enough`
+    /// bytes in `out`. Returns how many of those are left.
+    pub(crate) fn pass_on(
+        &self,
+        due: usize,
+        out: &mut Vec<u8>,
+        enough: usize,
+        proto: ProtoVersion,
+    ) -> usize {
+        /// A queue with room for more than this is given back when it is empty.
+        const FEW: usize = 64;
+
+        let mut waiting = self.0.waiting.borrow_mut();
+        let before = out.len();
+        let mut due = due.min(waiting.messages.len());
+        while due > 0 && out.len() < enough {
+            let Some(message) = waiting.messages.pop_front() else {
+                break;
+            };
+            waiting.bytes -= message.size();
+            message.add_to(out, proto);
+            due -= 1;
+        }
+        waiting.on_the_way += out.len() - before;
+        if waiting.messages.is_empty() && waiting.messages.capacity() > FEW {
+            waiting.messages = VecDeque::new();
+        }
+        waiting.publish(&self.0.client);
+        due
+    }
+
+    /// How many bytes of what the connection sends next are messages. They are no replies, so another limit is about
+    /// them.
+    pub(crate) fn on_the_way(&self) -> usize {
+        self.0.waiting.borrow().on_the_way
+    }
+
+    /// The connection is sending what it has.
+    pub(crate) fn are_sent(&self) {
+        self.0.waiting.borrow_mut().on_the_way = 0;
+    }
+
+    /// Leave `message` for the client. `false` if it does not get that, because its connection is about to be closed.
+    fn leave(&self, message: &Message) -> bool {
+        const SETTING: &str = "pubsub-output-buffer-limit";
+
+        let Inner {
+            client,
+            runtime,
+            counters,
+            waiting,
+        } = &*self.0;
+        if client.is_killed() {
+            return false;
+        }
+        let mut waiting = waiting.borrow_mut();
+        let limit = runtime.pubsub_output_buffer_limit();
+        // This is about what waits already. So nobody who keeps up is cut off because of a large message.
+        if limit > 0 && waiting.bytes as u64 >= limit {
+            cut_off(client, counters, SETTING, waiting.bytes, limit);
+            return false;
+        }
+        waiting.bytes += message.size();
+        waiting.messages.push_back(message.clone());
+        waiting.publish(client);
+        if waiting.messages.len() == 1 {
+            // Before the connection waits for anything, it looks here. So the others need not wake it, too.
+            client.nudge();
+        }
+        true
+    }
+}
+
+/// Leave a message of these words for all `listeners`. Returns how many get it.
+fn leave(listeners: &HashMap<u64, Listener>, words: &[&[u8]]) -> i64 {
+    let message = Message::new(words);
+    let gets_it = |listener: &Listener| i64::from(listener.leave(&message));
+    listeners.values().map(gets_it).sum()
+}
+
+/// Channels or patterns, and which clients listen to them. What nobody listens to is not here.
+#[derive(Debug, Default)]
+pub(crate) struct Listeners(HashMap<Bytes, HashMap<u64, Listener>>);
+
+impl Listeners {
+    pub(crate) fn add(&mut self, name: Bytes, listener: Listener) {
+        let client = listener.0.client.id;
+        self.0.entry(name).or_default().insert(client, listener);
+    }
+
+    /// The client with this number does not listen to `name` any more.
+    pub(crate) fn remove(&mut self, name: &[u8], client: u64) {
+        if let Some(listeners) = self.0.get_mut(name) {
+            listeners.remove(&client);
+            if listeners.is_empty() {
+                self.0.remove(name);
+            }
+        }
+    }
+
+    /// The names that fit `pattern`, or all of them.
+    pub(crate) fn names(&self, pattern: Option<&[u8]>) -> Vec<Bytes> {
+        let fits = |name: &&Bytes| pattern.is_none_or(|pattern| glob_match(pattern, name));
+        self.0.keys().filter(fits).cloned().collect()
+    }
+
+    /// How many clients listen to `name`.
+    pub(crate) fn count(&self, name: &[u8]) -> i64 {
+        self.0.get(name).map_or(0, HashMap::len) as i64
+    }
+}
+
+/// Who listens to what on this shard.
+#[derive(Debug, Default)]
+pub(crate) struct ShardPubSub {
+    /// `SUBSCRIBE`.
+    pub(crate) channels: Listeners,
+    /// `PSUBSCRIBE`.
+    pub(crate) patterns: Listeners,
+    /// `SSUBSCRIBE`. These channels have nothing to do with the others.
+    pub(crate) shard_channels: Listeners,
 }
 
 impl ShardPubSub {
-    /// Register `conn_id`'s `subscriber` (push sender + shed signal) as a subscriber of
-    /// `channel` on THIS shard. A re-subscribe (same conn id, same channel) overwrites the
-    /// stale entry with the current one (idempotent on the table; the caller decides whether
-    /// the running count bumps, matching Redis's "already subscribed does not bump" rule).
-    pub fn subscribe(&mut self, channel: Bytes, conn_id: u64, subscriber: Subscriber) {
-        self.channels
-            .entry(channel)
-            .or_default()
-            .insert(conn_id, subscriber);
-    }
-
-    /// Deregister `conn_id` from `channel` on THIS shard, pruning the channel entry when it
-    /// has no remaining subscribers (so an idle channel holds no memory).
-    pub fn unsubscribe(&mut self, channel: &[u8], conn_id: u64) {
-        if let Some(subs) = self.channels.get_mut(channel) {
-            subs.remove(&conn_id);
-            if subs.is_empty() {
-                self.channels.remove(channel);
-            }
-        }
-    }
-
-    /// Register `conn_id`'s `subscriber` (push sender + shed signal) as a subscriber of
-    /// `pattern` on THIS shard (the PSUBSCRIBE analog of [`Self::subscribe`], PR 91b). A
-    /// re-subscribe (same conn id, same pattern) overwrites the stale entry with the current
-    /// one (idempotent on the table; the caller decides whether the running count bumps,
-    /// matching Redis's "already subscribed does not bump" rule).
-    pub fn subscribe_pattern(&mut self, pattern: Bytes, conn_id: u64, subscriber: Subscriber) {
-        self.patterns
-            .entry(pattern)
-            .or_default()
-            .insert(conn_id, subscriber);
-    }
-
-    /// Deregister `conn_id` from `pattern` on THIS shard (the PSUBSCRIBE analog of
-    /// [`Self::unsubscribe`]), pruning the empty pattern entry. The disconnect cleanup
-    /// (`deregister_all_subscriptions`) drives it off the connection's `sub_patterns` set, and
-    /// PUNSUBSCRIBE deregisters each named (or all) pattern through it.
-    pub fn unsubscribe_pattern(&mut self, pattern: &[u8], conn_id: u64) {
-        if let Some(subs) = self.patterns.get_mut(pattern) {
-            subs.remove(&conn_id);
-            if subs.is_empty() {
-                self.patterns.remove(pattern);
-            }
-        }
-    }
-
-    /// Deliver `channel` + `payload` to every LOCAL subscriber whose PATTERN matches `channel`
-    /// under Redis glob rules (PSUBSCRIBE fan-out, SERVER_PUSH.md, PR 91b), returning the number
-    /// actually delivered. A connection is delivered ONCE PER MATCHING PATTERN it holds (Redis
-    /// semantics: a connection subscribed to two patterns that both match one channel gets one
-    /// `pmessage` per pattern), and the pattern delivery is INDEPENDENT of (and in addition to)
-    /// the exact-channel [`Self::deliver`] fan-out -- a connection subscribed to both an exact
-    /// channel AND a matching pattern receives BOTH a `message` AND a `pmessage` for one PUBLISH.
-    ///
-    /// Each matched subscriber is rendered a [`ServerPush::PMessage`] carrying the matched
-    /// `pattern` so the client can tell which PSUBSCRIBE produced the delivery. Delivery is the
-    /// SAME non-blocking [`mpsc::Sender::try_send`] + slow-consumer SHED as [`Self::deliver`] (a
-    /// push must never block the publishing shard); a shed subscriber is NOT counted as a
-    /// receiver. `glob` is the binary-safe Redis `stringmatchlen` matcher passed in by the caller
-    /// (the `ironcache-server` crate owns it; this crate stays glob-engine-agnostic).
-    pub fn deliver_patterns(
-        &mut self,
-        channel: &[u8],
-        payload: &Bytes,
-        glob: impl Fn(&[u8], &[u8]) -> bool,
-    ) -> i64 {
-        let mut delivered: i64 = 0;
-        // Patterns whose inner map went empty after shedding (pruned after the walk; we cannot
-        // mutate `self.patterns` while iterating it).
-        let mut prune: Vec<Bytes> = Vec::new();
-        for (pattern, subs) in &mut self.patterns {
-            if !glob(pattern.as_ref(), channel) {
-                continue;
-            }
-            let push = ServerPush::PMessage {
-                pattern: pattern.clone(),
-                channel: Bytes::copy_from_slice(channel),
-                payload: payload.clone(),
-            };
-            let mut shed: Vec<u64> = Vec::new();
-            for (&conn_id, sub) in subs.iter() {
-                match sub.sender.try_send(push.clone()) {
-                    Ok(()) => delivered += 1,
-                    Err(
-                        mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_),
-                    ) => {
-                        // Trip the per-connection shed signal so the consumer's serve loop
-                        // observes it and CLOSES the connection (FIX D), then drop the table
-                        // entry. Tripping for a Closed sender is harmless (the serve loop is
-                        // already tearing down).
-                        sub.shed.trip();
-                        shed.push(conn_id);
-                    }
-                }
-            }
-            for conn_id in shed {
-                subs.remove(&conn_id);
-            }
-            if subs.is_empty() {
-                prune.push(pattern.clone());
-            }
-        }
-        for pattern in prune {
-            self.patterns.remove(&pattern);
-        }
-        delivered
-    }
-
-    /// The LOCAL channel names that have at least one subscriber on THIS shard (PUBSUB CHANNELS,
-    /// PR 91b), optionally filtered to those matching `pat` under Redis glob rules. The home
-    /// core UNIONS + dedups these across shards (a channel may have subscribers on more than one
-    /// shard). `glob` is the binary-safe matcher passed in by the caller; `pat == None` returns
-    /// every locally-subscribed channel.
-    #[must_use]
-    pub fn local_channels(
-        &self,
-        pat: Option<&[u8]>,
-        glob: impl Fn(&[u8], &[u8]) -> bool,
-    ) -> Vec<Bytes> {
-        self.channels
-            .keys()
-            .filter(|ch| pat.is_none_or(|p| glob(p, ch.as_ref())))
-            .cloned()
-            .collect()
-    }
-
-    /// The LOCAL subscriber count of `channel` on THIS shard (PUBSUB NUMSUB, PR 91b): the size
-    /// of the channel's local subscriber map, or 0 when the channel has no local subscriber. The
-    /// home core SUMS these per channel across shards.
-    #[must_use]
-    pub fn local_numsub(&self, channel: &[u8]) -> i64 {
-        self.channels
-            .get(channel)
-            .map_or(0, |subs| i64::try_from(subs.len()).unwrap_or(i64::MAX))
-    }
-
-    /// The LOCAL pattern names that have at least one subscriber on THIS shard (PUBSUB NUMPAT,
-    /// PR 91b). The home core UNIONS these across shards and COUNTS the DISTINCT patterns (the
-    /// same pattern subscribed on two shards is ONE pattern, NOT two).
-    #[must_use]
-    pub fn local_patterns(&self) -> Vec<Bytes> {
-        self.patterns.keys().cloned().collect()
-    }
-
-    /// Deliver `push` to every LOCAL subscriber of `channel` on THIS shard, returning the
-    /// number actually delivered (SERVER_PUSH.md fan-out). Delivery is NON-BLOCKING
-    /// [`mpsc::Sender::try_send`] (a push must never block the publishing shard); a
-    /// subscriber whose channel is FULL (a slow consumer past [`PUSH_CHANNEL_BOUND`]) is
-    /// SHED here -- removed from the table AND its [`Subscriber::shed`] signal is flipped so
-    /// its serve loop's idle wait disconnects it (FIX D; the serve loop holds its own push
-    /// sender clone, so dropping the table entry alone would NOT close `push_rx`), keeping
-    /// shard memory bounded. A shed subscriber is NOT counted as a receiver (it did not
-    /// receive this message).
-    pub fn deliver(&mut self, channel: &[u8], push: &ServerPush) -> i64 {
-        let Some(subs) = self.channels.get_mut(channel) else {
-            return 0;
+    /// `PUBLISH`: a message for all who listen to `channel`, and then one for all who listen to a pattern that it fits.
+    /// Returns how many get one. As in Redis, a client can be among them more than once, and gets as many.
+    pub(crate) fn publish(&self, channel: &[u8], payload: &[u8]) -> i64 {
+        let mut count = match self.channels.0.get(channel) {
+            Some(listeners) => leave(listeners, &[b"message", channel, payload]),
+            None => 0,
         };
-        let mut delivered: i64 = 0;
-        // Collect the conn ids to shed; we cannot remove while iterating the same map.
-        let mut shed: Vec<u64> = Vec::new();
-        for (&conn_id, sub) in subs.iter() {
-            match sub.sender.try_send(push.clone()) {
-                Ok(()) => delivered += 1,
-                // Full: a slow consumer past the bound -> SHED. Flip its shed signal (FIX D) so
-                // its serve loop's idle-wait CLOSES the connection, then drop the table entry.
-                // Closed: the receiver is already gone (the connection dropped push_rx but its
-                // disconnect cleanup has not pruned the table yet) -> drop it here too (setting
-                // the flag is harmless, the serve loop is already tearing down). Both outcomes
-                // shed the subscriber.
-                Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
-                    sub.shed.trip();
-                    shed.push(conn_id);
-                }
+        for (pattern, listeners) in &self.patterns.0 {
+            if glob_match(pattern, channel) {
+                count += leave(listeners, &[b"pmessage", pattern, channel, payload]);
             }
         }
-        for conn_id in shed {
-            subs.remove(&conn_id);
-        }
-        if subs.is_empty() {
-            self.channels.remove(channel);
-        }
-        delivered
+        count
     }
 
-    // ------------------------------------------------------------------------
-    // Sharded Pub/Sub (#410): the SHARD-channel namespace. Mirrors the regular-channel
-    // methods above but over `shard_channels`, so SSUBSCRIBE/SPUBLISH never cross SUBSCRIBE/
-    // PUBLISH. There is no pattern form (Redis has no PSSUBSCRIBE).
-    // ------------------------------------------------------------------------
-
-    /// Register `conn_id`'s `subscriber` as an SSUBSCRIBE subscriber of the SHARD `channel` on
-    /// THIS shard (the sharded analog of [`Self::subscribe`]). Idempotent on the table.
-    pub fn subscribe_shard(&mut self, channel: Bytes, conn_id: u64, subscriber: Subscriber) {
-        self.shard_channels
-            .entry(channel)
-            .or_default()
-            .insert(conn_id, subscriber);
-    }
-
-    /// Deregister `conn_id` from the SHARD `channel` on THIS shard, pruning the empty entry
-    /// (the sharded analog of [`Self::unsubscribe`]).
-    pub fn unsubscribe_shard(&mut self, channel: &[u8], conn_id: u64) {
-        if let Some(subs) = self.shard_channels.get_mut(channel) {
-            subs.remove(&conn_id);
-            if subs.is_empty() {
-                self.shard_channels.remove(channel);
-            }
+    /// `SPUBLISH`: a message for all who listen to the sharded channel `channel`. Returns how many get it.
+    pub(crate) fn publish_sharded(&self, channel: &[u8], payload: &[u8]) -> i64 {
+        match self.shard_channels.0.get(channel) {
+            Some(listeners) => leave(listeners, &[b"smessage", channel, payload]),
+            None => 0,
         }
-    }
-
-    /// Deliver `push` to every LOCAL SSUBSCRIBE subscriber of the SHARD `channel` on THIS shard,
-    /// returning the count delivered (the sharded analog of [`Self::deliver`], same non-blocking
-    /// `try_send` + slow-consumer SHED). Used by the SPUBLISH fan-out.
-    pub fn deliver_shard(&mut self, channel: &[u8], push: &ServerPush) -> i64 {
-        let Some(subs) = self.shard_channels.get_mut(channel) else {
-            return 0;
-        };
-        let mut delivered: i64 = 0;
-        let mut shed: Vec<u64> = Vec::new();
-        for (&conn_id, sub) in subs.iter() {
-            match sub.sender.try_send(push.clone()) {
-                Ok(()) => delivered += 1,
-                Err(mpsc::error::TrySendError::Full(_) | mpsc::error::TrySendError::Closed(_)) => {
-                    sub.shed.trip();
-                    shed.push(conn_id);
-                }
-            }
-        }
-        for conn_id in shed {
-            subs.remove(&conn_id);
-        }
-        if subs.is_empty() {
-            self.shard_channels.remove(channel);
-        }
-        delivered
-    }
-
-    /// The LOCAL shard-channel names with at least one subscriber on THIS shard (PUBSUB
-    /// SHARDCHANNELS, #410), optionally filtered by `pat`. The home core UNIONS + dedups across
-    /// shards. The sharded analog of [`Self::local_channels`].
-    #[must_use]
-    pub fn local_shard_channels(
-        &self,
-        pat: Option<&[u8]>,
-        glob: impl Fn(&[u8], &[u8]) -> bool,
-    ) -> Vec<Bytes> {
-        self.shard_channels
-            .keys()
-            .filter(|ch| pat.is_none_or(|p| glob(p, ch.as_ref())))
-            .cloned()
-            .collect()
-    }
-
-    /// The LOCAL subscriber count of the SHARD `channel` on THIS shard (PUBSUB SHARDNUMSUB,
-    /// #410). The home core SUMS these per channel across shards. The sharded analog of
-    /// [`Self::local_numsub`].
-    #[must_use]
-    pub fn local_shard_numsub(&self, channel: &[u8]) -> i64 {
-        self.shard_channels
-            .get(channel)
-            .map_or(0, |subs| i64::try_from(subs.len()).unwrap_or(i64::MAX))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::log_of;
+    use ironcache_config::Config;
+    use ironcache_observe::clients::Nudges;
+    use ironcache_protocol::{Value, encode_to_vec};
+    use std::pin::pin;
+    use std::task::{Context, Waker};
 
-    fn msg(ch: &[u8], p: &[u8]) -> ServerPush {
-        ServerPush::Message {
-            channel: Bytes::copy_from_slice(ch),
-            payload: Bytes::copy_from_slice(p),
-        }
+    const MEGABYTE: u64 = 1024 * 1024;
+
+    fn runtime(limit: u64) -> Arc<RuntimeConfig> {
+        RuntimeConfig::from_config(&Config {
+            pubsub_output_buffer_limit: limit,
+            ..Config::default()
+        })
     }
 
-    /// Wrap a bare push sender into a [`Subscriber`] with a fresh shed signal (the tests below
-    /// that do not inspect the signal use this; the shed tests build the signal explicitly).
-    fn sub(sender: mpsc::Sender<ServerPush>) -> Subscriber {
-        Subscriber {
-            sender,
-            shed: Arc::new(ShedSignal::default()),
-        }
+    /// The client with the number `id`.
+    fn listener(id: u64, runtime: &Arc<RuntimeConfig>) -> Listener {
+        let addr = format!("1.1.1.1:{id}");
+        let client = Arc::new(ClientHandle::new(id, addr, String::new(), 7, 0));
+        Listener::new(client, Arc::clone(runtime), ShardCounters::default())
     }
 
-    #[test]
-    fn render_message_is_the_canonical_three_element_shape() {
-        let v = msg(b"ch", b"hi").render(ProtoVersion::Resp3);
-        assert_eq!(
-            v,
-            Value::Push(vec![
-                Value::bulk_str("message"),
-                Value::bulk(Bytes::from_static(b"ch")),
-                Value::bulk(Bytes::from_static(b"hi")),
-            ])
-        );
+    /// What the client is sent next.
+    fn all(listener: &Listener) -> String {
+        let mut out = Vec::new();
+        let left = listener.pass_on(usize::MAX, &mut out, usize::MAX, ProtoVersion::Resp2);
+        assert_eq!(left, 0);
+        listener.are_sent();
+        String::from_utf8(out).unwrap()
     }
 
-    #[test]
-    fn render_is_value_push_so_proto_selects_the_frame() {
-        // The renderer returns Value::Push regardless of proto; the ENCODER picks `>`
-        // (RESP3) vs `*` (RESP2) from the per-connection proto (ADR-0019). Both protos
-        // therefore render the SAME Value::Push.
-        let r2 = msg(b"c", b"p").render(ProtoVersion::Resp2);
-        let r3 = msg(b"c", b"p").render(ProtoVersion::Resp3);
-        assert_eq!(r2, r3);
-        assert!(matches!(r2, Value::Push(_)));
+    fn message(words: &[&str]) -> String {
+        let words = words.iter().map(|word| Value::bulk_str(word)).collect();
+        let bytes = encode_to_vec(&Value::Push(words), ProtoVersion::Resp2);
+        String::from_utf8(bytes).unwrap()
     }
 
     #[test]
-    fn deliver_counts_and_drops_full_subscribers() {
-        let mut t = ShardPubSub::default();
-        // A subscriber with a tiny channel: the second push fills it, the third sheds it.
-        let (tx, mut rx) = mpsc::channel::<ServerPush>(1);
-        let shed = Arc::new(ShedSignal::default());
-        t.subscribe(
-            Bytes::from_static(b"ch"),
-            7,
-            Subscriber {
-                sender: tx,
-                shed: Arc::clone(&shed),
-            },
-        );
-        // First deliver fits (count 1).
-        assert_eq!(t.deliver(b"ch", &msg(b"ch", b"a")), 1);
-        // Channel now holds 1 (the bound); the next deliver finds it FULL and sheds conn 7,
-        // returning 0 delivered.
-        assert_eq!(t.deliver(b"ch", &msg(b"ch", b"b")), 0);
-        // Shed: the channel entry is pruned (no subscribers left).
-        assert!(!t.channels.contains_key(b"ch".as_slice()));
-        // FIX D: the per-connection shed signal is tripped, so the consumer's serve loop closes.
-        assert!(shed.is_tripped(), "shed signal is tripped on Full");
-        // The one queued message is still readable (shedding only drops the SENDER).
-        assert_eq!(rx.try_recv().unwrap(), msg(b"ch", b"a"));
-    }
-
-    #[test]
-    fn unsubscribe_prunes_empty_channels() {
-        let mut t = ShardPubSub::default();
-        let (tx, _rx) = mpsc::channel::<ServerPush>(4);
-        t.subscribe(Bytes::from_static(b"ch"), 1, sub(tx));
-        assert!(t.channels.contains_key(b"ch".as_slice()));
-        t.unsubscribe(b"ch", 1);
-        assert!(!t.channels.contains_key(b"ch".as_slice()));
-    }
-
-    #[test]
-    fn deliver_to_no_subscribers_is_zero() {
-        let mut t = ShardPubSub::default();
-        assert_eq!(t.deliver(b"absent", &msg(b"absent", b"x")), 0);
-    }
-
-    // A tiny test-only glob (prefix `news.` matches `news.*`) so the pattern tests do not pull
-    // the real `ironcache_server::glob` into this crate's unit tests; the integration tests
-    // exercise the real matcher end to end.
-    fn star_suffix(pattern: &[u8], string: &[u8]) -> bool {
-        pattern.last() == Some(&b'*') && string.starts_with(&pattern[..pattern.len() - 1])
-    }
-
-    #[test]
-    fn deliver_patterns_matches_and_renders_pmessage() {
-        let mut t = ShardPubSub::default();
-        let (tx, mut rx) = mpsc::channel::<ServerPush>(4);
-        t.subscribe_pattern(Bytes::from_static(b"news.*"), 3, sub(tx));
-        let payload = Bytes::from_static(b"hello");
-        // A matching channel delivers exactly one pmessage; a non-matching one delivers zero.
-        assert_eq!(t.deliver_patterns(b"news.tech", &payload, star_suffix), 1);
-        assert_eq!(t.deliver_patterns(b"weather", &payload, star_suffix), 0);
-        let got = rx.try_recv().unwrap();
-        assert_eq!(
-            got,
-            ServerPush::PMessage {
-                pattern: Bytes::from_static(b"news.*"),
-                channel: Bytes::from_static(b"news.tech"),
-                payload: Bytes::from_static(b"hello"),
+    fn a_message_looks_as_the_encoder_makes_it() {
+        for payload in ["", "x", "123456789", "1234567890", &"x".repeat(99_999)] {
+            for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+                let words = ["pmessage", "n*", "news", payload];
+                let message = Message::new(&words.map(str::as_bytes));
+                assert_eq!(message.0.len(), message.0.capacity());
+                let mut out = b"+OK\r\n".to_vec();
+                message.add_to(&mut out, proto);
+                let expected = Value::Push(words.map(Value::bulk_str).to_vec());
+                assert_eq!(out[5..], encode_to_vec(&expected, proto));
+                assert!(out.starts_with(b"+OK\r\n"));
             }
-        );
+        }
     }
 
     #[test]
-    fn deliver_patterns_one_per_matching_pattern() {
-        // A connection subscribed to TWO patterns that both match one channel gets a pmessage
-        // PER pattern (Redis: no dedup across patterns).
-        let mut t = ShardPubSub::default();
-        let (tx, mut rx) = mpsc::channel::<ServerPush>(8);
-        t.subscribe_pattern(Bytes::from_static(b"news.*"), 3, sub(tx.clone()));
-        t.subscribe_pattern(Bytes::from_static(b"n*"), 3, sub(tx));
-        let payload = Bytes::from_static(b"x");
-        assert_eq!(t.deliver_patterns(b"news.tech", &payload, star_suffix), 2);
-        assert!(rx.try_recv().is_ok());
-        assert!(rx.try_recv().is_ok());
-    }
+    fn everybody_gets_what_they_listen_to() {
+        let runtime = runtime(MEGABYTE);
+        let [a, b, c] = [1, 2, 3].map(|id| listener(id, &runtime));
+        let mut table = ShardPubSub::default();
+        for client in [&a, &b] {
+            table.channels.add("news".into(), client.clone());
+        }
+        table.channels.add("weather".into(), a.clone());
+        // Twice is once.
+        table.channels.add("weather".into(), a.clone());
+        for pattern in ["n*", "*s", "w*"] {
+            table.patterns.add(pattern.into(), b.clone());
+        }
+        table.shard_channels.add("news".into(), c.clone());
 
-    #[test]
-    fn deliver_patterns_sheds_full_consumer_and_prunes() {
-        let mut t = ShardPubSub::default();
-        let (tx, _rx) = mpsc::channel::<ServerPush>(1);
-        let shed = Arc::new(ShedSignal::default());
-        t.subscribe_pattern(
-            Bytes::from_static(b"p*"),
-            9,
-            Subscriber {
-                sender: tx,
-                shed: Arc::clone(&shed),
-            },
-        );
-        let payload = Bytes::from_static(b"a");
-        // First delivery fits the bound.
-        assert_eq!(t.deliver_patterns(b"px", &payload, star_suffix), 1);
-        // Channel is full now -> the next delivery sheds conn 9 and prunes the empty pattern.
-        assert_eq!(t.deliver_patterns(b"px", &payload, star_suffix), 0);
-        assert!(!t.patterns.contains_key(b"p*".as_slice()));
-        // FIX D: the per-connection shed signal is tripped on the pattern shed path too.
-        assert!(shed.is_tripped(), "pattern shed signal is tripped on Full");
-    }
+        assert_eq!(table.publish(b"news", b"one"), 4);
+        assert_eq!(table.publish(b"weather", b"rain"), 2);
+        assert_eq!(table.publish(b"nobody", b"x"), 1);
+        assert_eq!(table.publish(b"else", b"x"), 0);
+        assert_eq!(table.publish_sharded(b"news", b"two"), 1);
+        assert_eq!(table.publish_sharded(b"weather", b"x"), 0);
 
-    #[test]
-    fn unsubscribe_pattern_prunes_empty_patterns() {
-        let mut t = ShardPubSub::default();
-        let (tx, _rx) = mpsc::channel::<ServerPush>(4);
-        t.subscribe_pattern(Bytes::from_static(b"p*"), 1, sub(tx));
-        assert!(t.patterns.contains_key(b"p*".as_slice()));
-        t.unsubscribe_pattern(b"p*", 1);
-        assert!(!t.patterns.contains_key(b"p*".as_slice()));
-    }
-
-    #[test]
-    fn local_introspection_channels_numsub_patterns() {
-        let mut t = ShardPubSub::default();
-        let (tx, _rx) = mpsc::channel::<ServerPush>(4);
-        t.subscribe(Bytes::from_static(b"news.tech"), 1, sub(tx.clone()));
-        t.subscribe(Bytes::from_static(b"news.tech"), 2, sub(tx.clone()));
-        t.subscribe(Bytes::from_static(b"weather"), 1, sub(tx.clone()));
-        t.subscribe_pattern(Bytes::from_static(b"news.*"), 1, sub(tx));
-
-        // CHANNELS unfiltered: both channels (order-independent).
-        let mut chans = t.local_channels(None, star_suffix);
-        chans.sort();
+        let news = message(&["message", "news", "one"]);
         assert_eq!(
-            chans,
-            vec![
-                Bytes::from_static(b"news.tech"),
-                Bytes::from_static(b"weather"),
-            ]
+            all(&a),
+            news.clone() + &message(&["message", "weather", "rain"])
         );
-        // CHANNELS filtered by `news.*`: only the matching channel.
-        let filtered = t.local_channels(Some(b"news.*"), star_suffix);
-        assert_eq!(filtered, vec![Bytes::from_static(b"news.tech")]);
-        // NUMSUB: 2 for news.tech, 0 for an unsubscribed channel.
-        assert_eq!(t.local_numsub(b"news.tech"), 2);
-        assert_eq!(t.local_numsub(b"absent"), 0);
-        // PATTERNS: the single pattern with a subscriber.
-        assert_eq!(t.local_patterns(), vec![Bytes::from_static(b"news.*")]);
+        // The patterns come in any order.
+        let of_b = all(&b);
+        assert!(of_b.starts_with(&news), "{of_b}");
+        for words in [
+            ["pmessage", "n*", "news", "one"],
+            ["pmessage", "*s", "news", "one"],
+            ["pmessage", "w*", "weather", "rain"],
+            ["pmessage", "n*", "nobody", "x"],
+        ] {
+            assert!(of_b.contains(&message(&words)), "{words:?} in {of_b}");
+        }
+        assert_eq!(of_b.matches("message\r\n").count(), 5);
+        assert_eq!(all(&c), message(&["smessage", "news", "two"]));
+    }
+
+    #[test]
+    fn what_nobody_listens_to_is_not_there() {
+        let runtime = runtime(0);
+        let [a, b] = [1, 2].map(|id| listener(id, &runtime));
+        let mut names = Listeners::default();
+        for (name, client) in [("news", &a), ("news", &b), ("weather", &a)] {
+            names.add(name.into(), client.clone());
+        }
+        let list = |names: &Listeners, pattern: Option<&str>| {
+            let mut list = names.names(pattern.map(str::as_bytes));
+            list.sort();
+            list
+        };
+        assert_eq!(list(&names, None), ["news", "weather"]);
+        assert_eq!(list(&names, Some("n?ws")), ["news"]);
+        assert_eq!(
+            [&b"news"[..], b"weather", b"n?ws"].map(|name| names.count(name)),
+            [2, 1, 0]
+        );
+        names.remove(b"news", 1);
+        names.remove(b"news", 3);
+        names.remove(b"weather", 1);
+        names.remove(b"weather", 1);
+        assert_eq!(list(&names, None), ["news"]);
+        assert_eq!(names.count(b"news"), 1);
+    }
+
+    /// The figures are those of `CLIENT LIST`.
+    #[test]
+    fn a_connection_takes_as_much_as_it_can_send_at_once() {
+        let client = listener(1, &runtime(MEGABYTE));
+        let mut table = ShardPubSub::default();
+        table.channels.add("c".into(), client.clone());
+        let one = message(&["message", "c", "0"]);
+        let size = one.len() + 48;
+        for payload in ["0", "1", "2", "3"] {
+            assert_eq!(table.publish(b"c", payload.as_bytes()), 1);
+        }
+        let figures = || {
+            let Messages { count, bytes } = client.0.client.messages();
+            (count as usize, bytes as usize, client.on_the_way())
+        };
+        assert_eq!(figures(), (4, 4 * size, 0));
+
+        let mut out = b"+OK\r\n".to_vec();
+        let mut take = |due, enough| client.pass_on(due, &mut out, enough, ProtoVersion::Resp2);
+        // There is enough already.
+        assert_eq!(take(3, 5), 3);
+        assert_eq!(figures(), (4, 4 * size, 0));
+        assert_eq!(take(3, 5 + one.len() + 1), 1);
+        assert_eq!(figures(), (2, 2 * size, 2 * one.len()));
+        assert_eq!(take(1, usize::MAX), 0);
+        assert_eq!(take(0, usize::MAX), 0);
+        assert_eq!(figures(), (1, size, 3 * one.len()));
+        client.are_sent();
+        assert_eq!(take(usize::MAX, usize::MAX), 0);
+        assert_eq!(figures(), (0, 0, one.len()));
+        let all = ["0", "1", "2", "3"].map(|payload| message(&["message", "c", payload]));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "+OK\r\n".to_owned() + &all.concat()
+        );
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_is_cut_off() {
+        let runtime = runtime(MEGABYTE);
+        let [slow, quick] = [1, 2].map(|id| listener(id, &runtime));
+        let mut table = ShardPubSub::default();
+        for client in [&slow, &quick] {
+            table.channels.add("c".into(), client.clone());
+        }
+        let payload = vec![b'x'; 300 * 1024];
+        // The fourth one is beyond the limit, but that is not known before it is there.
+        for _ in 0..4 {
+            assert_eq!(table.publish(b"c", &payload), 2);
+            assert!(!all(&quick).is_empty());
+        }
+        let cut_off = |client: &Listener| {
+            let count = client.0.counters.snapshot().clients_cut_off;
+            (client.0.client.is_killed(), count)
+        };
+        assert_eq!([&slow, &quick].map(cut_off), [(false, 0); 2]);
+        let (count, log) = log_of(|| [(); 3].map(|()| table.publish(b"c", b"x")));
+        assert_eq!(count, [1; 3]);
+        assert_eq!([&slow, &quick].map(cut_off), [(true, 1), (false, 0)]);
+        assert_eq!(slow.count(), 4);
+        assert_eq!(quick.count(), 3);
+        // Once, and with what somebody needs who looks for the reason.
+        assert_eq!(log.lines().count(), 1, "{log}");
+        for part in [
+            "1.1.1.1:1",
+            "limit=1048576",
+            "setting=\"pubsub-output-buffer-limit\"",
+        ] {
+            assert!(log.contains(part), "{part} in {log}");
+        }
+    }
+
+    #[test]
+    fn nobody_is_cut_off_for_a_large_message_or_without_a_limit() {
+        let runtime = runtime(MEGABYTE);
+        let client = listener(1, &runtime);
+        let mut table = ShardPubSub::default();
+        table.channels.add("c".into(), client.clone());
+        let payload = vec![b'x'; 5 * 1024 * 1024];
+        for _ in 0..3 {
+            assert_eq!(table.publish(b"c", &payload), 1);
+            assert!(all(&client).len() > payload.len());
+        }
+        runtime.set_pubsub_output_buffer_limit(0);
+        for _ in 0..3 {
+            assert_eq!(table.publish(b"c", &payload), 1);
+        }
+        assert_eq!(client.count(), 3);
+        assert!(!client.0.client.is_killed());
+    }
+
+    /// Or somebody who reads slowly would keep the shard busy with every message.
+    #[test]
+    fn only_the_first_message_wakes_the_connection() {
+        let client = listener(1, &runtime(MEGABYTE));
+        let mut table = ShardPubSub::default();
+        table.channels.add("c".into(), client.clone());
+        let mut nudges = Nudges::of(&client.0.client);
+        let mut is_woken = || {
+            let context = &mut Context::from_waker(Waker::noop());
+            pin!(nudges.wait()).poll(context).is_ready()
+        };
+        for _ in 0..2 {
+            assert!(!is_woken());
+            table.publish(b"c", b"x");
+            assert!(is_woken());
+            table.publish(b"c", b"y");
+            assert!(!is_woken());
+            all(&client);
+        }
     }
 }

@@ -12,26 +12,24 @@ fan-out and back-pressure), #70/CLUSTER_CONTRACT.md (slot routing), #86/OBSERVAB
 Four Redis features deliver data outside the request/reply flow: classic Pub/Sub, sharded
 Pub/Sub, keyspace notifications, and client-side-caching (CSC) invalidations. On the wire they
 are one shape: a RESP3 push frame (`>`) on RESP3 connections and a multi-bulk array on RESP2
-connections [resp-type-prefixes]. This spec defines one internal push abstraction serving the first
-three: the `ServerPush` value and its per-connection renderer, the routing tables that feed it,
-FIFO ordering, the per-shard fan-out topology absorbed from #108, and back-pressure. Invalidations
-go out at the same moments, but get to the connection in another way (see below). Out of
+connections [resp-type-prefixes]. This spec is about the first three: what a message looks like, who
+gets it, in which order, and what happens if a client does not read. Invalidations go out at the same
+moments, but get to the connection in another way (see below). Out of
 scope: who hears of which invalidation (#21, CLIENT_TRACKING.md) and the
 client-visible cluster contract (#70, the slot-math reference here).
 
 ## Design
 
-### The ServerPush value and the per-connection renderer
+### What a message looks like
 
-- One internal `ServerPush { kind, payload }` value carries every push: classic message,
-  pattern message, sharded message, and keyspace/keyevent notification. A
-  single per-connection renderer turns it into bytes, so framing is written once and the
-  features cannot drift.
-- RESP2 vs RESP3 is chosen at the connection writer from the per-connection negotiated proto, not
-  at the publisher. A connection starts RESP2 and upgrades only on `HELLO 3` [resp3-opt-in-via-hello],
-  so publishers stay proto-agnostic and the writer owns the same HELLO state PROTOCOL.md tracks
-  (ADR-0019). RESP3 renders the `>` push type [resp-type-prefixes]; RESP2 renders the equivalent
-  multi-bulk array.
+- A message is a push of some strings: `message channel payload`, `pmessage pattern channel payload`,
+  `smessage channel payload`. The events of the keyspace are messages like any others.
+- With RESP3 a push begins with `>`, without it with `*`, like an array [resp-type-prefixes]. Nothing
+  else about a message is different. So a shard encodes it once, and all of its clients that get it
+  share these bytes. Each connection copies them behind what it sends next and sets the first byte:
+  only the connection knows whether its client has switched to RESP3 by now [resp3-opt-in-via-hello]
+  (PROTOCOL.md, ADR-0019). Ten thousand listeners take ten thousand places in a queue, but not ten
+  thousand copies of the message.
 
 ### Routing tables and fan-out topology (absorbs #108)
 
@@ -41,7 +39,7 @@ client-visible cluster contract (#70, the slot-math reference here).
   #108 decision: a per-shard broker over a single broadcast-to-all-shards registry.
 - Classic Pub/Sub channels and patterns are not slotted, so a PUBLISH must still reach subscribers
   on any core. Delivery is a fan-out message handed to peer shards through the cross-shard
-  coordinator (COORDINATOR.md), never a shared lock: each shard renders to its own connections.
+  coordinator (COORDINATOR.md), never a shared lock: each shard has the message for its own clients.
   Pattern matching (PSUBSCRIBE) is evaluated per shard against that shard's pattern table.
 - Sharded Pub/Sub confines a message to the shard owning the channel's slot [sharded-pubsub-7.0].
   SSUBSCRIBE and SPUBLISH route by the same CRC16/XMODEM-over-16384 slotting with hash-tag
@@ -75,47 +73,59 @@ client-visible cluster contract (#70, the slot-math reference here).
   message of the `__redis__:invalidate` channel, delivered to a REDIRECT connection that is
   subscribed to something [resp2-invalidation-channel]. What to invalidate and when is owned by
   CLIENT_TRACKING.md (#21).
-- Invalidations do not ride the `ServerPush` queue. A message of a channel can only be delivered or
-  not, so a subscriber that is too slow gets disconnected. Invalidations can be summed up: many of
+- Invalidations do not wait among the messages. A message of a channel can only be delivered or
+  not, so a client that is too slow for them gets disconnected. Invalidations can be summed up: many of
   them come to "forget everything". So they wait in the mailbox of the connection, which does that
-  when it is full. The connection writes them at the same moments as pushes, and what the next
-  section says holds for both.
+  when it is full. The connection writes them at the same moments as messages, and before them: a
+  message may be about a key that has changed, and the client may then look into its own cache.
 
-### FIFO ordering
+### The order
 
-- A push caused by a command is enqueued after that command's reply, in per-connection FIFO order,
-  so a client never sees an invalidation or notification before the reply of the command that
-  triggered it. Ordering is per connection only; no cross-connection ordering is promised, which
+- A push caused by a command comes after that command's reply, so a client never sees an invalidation
+  or a message before the reply of the command that caused it. The messages of one client come in the
+  order in which they got to its shard. No order between connections is promised, which
   avoids a global lock under shared-nothing (ADR-0002).
+- What there is for a client goes out while it sends nothing, and otherwise before the reply to its
+  next command. How much that is, is settled when it is the turn of the command. So nobody can keep a
+  client from getting its replies, or from leaving a channel, by publishing more and more.
+- What came before an `UNSUBSCRIBE` or a `RESET` is sent before its confirmation, and nothing comes
+  after that. A client without RESP3 would take it for a reply.
 
 ### Back-pressure (absorbs #108)
 
-- The pubsub connection class has its own output-buffer soft/hard limit (ADMISSION.md): a slow
-  push consumer whose unsent buffer exceeds the hard limit is disconnected rather than allowed to
-  grow shard memory unbounded. Push delivery never blocks the publishing command's shard. Every
-  drop or disconnect increments a metric and push-queue depth is exported (OBSERVABILITY.md).
+- Whoever publishes never waits for those who listen. What a client has not been sent yet waits on its
+  shard, and its connection fetches a portion of 256 KiB each time the client has taken the one before.
+- `pubsub-output-buffer-limit` (32 MiB unless it is set; 0 is no limit) says how much may wait for a
+  client, each message with its full size, whoever else gets it. If there is as much already when the
+  next one comes, the connection is closed. A client notices that and can connect again. It would not
+  notice that messages are missing. This is the hard limit of the class `pubsub` in Redis, but a client
+  that keeps up is never cut off, however large a single message is.
+- There is no soft limit. (Redis also closes a connection that has had more than 8 MB waiting for a
+  minute.) A client that lags for a while and stays below the limit loses nothing.
+- `CLIENT LIST` shows what waits for a client (`oll`, `omem`, and in `tot-mem`). Each connection that is
+  closed for this is in the log, and `INFO stats` counts them (`client_output_buffer_limit_disconnections`;
+  `ironcache_client_output_buffer_limit_disconnections_total` in `/metrics`).
 
 ## Open questions
 
 - Per-DB versus single cross-DB namespace for keyspace notifications, pending the SELECT
   decision.
 - Sharded Pub/Sub fan-out to a shard's replicas versus master-only delivery.
-- Whether a sustained slow pubsub consumer is shed gradually before the hard disconnect.
 
 ## Acceptance and test hooks
 
-- One internal push value renders byte-identical RESP3 push (`>`) and RESP2 multi-bulk frames,
-  selected by per-connection proto [resp-type-prefixes][resp3-opt-in-via-hello].
-- SUBSCRIBE/PSUBSCRIBE/SSUBSCRIBE and `__keyspace`/`__keyevent` all flow through the single
-  abstraction.
+- A message has the bytes that the encoder of the protocol makes, with RESP3 and without it
+  [resp-type-prefixes][resp3-opt-in-via-hello] (`crates/ironcache/src/pubsub.rs`).
+- Thousands of messages at once, from a pipeline, a transaction or a single command with many keys, reach
+  everybody who listens (`crates/ironcache/tests/listeners.rs`, `keyspace_notifications.rs`).
 - Keyspace notifications default off and activate only via the config flag string
   [keyspace-notifications-off-by-default].
 - SSUBSCRIBE and a key write to the same hash tag resolve to one shard via CRC16, with no
   cross-shard fan-out [redis-cluster-crc16-xmodem-rrc][redis-cluster-hash-tag-rule].
 - A push caused by a command arrives after that command's reply on the same connection
   (per-connection FIFO).
-- A slow pubsub consumer over its class output-buffer hard limit is disconnected and shard memory
-  stays bounded; the drop and queue-depth metrics move.
+- A client that does not read is cut off when the limit is reached, and is seen before that. Whoever
+  publishes and the others who listen do not notice it (`listeners.rs`).
 
 ## References
 

@@ -75,6 +75,7 @@ monotonic; graph them with `rate()`.
 |--------|------|--------|---------|
 | `ironcache_connections_received_total` | counter | (none) | Connections accepted since start. |
 | `ironcache_commands_processed_total`   | counter | (none) | Commands processed since start. |
+| `ironcache_client_output_buffer_limit_disconnections_total` | counter | (none) | Clients that were cut off because they left more unread than `output-buffer-limit` or `pubsub-output-buffer-limit` allows. The log names them. |
 | `ironcache_evicted_keys_total`         | counter | (none) | Keys evicted to honor the memory ceiling. |
 | `ironcache_expired_keys_total`         | counter | (none) | Keys reclaimed because their TTL passed. |
 | `ironcache_keyspace_hits_total`        | counter | (none) | Read commands that found a live key. |
@@ -173,7 +174,7 @@ The depth is SAMPLED from the channel length at scrape time (`render_inbox_depth
 `crates/ironcache-observe/src/lib.rs`), so the gauge costs the cross-shard hop path
 nothing; the hop COUNTERS above are the monotonic view of the same coordinator traffic.
 
-That is the complete set: 41 metric families -- 10 node counters, 12 node gauges, the 4
+That is the complete set: 42 metric families -- 11 node counters, 12 node gauges, the 4
 `ironcache_raft_*` gauges (raft-governance mode ONLY; a standalone node emits none), the
 2 inbox-depth gauges, 9 per-shard counters, 2 per-shard gauges, and the 2 latency
 histograms. Everything except the raft gauges is always emitted.
@@ -203,6 +204,7 @@ IronCache actually emits are listed.
 | `# Persistence`  | `snapshots_set_aside` | Damaged snapshots in the data dir (matches `ironcache_persistence_snapshots_set_aside`). |
 | `# Stats`        | `total_connections_received` / `total_commands_processed` | Since-start totals (match the `*_total` counters). |
 | `# Stats`        | `instantaneous_ops_per_sec` | Recent commands-per-second rate (#549). |
+| `# Stats`        | `client_output_buffer_limit_disconnections` | Matches the counter of the same name. |
 | `# Stats`        | `expired_keys` / `evicted_keys` | Match the `*_keys_total` counters. |
 | `# Stats`        | `keyspace_hits` / `keyspace_misses` | Match the `ironcache_keyspace_*_total` counters. |
 | `# Stats`        | `total_error_replies` | Matches the `ironcache_error_replies_total` counter. |

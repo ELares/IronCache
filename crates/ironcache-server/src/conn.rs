@@ -130,21 +130,14 @@ pub struct ConnState {
     /// A `BGSAVE` in the transaction that is running has asked for a save. The serve loop looks here when
     /// the transaction is over.
     pub save_wanted: bool,
-    /// The exact channels this connection is SUBSCRIBEd to (classic Pub/Sub, SERVER_PUSH.md
-    /// #20, PR 91a). Holds only the channel NAMES (the per-shard subscription table in the
-    /// serve layer holds the `Send` push sender); a connection is "in subscribe mode" when
-    /// this or [`Self::sub_patterns`] is non-empty ([`Self::is_subscriber`]). It drives the
-    /// disconnect-cleanup deregistration (the serve loop removes this connection from each
-    /// named channel in the shard table). The push SENDER deliberately lives in the serve
-    /// layer, NOT here: it is a tokio handle, and this crate carries no tokio dependency.
+    /// The channels that the client listens to (`SUBSCRIBE`, SERVER_PUSH.md). These are only the names, so that the
+    /// connection knows what to give up in the end. Who has to be told of a message is in a table that each shard has in
+    /// the serve layer.
     pub sub_channels: HashSet<Bytes>,
-    /// The PSUBSCRIBE patterns this connection is subscribed to (SERVER_PUSH.md).
+    /// The patterns that it listens to (`PSUBSCRIBE`).
     pub sub_patterns: HashSet<Bytes>,
-    /// The SHARD channels this connection is SSUBSCRIBEd to (sharded Pub/Sub, #410). A SEPARATE
-    /// namespace from [`Self::sub_channels`]; the SSUBSCRIBE confirmation count is the size of
-    /// THIS set only (Redis reports the shard-channel count, not the channels+patterns total).
-    /// Drives the disconnect-cleanup deregistration from the serve layer's `shard_channels` table.
-    /// A connection holding any shard subscription is "in subscribe mode" ([`Self::is_subscriber`]).
+    /// The sharded channels that it listens to (`SSUBSCRIBE`, #410). They have nothing to do with
+    /// [`Self::sub_channels`], and as in Redis they are counted on their own.
     pub sub_shard_channels: HashSet<Bytes>,
     /// How the keys of this client are tracked (`CLIENT TRACKING`), if they are. Its own shard and the
     /// others have a copy.
@@ -358,9 +351,7 @@ impl ConnState {
         self.log_out(requires_auth);
         self.clear_txn();
         // RESET exits subscribe mode (Redis: RESET unsubscribes from all channels/patterns).
-        // This clears the CONNECTION-side membership only; the serve layer deregisters the
-        // matching shard-table entries (it owns the push senders) when it observes the
-        // connection leave subscribe mode, the same split as the disconnect-cleanup path.
+        // The serve layer has taken the client out of the table of its shard before this.
         self.sub_channels.clear();
         self.sub_patterns.clear();
         self.sub_shard_channels.clear();
@@ -376,9 +367,8 @@ impl ConnState {
 
     /// Whether the connection is in SUBSCRIBE mode (SERVER_PUSH.md #20): it has at least one
     /// active channel or pattern subscription. In RESP2 this mode RESTRICTS the allowed
-    /// commands (the subscribe-mode gate in `dispatch`); in RESP3 there is no restriction. It
-    /// also selects the serve loop's `select!` idle-wait (drain pushes vs read commands) and
-    /// the PING reply shape, so the non-subscriber hot path stays untouched.
+    /// commands (the subscribe-mode gate in `dispatch`) and has another reply to a `PING`; in RESP3
+    /// there is no difference.
     #[must_use]
     pub fn is_subscriber(&self) -> bool {
         !self.sub_channels.is_empty()

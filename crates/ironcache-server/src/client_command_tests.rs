@@ -10,7 +10,7 @@ use crate::subcommands::subcommands_of;
 use crate::tracking::Tracking;
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
-use ironcache_observe::clients::{Activity, Buffers, Unblock};
+use ironcache_observe::clients::{Activity, Buffers, Messages, Unblock};
 use ironcache_storage::WatchEntry;
 use std::sync::Arc;
 use std::time::Duration;
@@ -250,15 +250,19 @@ fn a_client_is_shown_as_in_redis() {
         rbs: 30_000,
         rbp: 77,
     });
+    client.publish_messages(Messages {
+        count: 3,
+        bytes: 1_000,
+    });
     let _waits = client.waits();
     assert_eq!(server.ask("CLIENT NO-EVICT on"), "OK");
     assert_eq!(server.ask("CLIENT NO-TOUCH on"), "OK");
     let line = format!(
         "id=1 addr=1.1.1.1:1 laddr=0.0.0.0:6379 fd=7 name= age=5 idle=1 flags=PxbtRBreT db=3 sub=1 \
          psub=2 ssub=3 multi=4 watch=5 qbuf=10 qbuf-free=200 argv-mem=0 multi-mem={queued} rbs=30000 \
-         rbp=77 obl=50 oll=0 omem=0 tot-mem={} events=rw cmd=client|list user=default redir=2 resp=3 \
+         rbp=77 obl=50 oll=3 omem=1000 tot-mem={} events=rw cmd=client|list user=default redir=2 resp=3 \
          lib-name= lib-ver=\n",
-        10 + 200 + queued + 30_000
+        10 + 200 + queued + 30_000 + 1_000
     );
     assert_eq!(server.ask("CLIENT LIST ID 1"), line);
 
