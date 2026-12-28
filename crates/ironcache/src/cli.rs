@@ -136,7 +136,8 @@ pub enum Command {
     /// Self-update: swap the on-disk binary to a new version and restart the systemd-managed
     /// server onto it, DATA-SAFELY (SAVE-first + lossless write-freeze) and SAFELY (sha256 INTEGRITY,
     /// minisign AUTHENTICITY once a public key is pinned #386, health-gate, auto-rollback).
-    /// Operator-run + privileged; NOT a RESP surface.
+    /// Operator-run + privileged; NOT a RESP surface. Ctrl-C calls it off until the binaries are
+    /// swapped; then it goes on until one of them runs as it should.
     Upgrade(UpgradeArgs),
 }
 

@@ -16,7 +16,7 @@
 //! 7. See whether the new version runs, and is well ([`health`]). If not, put the old program back.
 //!
 //! However this ends, the old server gets back what was taken from it if it is still there: its writes, and its save
-//! policy.
+//! policy. That goes for Ctrl-C and a lost SSH session, too ([`stop`]).
 //!
 //! A server can also be replaced while it runs, without any of this ([`crate::live_upgrade`]).
 
@@ -28,6 +28,7 @@ pub mod proc;
 pub mod save;
 pub mod service;
 pub mod source;
+pub mod stop;
 pub mod swap;
 pub mod verify;
 
@@ -40,6 +41,7 @@ use pause::{LoopbackPauser, PauseTarget, Pauser};
 use save::{LoopbackSaver, SaveError, SaveTarget, Saver};
 use service::{ServiceError, ServiceManager, SystemdManager};
 use source::{BinarySource, LocalFile};
+use stop::Stop;
 use swap::SwapError;
 use verify::{MinisignVerifier, Sha256Verifier, Verifier, VerifyError};
 
@@ -147,6 +149,12 @@ pub enum UpgradeError {
         /// Whether the server has got everything back, see [`release`].
         unfreeze: String,
     },
+    /// A signal has come, while there was still time to stop.
+    #[error("called off by a signal. Nothing was changed{unfreeze}")]
+    Stopped {
+        /// As in [`Self::Save`].
+        unfreeze: String,
+    },
     /// The programs could not be swapped.
     #[error("swapping the binary: {source}{unfreeze}")]
     Swap {
@@ -197,6 +205,8 @@ where
     pub saver: Sv,
     /// Holds up the writes.
     pub pauser: Pz,
+    /// Whether the operator has changed their mind.
+    pub stop: Stop,
 }
 
 /// The new version runs.
@@ -242,6 +252,7 @@ fn run_with_verifier<V: Verifier>(
         probe: LoopbackProbe,
         saver: LoopbackSaver,
         pauser: LoopbackPauser,
+        stop: Stop::on_signals(),
     };
     run_with(args, deps, &mut StderrConfirm)
 }
@@ -297,6 +308,7 @@ where
         probe,
         saver,
         pauser,
+        stop,
     } = deps;
 
     let resolved = source.resolve()?;
@@ -309,8 +321,13 @@ where
     let before = look_at_the_server(&probe, args)?;
     ask_the_operator(args, &versions, &before, confirm)?;
 
-    let (save_confirmed, held) = freeze_and_save(&pauser, &saver, args)?;
+    stop.begin();
+    let (save_confirmed, held) = freeze_and_save(&pauser, &saver, args, &stop)?;
 
+    if !stop.may_swap() {
+        let unfreeze = release(&pauser, &saver, &held);
+        return Err(UpgradeError::Stopped { unfreeze });
+    }
     if let Err(source) = swap::swap(&resolved.path, &args.target) {
         let unfreeze = release(&pauser, &saver, &held);
         return Err(UpgradeError::Swap { source, unfreeze });
@@ -477,6 +494,7 @@ fn freeze_and_save<Pz: Pauser, Sv: Saver>(
     pauser: &Pz,
     saver: &Sv,
     args: &UpgradeArgs,
+    stop: &Stop,
 ) -> Result<(bool, Held), UpgradeError> {
     let mut held = Held {
         frozen: false,
@@ -487,6 +505,7 @@ fn freeze_and_save<Pz: Pauser, Sv: Saver>(
         starget: SaveTarget {
             server: args.server.clone(),
             save_timeout: args.save_timeout,
+            stop: stop.clone(),
         },
         save_policy: None,
     };
@@ -508,6 +527,10 @@ fn freeze_and_save<Pz: Pauser, Sv: Saver>(
         Err(e) => {
             let unfreeze = release(pauser, saver, &held);
             Err(match e {
+                UpgradeError::Save {
+                    source: SaveError::Stopped,
+                    ..
+                } => UpgradeError::Stopped { unfreeze },
                 UpgradeError::Save { source, .. } => UpgradeError::Save { source, unfreeze },
                 other => other,
             })
@@ -711,6 +734,9 @@ mod tests {
         fails: &'static str,
         /// This version runs, but it is not well.
         broken: Cell<&'static str>,
+        /// During this step a signal comes.
+        signal_during: &'static str,
+        stop: Stop,
         /// Whether the server has a `data_dir`.
         saves: bool,
         /// The number of the process and its version, if there is one.
@@ -735,6 +761,8 @@ mod tests {
                 unit_runs: dir.join("ironcache"),
                 fails,
                 broken: Cell::new(""),
+                signal_during: "",
+                stop: Stop::default(),
                 saves: true,
                 process: RefCell::new(None),
                 starts: Cell::new(0),
@@ -767,6 +795,10 @@ mod tests {
         /// Do this. `Err` if it goes wrong here.
         fn step(&self, step: &'static str) -> Result<(), String> {
             self.steps.borrow_mut().push(step);
+            if step == self.signal_during {
+                let ends_at_once = self.stop.ask("SIGINT");
+                assert!(!ends_at_once);
+            }
             self.may(step)
         }
 
@@ -804,6 +836,7 @@ mod tests {
                 probe: self,
                 saver: self,
                 pauser: self,
+                stop: self.stop.clone(),
             };
             run_with(&args, deps, &mut { self })
         }
@@ -944,8 +977,15 @@ mod tests {
     }
 
     impl Saver for &Machine {
-        fn save_first(&self, _: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
+        fn save_first(&self, target: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
             self.step("save").map_err(SaveError::Failed)?;
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            if std::pin::pin!(target.stop.asked())
+                .poll(&mut context)
+                .is_ready()
+            {
+                return Err(SaveError::Stopped);
+            }
             Ok(if self.saves {
                 save::SaveOutcome::Confirmed { last_save: 1 }
             } else {
@@ -1010,6 +1050,39 @@ mod tests {
         assert_eq!(
             machine.after(),
             "save, stop saves, restart: 2.0.0 is installed, 2.0.0 runs"
+        );
+    }
+
+    /// Ctrl-C, for example.
+    #[test]
+    fn a_signal_stops_the_upgrade_until_the_programs_are_swapped() {
+        for (step, steps) in [
+            ("freeze", "freeze, save, unfreeze"),
+            ("save", "freeze, save, unfreeze"),
+            (
+                "stop saves",
+                "freeze, save, stop saves, resume saves, unfreeze",
+            ),
+        ] {
+            let mut machine = Machine::new("signal", "");
+            machine.signal_during = step;
+            let stopped = machine.upgrade(|_| ()).unwrap_err();
+            assert_eq!(
+                stopped.to_string(),
+                "called off by a signal. Nothing was changed (the write-freeze was lifted: CLIENT \
+                 UNPAUSE issued)"
+            );
+            let after = format!("{steps}: 1.0.0 is installed, 1.0.0 runs");
+            assert_eq!(machine.after(), after);
+        }
+
+        // Then the command has to see it through.
+        let mut machine = Machine::new("signal", "");
+        machine.signal_during = "restart";
+        machine.upgrade(|_| ()).unwrap();
+        assert_eq!(
+            machine.after(),
+            "freeze, save, stop saves, restart: 2.0.0 is installed, 2.0.0 runs"
         );
     }
 

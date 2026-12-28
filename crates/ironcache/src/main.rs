@@ -23,6 +23,7 @@ use ironcache::raft_boot;
 use ironcache::serve;
 use ironcache_config::{Config, ConfigOverlay, TlsMode};
 use ironcache_observe::MetricsRegistry;
+use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -711,7 +712,9 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
                 save_confirmed = outcome.save_confirmed,
                 "ironcache upgrade: SUCCESS"
             );
-            println!(
+            // Whoever has started this may be gone by now.
+            let _ = writeln!(
+                std::io::stdout(),
                 "upgrade succeeded: now running {} (was {}){}",
                 outcome.installed_version,
                 outcome.previous_version.as_deref().unwrap_or("unknown"),

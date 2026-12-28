@@ -479,7 +479,9 @@ mod tests {
         assert_eq!(ends(3, "- L L L L L L ~ ~"), "........after 8 s: no leader");
         let no_stay = ".......the server does not stay up";
         assert_eq!(ends(3, "L L L L L 2 3 4"), no_stay);
-        // But it has to come to an end.
+        // What lies between two stretches of loading is none.
+        assert_eq!(ends(3, "L ~ ~ L"), "...after 3 s: loading");
+        // It has to come to an end.
         assert_eq!(
             ends(3, "L L L L L L L L L L"),
             ".........after 9 s: loading"
