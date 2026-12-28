@@ -14,8 +14,6 @@ use std::cell::Cell;
 use std::hash::BuildHasher;
 use std::sync::OnceLock;
 
-pub(crate) type HashMap<K, V> = hashbrown::HashMap<K, V, TableHash>;
-
 /// The part of the seed that is the same for the whole process. A table has only 8 bytes to
 /// spare for its own part ([`TableHash`]), and there are keys that collide whatever those are.
 static SHARED: OnceLock<SharedSeed> = OnceLock::new();

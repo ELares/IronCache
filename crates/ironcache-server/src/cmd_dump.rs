@@ -73,7 +73,8 @@ use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, parse_i64};
 use ironcache_storage::{
-    ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    ExpireWrite, LATEST_FIELD_DEADLINE, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store,
+    UnixMillis,
 };
 
 use crate::cmd_hash::{HashView, read_hash};
@@ -481,16 +482,11 @@ fn deserialize_hash_listpack(
     Ok((pairs, Vec::new()))
 }
 
-/// The largest absolute-ms deadline we accept: a hash-field expiry is a `long long` millisecond
-/// timestamp in redis, so a value past [`i64::MAX`] (which our [`UnixMillis`] reader would surface as a
-/// negative `i64` to HPEXPIRETIME) can never be a legitimate deadline and is a corrupt/hostile blob.
-const MAX_FIELD_DEADLINE_MS: u64 = i64::MAX as u64;
-
 /// Read redis's fixed 8-byte LITTLE-endian millisecond timestamp (`rdbSaveMillisecondTime`), the wire
 /// form of the `minExpire` header that leads the GA field-TTL hash encodings. Bounds-checked against
 /// the remaining payload so a truncated header is a clean [`RestoreParseError::BadData`], never an
 /// over-read. Returned as a `u64` (a real `minExpire` is a positive ms timestamp; the deadline
-/// arithmetic + the [`MAX_FIELD_DEADLINE_MS`] gate reject any value that could not be one).
+/// arithmetic + the [`LATEST_FIELD_DEADLINE`] gate reject any value that could not be one).
 fn read_rdb_ms_time(payload: &[u8], pos: &mut usize) -> Result<u64, RestoreParseError> {
     let end = pos.checked_add(8).ok_or(RestoreParseError::BadData)?;
     let b = payload.get(*pos..end).ok_or(RestoreParseError::BadData)?;
@@ -508,7 +504,7 @@ fn read_rdb_ms_time(payload: &[u8], pos: &mut usize) -> Result<u64, RestoreParse
 /// expiry (omitted from the TTL list). For the GA form redis saves `stored = deadline - minExpire + 1`,
 /// so the absolute deadline is `stored + minExpire - 1` (undone with `checked_*` so a hostile header
 /// cannot overflow); the pre-GA form stores the absolute deadline directly. A deadline past
-/// [`MAX_FIELD_DEADLINE_MS`] is refused.
+/// [`LATEST_FIELD_DEADLINE`] is refused.
 fn deserialize_hash_metadata(
     payload: &[u8],
     pos: &mut usize,
@@ -557,7 +553,7 @@ fn deserialize_hash_metadata(
             } else {
                 ttl
             };
-            if deadline > MAX_FIELD_DEADLINE_MS {
+            if deadline > LATEST_FIELD_DEADLINE.0 {
                 return Err(RestoreParseError::BadData);
             }
             ttls.push((field.clone(), UnixMillis(deadline)));
@@ -623,10 +619,10 @@ fn deserialize_hash_listpack_ex(
             LpElem::Str(_) => return Err(RestoreParseError::BadData),
         };
         if ttl != 0 {
-            // A negative ttl can never be a valid unix-ms deadline; `try_from` rejects it as BadData
-            // rather than wrapping. A positive `i64` is always within `MAX_FIELD_DEADLINE_MS`.
-            let deadline = u64::try_from(ttl).map_err(|_| RestoreParseError::BadData)?;
-            ttls.push((field.clone(), UnixMillis(deadline)));
+            // It cannot be negative.
+            let deadline = u64::try_from(ttl).ok().map(UnixMillis);
+            let deadline = deadline.filter(|&at| at <= LATEST_FIELD_DEADLINE);
+            ttls.push((field.clone(), deadline.ok_or(RestoreParseError::BadData)?));
         }
         pairs.push((field, value));
     }
@@ -2132,18 +2128,34 @@ mod tests {
     }
 
     #[test]
-    fn deserialize_hash_rejects_a_metadata_deadline_past_i64_max() {
-        // A decoded absolute deadline past i64::MAX can never be a valid unix-ms timestamp (it would
-        // surface as a NEGATIVE i64 to HPEXPIRETIME), so it is refused rather than stored.
-        let mut body = Vec::new();
-        push_ms_time(&mut body, 0); // minExpire 0, so GA arithmetic is `stored ttl - 1`
-        write_rdb_len(&mut body, 1); // one field
-        // Decoded deadline = ttl + 0 - 1 = (i64::MAX + 2) - 1 = i64::MAX + 1, one past the cap.
-        write_rdb_len(&mut body, (i64::MAX as u64) + 2);
-        push_rdb_string(&mut body, b"f");
-        push_rdb_string(&mut body, b"v");
-        let blob = set_blob(RDB_TYPE_HASH_METADATA, &body);
-        assert_eq!(deserialize_hash(&blob), Err(RestoreParseError::BadData));
+    fn a_field_can_have_no_deadline_that_is_too_late_for_redis() {
+        const LATEST: u64 = LATEST_FIELD_DEADLINE.0;
+        for (deadline, is_fine) in [
+            (LATEST, true),
+            (LATEST + 1, false),
+            (i64::MAX as u64, false),
+        ] {
+            let mut metadata = Vec::new();
+            push_ms_time(&mut metadata, 1_000); // The deadlines are counted from here, beginning with 1.
+            write_rdb_len(&mut metadata, 1);
+            write_rdb_len(&mut metadata, deadline - 1_000 + 1);
+            push_rdb_string(&mut metadata, b"f");
+            push_rdb_string(&mut metadata, b"v");
+            let mut listpack = Vec::new();
+            push_ms_time(&mut listpack, 1_000);
+            let entries = [lp_str6(b"f"), lp_str6(b"v"), lp_int64(deadline as i64)];
+            push_rdb_string(&mut listpack, &build_listpack(&entries));
+            for (kind, body) in [
+                (RDB_TYPE_HASH_METADATA, metadata),
+                (RDB_TYPE_HASH_LISTPACK_EX, listpack),
+            ] {
+                let found = deserialize_hash(&set_blob(kind, &body));
+                let field = (b"f".to_vec(), b"v".to_vec());
+                let ttl = (b"f".to_vec(), UnixMillis(deadline));
+                let expected = is_fine.then_some((vec![field], vec![ttl]));
+                assert_eq!(found.ok(), expected, "{kind} {deadline}");
+            }
+        }
     }
 
     #[test]

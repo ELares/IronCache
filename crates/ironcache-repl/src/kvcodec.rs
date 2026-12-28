@@ -216,15 +216,12 @@ impl Record<'_> {
                     hash.try_each(put)?;
                 }
                 if hash.has_field_ttls() {
-                    let mut deadlines: Vec<_> = hash.deadlines().collect();
-                    if sorted {
-                        deadlines.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
-                    }
-                    put_count(out, deadlines.len())?;
-                    for (field, UnixMillis(deadline)) in deadlines {
+                    put_count(out, hash.count_deadlines())?;
+                    // They always come in the same order.
+                    hash.try_each_deadline(|field, UnixMillis(deadline)| {
                         put_bytes(out, field)?;
-                        out.write_all(&deadline.to_le_bytes())?;
-                    }
+                        out.write_all(&deadline.to_le_bytes())
+                    })?;
                 }
                 Ok(())
             }
@@ -534,7 +531,7 @@ pub fn decode_kvobj(mut record: &[u8]) -> Option<KvObj> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironcache_storage::NewValueOwned;
+    use ironcache_storage::{LATEST_FIELD_DEADLINE, NewValueOwned};
     use ironcache_store::ShardStore;
 
     /// So many different names.
@@ -587,7 +584,7 @@ mod tests {
         let with_deadlines = |mut obj: KvObj| {
             let hash = obj.as_hash_mut().unwrap();
             hash.set_field_ttl(b"name-000001", UnixMillis(999));
-            hash.set_field_ttl(b"name-000000", UnixMillis(u64::MAX));
+            hash.set_field_ttl(b"name-000000", LATEST_FIELD_DEADLINE);
             obj.recompute_encoding();
             obj
         };
@@ -743,6 +740,27 @@ mod tests {
                 assert_eq!(decode_kvobj(&changed).is_some(), is_right, "{score}");
             }
         }
+    }
+
+    /// Otherwise the hash would count more fields whose time is up than it has.
+    #[test]
+    fn a_deadline_for_a_field_that_is_not_there_is_left_out() {
+        let mut obj = hash(2);
+        let fields = obj.as_hash_mut().unwrap();
+        fields.set_field_ttl(b"name-000001", UnixMillis(999));
+        obj.recompute_encoding();
+        let mut record = encode_kvobj(&obj);
+        // At the end is the name of the field, and then its deadline.
+        let last_of_name = record.len() - 8 - 1;
+        assert_eq!(record[last_of_name], b'1');
+        record[last_of_name] = b'2';
+        assert!(is_readable(&record));
+        let mut decoded = decode_kvobj(&record).unwrap();
+        let fields = decoded.as_hash_mut().unwrap();
+        assert_eq!(
+            (fields.len(), fields.count_expired(UnixMillis(999))),
+            (2, 0)
+        );
     }
 
     #[test]

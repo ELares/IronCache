@@ -257,6 +257,10 @@ these three:
   `listpack` again, as in Redis.
 - Large sets, hashes and sorted sets take 40 to 55 % less memory, and no longer stop their shard for
   25 to 40 ms when their table grows (ADR-0048).
+- Once the first deadline of a hash field was over, each further one cost a look at all fields that have
+  one: with a million of them several milliseconds each time, hundreds of times a second if they expire
+  within an hour (a shard then answered 2,700 instead of 31,000 commands per second). On a replica, `HLEN`
+  copied and sorted all of them. Now they are kept in order.
 - Every step of a `SCAN` sorted all keys of the shard, and `KEYS`, `CLUSTER COUNTKEYSINSLOT` and
   `CLUSTER GETKEYSINSLOT` did that once for every 256 keys. Now each key is looked at once
   (ADR-0047). The key table grows in linear time, and compares its fingerprints with a tenth of the

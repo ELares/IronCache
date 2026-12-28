@@ -112,6 +112,10 @@ use std::ops::ControlFlow;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnixMillis(pub u64);
 
+/// The latest deadline that a field of a hash can have, in the year 10889, as in Redis (`EB_EXPIRE_TIME_MAX`). No
+/// command gives one a deadline that is later than a quarter of this.
+pub const LATEST_FIELD_DEADLINE: UnixMillis = UnixMillis((1 << 48) - 1);
+
 // ---------------------------------------------------------------------------
 // Type and encoding tags (OBJECT_LAYOUT.md #111, ENCODINGS.md #112).
 // ---------------------------------------------------------------------------
@@ -870,8 +874,8 @@ pub trait HashValue {
         None
     }
 
-    /// Set `field`'s absolute expiry `deadline` (HEXPIRE family). The caller has confirmed the
-    /// field exists; this records (or overwrites) its deadline.
+    /// Give `field` this deadline instead of the one that it may have (HEXPIRE family). A field that is not there
+    /// gets none, and a deadline after [`LATEST_FIELD_DEADLINE`] becomes that one.
     fn set_field_ttl(&mut self, _field: &[u8], _deadline: UnixMillis) {}
 
     /// Remove `field`'s expiry deadline (HPERSIST / HGETEX PERSIST). Returns whether one was
@@ -880,22 +884,21 @@ pub trait HashValue {
         false
     }
 
-    /// Whether there may be a field whose time is up, without looking at each one. If there is none,
-    /// this can still be `true`, but only until [`Self::reap_expired_fields`] has looked.
+    /// Whether there is a field whose time is up. Every command on a hash asks this first, so it takes the same time
+    /// for a hash of any size.
     fn may_have_expired(&self, _now: UnixMillis) -> bool {
         false
+    }
+
+    /// How many fields there are whose time is up, at most [`Self::len`]. This does not go through them.
+    fn count_expired(&self, _now: UnixMillis) -> usize {
+        0
     }
 
     /// Whether any field carries a TTL. The hash reports `listpackex` and the wire codec
     /// carries the per-field deadlines only when this is true.
     fn has_field_ttls(&self) -> bool {
         false
-    }
-
-    /// The raw `(field, deadline)` pairs for the wire/snapshot codec. Empty when no field has
-    /// a TTL; order is unspecified (the codec re-pairs by field name on decode).
-    fn field_ttl_pairs(&self) -> Vec<(Vec<u8>, UnixMillis)> {
-        Vec::new()
     }
 
     /// Remove every field whose deadline is at or before `now` (matching Redis
