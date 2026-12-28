@@ -24,27 +24,14 @@ impl FolderLock {
     ///
     /// The folder cannot be opened, or its file system knows no locks.
     pub fn take(path: &Path) -> io::Result<Option<Self>> {
-        Self::lock(File::open(path)?)
-    }
-
-    fn lock(folder: File) -> io::Result<Option<Self>> {
-        // SAFETY: this takes the number of a file that is open, and touches no memory.
-        if unsafe { libc::flock(folder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return Ok(Some(FolderLock { folder }));
-        }
-        match io::Error::last_os_error() {
-            e if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            e => Err(e),
-        }
+        let folder = File::open(path)?;
+        Ok(lock(&folder)?.then_some(FolderLock { folder }))
     }
 
     /// Whether this is the lock of the folder at `path`.
     #[must_use]
     pub fn is_of(&self, path: &Path) -> bool {
-        match (self.folder.metadata(), path.metadata()) {
-            (Ok(this), Ok(that)) => (this.dev(), this.ino()) == (that.dev(), that.ino()),
-            _ => false,
-        }
+        is_at(&self.folder, path)
     }
 
     /// The same lock once more, for a program that this process starts while the result exists. That program gets it
@@ -78,7 +65,27 @@ impl FolderLock {
         let lent = unsafe { File::from_raw_fd(number) };
         // Unlike this one, its copy is not passed on to the programs that this process starts.
         let folder = lent.try_clone().ok()?;
-        Self::lock(folder).ok()?
+        lock(&folder).ok()?.then_some(FolderLock { folder })
+    }
+}
+
+/// Lock this file or folder until it is closed. Returns whether nobody else has locked it.
+pub(crate) fn lock(file: &File) -> io::Result<bool> {
+    // SAFETY: this takes the number of a file that is open, and touches no memory.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    match io::Error::last_os_error() {
+        e if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        e => Err(e),
+    }
+}
+
+/// Whether this open file or folder is the one at `path`.
+pub(crate) fn is_at(file: &File, path: &Path) -> bool {
+    match (file.metadata(), path.metadata()) {
+        (Ok(this), Ok(that)) => (this.dev(), this.ino()) == (that.dev(), that.ino()),
+        _ => false,
     }
 }
 

@@ -57,12 +57,12 @@ impl Stop {
         }
     }
 
-    /// Listen to signals from now on. If one ends the command at once, the file `staged` is removed.
-    pub(super) fn begin(&self, staged: PathBuf) {
+    /// Listen to signals from now on. If one ends the command at once, these files are removed.
+    pub(super) fn begin(&self, files: [PathBuf; 2]) {
         if !self.hears_signals {
             return;
         }
-        if let Err(e) = self.hear_signals(staged) {
+        if let Err(e) = self.hear_signals(files) {
             tracing::warn!(
                 error = %e,
                 "upgrade: a signal will end this command at once, and the server will hold up its \
@@ -71,7 +71,7 @@ impl Stop {
         }
     }
 
-    fn hear_signals(&self, staged: PathBuf) -> io::Result<()> {
+    fn hear_signals(&self, files: [PathBuf; 2]) -> io::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()?;
@@ -84,14 +84,14 @@ impl Stop {
             heard.collect::<io::Result<Vec<_>>>()?
         };
         let stop = self.clone();
-        let hear = move || runtime.block_on(stop.hear(signals, staged));
+        let hear = move || runtime.block_on(stop.hear(signals, files));
         std::thread::Builder::new()
             .name("signals".to_owned())
             .spawn(hear)?;
         Ok(())
     }
 
-    async fn hear(self, mut signals: Vec<(&'static str, SignalKind, Signal)>, staged: PathBuf) {
+    async fn hear(self, mut signals: Vec<(&'static str, SignalKind, Signal)>, files: [PathBuf; 2]) {
         loop {
             let next = std::future::poll_fn(|cx| {
                 let mut signals = signals.iter_mut();
@@ -103,7 +103,9 @@ impl Stop {
             });
             let (name, kind) = next.await;
             if self.ask(name) {
-                let _ = std::fs::remove_file(staged);
+                for file in &files {
+                    let _ = std::fs::remove_file(file);
+                }
                 // What a shell says of a program that this signal has ended.
                 std::process::exit(128 + kind.as_raw_value());
             }
@@ -185,6 +187,9 @@ fn ignores(status: &str, kind: SignalKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::Duration;
 
     #[test]
     fn a_signal_stops_the_upgrade_as_long_as_that_is_possible() {
@@ -206,6 +211,47 @@ mod tests {
         assert!(!stop.ask("SIGHUP"));
         assert!(!stop.ask("SIGHUP"));
         assert!(stop.ask("SIGINT"));
+    }
+
+    /// The command that is ended here is this test, which runs itself once more for that.
+    #[test]
+    fn a_command_that_is_ended_at_once_leaves_nothing_behind() {
+        const FOLDER: &str = "IC_TEST_UPGRADE_IN";
+        let files = |folder: &Path| ["new", "lock"].map(|name| folder.join(name));
+        if let Some(folder) = std::env::var_os(FOLDER) {
+            let folder = Path::new(&folder);
+            Stop::on_signals().begin(files(folder));
+            std::fs::write(folder.join("ready"), "").unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("ic-upgrade-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for file in files(&folder) {
+            std::fs::write(file, "").unwrap();
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("upgrade::stop::tests::a_command_that_is_ended_at_once_leaves_nothing_behind")
+            .env(FOLDER, &folder)
+            .spawn()
+            .unwrap();
+        while !folder.join("ready").exists() {
+            let ended = command.try_wait().unwrap();
+            assert!(ended.is_none(), "{ended:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let signal = ["-TERM".to_owned(), command.id().to_string()];
+        assert!(
+            Command::new("kill")
+                .args(signal)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(command.wait().unwrap().code(), Some(128 + 15));
+        assert!(files(&folder).iter().all(|file| !file.exists()));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

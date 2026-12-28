@@ -85,6 +85,13 @@ the old inode or the new one, never absent and never torn. A symlink `ironcache`
 is refused (it would be clobbered into a real file and `.old` would dangle); the
 operator points the swap at the real binary.
 
+Only one upgrade of a binary can be at work at a time. It locks `ironcache.lock`
+from its first step to its last one, and removes it then. Two at once would take
+each other's files for their own: one could install what the other has not
+verified yet, and `ironcache.old` would become the new version. The lock is on a
+file of its own and not on the folder, because a server locks its `data_dir`, and
+that may be the same folder.
+
 Exactly one prior binary is retained, as `ironcache.old`, alongside the live
 binary, not in the state directory. One slot is the Simple choice (ADR-0017),
 bounds disk to a single extra copy, and keeps rollback independent of
