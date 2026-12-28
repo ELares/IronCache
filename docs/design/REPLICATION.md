@@ -100,9 +100,15 @@ the last one, at least 1 and at most 100 ms. Nobody pauses while a client waits 
 what is missing.
 
 A lot may have changed since the last unit. Then only a part of the keys is looked up in one
-go: 256 KB at first, and twice as much each time that this was not enough, up to 16 MB. The
-rest is sent while clients go on writing, and after that the keys that have changed in the
-meantime, which are mostly fewer.
+go: 256 KB at first, and four times as much each time that this was not enough, up to 16 MB.
+The rest is sent while clients go on writing, and after that the keys that have changed in the
+meantime, which are mostly fewer. The largest value does not count for this, since the clients
+have to wait for it in any case.
+
+If 16 MB are not enough either, clients may change more than can be sent in the same time, and
+this could go on for ever. So a unit ends there: the tables with the rest of its keys are
+frozen, as for a snapshot, and the unit gets what they have at this moment. Until that is sent,
+a write to one of them copies the table first.
 
 A replica keeps up to 8 MB of a unit in memory until it is complete. If there is more, it
 applies the unit piece by piece, and nobody can read from it until that is over.
@@ -434,7 +440,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 | What | How much |
 |---|---|
 | Messages in one piece, and work on a shard before its clients have their turn | 256 KB or 1 ms |
-| Keys that are looked up in one go at the end of a unit | 256 KB to 16 MB |
+| Keys that are looked up in one go at the end of a unit | 256 KB, then 1, 4 and 16 MB; what is left then comes from frozen tables |
 | Pause between two units | 10 times the wait for clients, 1 to 100 ms |
 | Part of a unit that a replica keeps in memory | 8 MB |
 | Names of changed keys for one connection | 1/8 of the memory of the shard, 1 to 64 MB |
@@ -455,8 +461,6 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 ## Open questions
 
 - Large collections: which changes can be sent as such, instead of the whole value.
-- A unit does not end if clients change more than can be sent in the same time. The rounds get shorter only
-  up to a point. It could be ended with frozen tables, as a snapshot is.
 - Going on without a new copy after a failover or a restart, if a replica had everything.
 
 ## Acceptance and test hooks

@@ -32,6 +32,7 @@ use crate::freeze::FrozenSlot;
 use crate::key_set::KeySet;
 use crate::{ShardStore, slot_index};
 use ironcache_storage::{AccountingHook, EvictionHook};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::mem::take;
 use std::sync::Arc;
@@ -115,7 +116,7 @@ impl ChangedKeys {
 
     /// The keys with their databases. Those of one database are in the order in which they have changed
     /// for the first time.
-    pub fn iter(&self) -> impl Iterator<Item = (u32, &[u8])> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &[u8])> + Clone + '_ {
         let of_db = self.of_db.iter();
         of_db.flat_map(|(db, keys)| keys.iter().map(move |key| (*db, key)))
     }
@@ -219,6 +220,9 @@ impl Follower {
 /// time would make every snapshot a full one: a mark is more than a delta can say.
 const A_FEW: usize = 8;
 
+/// With more changed keys than this there is hardly a table without one of them.
+const MANY: usize = 4096;
+
 /// So many bytes of names of changed keys are worth it for a shard whose data takes `used` bytes. If there
 /// are more, it is better to pass on everything than to remember them all.
 fn most_names(used: u64) -> usize {
@@ -285,6 +289,30 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             table: table.map(|(db_idx, slot)| self.lend(db_idx, slot)),
             changed,
         })
+    }
+
+    /// Lend out the tables of these `keys`, for somebody who takes a while to look them up there
+    /// ([`FrozenSlot::find`]), but wants to know what is at all of them at this moment.
+    #[must_use]
+    pub fn freeze_for<'a>(
+        &mut self,
+        mut keys: impl Iterator<Item = (u32, &'a [u8])>,
+    ) -> Vec<FrozenSlot> {
+        let place_of = |(db, key): (u32, &[u8])| (db as usize, slot_index(key, self.slots));
+        let some = keys.by_ref().take(MANY).map(place_of);
+        let some: BTreeSet<(usize, usize)> = some.collect();
+        if keys.next().is_some() {
+            return self.freeze();
+        }
+        let mut frozen = Vec::new();
+        for (db_idx, slot) in some {
+            let table = self.dbs.get(db_idx).and_then(|tables| tables.get(slot));
+            // As in `freeze`: if a table is empty or was never needed, there is nothing at these keys.
+            if table.is_some_and(|table| !table.is_empty()) {
+                frozen.push(self.lend(db_idx, slot));
+            }
+        }
+        frozen
     }
 
     /// This follower did not get news that it has taken, so they are new for it again: these databases were
@@ -551,6 +579,60 @@ mod tests {
     /// About half of all keys.
     fn some() -> Wanted {
         Wanted::new(|key| key.iter().map(|&byte| usize::from(byte)).sum::<usize>() % 2 == 0)
+    }
+
+    #[test]
+    fn what_was_at_some_keys_can_be_looked_up_later() {
+        for count in [100, 2 * MANY] {
+            let mut store = test_store(2, 256);
+            let id = store.follow(BeginsWith::Everything);
+            let names: Vec<String> = (0..count).map(|n| format!("key:{n}")).collect();
+            let (gone, there) = names.split_at(count / 10);
+            for db in [0, 1] {
+                for name in &names {
+                    put(&mut store, db, name);
+                }
+                for name in gone {
+                    store.delete(db, name.as_bytes(), NOW);
+                }
+            }
+            let changed = store.take_news(id).unwrap().changed;
+            assert_eq!(changed.len(), 2 * count);
+            let frozen = store.freeze_for(changed.iter());
+            // Whatever happens now, it is as if it had not.
+            for name in gone {
+                put(&mut store, 0, name);
+            }
+            for name in there {
+                store.delete(0, name.as_bytes(), NOW);
+            }
+            store.flush_db(1);
+            let gone: BTreeSet<&[u8]> = gone.iter().map(String::as_bytes).collect();
+            for (db, key) in changed.iter() {
+                let is_there = FrozenSlot::find(&frozen, db, key).is_some();
+                assert_eq!(is_there, !gone.contains(key), "{db} {key:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_tables_of_these_keys_are_lent_out() {
+        let mut store = test_store(2, 256);
+        for n in 0..1000 {
+            put(&mut store, 0, &format!("key:{n}"));
+        }
+        let keys: [(u32, &[u8]); 5] = [
+            (0, b"key:1"),
+            (0, b"key:2"),
+            (0, b"key:1"),
+            (0, b"nothing"),
+            (1, b"key:1"),
+        ];
+        let tables: BTreeSet<usize> = keys.iter().map(|(_, key)| slot_index(key, 256)).collect();
+        assert_eq!(tables.len(), 3);
+        // Nobody needs a table without keys.
+        assert_eq!(store.freeze_for(keys.into_iter()).len(), 3);
+        assert_eq!(store.freeze_for(keys.into_iter().skip(4)).len(), 0);
     }
 
     #[test]

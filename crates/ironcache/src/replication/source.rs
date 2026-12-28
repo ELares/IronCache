@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::future::{pending, poll_fn};
 use std::io::{self, Write};
+use std::iter::Peekable;
 use std::mem::take;
 use std::pin::pin;
 use std::rc::Rc;
@@ -58,8 +59,9 @@ use crate::serve::ShardStoreImpl;
 /// So many pieces can wait for the connection. Then there is always something to send, and not much in memory.
 const PIECES: usize = 2;
 
-/// The last keys of a unit are looked up in one go if that is not more than [`STEP`]. Every time that this was not
-/// enough, it may be twice as much, but never more than this. The clients of this shard have to wait for it.
+/// The last keys of a unit are looked up in one go if that is not more than [`STEP`]. Every time that this was not enough, it
+/// may be four times as much, but never more than this, because the clients of this shard have to wait for it. If this is not
+/// enough either, clients may well change more than can be sent in the same time. Then the unit ends with frozen tables.
 const MOST_AT_ONCE: usize = 16 * 1024 * 1024;
 
 /// So many bytes of names may be on their way to be sent again if the connection breaks.
@@ -734,7 +736,7 @@ impl Service {
                 wire::emptied(&mut piece, db);
             }
             let changed = Rc::new(changed);
-            let mut keys = changed.iter();
+            let mut keys = changed.iter().peekable();
             if let Some(table) = table {
                 drop(turn.take());
                 self.session.note_loss();
@@ -744,29 +746,42 @@ impl Service {
                 self.session.note_names(emptied, &changed);
             }
             if let Some(turn) = turn {
-                let is_all = self.look_up(&mut piece, &mut keys, at_once)?;
-                let (position, at) = (self.position(), self.now());
-                if is_all {
-                    let last = *acks.borrow_and_update();
-                    wire::complete(&mut piece, position, last.time);
-                }
-                drop(turn);
-                out.send(take(&mut piece)).await?;
-                if is_all {
+                let is_all = self.look_up(&mut piece, &mut keys, at_once, None)?;
+                if is_all || at_once >= MOST_AT_ONCE {
+                    let (position, at) = (self.position(), self.now());
+                    let asked_after = acks.borrow().time;
+                    // If there is a rest, it is sent as it is now, whatever clients do to it meanwhile.
+                    let rest = self.session.store.borrow_mut().freeze_for(keys.clone());
+                    drop(turn);
+                    self.add_all(&mut piece, &mut keys, &mut out, Some(&rest))
+                        .await?;
+                    wire::complete(&mut piece, position, asked_after);
+                    acks.mark_unchanged();
+                    out.send(piece).await?;
                     return Ok((position, at));
                 }
-                at_once = MOST_AT_ONCE.min(2 * at_once);
+                at_once *= 4;
             }
             // These do not have to be from the same moment: if one of them changes now, it is among the next news.
-            loop {
-                let is_all = self.look_up(&mut piece, &mut keys, STEP)?;
-                out.send(take(&mut piece)).await?;
-                if is_all {
-                    break;
-                }
-                yield_now().await;
-            }
+            self.add_all(&mut piece, &mut keys, &mut out, None).await?;
+            out.send(piece).await?;
         }
+    }
+
+    /// Add what is at all these `keys` to `piece`. Whenever it has [`STEP`] bytes, it is sent, and the clients of this shard
+    /// have their turn.
+    async fn add_all<'a>(
+        &self,
+        piece: &mut Vec<u8>,
+        keys: &mut Peekable<impl Iterator<Item = (u32, &'a [u8])>>,
+        out: &mut Out<'_>,
+        frozen: Option<&[FrozenSlot]>,
+    ) -> io::Result<()> {
+        while !self.look_up(piece, keys, STEP, frozen)? {
+            out.send(take(piece)).await?;
+            yield_now().await;
+        }
+        Ok(())
     }
 
     /// Whether the other node has got some of the slots that this copy was for, or they do not move there after all.
@@ -814,25 +829,37 @@ impl Service {
         }
     }
 
-    /// Add what is at the next of these `keys` to `piece`, until that has `most` bytes. Whether those were all keys.
+    /// Add what is at the next of these `keys` to `piece`, until that has `most` bytes. Whether those were all keys. If there
+    /// are `frozen` tables, it is what they have, and not what is there now.
+    ///
+    /// The largest value does not count, because it can only be looked up in one go anyway. If it was always too much, one
+    /// that changes all the time would be sent several times in each unit.
     fn look_up<'a>(
         &self,
         piece: &mut Vec<u8>,
-        keys: &mut impl Iterator<Item = (u32, &'a [u8])>,
+        keys: &mut Peekable<impl Iterator<Item = (u32, &'a [u8])>>,
         most: usize,
+        frozen: Option<&[FrozenSlot]>,
     ) -> io::Result<bool> {
         let (began, now) = (self.now(), unix_now());
         let store = self.session.store.borrow();
+        let mut largest = 0;
         let is_all = loop {
-            if piece.len() >= most {
-                break false;
-            }
-            let Some((db, key)) = keys.next() else {
-                break true;
+            let is_enough = piece.len() - largest >= most;
+            let Some((db, key)) = keys.next_if(|_| !is_enough) else {
+                break keys.peek().is_none();
             };
-            match store.peek(db, key) {
+            let entry = match frozen {
+                Some(frozen) => FrozenSlot::find(frozen, db, key),
+                None => store.peek(db, key),
+            };
+            match entry {
                 _ if !self.is_to_be_told(key) => {}
-                Some(entry) if !entry.is_expired(now) => wire::put(piece, db, entry)?,
+                Some(entry) if !entry.is_expired(now) => {
+                    let before = piece.len();
+                    wire::put(piece, db, entry)?;
+                    largest = largest.max(piece.len() - before);
+                }
                 _ => wire::gone(piece, db, key),
             }
         };
@@ -1455,6 +1482,101 @@ pub(super) mod tests {
             }
             let news = target.unit().await;
             assert_eq!((news.len(), &*news[1]), (302, "0 0"));
+            assert_eq!(target.differences(), [""; 0]);
+        });
+    }
+
+    #[test]
+    fn a_large_value_that_changes_all_the_time_is_in_each_unit_once() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            let its = ctx.clone();
+            let writing = spawn_local(async move {
+                loop {
+                    // This is more than what may be looked up in one go.
+                    send(&its, &format!("SETRANGE a {MOST_AT_ONCE} x"));
+                    // And these are just enough for the first go.
+                    for key in ["b", "c"] {
+                        send(&its, &format!("SETRANGE {key} {} x", STEP / 2));
+                    }
+                    yield_now().await;
+                }
+            });
+            for _ in 0..3 {
+                let news = timeout(LONG, target.changes()).await;
+                assert_eq!(news.expect("there is no end"), ["0 a", "0 b", "0 c"]);
+            }
+            writing.abort();
+        });
+    }
+
+    #[test]
+    fn a_unit_ends_although_more_changes_than_can_be_sent() {
+        /// Together, that is more than what may be looked up in one go.
+        const KEYS: usize = 40;
+        const SIZE: usize = MOST_AT_ONCE / 32;
+
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            let changes = this_shards_store(&ctx).borrow().changes();
+            let before = changes.load(Ordering::Relaxed);
+            let its = ctx.clone();
+            let writing = spawn_local(async move {
+                for step in 1_u64.. {
+                    // After each step all of them end with its number, and the last key is there after every second one.
+                    for key in 0..KEYS {
+                        send(&its, &format!("SETRANGE {key} {SIZE} {step}"));
+                    }
+                    let last = if step % 2 == 1 {
+                        "SET last 1"
+                    } else {
+                        "DEL last"
+                    };
+                    send(&its, last);
+                    yield_now().await;
+                }
+            });
+            for _ in 0..2 {
+                let mut has_spoken = false;
+                let begun = target.time;
+                while !target.take_next().await {
+                    let rounds = target.news.iter().filter(|news| *news == "0 0").count();
+                    assert!(rounds <= 4, "there is no end");
+                    if rounds == 4 && !has_spoken {
+                        // It says once in a while how far it is. That comes too late for this unit.
+                        has_spoken = true;
+                        let ack = Ack {
+                            position: target.position,
+                            time: begun.saturating_add(SIGN_OF_LIFE),
+                            left: 0,
+                            is_in_contact: true,
+                        };
+                        let stream = target.stream.as_mut().unwrap();
+                        stream.write_all(&ack.to_bytes()).await.unwrap();
+                    }
+                }
+                assert!(has_spoken, "less than four rounds were enough");
+                // This is what there was after one of the steps.
+                let changes = target.position - before;
+                let step = changes / (KEYS as u64 + 1);
+                assert_eq!(changes % (KEYS as u64 + 1), 0);
+                for key in 0..KEYS {
+                    let (_, value) = &target.contents[&(0, key.to_string().into_bytes())];
+                    assert!(value.ends_with(format!("\0{step}").as_bytes()), "{key}");
+                }
+                let has_last = target.contents.contains_key(&(0, b"last".to_vec()));
+                assert_eq!(has_last, step % 2 == 1);
+                target.confirm().await;
+            }
+            writing.abort();
+            let _ = writing.await;
+            while target.position != changes.load(Ordering::Relaxed) {
+                target.unit().await;
+            }
             assert_eq!(target.differences(), [""; 0]);
         });
     }
