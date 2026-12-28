@@ -229,26 +229,23 @@ mechanics (#75).
   `crates/ironcache-raft-net/src/contact.rs`).
 - A node that votes alone leads its cluster at once.
 
-### Node-id scheme and the fresh-cluster-only upgrade posture
+### What a node has to keep
 
-- A Raft `NodeId` is derived from the cluster announce id's top 64 bits, a value
-  stable independent of a node's position in the topology. This is what lets a
-  runtime `CLUSTER MEET` agree on a joining node's id from its announce id alone
-  (the leader proposing the add and the joiner stamping its own messages compute
-  the same id). An earlier build derived the id from the node's id-sorted position
-  in the topology instead; the two schemes are incompatible.
-- Raft-mode is therefore FRESH-CLUSTER-ONLY across that scheme change. A node
-  persists its committed configuration baseline plus log under
-  `<data_dir>/ironcache-raft-<bus-port>.log` (and its `.snap` sidecar).
-  If a node that persisted committed state under the OLD scheme were upgraded
-  in place, it would, on restart, recompute ids that no longer match the persisted
-  committed config -- it would not be in its own committed voter set, causing
-  permanent quorum loss / a silent split brain. To make that impossible, boot
-  REFUSES when the recovered committed config is non-empty yet shares no id with
-  the topology-derived set (a disjointness check that never false-positives on a
-  legitimate MEET/FORGET, where surviving ids still overlap). The refusal carries
-  an actionable message: start a fresh cluster (remove the log + sidecars) or
-  migrate the persisted state.
+- A node has an id of 40 digits, and the nodes know each other by the first 16 of them. It is the same wherever a node is, and
+  whatever else is in its configuration. So whoever lets a node in needs nothing but its id to agree with it on that.
+- Everything that a node has told the others is in its log, `ironcache-raft-<port>.log` in its `data_dir`, with the snapshot
+  beside it (`.snap`). Whom it has voted for, and what it has confirmed: the others count on that. A node that has lost its log
+  has to ask them for it first (ADR-0041).
+- The port in that name is the one of the cluster bus. Without a `data_dir`, the log is in the system's folder for temporary
+  files, which all servers of a machine share. In a `data_dir`, there is only one server. So if there is no log with the port
+  of the node, but one with another, that is its own, and the node had another port the last time. It gives the log its new
+  name, and goes on with it. If there is more than one, it can't tell which was the last, and does not start.
+- This matters most if all nodes of a cluster get other ports at once. Without their logs, they would begin a new cluster, with
+  the slots of their configurations. Keys whose slots have moved since then would be where nobody looks for them.
+- The log also says whose it is. If somebody has mixed up the folders of two nodes, neither of them starts: with the votes and the
+  confirmations of another one, a node would break its own word. The logs of versions before this one do not say it. The node
+  adds it as soon as it has seen that the log knows at least one of the nodes in its configuration. If it knows none of them, it
+  belongs to another cluster, or all nodes have got other ids, and the node does not start either.
 
 ### Who notices that a node is gone
 

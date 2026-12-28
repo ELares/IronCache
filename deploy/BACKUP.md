@@ -38,7 +38,7 @@ copy of that directory. It contains:
 | `dump.manifest` | The commit point | Written + fsync'd **LAST**; names the files that are the snapshot |
 | `dump-shard-<n>-<id>.icss` | Per-shard base snapshot (one file per shard) | Binary "ICSS" format, CRC-32 per file. `<id>` is a new one in every save |
 | `dump-shard-<n>-<id>-delta-<k>.icsd` | Incremental delta snapshots | Only when `snapshot_deltas` is enabled |
-| `ironcache-raft-<port>.log` | The durable raft log (cluster mode) | `<port>` = the raft BUS port (clientPort+10000). Carries committed cluster MEMBERSHIP + slot-ownership config, NOT key writes |
+| `ironcache-raft-<port>.log` | The durable raft log (cluster mode) | `<port>` = the raft BUS port (clientPort+10000). A node with another port finds its log all the same, and gives it a new name. Carries committed cluster MEMBERSHIP + slot-ownership config, NOT key writes |
 | `ironcache-raft-<port>.log.snap` | The raft log's snapshot sidecar | Co-located with the log under `data_dir`. Says what the log no longer has: the slots and the cluster members up to there. The two belong together: a node does not start with a log whose snapshot is missing |
 
 What makes this safe to copy:
@@ -245,9 +245,8 @@ IronCache snapshot manifest version.
      along with a volume snapshot. The node asks the others when it starts, and they
      tell it who belongs to the cluster and who has which slots now. An old log does not have what
      this node has confirmed since then, and the cluster relies on that.
-   - **If all are lost**, put the raft files of ONE node back, those of the newest backup,
-     and start all nodes. The others ask that one. The name of the log contains the port
-     (client port + 10000), so the node needs the same one as before. In a backup that
+   - **If all are lost**, put the raft files of ONE node back into its own `data_dir`, those of the
+     newest backup, and start all nodes. The others ask that one. In a backup that
      was made with 0.1.0 there may also be a `.log.cfg`, which says who the members of the cluster
      are; it belongs to the `.log.snap` beside it. Without any raft files, the nodes begin
      a new cluster with the slots of the topology. If slots have moved since it was written,

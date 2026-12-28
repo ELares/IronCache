@@ -486,18 +486,19 @@ indexed below with the file that emits them. Message text is verbatim.
   folder of the socket is one that others can write to.
 
 ### Raft / cluster (`crates/ironcache/src/raft_boot.rs`)
-- ERROR `persisted raft state at <log> uses an incompatible node-id scheme; this build
-  derives node ids from cluster_announce_id. Start a FRESH cluster (remove <log>,
-  <log>.cfg, and any <log>.snap) or migrate the persisted state.` -> An in-place upgrade
-  across the node-id scheme change refuses to boot rather than silently split-brain. Remove
-  the named `ironcache-raft-<port>.log` plus its `.cfg`/`.snap` sidecars for a fresh
-  cluster, or migrate the state (`docs/design/SHUTDOWN.md`). Walkthrough:
-  [Raft node refuses to boot](#raft-node-refuses-to-boot-incompatible-node-id-scheme-fresh-cluster-only).
+- INFO `ironcache: this node had another port the last time, so the log of its cluster gets another name` (fields `was`, `is`)
+  -- nothing to do. The node goes on with everything that it knew.
 - `the port for the other nodes of the cluster: cannot listen on <address>: <reason>` -- the server does not start,
   because the port for the cluster bus is in use, or `bind` is not an address of this machine.
 - `the cluster's log in '<file>': <reason>` -- the server does not start. If it can't write to its `data_dir`, fix
   permissions / the mount. If the log or the snapshot beside it is damaged, or not complete:
-  [A damaged log of the cluster](#a-damaged-log-of-the-cluster).
+  [A damaged log of the cluster](#a-damaged-log-of-the-cluster). `there is no such file, but more than one that this node may
+  have had with another port: <files>`: the port of the node has changed, and there are the logs of more than one earlier port,
+  because versions before this one began a new log each time. Keep the one that was written last (`ls -lt`), and move the others
+  out of the `data_dir`, each with its `.snap` and `.cfg` if it has these.
+- `the cluster's log in '<file>': it is that of another node, whose id begins with <id>, and this one's begins with <id>. ...`,
+  and `the cluster's log in '<file>' belongs to other nodes than those in cluster_topology. Their ids begin with <ids>. ...` --
+  the server does not start: [The log of other nodes](#the-log-of-other-nodes).
 - `the certificate in cluster_tls_cert_path = '<file>' is no good for the other nodes: <reason>` -- the server does not
   start, because no other node would ever accept this certificate. As a WARN: the server has started, but the others refuse
   it for now. It has expired, or is not valid yet, or no authority in `cluster_ca_path` has signed it. `docs/TLS.md` says
@@ -832,11 +833,12 @@ When a node moves, only its own configuration has to be right. It tells the othe
 is not at the old address any more. After about 5 seconds, `CLUSTER NODES` shows the new address on every node, and the log of
 one of them says `ironcache: a node has another address now, and the whole cluster knows it`. So:
 1. Change the address in the configuration of the node itself: `host` and `port` of its own entry in `cluster_topology`, and
-   `port` if that is another one. Clients and all other nodes have to reach it there. If it gets another port, do this with one
-   node after the other: its log of the cluster has the port in its name, so it begins without one and has to get everything
-   from the others.
-2. Start it.
-3. Change the address in the configurations of the others as well. They only need it if they lose their own logs.
+   `port` if that is another one. Clients and all other nodes have to reach it there.
+2. Start it. In its `data_dir`, it finds what it knew about the cluster, also with another port.
+3. Change the address in the configurations of the others as well. They only need it if they lose their own logs, or if so many
+   nodes move at once that the others can't agree on anything meanwhile.
+
+If all nodes move at once, change all addresses in all configurations before you start them. That is how they find each other.
 
 If the old address does not go away:
 1. Look for `ironcache: a node is not at the address that the cluster knows, and at the one that is in its own configuration, it
@@ -960,25 +962,24 @@ answer `-CLUSTERDOWN The cluster is down`.
    6. Remove those that do not come back (`CLUSTER FORGET <id>`), but first give their slots to somebody else if they still
       have any (DEPLOY.md, "Scale-out").
 
-### Raft node refuses to boot: incompatible node-id scheme (fresh-cluster-only)
-Symptom: after an in-place binary upgrade, a raft-mode node exits at boot with
-`persisted raft state at <log> uses an incompatible node-id scheme; this build derives
-node ids from cluster_announce_id. Start a FRESH cluster (remove <log>, <log>.cfg, and
-any <log>.snap) or migrate the persisted state.`
-1. This build derives raft `NodeId`s from `cluster_announce_id`; an EARLIER build derived
-   them from a node's id-sorted topology position. The two schemes are incompatible, and
-   booting persisted state written under the old scheme would cause permanent quorum loss
-   or a silent split brain -- so raft mode is FRESH-CLUSTER-ONLY across the scheme change
-   and the boot refuses instead (`scheme_mismatch_error` in
-   `crates/ironcache/src/raft_boot.rs`).
-2. The refusal names the exact files: remove `<data_dir>/ironcache-raft-<bus-port>.log`
-   plus its `.cfg` and `.snap` sidecars on EVERY node, then re-form the cluster fresh
-   (the turnkey formation re-proposes the declared topology). The keyspace snapshots
-   (`dump-shard-*.icss`) are separate files and are NOT part of the wipe -- but any
-   runtime slot moves / replica assignments made after the original formation live in
-   the wiped raft state and must be re-applied.
-3. A fresh node (no persisted raft state) never hits this; it only fires when non-empty
-   recovered state is fully disjoint from the topology-derived id set.
+### The log of other nodes
+Symptom: a raft-mode node exits at boot with `the cluster's log in '<log>': it is that of another node, whose id begins with <id>,
+and this one's begins with <id>. ...`, or with `the cluster's log in '<log>' belongs to other nodes than those in
+cluster_topology. Their ids begin with <ids>. ...`.
+1. In the first case, the log says what another node has told the others, for example its vote. They count on that. With it, this
+   node would break its own word. In the second case, the log knows none of the nodes in the configuration, not even this one. The
+   node would wait for others that do not exist, or that belong to somebody else. So it does not start, and changes nothing.
+2. If the server has got the `data_dir` of another node, give it back its own. The keys in that folder are those of the other
+   node, too.
+3. If the node has got another id than before, or all of them have (`cluster_announce_id`, and `id` in `cluster_topology`), give
+   back the ones that they had. The error names the first 16 digits. In the Helm chart, the ids are made of the full name of the
+   release (`fullnameOverride`), so a release with another name can't go on with the volumes of the old one.
+4. Without a `data_dir`, the log is in the system's folder for temporary files, and has only the port in its name. So a server may
+   find the one of another server there that had its port before. Give each server a `data_dir` of its own.
+5. Only if you want a new cluster that knows nothing of the old one, move `<log>`, with its `.snap` and `.cfg` if it has these,
+   out of the `data_dir` of EVERY node. The keys are in other files, and stay. But the new cluster has the slots of the
+   configuration. If slots have moved since that was written, keys end up where nobody looks for them
+   ([Keys that nobody can reach](#keys-that-nobody-can-reach)).
 
 ### A damaged log of the cluster
 Symptom: a raft-mode node exits at boot with `the cluster's log in '<log>': <reason>`, and the
@@ -1103,7 +1104,7 @@ Symptom: `SAVE` answers with an error, the log says `A SAVE HAS FAILED` with the
 - `DEPLOY.md` -- ports, config keys, the health/metrics endpoint, k8s/Helm probes, the
   persistence/RPO and Raft-formation sections.
 - `docs/design/SHUTDOWN.md` -- the graceful-stop contract (SAVE-on-exit, grace timeouts,
-  exit codes, the raft fresh-cluster-only refusal).
+  exit codes).
 - `docs/design/OBSERVABILITY.md` -- the INFO/SLOWLOG/LATENCY parity and the metric registry.
 - `docs/THREAT_MODEL.md` and `SECURITY.md` -- auth/TLS/ACL posture.
 - The error catalog source of truth: `crates/ironcache-protocol/src/error.rs`.

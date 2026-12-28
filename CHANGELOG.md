@@ -148,6 +148,10 @@ these three:
 - A node that came back with another address was lost for clients: they were sent to the old one for
   ever, and `CLUSTER MEET` with the new one said `OK` and changed nothing. Now the others notice by
   themselves within some seconds that it has moved, and the command works, too.
+- A node that came back with another port had forgotten the cluster, because the name of the file with
+  the cluster's log contains the port. If all nodes got other ports, they began a new cluster, and the
+  slots were where the configuration had them in the beginning. Now a node finds its log again, and it
+  does not start with that of another node.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
   exist in the `cluster_topology` crashed every node at each start.
 - `CLUSTER ADDSLOTS` took slots away from other nodes without a word, `CLUSTER SETSLOT` said `OK` to

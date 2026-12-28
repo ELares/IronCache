@@ -436,10 +436,15 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         self.id
     }
 
-    /// Borrow the storage (for test inspection).
     #[must_use]
     pub fn storage(&self) -> &S {
         &self.storage
+    }
+
+    /// The storage, for what it keeps besides. Whatever this node has written there has to stay as it is.
+    #[must_use]
+    pub fn storage_mut(&mut self) -> &mut S {
+        &mut self.storage
     }
 
     /// The highest log index known to be committed (volatile, monotonic; section
