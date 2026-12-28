@@ -99,6 +99,10 @@ fn is_type(reply: &Value, name: &str) -> bool {
 
 /// `RENAME`, `RENAMENX` and `COPY`: hand the value of a key to the shard of another one, with its deadline
 /// and all.
+///
+/// All of them copy it. A `RENAME` deletes the source only after that: a save, or a copy for a replica,
+/// takes from each shard what it has at another moment. One that comes in between has the value twice, and
+/// if it was moved, it would not have it at all.
 pub(crate) async fn hand_over(
     shards: Shards<'_>,
     cmd_upper: &[u8],

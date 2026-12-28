@@ -1652,33 +1652,28 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             return MoveOutcome::DestExists;
         }
 
-        // Take the source object INTACT (preserving encoding + remaining TTL). Re-key it
-        // to the destination key bytes; the value representation and `expire_at` are
-        // carried unchanged (KEYSPACE.md "moves the value object INTACT"). For a Str
-        // entry `rekey` rebuilds the blob with the new embedded key; for a Coll it is a
-        // field write.
-        let src_h = self.key_hash(src);
-        let Some(mut obj) = self
-            .slot_table(src_idx, src)
-            .and_then(|t| t.find(src_h, |e| e.key() == src))
-            .cloned()
-        else {
+        // The value keeps its encoding and its deadline (KEYSPACE.md "moves the value object
+        // INTACT"). Only a COPY makes another one: a large collection that gets another name
+        // is the same afterwards, and stays where it is in memory.
+        let hash = self.key_hash(src);
+        let (entry, outcome) = match mode {
+            MoveMode::Rename => {
+                let place = (src_idx, slot_index(src, self.slots));
+                let entry = self.remove_entry(place, hash, |e| e.key() == src, Removal::Asked);
+                (entry, MoveOutcome::Moved)
+            }
+            MoveMode::Copy => {
+                let table = self.slot_table(src_idx, src);
+                let entry = table.and_then(|table| table.find(hash, |e| e.key() == src));
+                (entry.cloned(), MoveOutcome::Copied)
+            }
+        };
+        let Some(mut entry) = entry else {
             return MoveOutcome::NoSource;
         };
-        obj.rekey(dst);
-
-        // Write the destination through the funnel (fires insert hooks, accounts bytes;
-        // a replaced live destination is credited inside put_object).
-        self.put_object(dst_db, dst_idx, dst, obj);
-
-        match mode {
-            MoveMode::Rename => {
-                // Remove the source (fires remove hooks, credits its bytes).
-                self.remove_object(src_db, src_idx, src, Removal::Asked);
-                MoveOutcome::Moved
-            }
-            MoveMode::Copy => MoveOutcome::Copied,
-        }
+        entry.rekey(dst);
+        self.put_object(dst_db, dst_idx, dst, entry);
+        outcome
     }
 
     fn swap_db(&mut self, a: u32, b: u32) {

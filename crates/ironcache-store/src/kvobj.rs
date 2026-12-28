@@ -1881,23 +1881,20 @@ impl Entry {
     }
 
     /// Re-key this entry to `new_key` (the RENAME/MOVE/COPY relocation; the value
-    /// object is preserved INTACT with its encoding + remaining TTL). For a Str entry
-    /// the key is INSIDE the blob, so the blob is rebuilt with the new key; for a Coll
-    /// entry it is a field write. There is no timer for the new key yet ([`Self::timer`]).
+    /// object is preserved INTACT with its encoding, its remaining TTL and its usage
+    /// counter). For a Str entry the key is INSIDE the blob, so the blob is rebuilt with
+    /// the new key; for a Coll entry it is a field write. There is no timer for the new
+    /// key yet ([`Self::timer`]).
     pub fn rekey(&mut self, new_key: &[u8]) {
         if let Some(c) = self.coll_mut() {
             c.key = new_key.to_vec().into_boxed_slice();
             c.timer = 0;
             return;
         }
-        let encoding = self.encoding();
-        let expire_at = self.expire_at();
-        // The value object is preserved INTACT (encoding + remaining TTL), and its usage
-        // counter goes with it.
-        let freq = self.freq();
-        let value = self.str_value_bytes().to_vec();
-        *self = Entry::build_str_blob(encoding, expire_at, new_key, &value);
-        self.set_freq(freq);
+        let (encoding, expire_at) = (self.encoding(), self.expire_at());
+        let new = Entry::build_str_blob(encoding, expire_at, new_key, self.str_value_bytes());
+        new.set_freq(self.freq());
+        *self = new;
     }
 }
 

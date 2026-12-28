@@ -258,10 +258,11 @@ mod tests {
     //! thread, and miri can run these tests.
 
     use super::*;
-    use crate::kvobj::ValueRepr;
+    use crate::kvobj::{KvObj, ValueRepr};
     use ironcache_eviction::Policy;
     use ironcache_storage::{
-        Admit, CountingAccounting, ExpireWrite, Keyspace, NewValue, Store, UnixMillis,
+        Admit, CountingAccounting, EncodingThresholds, ExpireWrite, Keyspace, MoveMode, NewValue,
+        NewValueOwned, SetValue, Store, UnixMillis,
     };
     use std::collections::BTreeSet;
 
@@ -335,6 +336,32 @@ mod tests {
         put(&mut store, 0, "k0", "later");
         assert_eq!(store.read(0, b"k0", NOW).unwrap().as_bytes(), b"later");
         assert!(!store.delete(0, b"k1", NOW));
+    }
+
+    /// A key that gets another name takes its value along. The reader still finds it under the old one.
+    #[test]
+    fn what_is_lent_keeps_a_collection_that_is_renamed() {
+        let mut store = ShardStore::new(1);
+        let members = (0..1_000).map(|n: u32| n.to_string().into_bytes());
+        let set = NewValueOwned::Set(members.collect());
+        let set = KvObj::from_new_owned(b"old", set, None, &EncodingThresholds::defaults());
+        store.insert_object(0, set);
+
+        let frozen = store.freeze();
+        store.move_object(0, b"old", 0, b"new", MoveMode::Rename, true, NOW);
+        assert!(store.peek(0, b"old").is_none());
+        for (entry, key) in [
+            (store.peek(0, b"new"), b"new"),
+            (FrozenSlot::find(&frozen, 0, b"old"), b"old"),
+        ] {
+            let entry = entry.unwrap();
+            assert_eq!(entry.key(), key);
+            let Some(CollVal::Set(set)) = entry.as_coll_val() else {
+                panic!("{key:?}");
+            };
+            assert_eq!(set.members().len(), 1_000);
+        }
+        assert!(FrozenSlot::find(&frozen, 0, b"new").is_none());
     }
 
     /// Nothing may write the usage counters in a table that another thread reads. In a table that was

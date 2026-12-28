@@ -108,7 +108,7 @@ fn a_client_hears_of_a_change_whatever_has_caused_it() {
         ("APPEND a 3", "a"),
         ("EXPIRE a 100", "a"),
         ("PERSIST a", "a"),
-        ("RENAME a b", "b a"),
+        ("RENAME a b", "a b"),
         ("COPY b a", "a"),
         ("DEL a", "a"),
         ("DEL a", ""),
