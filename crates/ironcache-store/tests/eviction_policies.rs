@@ -4,10 +4,11 @@
 //! `eviction.rs` covers freeing memory down to the budget; this file covers the CHOICE of key.
 //! Every store here is driven the way the server drives it: make room first, then write.
 
+use bytes::Bytes;
 use ironcache_eviction::{Policy, REDIS_POLICY_NAMES, map_policy_name};
 use ironcache_storage::{
     Admit, CountingAccounting, EncodingThresholds, ExpireWrite, Keyspace, MoveMode, NewValue,
-    NewValueOwned, PolicySwap, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    NewValueOwned, PolicySwap, RmwAction, RmwEntry, RmwStep, SetValue, Store, UnixMillis,
 };
 use ironcache_store::ShardStore;
 use ironcache_store::kvobj::KvObj;
@@ -176,6 +177,26 @@ fn lfu_keeps_the_key_used_more_often_for_longer() {
         often > 2 * seldom,
         "seldom left at {seldom}, often at {often}"
     );
+}
+
+/// A command like SUNIONSTORE reads several keys and writes one more. It has used all of them.
+#[test]
+fn a_command_uses_all_of_its_keys() {
+    let mut st = store("allkeys-lfu");
+    for key in ["a", "b", "to", "other"] {
+        set(&mut st, key);
+    }
+    let fresh = freq(&st, "other");
+    let keys = ["a", "none", "b", "a"].map(Bytes::from);
+    let found = st.read_all(0, &keys, NOW);
+    let found: Vec<bool> = found.iter().map(Option::is_some).collect();
+    assert_eq!(found, [true, false, true, true]);
+    st.put_zset(0, b"to", [(&b"member"[..], 1.0)].into_iter(), NOW);
+    let mut members = TestStore::new_set();
+    members.add(b"member", &st.encoding_thresholds());
+    st.put_set(0, b"to", members, NOW);
+    let used = ["a", "b", "to", "other"].map(|key| freq(&st, key) - fresh);
+    assert_eq!(used, [2, 1, 2, 0]);
 }
 
 #[test]

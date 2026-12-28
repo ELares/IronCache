@@ -96,6 +96,15 @@ impl Point for AtName<'_> {
     }
 }
 
+/// The point behind all members.
+struct End;
+
+impl Point for End {
+    fn count<const MOST: usize>(&self, _: &[f64; MOST], places: &[u32]) -> usize {
+        places.len()
+    }
+}
+
 impl Ranked {
     pub(crate) fn new() -> Self {
         Ranked {
@@ -180,7 +189,15 @@ impl Ranked {
             return false;
         };
         let Some(place) = known else {
-            self.add_with(hash, Name::new(name), score);
+            let (name, place) = (Name::new(name), self.members.len() as u32);
+            let behind = Behind {
+                members: &self.members,
+                place: NOWHERE,
+                name: &name,
+                score,
+            };
+            self.order.insert(&behind, Item { score, place });
+            self.members.add(hash, (name, score));
             return true;
         };
         let mut behind = Behind::member(&self.members, place);
@@ -191,21 +208,11 @@ impl Ranked {
         false
     }
 
-    /// Add a member that is not there yet.
-    pub(crate) fn add(&mut self, name: Name, score: f64) {
-        self.add_with(self.members.hash(&name), name, score);
-    }
-
-    fn add_with(&mut self, hash: u64, name: Name, score: f64) {
+    /// Add a member that comes after all others.
+    pub(crate) fn push(&mut self, name: Name, score: f64) {
         let place = self.members.len() as u32;
-        let behind = Behind {
-            members: &self.members,
-            place: NOWHERE,
-            name: &name,
-            score,
-        };
-        self.order.insert(&behind, Item { score, place });
-        self.members.add(hash, (name, score));
+        self.order.insert(&End, Item { score, place });
+        self.members.add(self.members.hash(&name), (name, score));
     }
 
     pub(crate) fn remove(&mut self, name: &[u8]) -> bool {
@@ -223,7 +230,7 @@ impl Ranked {
         let mut others = Ranked::new();
         let rest = self.range(0..ranks.start);
         for (name, score) in rest.chain(self.range(ranks.end..self.len())) {
-            others.add(name.clone(), score);
+            others.push(name.clone(), score);
         }
         others
     }
@@ -376,7 +383,7 @@ mod tests {
         for number in 0..3_000 {
             // Every score three times, and all of them even.
             let name = format!("{number:05}");
-            ranked.add(sought(&name).to_name(), f64::from(number / 3 * 2));
+            ranked.push(sought(&name).to_name(), f64::from(number / 3 * 2));
         }
         for score in 0..1_000 {
             let before = 3 * score as usize;
@@ -394,7 +401,7 @@ mod tests {
 
         let mut same = Ranked::new();
         for number in 0..3_000 {
-            same.add(sought(&format!("{:05}", 2 * number)).to_name(), 7.0);
+            same.push(sought(&format!("{:05}", 2 * number)).to_name(), 7.0);
         }
         for number in 0..3_000 {
             let (there, not_there) = (

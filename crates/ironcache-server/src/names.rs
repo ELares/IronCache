@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Many names in one piece of memory.
+//! Many names in one piece of memory, and the same with a score for each of them.
 //!
 //! This is how a command takes members out of a collection, for its reply or for another shard. There can
 //! be millions of them. If each one had an allocation of its own, making and freeing those would take
@@ -40,6 +40,14 @@ impl Names {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.ends.is_empty()
+    }
+
+    /// The name number `place`. They count from 0, in the order in which they were added.
+    #[must_use]
+    pub fn get(&self, place: usize) -> Option<&[u8]> {
+        let end = *self.ends.get(place)?;
+        let from = place.checked_sub(1).map_or(0, |before| self.ends[before]);
+        Some(&self.bytes[from..end])
     }
 
     /// All of them, in the order in which they were added.
@@ -89,6 +97,68 @@ impl<'a> FromIterator<&'a [u8]> for Names {
     }
 }
 
+/// Names with a score each, like the members of a sorted set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Scored {
+    names: Names,
+    scores: Vec<f64>,
+}
+
+impl Scored {
+    #[must_use]
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The name number `place` and its score.
+    #[must_use]
+    pub fn get(&self, place: usize) -> Option<(&[u8], f64)> {
+        self.names.get(place).zip(self.scores.get(place).copied())
+    }
+
+    /// All of them, in the order in which they were added.
+    pub fn iter(&self) -> impl Iterator<Item = (&[u8], f64)> {
+        self.names.iter().zip(self.scores.iter().copied())
+    }
+
+    /// A reply with the names, and with their scores too if the client wants to have them.
+    #[must_use]
+    pub fn into_reply(self, with_scores: bool) -> Value {
+        let names = self.names.into_values();
+        if !with_scores {
+            return Value::Array(Some(names));
+        }
+        let scores = self.scores.into_iter().map(Value::Double);
+        Value::Pairs(names.into_iter().zip(scores).collect())
+    }
+}
+
+impl<N: AsRef<[u8]>> FromIterator<(N, f64)> for Scored {
+    fn from_iter<I: IntoIterator<Item = (N, f64)>>(members: I) -> Self {
+        let members = members.into_iter();
+        let count = members.size_hint().0;
+        let mut all = Scored {
+            names: Names::with_room_for(count),
+            scores: Vec::with_capacity(count.min(1_024)),
+        };
+        for (name, score) in members {
+            all.names.push(name.as_ref());
+            all.scores.push(score);
+        }
+        all
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +179,30 @@ mod tests {
         assert!(names.iter().eq(SOME));
         assert_eq!(names, SOME.into_iter().collect());
         assert_eq!(names.into_values(), SOME.map(Value::bulk));
+    }
+
+    #[test]
+    fn each_name_has_a_place_and_a_score() {
+        let scores = [1.5, -0.0, 2.0, f64::INFINITY, 0.0, 1.5];
+        let all: Scored = SOME.into_iter().zip(scores).collect();
+        assert_eq!((all.len(), all.is_empty()), (6, false));
+        assert!(all.names().iter().eq(SOME));
+        assert!(all.iter().eq(SOME.into_iter().zip(scores)));
+        for (place, member) in all.iter().enumerate() {
+            assert_eq!(all.get(place), Some(member));
+            assert_eq!(all.names().get(place), Some(member.0));
+        }
+        assert_eq!((all.get(6), all.names().get(6)), (None, None));
+
+        let names = SOME.map(Value::bulk);
+        let reply = Value::Array(Some(names.to_vec()));
+        assert_eq!(all.clone().into_reply(false), reply);
+        let pairs = names.into_iter().zip(scores.map(Value::Double));
+        assert_eq!(all.into_reply(true), Value::Pairs(pairs.collect()));
+
+        let none = Scored::default();
+        assert_eq!((none.len(), none.is_empty(), none.get(0)), (0, true, None));
+        assert_eq!(none.into_reply(true), Value::Pairs(Vec::new()));
     }
 
     #[test]

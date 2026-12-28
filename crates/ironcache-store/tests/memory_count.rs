@@ -15,8 +15,8 @@
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_storage::{
     AccountingHook, ActiveExpiry, Admit, EncodingThresholds, ExpireWrite, Keyspace, MoveMode,
-    NewValue, NewValueOwned, OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, Store,
-    UnixMillis, ZAddFlags, allocated_size,
+    NewValue, NewValueOwned, OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, SetValue,
+    Store, UnixMillis, ZAddFlags, allocated_size,
 };
 use ironcache_store::{FrozenSlot, ShardStore, seed_hashes};
 use std::cell::Cell;
@@ -230,10 +230,11 @@ impl Bench {
                 self.now.0 += self.rng.below(400);
                 "nothing but time"
             }
-            90..=93 => {
+            90..=91 => {
                 self.store.read(db, key, now);
                 "GET"
             }
+            92..=93 => self.put_together(db, key),
             94 => {
                 let n = self.rng.below(300) as usize;
                 self.store.reserve(db, n);
@@ -301,6 +302,25 @@ impl Bench {
             }
         });
         ["list", "hash", "set", "sorted set"][kind as usize]
+    }
+
+    /// Put a new collection at `key`, as the commands do that combine others.
+    fn put_together(&mut self, db: u32, key: &[u8]) -> &'static str {
+        let count = 1 + self.rng.below(60);
+        let mut names: Vec<_> = (0..count).map(|_| self.rng.element()).collect();
+        names.sort();
+        names.dedup();
+        if self.rng.below(2) == 0 {
+            let mut set = TestStore::new_set();
+            for name in &names {
+                set.add(name, &self.store.encoding_thresholds());
+            }
+            self.store.put_set(db, key, set, self.now);
+            return "SUNIONSTORE";
+        }
+        let members = names.iter().map(|name| (&name[..], 1.0));
+        self.store.put_zset(db, key, members, self.now);
+        "ZUNIONSTORE"
     }
 
     /// Begin a save, or end the one that is on.

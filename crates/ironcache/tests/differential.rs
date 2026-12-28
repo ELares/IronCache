@@ -668,6 +668,64 @@ fn corpus() -> Vec<Step> {
     v.push(s(&["RPUSH", "num:large", "1", "1e400"], Exact));
     v.push(s(&["SORT", "num:large"], Exact));
 
+    // ----- SORTED SETS TOGETHER -----
+    // Which of the products is no number, and the order in which the others are added up, decide about the
+    // score. There are three sources with 4, 6 and 8 members, and a plain set.
+    let mut ask = |command: &str| {
+        let words: Vec<&str> = command.split(' ').collect();
+        v.push(s(&words, Exact));
+    };
+    ask("ZADD sum:few 1 a 2 b 0.1 c inf m");
+    ask("ZADD sum:more 3 a -inf m 0.2 c 5 d 0 e 1e16 g");
+    ask("ZADD sum:most 1e16 a 1 b 0.3 c 4 m 7 f -inf x -1e16 g 1 h");
+    ask("SADD sum:set a m x");
+    for command in ["ZUNION", "ZINTER", "ZDIFF"] {
+        for sources in [
+            "2 sum:few sum:more",
+            "2 sum:most sum:few",
+            "3 sum:most sum:more sum:few",
+            "3 sum:set sum:none sum:most",
+            "3 sum:few sum:set sum:most",
+        ] {
+            ask(&format!("{command} {sources} WITHSCORES"));
+            ask(&format!("{command}STORE sum:to {sources}"));
+            ask("ZRANGE sum:to 0 -1 WITHSCORES");
+            if command == "ZDIFF" {
+                continue;
+            }
+            let weights = [["0", "1", "1"], ["1", "0", "-1"], ["inf", "-1", "0.1"]];
+            for weights in weights.map(|weights| weights[..sources[..1].parse().unwrap()].join(" "))
+            {
+                for aggregate in ["SUM", "MIN", "MAX"] {
+                    ask(&format!(
+                        "{command} {sources} WEIGHTS {weights} AGGREGATE {aggregate} WITHSCORES"
+                    ));
+                }
+            }
+        }
+    }
+    ask("ZINTERCARD 3 sum:few sum:set sum:most");
+    ask("ZINTERCARD 3 sum:few sum:set sum:most LIMIT 1");
+    // The types of the keys come before the options.
+    ask("SET sum:text v");
+    for wrong in [
+        "ZUNION 2 sum:few sum:text WEIGHTS x",
+        "ZINTER 2 sum:none sum:text",
+        "ZDIFF 2 sum:none sum:text AGGREGATE",
+        "ZINTERCARD 2 sum:few sum:text LIMIT -1",
+        "ZUNIONSTORE sum:to 2 sum:few sum:text WITHSCORES",
+        "ZUNION 2 sum:few sum:more WEIGHTS 1",
+        "ZUNION 2 sum:few sum:more WEIGHTS 1 x",
+        "ZDIFF 2 sum:few sum:more WEIGHTS 1 1",
+        "ZINTERSTORE sum:to 2 sum:few sum:more WITHSCORES",
+        "ZINTERCARD 2 sum:few sum:more LIMIT x",
+        "ZUNION 3 sum:few sum:more",
+        "ZUNION 0 sum:few",
+        "ZUNION x sum:few",
+    ] {
+        ask(wrong);
+    }
+
     // ----- BITMAPS -----
     v.push(s(&["SETBIT", "bit:1", "7", "1"], Exact));
     v.push(s(&["GETBIT", "bit:1", "7"], Exact));

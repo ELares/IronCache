@@ -36,6 +36,20 @@ fn it_makes_no_difference_where_the_keys_are() {
 
 const SHARDS: usize = 4;
 
+/// Sets of all sizes, for the tests below. How many members each of them has: they are the multiples of
+/// the second number. A shard only sends all members of a set if there are at most 512, and otherwise says
+/// which of a few it has. The made-up commands above only have small sets.
+const SETS: [(usize, usize); 8] = [
+    (100, 3),
+    (512, 1),
+    (513, 1),
+    (3_000, 2),
+    (3_000, 3),
+    (0, 1),
+    (5_000, 1),
+    (10, 5),
+];
+
 /// The reply to `command`: a set of numbers.
 async fn numbers(client: &mut Client, command: &str) -> BTreeSet<usize> {
     client.send([command]).await;
@@ -48,22 +62,9 @@ async fn numbers(client: &mut Client, command: &str) -> BTreeSet<usize> {
     numbers
 }
 
-/// A shard only sends all members of a set if there are at most 512, and otherwise says which of a few it
-/// has. The made-up commands above only have small sets. So here are all pairs of sets of any size, and
-/// some more.
+/// All pairs of these sets, and some more.
 #[test]
 fn sets_of_any_size_are_combined() {
-    // How many members each of them has. They are the multiples of the second number.
-    const SETS: [(usize, usize); 8] = [
-        (100, 3),
-        (512, 1),
-        (513, 1),
-        (3_000, 2),
-        (3_000, 3),
-        (0, 1),
-        (5_000, 1),
-        (10, 5),
-    ];
     run(async {
         let (server, port) = boot(SHARDS);
         let mut client = Client::connect(port).await;
@@ -134,6 +135,120 @@ fn sets_of_any_size_are_combined() {
         assert_eq!(client.ask("GET to").await, "$text");
         drop(client);
         server.shutdown_and_join().unwrap();
+    });
+}
+
+/// What both servers answer to `command`.
+async fn same_answer(clients: &mut [Client; 2], command: &str) -> String {
+    let [one, other] = clients;
+    let (reply, other) = (one.ask(command).await, other.ask(command).await);
+    if reply != other {
+        let first = reply.split(' ').zip(other.split(' ')).find(|(a, b)| a != b);
+        panic!("{command}: the first difference is {first:?}");
+    }
+    reply
+}
+
+/// The same with sorted sets, and one plain set among them. What a server with one shard answers is right
+/// (`cmd_zset_combine.rs`, `differential.rs`).
+#[test]
+fn sorted_sets_of_any_size_are_combined() {
+    const PLAIN: usize = 4;
+    const RESULT: &str = "ZRANGE to 0 -1 WITHSCORES";
+    run(async {
+        let (alone, alone_port) = boot(1);
+        let (server, port) = boot(SHARDS);
+        let mut clients = [
+            Client::connect(alone_port).await,
+            Client::connect(port).await,
+        ];
+        let keys = keys_of_each_shard(SHARDS, SETS.len() / SHARDS);
+        for (place, (key, (count, step))) in keys.iter().zip(SETS).enumerate() {
+            let command = if place == PLAIN { "SADD" } else { "ZADD" };
+            let numbers: Vec<usize> = (0..count).map(|n| n * step).collect();
+            for some in numbers.chunks(1_000) {
+                let mut words = vec![command.to_owned(), key.clone()];
+                for n in some {
+                    if place != PLAIN {
+                        // It makes a difference in which order such scores are added.
+                        words.push(format!("{}.{place}", n % 90));
+                    }
+                    words.push(n.to_string());
+                }
+                let reply = same_answer(&mut clients, &words.join(" ")).await;
+                assert_eq!(reply, format!(":{}", some.len()));
+            }
+        }
+
+        let mut choices: Vec<Vec<usize>> = Vec::new();
+        for a in 0..SETS.len() {
+            choices.extend((0..SETS.len()).map(|b| vec![a, b]));
+            choices.push(vec![a, (a + 3) % 8, (a + 6) % 8, 6]);
+        }
+        for (number, choice) in choices.iter().enumerate() {
+            let names: Vec<&str> = choice.iter().map(|&n| keys[n].as_str()).collect();
+            let sources = format!("{} {}", names.len(), names.join(" "));
+            let weights = ["-1", "0.1", "inf", "3"][..names.len()].join(" ");
+            let options = match number % 4 {
+                0 => String::new(),
+                1 => " AGGREGATE MIN".to_owned(),
+                2 => format!(" WEIGHTS {weights}"),
+                _ => format!(" WEIGHTS {weights} AGGREGATE MAX"),
+            };
+            for command in [
+                &format!("ZINTERCARD {sources}"),
+                &format!("ZINTERCARD {sources} LIMIT 7"),
+                &format!("ZINTER {sources}{options} WITHSCORES"),
+                &format!("ZUNION {sources}{options}"),
+                &format!("ZDIFF {sources} WITHSCORES"),
+                &format!("ZINTERSTORE to {sources}{options}"),
+                RESULT,
+                &format!("ZUNIONSTORE to {sources}{options}"),
+                RESULT,
+                &format!("ZDIFFSTORE to {sources}"),
+                RESULT,
+            ] {
+                same_answer(&mut clients, command).await;
+            }
+        }
+        for key in &keys {
+            if *key != keys[PLAIN] {
+                for range in ["0 -1", "20 700 REV", "(80 7 BYSCORE REV LIMIT 3 600"] {
+                    same_answer(&mut clients, &format!("ZRANGESTORE to {key} {range}")).await;
+                    same_answer(&mut clients, RESULT).await;
+                }
+            }
+        }
+
+        // All of them have to be sets or sorted sets, also if the result is known without them. That
+        // comes before a wrong option.
+        same_answer(&mut clients, "SET to text").await;
+        let (none, large) = (&keys[5], &keys[6]);
+        for command in [
+            "ZINTER",
+            "ZUNION",
+            "ZDIFF",
+            "ZINTERCARD",
+            "ZINTERSTORE to",
+            "ZUNIONSTORE to",
+            "ZDIFFSTORE to",
+        ] {
+            for sources in [format!("{none} {large} to"), format!("{large} {none} to")] {
+                for options in ["", " LIMIT x", " WEIGHTS 1 2 x"] {
+                    let command = format!("{command} 3 {sources}{options}");
+                    let reply = same_answer(&mut clients, &command).await;
+                    assert!(reply.starts_with("-WRONGTYPE"), "{command}: {reply}");
+                }
+            }
+            let command = format!("{command} 2 {none} {large} LIMIT x");
+            let reply = same_answer(&mut clients, &command).await;
+            assert!(reply.starts_with("-ERR"), "{command}: {reply}");
+        }
+        assert_eq!(same_answer(&mut clients, "GET to").await, "$text");
+        drop(clients);
+        for server in [alone, server] {
+            server.shutdown_and_join().unwrap();
+        }
     });
 }
 

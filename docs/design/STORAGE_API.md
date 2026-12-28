@@ -80,6 +80,9 @@ coordinator (#29) into per-shard primitive calls.
   This is an `Upsert` that does not have to build the value from a copy of all
   members. The command layer only knows the operations of the collection, as with
   one that is already stored.
+- A new sorted set (`ZUNIONSTORE`, `ZRANGESTORE`) is handed over as its members in
+  their order (`put_zset`). The store appends each of them and has nothing to
+  search for, so this takes a fraction of the time of adding them one by one.
 
 ### Callback hooks
 

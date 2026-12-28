@@ -74,7 +74,8 @@ test `spanning_commands.rs` holds a server with several shards against one with 
   large one (more than 512 members) `SINTER` and `SDIFF` first hear nothing but the size, and then
   ask its shard about the members that are still in question. So a small set and a set of millions
   on another shard cost one message more, and not a copy of the large one. The result of a union
-  has all members, so there they are all sent.
+  has all members, so there they are all sent. With sorted sets (`ZINTER`, `ZDIFF`) it is the same,
+  and the answer has the scores.
 - The patterns of a `SORT` can lead to any key, on any shard. With `STORE` it locks all shards for
   reading. Like Redis, it takes no such pattern in cluster mode, unless that has the slot of the
   sorted key.

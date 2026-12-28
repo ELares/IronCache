@@ -17,7 +17,7 @@ use crate::route::Layout;
 use crate::subcommands::name_of;
 use crate::{
     cmd_bitmap, cmd_cluster, cmd_config, cmd_dump, cmd_expire, cmd_hash, cmd_hll, cmd_introspect,
-    cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_zset, tracking,
+    cmd_keyspace, cmd_list, cmd_set, cmd_sort, cmd_string, cmd_zset, cmd_zset_combine, tracking,
 };
 use ironcache_config::{ClusterMode, Config, RuntimeConfig};
 use ironcache_env::{Env, Rng};
@@ -1093,13 +1093,13 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         }
         b"ZSCAN" => cmd_zset::cmd_zscan(store, db, now, req),
         b"ZRANGESTORE" => cmd_zset::cmd_zrangestore(store, db, now, req),
-        b"ZUNION" => cmd_zset::cmd_zunion(store, db, now, req),
-        b"ZINTER" => cmd_zset::cmd_zinter(store, db, now, req),
-        b"ZDIFF" => cmd_zset::cmd_zdiff(store, db, now, req),
-        b"ZUNIONSTORE" => cmd_zset::cmd_zunionstore(store, db, now, req),
-        b"ZINTERSTORE" => cmd_zset::cmd_zinterstore(store, db, now, req),
-        b"ZDIFFSTORE" => cmd_zset::cmd_zdiffstore(store, db, now, req),
-        b"ZINTERCARD" => cmd_zset::cmd_zintercard(store, db, now, req),
+        b"ZUNION" => cmd_zset_combine::cmd_zunion(store, db, now, req),
+        b"ZINTER" => cmd_zset_combine::cmd_zinter(store, db, now, req),
+        b"ZDIFF" => cmd_zset_combine::cmd_zdiff(store, db, now, req),
+        b"ZUNIONSTORE" => cmd_zset_combine::cmd_zunionstore(store, db, now, req),
+        b"ZINTERSTORE" => cmd_zset_combine::cmd_zinterstore(store, db, now, req),
+        b"ZDIFFSTORE" => cmd_zset_combine::cmd_zdiffstore(store, db, now, req),
+        b"ZINTERCARD" => cmd_zset_combine::cmd_zintercard(store, db, now, req),
         // ZMPOP: pop min/max from the FIRST non-empty zset among the named keys (the
         // non-blocking multi-key pop).
         b"ZMPOP" => cmd_zset::cmd_zmpop(store, db, now, req),

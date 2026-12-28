@@ -503,11 +503,8 @@ impl SetOp {
                 let mut others: Vec<&dyn SetValue> = others.iter().copied().flatten().collect();
                 // The largest one is the most likely to have a member.
                 others.sort_by_key(|set| Reverse(set.len()));
-                let count: usize = others.iter().map(|set| set.len()).sum();
                 let mut together = S::new_set();
-                if first.len() * others.len() > first.len() + 2 * count {
-                    // There are many small ones. To put them together takes less than to ask each of them
-                    // for all members of the first one.
+                if is_quicker_together(first.len(), others.iter().map(|set| set.len())) {
                     SetOp::Union.for_all::<S>(&sets[1..], |member| {
                         together.add(member, &EncodingThresholds::defaults());
                     });
@@ -531,6 +528,13 @@ impl SetOp {
             ControlFlow::Continue(())
         });
     }
+}
+
+/// Whether to put the sets with these sizes together to find out which of so many `names` are in any of
+/// them. If there are many small sets, that takes less than to ask each of them for every name.
+pub(crate) fn is_quicker_together(names: usize, sizes: impl Iterator<Item = usize>) -> bool {
+    let (sets, members) = sizes.fold((0, 0), |(sets, members), size| (sets + 1, members + size));
+    names * sets > names + 2 * members
 }
 
 /// A source of a set operation. A key that does not exist is a set without members.
@@ -656,7 +660,7 @@ pub fn parse_sintercard(req: &Request) -> Result<(&[Bytes], usize), ErrorReply> 
 
 /// Parse the `[LIMIT limit]` of SINTERCARD and ZINTERCARD: the number at which to stop counting. It is
 /// `usize::MAX` without a limit, or with a limit of 0.
-pub(crate) fn parse_limit(mut options: &[Bytes]) -> Result<usize, ErrorReply> {
+pub fn parse_limit(mut options: &[Bytes]) -> Result<usize, ErrorReply> {
     let mut limit = usize::MAX;
     while let [option, rest @ ..] = options {
         let (b"LIMIT", [number, rest @ ..]) = (ascii_upper(option).as_slice(), rest) else {
@@ -1615,8 +1619,44 @@ mod tests {
         members.iter().map(|m| bulk_bytes(m).unwrap()).collect()
     }
 
-    /// Made-up sets, small and large ones, of numbers and of names, and sets that are not there. The
-    /// commands and the parts of them for other shards all have to find what is found by hand.
+    /// Put up to five made-up sets at the keys `0` to `4`: small and large ones, of numbers and of names.
+    /// If they are uneven, the first one can be much larger than all the others.
+    fn made_up_sets(
+        store: &mut TestStore,
+        mut below: impl FnMut(usize) -> usize,
+        is_uneven: bool,
+    ) -> Vec<Vec<Vec<u8>>> {
+        // What a member is called, and how many there are.
+        let (is_named, most) = (below(2) == 0, [6, 40, 300][below(3)]);
+        for key in 0..=below(5) {
+            let mut words = vec![b"SADD".to_vec(), key.to_string().into_bytes()];
+            let most_here = match key {
+                0 if is_uneven => 2 * most,
+                _ if is_uneven => 5,
+                _ => most,
+            };
+            for _ in 0..below(most_here) {
+                let member = below(most);
+                words.push(if is_named || (key == 1 && member % 7 == 0) {
+                    format!("m{member}").into_bytes()
+                } else {
+                    member.to_string().into_bytes()
+                });
+            }
+            if words.len() > 2 {
+                let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+                int(&cmd_sadd(store, 0, NOW, &req(&words)));
+            }
+        }
+        let sets = (0..5).map(|key| {
+            let request = req(&[b"SMEMBERS", key.to_string().as_bytes()]);
+            members(&cmd_smembers(store, 0, NOW, &request))
+        });
+        sets.collect()
+    }
+
+    /// Made-up sets, some of them not there. The commands and the parts of them for other shards all have
+    /// to find what is found by hand.
     #[test]
     fn set_algebra_finds_what_is_there() {
         const OPS: [(SetOp, &str); 3] = [
@@ -1629,37 +1669,19 @@ mod tests {
         let mut many_small_ones = 0;
         for round in 0..400 {
             let mut store = test_store();
-            // What a member is called, and how often a set has one.
-            let (is_named, most) = (below(2) == 0, [6, 40, 300][below(3)]);
-            let mut sets: Vec<Vec<Vec<u8>>> = Vec::new();
-            for key in 0..=below(5) {
-                let mut words = vec![b"SADD".to_vec(), key.to_string().into_bytes()];
-                for _ in 0..below(most) {
-                    let member = below(most);
-                    words.push(if is_named || (key == 1 && member % 7 == 0) {
-                        format!("m{member}").into_bytes()
-                    } else {
-                        member.to_string().into_bytes()
-                    });
+            let is_uneven = round % 2 == 0;
+            let sets = made_up_sets(&mut store, &mut below, is_uneven);
+            let mut keys: Vec<usize> = (0..=below(12)).map(|_| below(5)).collect();
+            if is_uneven {
+                for key in &mut keys {
+                    *key = 1 + *key % 4;
                 }
-                if words.len() > 2 {
-                    let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
-                    int(&cmd_sadd(&mut store, 0, NOW, &req(&words)));
-                }
+                keys[0] = 0;
             }
-            for key in 0..5 {
-                let key = key.to_string();
-                let request = req(&[b"SMEMBERS", key.as_bytes()]);
-                sets.push(members(&cmd_smembers(&mut store, 0, NOW, &request)));
-            }
-
-            let keys: Vec<usize> = (0..=below(12)).map(|_| below(5)).collect();
             let sources: Vec<Vec<Vec<u8>>> = keys.iter().map(|&key| sets[key].clone()).collect();
             let names: Vec<Bytes> = keys.iter().map(|key| key.to_string().into()).collect();
-            let sum: usize = sources[1..].iter().map(Vec::len).sum();
-            if sources[0].len() * (sources.len() - 1) > sources[0].len() + 2 * sum {
-                many_small_ones += 1;
-            }
+            let others = sources[1..].iter().map(Vec::len).filter(|len| *len > 0);
+            many_small_ones += u32::from(is_quicker_together(sources[0].len(), others));
             for (op, name) in OPS {
                 let at = format!("{name} {keys:?}, round {round}");
                 let mut expected = by_hand(op, &sources);
@@ -1717,7 +1739,7 @@ mod tests {
             }
         }
         // Both ways to work out a difference were taken.
-        assert!((40..360).contains(&many_small_ones), "{many_small_ones}");
+        assert!((50..350).contains(&many_small_ones), "{many_small_ones}");
     }
 
     /// Another shard is only sent the members of a set if they are not too many. It can always ask whether
