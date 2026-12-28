@@ -124,6 +124,15 @@ immediate crash-loop; the outer timeout bounds how long the operator waits
 before auto-rollback fires. These are defaults, not invariants, and are tuned
 against the recovery-time measurements from #62 once they exist.
 
+Resolved decision (loading): the time in which the server loads its data does not
+count against `--health-timeout`. It depends on the data and not on the version,
+and taking a good version back makes the node load everything once more. A server
+that hangs has to come to an end, too, so this is limited to ten times the
+`--save-timeout`: whoever has raised that for a large data set need not think of
+a second number. Loading took 0.7 to 4 times as long as saving where it was
+measured. The time counts after all if the process ends while it is loading, so
+that a version that crashes on the data gets no more time than any other.
+
 ### Auto-rollback on any miss
 
 Any missed probe condition (process down, version mismatch, readiness not
@@ -163,9 +172,6 @@ called out as an open decision in #62). This is what makes the readiness check's
   accept the upgrade and log a cold-start warning. This is the open cross-ref to
   #62; resolving it requires the #62 fingerprint/clock invalidation rules and
   the recovery-time measurements, and it is deferred to that issue.
-- Whether the stabilization window and `--health-timeout` defaults (5s/30s)
-  hold once #62 publishes recovery-time-vs-dataset-size numbers; a 100 GB
-  reattach may need a larger readiness allowance than 30s.
 - Whether `upgrade` should refuse to run if the on-disk binary it is replacing
   is not the currently running one (detecting an out-of-band swap), or treat
   that as the operator's responsibility.

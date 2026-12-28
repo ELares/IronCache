@@ -238,7 +238,7 @@ pub struct UpgradeArgs {
     #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:9121")]
     pub readyz_addr: String,
 
-    /// The RESP `host:port` for the SAVE-first connection and the `PING` health probe.
+    /// Where the server serves its clients (`host:port`), for the SAVE, and to ask which version runs.
     #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:6379")]
     pub resp_addr: String,
 
@@ -256,12 +256,14 @@ pub struct UpgradeArgs {
     pub tls: TlsArgs,
 
     /// How long (seconds) the new server may take until it is ready. Then it has to stay up for five
-    /// seconds more. If it does not, the old version is put back.
+    /// seconds more. If it does not, the old version is put back. The time in which it loads its data
+    /// does not count, up to ten times the `--save-timeout`.
     #[arg(long, value_name = "SECS", default_value_t = 30)]
     pub health_timeout: u64,
 
     /// How long (seconds) the running server may take for its SAVE before the upgrade is called off.
-    /// Writes wait meanwhile. A large data set on a slow disk needs more.
+    /// Writes wait meanwhile. A large data set on a slow disk needs more. The new server may take ten
+    /// times as long to load it.
     #[arg(long, value_name = "SECS", default_value_t = 60)]
     pub save_timeout: u64,
 

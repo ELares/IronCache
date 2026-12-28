@@ -63,6 +63,10 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 /// blocking the accept loop.
 const MAX_CONCURRENT_CONNS: usize = 128;
 
+/// Why a server is not ready before it has loaded its data. `ironcache upgrade` looks for this text in the answers of any
+/// version, so it has to stay as it is.
+pub const LOADING: &str = "load-on-boot incomplete";
+
 /// The shared state the metrics HTTP handler reads at scrape time. Cloned (`Arc` inside) into the
 /// accept loop and each connection task. Every field is a cheap, lock-free read; the heavy
 /// `RaftHandle`/`PersistState` are the same handles the serve layer already shares by `Arc`.
@@ -301,7 +305,7 @@ impl MetricsState {
             }
         }
         if !self.ready.load_done() {
-            return Err("load-on-boot incomplete");
+            return Err(LOADING);
         }
         if let Some(raft) = &self.raft {
             // A raft node is ready only once it recognizes a leader (it has joined a formed

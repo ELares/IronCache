@@ -256,7 +256,7 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 | `--tls-ca` | -- | for a server with `tls = on`: connect with TLS, and check its certificate with the one in this PEM file, which is the same one or that of the authority that has signed it |
 | `--tls-name` | the host in `--resp-addr` | with `--tls-ca`: the name or the IP address that the certificate is for |
 | `--tls-insecure-skip-verify` | off | connect with TLS, and take any certificate |
-| `--health-timeout` | `30` (s) | how long the new version may take until it is ready, before the old one is put back |
+| `--health-timeout` | `30` (s) | how long the new version may take until it is ready, before the old one is put back; the time in which it loads its data does not count, up to ten times the `--save-timeout` |
 | `--save-timeout` | `60` (s) | how long the SAVE may take before the upgrade is called off; writes wait meanwhile, and a large data set on a slow disk needs more |
 | `--no-rollback` | off | leave the new binary in place on a failed gate (debug in situ) |
 | `--yes` | off | skip the confirm prompt; also allow persistence-off + same-version |
@@ -910,6 +910,10 @@ binary back, restarts the unit, and looks at it in the same way, with no operato
 build never strands the node (`docs/design/UPGRADE.md` "Auto-rollback on any miss"; `--no-rollback`
 opts OUT). The state directory is never written during a rollback; the working set comes back
 through the normal load path.
+
+The time in which the server loads its data (`/readyz` says `not ready: load-on-boot incomplete`) does
+not count, up to ten times the `--save-timeout`: it depends on the data, and going back takes as long
+once more. If the server ends while it is loading, that time does count.
 
 The error says what has become of it. If the server was not restarted at all, because systemd has
 refused it or `--unit` is another server's, only the file is put back, and the old server goes on

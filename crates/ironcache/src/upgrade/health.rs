@@ -9,6 +9,9 @@
 //! 2. is **the new version**. If the unit runs another file than `--target`, the old version starts again.
 //! 3. is **ready**: `/readyz` says 200. Before it has loaded its data, it says 503 ([`READYZ`]).
 //! 4. **stays** like that for [`STABILIZATION_WINDOW`]. If it crashes and is started again, that is another process.
+//!
+//! All of this has to happen in time, or the old version comes back. The time in which the server loads its data does not
+//! count ([`HealthTarget::may_load`]): it depends on the data, and the old version would need it as well.
 
 use std::io;
 use std::time::Duration;
@@ -17,6 +20,7 @@ use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::client::{AskError, Connection, Server, within};
+use crate::metrics_http::LOADING;
 
 /// How long to wait between two looks at the server.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -92,6 +96,33 @@ pub struct HealthTarget {
     pub before: Option<Running>,
     /// The version that has to run, or `None` if any will do.
     pub version: Option<String>,
+    /// So much of the time in which it loads its data does not count. (One that hangs has to come to an end, too.)
+    pub may_load: Duration,
+}
+
+/// Why a look has found no server that is ready.
+#[derive(Debug)]
+enum NotReady {
+    /// Nobody is there. It has not begun yet, or it has ended.
+    Gone(String),
+    /// It is loading its data.
+    Loading(String),
+    /// Anything else.
+    Other(String),
+}
+
+impl NotReady {
+    fn why(self) -> String {
+        match self {
+            Self::Gone(why) | Self::Loading(why) | Self::Other(why) => why,
+        }
+    }
+}
+
+impl From<String> for NotReady {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
 }
 
 /// Why a server is not the one that should run, or not well.
@@ -114,8 +145,8 @@ pub trait HealthProbe {
     /// If there is none, or if it does not let us in.
     fn who_runs(&self, server: &Server) -> Result<Running, AskError>;
 
-    /// Wait until the server that should run is well, which may take as long as `budget`, and see whether it stays
-    /// like that.
+    /// Wait until the server that should run is well, which may take as long as `budget`, not counting the time in which it
+    /// loads its data, and see whether it stays like that.
     ///
     /// # Errors
     /// If it does not get there.
@@ -129,7 +160,7 @@ impl HealthProbe for LoopbackProbe {
     fn preflight(&self, readyz_addr: &str) -> Result<(), ProbeError> {
         run(async {
             let answer = attempt("/readyz", ask_readyz(readyz_addr)).await;
-            answer.map(|_ready_or_not| ()).map_err(ProbeError)
+            answer.map_or_else(|e| Err(ProbeError(e.why())), |_ready_or_not| Ok(()))
         })
     }
 
@@ -144,6 +175,8 @@ impl HealthProbe for LoopbackProbe {
                 target,
                 budget,
                 start: env.now(),
+                loading: Duration::ZERO,
+                seen_loading: None,
                 well: None,
             };
             loop {
@@ -174,6 +207,10 @@ struct Watch<'a> {
     target: &'a HealthTarget,
     budget: Duration,
     start: Monotonic,
+    /// For how long it has been loading its data.
+    loading: Duration,
+    /// When the last look was, if it was loading then.
+    seen_loading: Option<Monotonic>,
     /// The server that is well, and since when.
     well: Option<(Running, Monotonic)>,
 }
@@ -182,10 +219,12 @@ impl Watch<'_> {
     /// `looked` is the server, if it is ready, or why it is not. Returns how this ends, as soon as that is clear.
     fn note(
         &mut self,
-        looked: Result<Running, String>,
+        looked: Result<Running, NotReady>,
         now: Monotonic,
     ) -> Option<Result<(), String>> {
         let waited = now.saturating_duration_since(self.start);
+        let looked = self.note_loading(looked, now);
+        let counts = waited.saturating_sub(self.loading.min(self.target.may_load));
         let HealthTarget {
             before, version, ..
         } = self.target;
@@ -209,7 +248,7 @@ impl Watch<'_> {
                 // Whoever is well in time gets the rest of the time that it needs, but only once.
                 let since = match &self.well {
                     Some((one, since)) if one.is_same_process(&server) => *since,
-                    Some(_) if waited >= self.budget => {
+                    Some(_) if counts >= self.budget => {
                         return Some(Err("the server does not stay up".to_owned()));
                     }
                     _ => now,
@@ -221,32 +260,70 @@ impl Watch<'_> {
             Err(why) => (why, self.budget),
         };
         self.well = None;
-        let is_over = waited >= limit;
+        let is_over = counts >= limit;
         is_over.then(|| Err(format!("after {} s: {why}", waited.as_secs())))
+    }
+
+    /// Whether the server is `loading` its data, and for how long it has been doing that.
+    fn note_loading(
+        &mut self,
+        looked: Result<Running, NotReady>,
+        now: Monotonic,
+    ) -> Result<Running, String> {
+        let before = self.seen_loading.take();
+        match looked {
+            Err(NotReady::Loading(why)) => {
+                if let Some(before) = before {
+                    self.loading += now.saturating_duration_since(before);
+                } else {
+                    tracing::info!(
+                        up_to_secs = self.target.may_load.as_secs(),
+                        "upgrade: the server is loading its data; this time does not count"
+                    );
+                }
+                self.seen_loading = Some(now);
+                Err(why)
+            }
+            // It was no use. A version that crashes each time must not go on like that for ever.
+            Err(NotReady::Gone(why)) => {
+                self.loading = Duration::ZERO;
+                Err(before.map_or(why, |_| {
+                    "the server has ended while it was loading its data".to_owned()
+                }))
+            }
+            Err(NotReady::Other(why)) => Err(why),
+            Ok(server) => Ok(server),
+        }
     }
 }
 
 /// One look: the server that runs, if it is ready, or why it is not.
-async fn look(target: &HealthTarget) -> Result<Running, String> {
+async fn look(target: &HealthTarget) -> Result<Running, NotReady> {
     let (code, body) = attempt("/readyz", ask_readyz(&target.readyz_addr)).await?;
     if code != 200 {
-        return Err(format!("/readyz says {code}: {body}"));
+        let why = format!("/readyz says {code}: {body}");
+        return Err(if body.contains(LOADING) {
+            NotReady::Loading(why)
+        } else {
+            NotReady::Other(why)
+        });
     }
     let server = &target.server;
-    let who = async { ask_who_runs(server).await.map_err(|e| format!("INFO: {e}")) };
+    let who = async {
+        let server = ask_who_runs(server).await;
+        server.map_err(|e| NotReady::Other(format!("INFO: {e}")))
+    };
     attempt("INFO", who).await
 }
 
 /// Ask this, and give up after [`ATTEMPT_TIMEOUT`].
 async fn attempt<T>(
     what: &str,
-    question: impl Future<Output = Result<T, String>>,
-) -> Result<T, String> {
+    question: impl Future<Output = Result<T, NotReady>>,
+) -> Result<T, NotReady> {
     let answer = tokio::time::timeout(ATTEMPT_TIMEOUT, question).await;
     answer.unwrap_or_else(|_late| {
-        Err(format!(
-            "{what}: there was no answer within {ATTEMPT_TIMEOUT:?}"
-        ))
+        Err(format!("{what}: there was no answer within {ATTEMPT_TIMEOUT:?}").into())
     })
 }
 
@@ -259,7 +336,7 @@ async fn ask_who_runs(server: &Server) -> Result<Running, AskError> {
 }
 
 /// `GET /readyz`: the status code, which is 200 or 503, and the text that comes with it.
-async fn ask_readyz(addr: &str) -> Result<(u16, String), String> {
+async fn ask_readyz(addr: &str) -> Result<(u16, String), NotReady> {
     let raw = http_get(addr, READYZ).await?;
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
@@ -270,7 +347,7 @@ async fn ask_readyz(addr: &str) -> Result<(u16, String), String> {
     };
     match status_code(head) {
         Some(code @ (200 | 503)) => Ok((code, begin(body))),
-        _ => Err(format!("this is no answer for /readyz: {:?}", begin(head))),
+        _ => Err(format!("this is no answer for /readyz: {:?}", begin(head)).into()),
     }
 }
 
@@ -282,10 +359,10 @@ fn status_code(head: &str) -> Option<u16> {
 }
 
 /// The whole answer to `GET <path>`, or as much of it as anybody needs.
-async fn http_get(addr: &str, path: &str) -> Result<Vec<u8>, String> {
+async fn http_get(addr: &str, path: &str) -> Result<Vec<u8>, NotReady> {
     let mut stream = tokio::net::TcpStream::connect(addr)
         .await
-        .map_err(|e| format!("no connection to {addr}: {e}"))?;
+        .map_err(|e| NotReady::Gone(format!("no connection to {addr}: {e}")))?;
     let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
     let exchange = async {
         stream.write_all(request.as_bytes()).await?;
@@ -296,7 +373,7 @@ async fn http_get(addr: &str, path: &str) -> Result<Vec<u8>, String> {
     };
     exchange
         .await
-        .map_err(|e: io::Error| format!("{addr}: {e}"))
+        .map_err(|e: io::Error| format!("{addr}: {e}").into())
 }
 
 #[cfg(test)]
@@ -341,26 +418,32 @@ mod tests {
     }
 
     /// What each of these looks, which are a second apart, leads to: nothing yet (`.`), success (`+`), or an error.
-    /// `-` is a server that is not ready, `N` process N with the new version, and `oN` process N with the old one. Process 1
-    /// was there before the restart.
+    /// `-` is no server, `L` one that is loading its data, for which it has 6 seconds, `~` one that is not ready for another
+    /// reason, `N` process N with the new version, and `oN` process N with the old one. Process 1 was there before the
+    /// restart.
     fn ends(budget: u64, looks: &str) -> String {
         let target = HealthTarget {
             readyz_addr: String::new(),
             server: Server::at(""),
             before: Some(running(1, "1.0.0")),
             version: Some("2.0.0".to_owned()),
+            may_load: Duration::from_secs(6),
         };
         let second = |count| Monotonic::from_since_origin(Duration::from_secs(count));
         let mut watch = Watch {
             target: &target,
             budget: Duration::from_secs(budget),
             start: second(100),
+            loading: Duration::ZERO,
+            seen_loading: None,
             well: None,
         };
         let mut said = String::new();
         for (look, count) in looks.split(' ').zip(100..) {
             let looked = match (look, look.strip_prefix('o')) {
-                ("-", _) => Err("down".to_owned()),
+                ("-", _) => Err(NotReady::Gone("down".to_owned())),
+                ("L", _) => Err(NotReady::Loading("loading".to_owned())),
+                ("~", _) => Err(NotReady::Other("no leader".to_owned())),
                 (_, Some(process)) => Ok(running(process.parse().unwrap(), "1.0.0")),
                 (process, None) => Ok(running(process.parse().unwrap(), "2.0.0")),
             };
@@ -390,6 +473,27 @@ mod tests {
     }
 
     #[test]
+    fn the_time_for_loading_does_not_count() {
+        // Neither while it is loading, nor afterwards.
+        assert_eq!(ends(3, "- L L L L L L ~ 2 2 2 2 2 2"), ".............+");
+        assert_eq!(ends(3, "- L L L L L L ~ ~"), "........after 8 s: no leader");
+        let no_stay = ".......the server does not stay up";
+        assert_eq!(ends(3, "L L L L L 2 3 4"), no_stay);
+        // But it has to come to an end.
+        assert_eq!(
+            ends(3, "L L L L L L L L L L"),
+            ".........after 9 s: loading"
+        );
+        // It crashes, and is started again. That is not one server that takes its time.
+        let crashed = "the server has ended while it was loading its data";
+        assert_eq!(ends(3, "L L L L -"), format!("....after 4 s: {crashed}"));
+        assert_eq!(ends(5, "L L - L L -"), format!(".....after 5 s: {crashed}"));
+        assert_eq!(ends(4, "L L - - ~"), "....after 4 s: no leader");
+        // The first one was stopped by somebody, and the second one is good.
+        assert_eq!(ends(5, "L L - L L L L 2 2 2 2 2 2"), "............+");
+    }
+
+    #[test]
     fn a_wrong_unit_or_target_is_found_out() {
         let not_restarted = "after 5 s: the server was not restarted: the same process still \
             answers. --unit has to be the unit of the server at --resp-addr";
@@ -412,6 +516,7 @@ mod tests {
             server: Server::at(""),
             before: None,
             version: None,
+            may_load: Duration::ZERO,
         };
         let start = Monotonic::from_since_origin(Duration::from_secs(100));
         let mut end = |looked: &Running, version: Option<&str>| {
@@ -420,6 +525,8 @@ mod tests {
                 target: &target,
                 budget: Duration::from_secs(30),
                 start,
+                loading: Duration::ZERO,
+                seen_loading: None,
                 well: None,
             };
             let later = start.saturating_add(STABILIZATION_WINDOW);
@@ -485,6 +592,7 @@ mod tests {
             server: Server::at(&addr),
             before: None,
             version: None,
+            may_load: Duration::ZERO,
         };
         let look = |replies: &[&str]| {
             std::thread::scope(|scope| {
@@ -492,19 +600,25 @@ mod tests {
                     let mut asked = replies.iter().map(|reply| answer(&listener, reply));
                     asked.by_ref().collect::<String>()
                 });
-                let looked = run(async { look(&target).await.map_err(ProbeError) });
-                (looked.map_err(|e| e.to_string()), asked.join().unwrap())
+                let looked = run(async { Ok(look(&target).await) }).unwrap();
+                (looked, asked.join().unwrap())
             })
         };
+        let refusal = |looked: Result<Running, NotReady>| format!("{:?}", looked.unwrap_err());
         let ready = "HTTP/1.1 200 OK\r\n\r\nOK\n";
+        // This is what all versions say.
         let loading = "HTTP/1.1 503 No\r\n\r\nnot ready: load-on-boot incomplete\n";
+        let electing = "HTTP/1.1 503 No\r\n\r\nnot ready: raft: no leader recognized\n";
         // A replica that is still copying its primary is as good as any other server.
         let get = "GET /readyz?exclude=copy HTTP/1.1\r\n";
 
         let (looked, asked) = look(&[loading]);
-        let why = "/readyz says 503: not ready: load-on-boot incomplete";
-        assert_eq!(looked.unwrap_err(), why);
+        let why = r#"Loading("/readyz says 503: not ready: load-on-boot incomplete")"#;
+        assert_eq!(refusal(looked), why);
         assert!(asked.starts_with(get), "{asked}");
+        let (looked, _) = look(&[electing]);
+        let why = r#"Other("/readyz says 503: not ready: raft: no leader recognized")"#;
+        assert_eq!(refusal(looked), why);
 
         let info = format!("${}\r\n{INFO_010}\r\n", INFO_010.len());
         let (looked, asked) = look(&[ready, &info]);
@@ -516,10 +630,15 @@ mod tests {
         );
 
         let (looked, _) = look(&[ready, "-NOPERM no\r\n"]);
-        assert_eq!(looked.unwrap_err(), "INFO: NOPERM no");
+        assert_eq!(refusal(looked), r#"Other("INFO: NOPERM no")"#);
         let (looked, _) = look(&[ready, "+OK\r\n"]);
-        let why = "INFO: this INFO does not say which process and which version it is";
-        assert_eq!(looked.unwrap_err(), why);
+        let why = r#"Other("INFO: this INFO does not say which process and which version it is")"#;
+        assert_eq!(refusal(looked), why);
+
+        drop(listener);
+        let looked = run(async { Ok(super::look(&target).await) }).unwrap();
+        let why = refusal(looked);
+        assert!(why.starts_with(r#"Gone("no connection to "#), "{why}");
     }
 
     /// Nobody may wait for ever, least of all while the clients of the old server can't write.
