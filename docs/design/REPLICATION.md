@@ -352,6 +352,12 @@ the owner of the slot fails and a replica takes its place, because that one may 
 Slots that begin to move later get a copy of their own, and the others go on. When the nodes agree that a slot
 belongs to the new node, nothing is applied to it any more from this moment on.
 
+What comes counts for the memory limit of the new node, like everything that clients write there. If the node is over
+`maxmemory`, it evicts keys before it takes more. If it may not evict anything, it gives up: it removes what has come so far, and
+begins again after a second, then after two, and so on, up to 5 minutes. A part of the slots is of no use to anybody, and the
+clients of this node could not write anything as long as it is there. Before it removes anything, it asks the owner to begin from
+scratch, because that one refuses this while it hands over the slots (see below). (A replica takes whatever its primary has.)
+
 When the new node has everything, it is the owner that makes the switch, because only the owner can hold up its clients
 (`crates/ironcache/src/replication/export.rs`). It goes like handing over a place ("When somebody wants a replica to take
 over" above):
