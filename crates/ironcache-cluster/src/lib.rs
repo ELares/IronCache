@@ -71,6 +71,7 @@
 //!   the epochs are scalar counters). ADR-0003 determinism holds: no rand, no `std::time`, no
 //!   clock; atomics and `std::sync::Mutex` carry no nondeterminism.
 
+mod addresses;
 mod leftovers;
 mod moves;
 mod rebalance;
@@ -192,6 +193,9 @@ struct NodeTable {
     /// The nodes, deduplicated by id. Index into this by the values in `owner`. The order is
     /// append-on-MEET (config order at boot), so the projection is stable between mutations.
     nodes: Vec<NodeEntry>,
+    /// THIS node as all the others know it, if they do. In `nodes` it has the address that its own configuration names. That
+    /// one is different if the node has moved and the others have not agreed on that yet, or if it is empty.
+    agreed: Option<NodeEntry>,
     /// Each node's config epoch, parallel to `nodes` (`config_epochs[i]` is `nodes[i]`'s). Slice
     /// 3 only ever sets THIS node's epoch (SET-CONFIG-EPOCH / BUMPEPOCH); peers stay 0 until
     /// gossip lands them (slice 3b).
@@ -247,7 +251,7 @@ impl NodeTable {
     /// Two nodes that have told their own ids are never the same. If they come back after a restart with the address of
     /// each other, or a new node gets that of a lost one, each would take the slots of the other one for its own.
     fn is_same(&self, a: usize, b: usize) -> bool {
-        let (one, other) = (&self.nodes[a], &self.nodes[b]);
+        let (one, other) = (self.as_agreed(a), self.as_agreed(b));
         a == b || (one.is_where(other) && (one.has_made_up_id() || other.has_made_up_id()))
     }
 
@@ -505,6 +509,8 @@ pub enum SlotMutError {
     /// SETSLOT / FORGET naming a node id not in this node's table.
     /// Redis: `addReplyErrorFormat(c,"Unknown node %s", ...)`.
     UnknownNode(String),
+    /// Another address for a server that is in the table twice ([`made_up_id`]). Carries both ids.
+    HasTwoIds(String, String),
     /// FORGET on this node itself.
     /// Redis: `addReplyError(c,"I tried hard but I can't forget myself...")`.
     ForgetSelf,
@@ -554,6 +560,10 @@ impl core::fmt::Display for SlotMutError {
             SlotMutError::SlotUnassigned(n) => write!(f, "Slot {n} is already unassigned"),
             SlotMutError::SlotDuplicate(n) => write!(f, "Slot {n} specified multiple times"),
             SlotMutError::UnknownNode(id) => write!(f, "Unknown node {id}"),
+            SlotMutError::HasTwoIds(id, other) => write!(
+                f,
+                "Node {id} is known as {other}, too. Forget that one first, then it can get another address"
+            ),
             SlotMutError::ForgetSelf => {
                 write!(f, "I tried hard but I can't forget myself...")
             }
@@ -945,6 +955,7 @@ impl SlotMap {
         Ok(SlotMap {
             table: Mutex::new(NodeTable {
                 nodes: entries,
+                agreed: None,
                 config_epochs,
                 primaries,
                 runs,
@@ -988,6 +999,7 @@ impl SlotMap {
                     host: host.into(),
                     port,
                 }],
+                agreed: None,
                 config_epochs: vec![0u64],
                 primaries: vec![None],
                 runs: vec![None],
@@ -1354,7 +1366,7 @@ impl SlotMap {
         self.migration_peer[slot as usize].store(UNASSIGNED, Ordering::Release);
     }
 
-    /// THIS node's entry (id + advertised endpoint), cloned out from under the node lock.
+    /// THIS node's entry, with the address that its own configuration names ([`Self::address_of`]).
     #[must_use]
     pub fn me(&self) -> NodeEntry {
         let table = self.table.lock().expect("slot-map node lock poisoned");
@@ -1465,8 +1477,8 @@ impl SlotMap {
     /// `empty_self` identity (it stays node-relative), exactly as replaying the
     /// committed log entry-by-entry would.
     ///
-    /// The local advertised endpoint of self is part of the node list (so a restore on
-    /// a peer rebuilds the same table), but the committed epoch carried is the
+    /// Self is part of the node list if the nodes have agreed on its address, and then with that one: what its own
+    /// configuration says may be of no use for anybody else ([`Self::address_of`]). The committed epoch carried is the
     /// log-driven `current_epoch`. Reads the whole state under the node lock so the
     /// node table, owner array, and the parallel arrays are a consistent snapshot.
     #[must_use]
@@ -1482,7 +1494,11 @@ impl SlotMap {
         };
 
         // Nodes, SORTED BY ID for a node-independent byte order.
-        let mut nodes: Vec<&NodeEntry> = table.nodes.iter().collect();
+        let me = self.self_idx.load(Ordering::Acquire) as usize;
+        let mut nodes: Vec<&NodeEntry> = (0..table.nodes.len())
+            .filter(|&node| node != me || table.agreed.is_some())
+            .map(|node| table.as_agreed(node))
+            .collect();
         nodes.sort_by(|a, b| a.id.cmp(&b.id));
 
         let mut out = Vec::with_capacity(256);
@@ -1645,7 +1661,9 @@ impl SlotMap {
         let me_idx = self.self_idx.load(Ordering::Acquire) as usize;
         let mut new_nodes: Vec<NodeEntry> = Vec::with_capacity(snap_nodes.len() + 1);
         let mut new_epochs: Vec<u64> = Vec::with_capacity(snap_nodes.len() + 1);
-        new_nodes.push(table.nodes[me_idx].clone());
+        let me = table.nodes[me_idx].clone();
+        let agreed = snap_nodes.iter().find(|node| node.id == me.id).cloned();
+        new_nodes.push(me);
         new_epochs.push(0);
         for n in snap_nodes {
             if new_nodes.iter().any(|e| e.id == n.id) {
@@ -1703,6 +1721,7 @@ impl SlotMap {
         table.runs = new_nodes.iter().map(run_of).collect();
         table.patience = new_nodes.iter().map(patience_of).collect();
         table.nodes = new_nodes;
+        table.agreed = agreed;
         table.config_epochs = new_epochs;
         table.moves = new_moves;
         let leftovers = leftovers.into_iter();
@@ -2196,13 +2215,17 @@ impl SlotMap {
         node.cloned()
     }
 
-    /// `CLUSTER MEET`: add `entry` to the node table. Appends if its id is new; a duplicate id is
-    /// idempotent (Ok, no-op), matching Redis (MEET to a known node is harmless). Slice 3 only
-    /// records the node locally; the actual handshake / gossip is slice 3b.
+    /// Add `entry` to the node table (`CLUSTER MEET`). If the id is known already, nothing changes, also not the address:
+    /// that is what [`set_address`](Self::set_address) is for. Only for THIS node, which has always known itself, this may
+    /// be the first time that the others hear of it.
     pub fn meet(&self, entry: NodeEntry) {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
-        if table.nodes.iter().any(|n| n.id == entry.id) {
-            return; // idempotent: already known.
+        if let Some(node) = table.position(&entry.id) {
+            if node == self.self_idx.load(Ordering::Acquire) as usize && table.agreed.is_none() {
+                table.agreed = Some(entry);
+                self.note_addresses(&mut table);
+            }
+            return;
         }
         table.nodes.push(entry);
         table.config_epochs.push(0);
@@ -2234,11 +2257,16 @@ impl SlotMap {
             return Err(SlotMutError::ForgetSelf);
         }
         // Otherwise its slots would belong to nobody.
-        let mut owners = self.owner.iter().map(|owner| owner.load(Ordering::Acquire));
-        if owners.any(|owner| owner == node as u16) {
+        if self.has_slots(node) {
             return Err(SlotMutError::NodeOwnsSlots(node_id.to_owned()));
         }
         Ok(node)
+    }
+
+    /// Whether some slot belongs to this entry of the table. For whoever holds the lock.
+    fn has_slots(&self, node: usize) -> bool {
+        let mut owners = self.owner.iter().map(|owner| owner.load(Ordering::Acquire));
+        owners.any(|owner| owner == node as u16)
     }
 
     /// `CLUSTER FORGET <node-id>`: remove the named node from the table and REINDEX the owner
@@ -2253,9 +2281,15 @@ impl SlotMap {
     /// (an IronCache safety guard, see the variant doc).
     pub fn forget(&self, node_id: &str) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
-        let removed = self.to_remove(&table, node_id)?;
-        let removed_u16 = removed as u16;
         let me = self.self_idx.load(Ordering::Acquire) as usize;
+        let removed = self.to_remove(&table, node_id);
+        let is_gone = removed == Err(SlotMutError::ForgetSelf) && !self.has_slots(me);
+        if is_gone && table.agreed.take().is_some() {
+            // The others do not know it any more.
+            self.note_addresses(&mut table);
+        }
+        let removed = removed?;
+        let removed_u16 = removed as u16;
         // Remove from the table, then reindex the owner array and self_idx: every index strictly
         // above `removed` shifts down by one. UNASSIGNED (u16::MAX) is far above any real index,
         // so it is never `> removed` in the meaningful sense; guard it explicitly anyway.
@@ -2398,7 +2432,7 @@ mod tests {
     pub(crate) const ID2: &str = "2222222222222222222222222222222222222222";
     pub(crate) const ID3: &str = "3333333333333333333333333333333333333333";
 
-    fn node(id: &str, host: &str, port: u16) -> NodeEntry {
+    pub(crate) fn node(id: &str, host: &str, port: u16) -> NodeEntry {
         NodeEntry {
             id: id.into(),
             host: host.into(),
@@ -3099,7 +3133,7 @@ mod tests {
     }
 
     /// The ids of the replicas of a node.
-    fn replicas_of(map: &SlotMap, node: &str) -> Vec<String> {
+    pub(crate) fn replicas_of(map: &SlotMap, node: &str) -> Vec<String> {
         let replicas = map.replicas_of(node).into_iter();
         let mut ids: Vec<String> = replicas.map(|replica| replica.id.into()).collect();
         // Every node has itself in front.
@@ -3719,6 +3753,7 @@ mod tests {
     fn serialize_restore_round_trips_the_committed_view() {
         // Build a rich committed view on node ID0's map.
         let src = SlotMap::empty_self(ID0, "10.0.0.0", 7000);
+        src.meet(node(ID0, "10.0.0.0", 7000));
         src.meet(node(ID1, "10.0.0.1", 7001));
         src.meet(node(ID2, "10.0.0.2", 7002));
         // ID0 owns [0,1,2]; ID1 owns [100]; ID2 owns [200].

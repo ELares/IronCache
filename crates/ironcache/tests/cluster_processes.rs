@@ -713,8 +713,8 @@ fn nodes_that_have_lost_their_logs_find_the_others_with_an_old_configuration() {
         // The node 0 has only one vote of three.
         cluster.until(last_view).await;
         for node in 0..3 {
-            assert_eq!(number_of(&cluster, node).await, number);
             until_it_counts(&cluster, node, 3).await;
+            assert_eq!(number_of(&cluster, node).await, number);
         }
         let helps = "this node has lost its log, or a part of it, and nobody leads the others";
         assert!([1, 2].iter().any(|&node| cluster.log(node).contains(helps)));
@@ -1229,6 +1229,73 @@ fn a_primary_goes_on_after_a_restart_if_nobody_has_newer_data() {
             node.start();
         }
         check_all_nodes(&cluster, 0, 1_000_000).await;
+    });
+}
+
+/// A primary that is back after a crash asks its replicas for newer data. It has to know where they are by then, or it goes on
+/// with what it has itself, and they copy that.
+#[test]
+fn a_primary_finds_the_data_at_a_replica_that_has_moved() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("moved", [2, 1, 3], NEVER).await;
+        cluster.nodes[1].stop();
+        cluster.moves(1);
+        cluster.nodes[1].start();
+        drop(cluster.nodes[1].client().await);
+        let port = cluster.nodes[1].port;
+        let meet = format!("CLUSTER MEET 127.0.0.1 {port}");
+        change(&mut cluster.nodes[2].client().await, meet).await;
+        until_all_know_it_at(&cluster, "127.0.0.1", port).await;
+
+        // So it is the only one that has everything.
+        cluster.nodes[2].stop();
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+        cluster.nodes[0].kill();
+        cluster.nodes[0].start();
+        cluster.until_one_of(0..2, &[&led_by(1)]).await;
+        cluster.nodes[2].start();
+        check_all_nodes(&cluster, 1, 0).await;
+    });
+}
+
+/// Wait until all nodes tell their clients that one of them is there.
+async fn until_all_know_it_at(cluster: &Processes, host: &str, port: u16) {
+    let place = format!(" {host}:{port}@");
+    let all_know_it = async {
+        for node in &cluster.nodes {
+            let mut client = node.client().await;
+            while !client.ask("CLUSTER NODES").await.contains(&place) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let in_time = timeout(AGREEMENT, all_know_it).await;
+    in_time.unwrap_or_else(|_| panic!("they do not hear that it is at{place}"));
+}
+
+/// Version 0.1.0 told the others the address on which it listened, so they may look for a node there after an upgrade.
+#[test]
+fn a_node_that_nobody_can_find_says_where_it_is() {
+    run(async {
+        let nodes: [(usize, &[[u16; 2]]); 3] = [(1, LOW), (2, HIGH), (1, &[])];
+        let mut cluster = Processes::new("nowhere", "", &nodes);
+        cluster.are_at("0.0.0.0");
+        cluster.start().await;
+        for node in &cluster.nodes {
+            until_all_know_it_at(&cluster, "0.0.0.0", node.port).await;
+        }
+        for node in &mut cluster.nodes {
+            node.stop();
+        }
+        cluster.are_at("127.0.0.1");
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        for node in &cluster.nodes {
+            until_all_know_it_at(&cluster, "127.0.0.1", node.port).await;
+        }
     });
 }
 

@@ -145,6 +145,8 @@ these three:
 - Two nodes that came back after a restart with the address of each other both served the slots of
   both, and so did a new node with the address of a lost one. What was written there was lost. A node
   is only known by its id now.
+- `CLUSTER MEET` with the new address of a node that the cluster knows already said `OK` and changed
+  nothing, so clients were sent to the old address for ever. Now all nodes know the new one.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
   exist in the `cluster_topology` crashed every node at each start.
 - `CLUSTER ADDSLOTS` took slots away from other nodes without a word, `CLUSTER SETSLOT` said `OK` to
@@ -153,9 +155,10 @@ these three:
   errors now.
 - The reply to a cluster command says what has come of it. It could be an error although the change
   was made, or `OK` before the asked node knew about it.
-- Nodes that listen on all addresses told clients `0.0.0.0` as their own one. A node behind a name
-  with several addresses was only tried at the first one. A node that joined later could not be
-  reached after a change of the leader.
+- Nodes that listen on all addresses told clients and other nodes `0.0.0.0` as their own one. If the
+  others still know a node at that address after an upgrade, it tells them where it is. A node behind
+  a name with several addresses was only tried at the first one. A node that joined later could not
+  be reached after a change of the leader.
 - A cluster with `cluster_tls` that was set up as docs/TLS.md said never came together. The guide is
   right now, and a node whose certificate no other one would accept does not start and says why.
 

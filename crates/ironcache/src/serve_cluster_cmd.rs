@@ -42,7 +42,8 @@ use std::time::Duration;
 ///   * `MIGRATESLOTS`                -> one `MoveSlots` for all of them, whichever nodes get some
 ///   * `CANCELSLOTMIGRATIONS`        -> `KeepSlots { slots }` for all that are about to leave this node
 ///   * `REBALANCE APPLY`             -> one `MoveSlots` for all that have to move
-///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`, and the node becomes a member
+///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`, and the node becomes a member. If the cluster
+///     knows it at another address, `SetAddress`
 ///   * `FORGET <id>`                 -> `RemoveNode { id }`, and the node is no member any more
 ///   * `RECOVER`                     -> no `ConfigCmd`: this node is the only member from now on
 ///   * `SET-CONFIG-EPOCH <epoch>`    -> `SetConfigEpoch(epoch)`

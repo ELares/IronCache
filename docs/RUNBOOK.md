@@ -812,6 +812,23 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
    is just being replaced after a failure, or that has just become a primary. If a node only says it about some of its slots,
    these were about to move to another node when the majority was lost.
 
+### A node has another address
+Symptom: `CLUSTER NODES` shows a node at an address where it is not any more. Clients are sent there (`-MOVED`) and can't connect.
+If the node is a primary, its replicas can't find it, and the log says `ironcache: this shard can't copy from the other node now,
+and tries again`. If it is a replica, nothing seems to be wrong at first. But when its primary crashes and is back at once, it asks
+the replica for newer data at the old address. Nobody is there, so it goes on with what it has itself, and the replica copies that.
+1. Change the address in the configuration of the node itself: `host` and `port` of its own entry in `cluster_topology`, and
+   `port` if that is another one. If it gets another port, do this with one node after the other: its log of the cluster has
+   the port in its name, so it begins without one and has to get everything from the others.
+2. Start it. The others hear from it again by themselves, because it says where it is.
+3. Send `CLUSTER MEET <new host> <new port>` to any node, at once. That changes the address for all of them. The node that gets
+   the command asks at the new address who is there. It refuses an address like `127.0.0.1`, at which each of the others would
+   look for the node on its own machine.
+4. `CLUSTER NODES` shows the new address on every node. A node always shows its own address as its own configuration names it.
+5. Change it in the configurations of the others as well. They only need it if they lose their own logs.
+
+If the configurations have names for the nodes, and a name leads to another address now, there is nothing to do.
+
 ### Slots do not arrive at their new node
 Symptom: `CLUSTER NODES` on their owner still shows slots on their way to another node (`[5->-<id>]` at the end of its own line)
 long after `CLUSTER REBALANCE APPLY`, `MIGRATESLOTS`, or `SETSLOT`. The owner goes on with them, so nothing is lost, and there

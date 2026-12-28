@@ -206,8 +206,8 @@ fn a_client_that_reads_nothing_can_be_killed() {
             let id = id_of(&mut client).await;
             let connected = other.about_clients("connected_clients").await;
             client.send(["GET big"; REPLIES]).await;
-            until(&mut other, &id, "obl", |bytes| bytes != "0").await;
-            assert_eq!(field(&look(&mut other, &id).await, "events"), "rw");
+            // Before the buffers of the system are full, there are moments in which nothing waits.
+            until(&mut other, &id, "events", |events| events == "rw").await;
             assert_eq!(other.ask(format!("CLIENT KILL ID {id}")).await, ":1");
             until_connected(&mut other, connected - 1).await;
             let bytes = client.bytes_to_the_end().await;

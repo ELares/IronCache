@@ -163,6 +163,18 @@ impl Processes {
         self.nodes[node].port = now;
     }
 
+    /// From their next start on, the configuration of each node says that all of them are at this host.
+    pub fn are_at(&self, host: &str) {
+        for node in 0..self.nodes.len() {
+            let config = std::fs::read_to_string(self.config(node)).unwrap();
+            let lines = config.lines().map(|line| match line.split_once(" = ") {
+                Some(("host", _)) => format!("host = {host:?}\n"),
+                _ => format!("{line}\n"),
+            });
+            std::fs::write(self.config(node), lines.collect::<String>()).unwrap();
+        }
+    }
+
     /// From its next start on, `node` does not have to wait for a cluster that it joins. It asks the nodes in its
     /// configuration, and maybe it begins one with them.
     pub fn founds(&self, node: usize) {
