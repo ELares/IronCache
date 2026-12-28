@@ -10,6 +10,7 @@
 //!
 //! So before it does anything else, it asks the others how far they have got, and who belongs to the cluster
 //! ([`who_is`](crate::who_is())): the nodes that its configuration names, everybody whom they name, and whoever writes to it.
+//! And it tells them where it is. Otherwise a leader that only knows its old address would never write to it.
 //!
 //! - Somebody has something in its log. Then there is a cluster, and the configuration does not matter any more. It may be as
 //!   old as the cluster, or somebody has changed it for the next node. What counts is what the one says whose log goes on the
@@ -46,7 +47,7 @@ use ironcache_raft::{Effects, NodeId, RaftNode, RaftRng, RaftStorage, Reached, S
 use ironcache_runtime::Runtime;
 
 use crate::links::Trouble;
-use crate::{Event, RaftClusterBusNode, Who, node_id_from_announce, who_is};
+use crate::{Caller, Event, RaftClusterBusNode, Who, node_id_from_announce, who_is};
 
 /// So long a node may take for its answer.
 const PATIENCE: Duration = Duration::from_secs(2);
@@ -546,12 +547,14 @@ where
             call.report(now);
         }
         let nodes = self.roll_call.as_mut().map(|call| call.asks(now));
+        let node = self.raft.id();
+        let caller = self.address.clone().map(|place| Caller { node, place });
         for from in nodes.into_iter().flatten() {
             let places = self.all_places_of(from);
             let (rt, inbox) = (self.rt.clone(), self.inbox_tx.clone());
-            let security = self.security.clone();
+            let (security, caller) = (self.security.clone(), caller.clone());
             self.rt.spawn_on_shard(async move {
-                let answer = ask(&rt, from, &places, security.as_ref()).await;
+                let answer = ask(&rt, from, &places, security.as_ref(), caller.as_ref()).await;
                 let _ = inbox.send(Event::Answer { from, answer });
             });
         }
@@ -600,12 +603,13 @@ where
     }
 }
 
-/// Asks `node`, which is at one of these places.
+/// Asks `node`, which is at one of these places. `caller` says who wants to know.
 async fn ask<R>(
     rt: &R,
     node: NodeId,
     places: &[PeerEndpoint],
     security: Option<&ClusterSecurity>,
+    caller: Option<&Caller>,
 ) -> Result<Who, String>
 where
     R: Runtime,
@@ -619,7 +623,7 @@ where
     let mut failed = Vec::new();
     for place in places {
         let answer = tokio::select! {
-            answer = who_is(rt, place, security) => answer.map_err(|why| why.to_string()),
+            answer = who_is(rt, place, security, caller) => answer.map_err(|why| why.to_string()),
             () = rt.timer(PATIENCE) => Err("it does not answer".to_owned()),
         };
         let why = match answer {
@@ -1464,7 +1468,7 @@ pub(crate) mod tests {
         tokio::task::spawn_local(run_listener(TokioRuntime::new(), listener, handle));
         tokio::task::spawn_local(async move {
             while let Some(event) = events.recv().await {
-                if let Event::Who { answer } = event {
+                if let Event::Who { answer, .. } = event {
                     let id = id.clone();
                     answer.send(Who { id, ..who.clone() }).unwrap();
                 }
@@ -1481,7 +1485,7 @@ pub(crate) mod tests {
     fn it_has_to_be_the_right_node_that_answers() {
         run(async {
             let places = [says(2, blank(2)).await, says(3, blank(3)).await];
-            let ask = async |node| ask(&TokioRuntime::new(), id(node), &places, None).await;
+            let ask = async |node| ask(&TokioRuntime::new(), id(node), &places, None, None).await;
             for node in [2, 3] {
                 assert_eq!(ask(node).await.unwrap().life, node);
             }
@@ -1490,6 +1494,35 @@ pub(crate) mod tests {
                 let reason = format!("{place}: this is the node {}", node.repeat(40));
                 assert!(why.contains(&reason), "{why}");
             }
+        });
+    }
+
+    /// The others may only know where it was before.
+    #[test]
+    fn whoever_is_asked_hears_where_the_one_is_that_asks() {
+        run(async {
+            let node = |name, peers| {
+                let (storage, config) = (MemStorage::new(), RaftConfig::default());
+                let raft = RaftNode::new(id(name), BTreeSet::new(), storage, config);
+                let (env, rt) = (SystemEnv::new(), TokioRuntime::new());
+                RaftClusterBusNode::new(raft, env, rt, peers)
+            };
+            let [before, now] = [17_001, 17_005].map(|port| PeerEndpoint::new("one", port));
+            let (mut other, handle) = node(2, BTreeMap::from([(id(1), before.clone())]));
+            other.set_name("2".repeat(40));
+            let mut inbox = other.inbox_rx.take().unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let place = PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
+            tokio::task::spawn_local(run_listener(TokioRuntime::new(), listener, handle));
+            assert_eq!(other.places_of(id(1)), std::slice::from_ref(&before));
+
+            let (mut node, _handle) = node(1, BTreeMap::from([(id(2), place)]));
+            node.set_address(now.clone());
+            node.ask_first([id(2)].into(), false);
+            node.call_the_roll(Monotonic::ZERO);
+            let question = inbox.recv().await.unwrap();
+            assert!(other.take(question, Monotonic::ZERO).is_none());
+            assert_eq!(other.places_of(id(1)), [now, before]);
         });
     }
 

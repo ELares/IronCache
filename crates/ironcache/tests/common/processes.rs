@@ -152,6 +152,17 @@ impl Processes {
         }
     }
 
+    /// From its next start on, `node` is somewhere else. Only its own configuration says so. (So it has nothing of its log of
+    /// the cluster any more: the name of that file has the port in it.)
+    pub fn moves(&mut self, node: usize) {
+        let config = std::fs::read_to_string(self.config(node)).unwrap();
+        let (before, now) = (self.nodes[node].port, port_for_node());
+        let [before, line] = [before, now].map(|port| format!("port = {port}\n"));
+        assert_eq!(config.matches(&before).count(), 2);
+        std::fs::write(self.config(node), config.replace(&before, &line)).unwrap();
+        self.nodes[node].port = now;
+    }
+
     /// From its next start on, `node` does not have to wait for a cluster that it joins. It asks the nodes in its
     /// configuration, and maybe it begins one with them.
     pub fn founds(&self, node: usize) {

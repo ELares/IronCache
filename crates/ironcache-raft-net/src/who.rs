@@ -7,6 +7,9 @@
 //! got, and who belongs to the cluster ([`crate::roll_call`]). The question goes to the port where the nodes listen for each
 //! other. There, both have the same certificates and the same secret, if they have any, and it takes no password.
 //!
+//! A node that has nothing in its log does not send anything else but this question at first, and it only gets on once somebody
+//! writes to it. So with the question it says where it is ([`Caller`]): it may have another address than before.
+//!
 //! Version 0.1.0 does not know the question, and closes the connection.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,14 +21,45 @@ use ironcache_runtime::Runtime;
 
 use crate::codec::is_place;
 use crate::entry::{Cursor, put_str, put_u16, put_u64};
-use crate::latest_term;
 use crate::roll_call::RollCall;
+use crate::{Envelope, latest_term, parse_node};
 
-/// The question. It has no other words than this one.
+/// The question. If the one who asks is a node that the others have to find, two more words say who that is ([`Caller`]).
 pub(crate) const RAFTWHO: &[u8] = b"RAFTWHO";
 
 /// Nobody names more nodes than this.
 const MOST_MEMBERS: u64 = 1000;
+
+/// The node that asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Caller {
+    /// Its id.
+    pub node: NodeId,
+    /// Where it listens for the others.
+    pub place: PeerEndpoint,
+}
+
+impl Caller {
+    /// The same words with which every message of a node begins: its number, and then what is on the outside.
+    fn to_words(&self) -> [Vec<u8>; 2] {
+        let envelope = Envelope {
+            address: Some(self.place.clone()),
+            ..Envelope::default()
+        };
+        [self.node.0.to_string().into_bytes(), envelope.to_bytes()]
+    }
+
+    /// `None`: these are not such words.
+    pub(crate) fn from_words(words: &[Vec<u8>]) -> Option<Self> {
+        let [node, envelope] = words else {
+            return None;
+        };
+        Some(Caller {
+            node: parse_node(node)?,
+            place: Envelope::from_bytes(envelope)?.address?,
+        })
+    }
+}
 
 /// The answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,7 +282,8 @@ impl Who {
     }
 }
 
-/// Asks the node that listens for the others at `place` who it is.
+/// Asks the node that listens for the others at `place` who it is. If `caller` is given, that node hears where the one is who
+/// asks.
 ///
 /// It has no time limit of its own: a node that stands still takes the connection, and says nothing.
 ///
@@ -259,6 +294,7 @@ pub async fn who_is<R>(
     rt: &R,
     place: &PeerEndpoint,
     security: Option<&ClusterSecurity>,
+    caller: Option<&Caller>,
 ) -> Result<Who, BusError<R::Error>>
 where
     R: Runtime,
@@ -266,7 +302,10 @@ where
     R::Stream: Into<tokio::net::TcpStream>,
 {
     let mut node = PeerConn::connect_endpoint_secure(rt, place, security).await?;
-    let who = match node.request(rt, &[RAFTWHO]).await? {
+    let caller = caller.map(Caller::to_words);
+    let caller = caller.iter().flatten().map(Vec::as_slice);
+    let question: Vec<_> = core::iter::once(RAFTWHO).chain(caller).collect();
+    let who = match node.request(rt, &question).await? {
         Reply::Bulk(Some(answer)) => Who::from_bytes(&answer),
         Reply::Error(why) => return Err(BusError::Remote(why)),
         _ => None,
@@ -308,6 +347,27 @@ mod tests {
             place: (number & 4 == 0).then(|| PeerEndpoint::new(format!("n{number}"), 65535)),
         };
         (0..count).map(|nth| (NodeId(nth), member(nth))).collect()
+    }
+
+    #[test]
+    fn a_node_that_asks_says_who_it_is() {
+        let caller = Caller {
+            node: NodeId(u64::MAX),
+            place: PeerEndpoint::new("cache-1.example", 16_379),
+        };
+        let words = caller.to_words();
+        assert_eq!(Caller::from_words(&words), Some(caller));
+        let [node, envelope] = words;
+        let without_place = Envelope::default().to_bytes();
+        for wrong in [
+            vec![node.clone()],
+            vec![node.clone(), without_place],
+            vec![node.clone(), envelope[..5].to_vec()],
+            vec![b"x".to_vec(), envelope.clone()],
+            vec![node.clone(), envelope, node],
+        ] {
+            assert_eq!(Caller::from_words(&wrong), None, "{wrong:?}");
+        }
     }
 
     /// Nobody knows whether the last change is decided: this node has just been started again.

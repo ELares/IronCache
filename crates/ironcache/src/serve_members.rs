@@ -225,7 +225,7 @@ async fn ask(ctx: &ServerContext, place: &PeerEndpoint) -> Result<Who, ErrorRepl
     let mut last = Err("it does not answer".to_owned());
     let answer = async {
         loop {
-            let who = who_is(&TokioRuntime::new(), place, security.as_ref()).await;
+            let who = who_is(&TokioRuntime::new(), place, security.as_ref(), None).await;
             last = who.map_err(|why| why.to_string());
             if last.as_ref().is_ok_and(knows_what_it_is) {
                 return;
