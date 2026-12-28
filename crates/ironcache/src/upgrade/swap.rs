@@ -58,6 +58,12 @@ pub fn new_path(target: &Path) -> PathBuf {
     next_to(target, ".new")
 }
 
+/// `<target>.lock`: it is there while an upgrade is at work.
+#[must_use]
+pub fn lock_path(target: &Path) -> PathBuf {
+    next_to(target, ".lock")
+}
+
 /// `<target>.old`: the program that was replaced last.
 #[must_use]
 pub fn old_path(target: &Path) -> PathBuf {

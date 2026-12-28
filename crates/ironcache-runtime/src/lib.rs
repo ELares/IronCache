@@ -260,6 +260,8 @@ pub use affinity::{AFFINITY_SUPPORTED, current_thread_cpus, pin_thread_to_cpus};
 // Here because the lock is a system call, and the crate that needs it has no `unsafe` code.
 #[cfg(unix)]
 pub mod folder_lock;
+#[cfg(unix)]
+pub mod lock_file;
 
 // The systemd socket-activation (sd_listen_fds) protocol parser (#389 Phase 2a). A PURE
 // string->typed-result gate deciding whether to adopt an inherited listening fd vs self-bind; the

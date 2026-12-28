@@ -37,6 +37,7 @@ use std::time::Duration;
 
 use crate::client::{AskError, Server};
 use health::{HealthProbe, HealthTarget, LoopbackProbe, Running};
+use ironcache_runtime::lock_file::LockFile;
 use pause::{LoopbackPauser, PauseTarget, Pauser};
 use save::{LoopbackSaver, SaveError, SaveTarget, Saver};
 use service::{ServiceError, ServiceManager, SystemdManager};
@@ -89,6 +90,15 @@ pub enum UpgradeError {
     /// The new program is not what it should be: its checksum or a signature is wrong, or it does not run.
     #[error("verifying the new binary: {0}")]
     Verify(#[from] VerifyError),
+    /// Somebody else upgrades the same program. Each of the two would take the files of the other one for its own.
+    #[error(
+        "another upgrade of {} is at work. Wait until it has ended. Nothing was changed",
+        target.display()
+    )]
+    Busy {
+        /// The program.
+        target: PathBuf,
+    },
     /// The new program could not be put next to the old one.
     #[error("the new binary can't be installed. Nothing was changed: {0}")]
     Stage(SwapError),
@@ -313,13 +323,15 @@ where
         stop,
     } = deps;
 
+    // Until the last step is done, and that may be to go back.
+    let _only_one = keep_others_away(&args.target)?;
     let resolved = source.resolve()?;
     tracing::info!(
         binary = %resolved.path.display(),
         name = %resolved.name,
         "upgrade: resolved the new binary"
     );
-    stop.begin(swap::new_path(&args.target));
+    stop.begin([swap::new_path, swap::lock_path].map(|path| path(&args.target)));
     let (staged, versions) = check_programs(&verifier, &resolved, args)?;
     let before = look_at_the_server(&probe, args)?;
     ask_the_operator(args, &versions, &before, confirm)?;
@@ -370,6 +382,24 @@ where
         previous_version: versions.installed,
         save_confirmed,
     })
+}
+
+/// As long as the result exists, nobody else can upgrade this program. If it can't be locked, this one goes on all the same.
+fn keep_others_away(target: &Path) -> Result<Option<LockFile>, UpgradeError> {
+    match LockFile::take(&swap::lock_path(target)) {
+        Ok(Some(lock)) => Ok(Some(lock)),
+        Ok(None) => Err(UpgradeError::Busy {
+            target: target.to_owned(),
+        }),
+        Err(why) => {
+            tracing::warn!(
+                target = %target.display(),
+                %why,
+                "upgrade: the program can't be locked, so nobody will notice if another upgrade is at work, too"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// What the programs say about themselves.
@@ -801,6 +831,7 @@ mod tests {
         /// Do this. `Err` if it goes wrong here.
         fn step(&self, step: &'static str) -> Result<(), String> {
             self.steps.borrow_mut().push(step);
+            assert!(self.lock().is_none(), "nobody else can begin meanwhile");
             if step == self.signal_during {
                 let ends_at_once = self.stop.ask("SIGINT");
                 assert!(!ends_at_once);
@@ -844,7 +875,16 @@ mod tests {
                 pauser: self,
                 stop: self.stop.clone(),
             };
-            run_with(&args, deps, &mut { self })
+            let upgraded = run_with(&args, deps, &mut { self });
+            // This one has removed its own, and not that of another one.
+            let is_busy = matches!(upgraded, Err(UpgradeError::Busy { .. }));
+            assert_eq!(swap::lock_path(&args.target).exists(), is_busy);
+            upgraded
+        }
+
+        /// What an upgrade does first.
+        fn lock(&self) -> Option<LockFile> {
+            LockFile::take(&swap::lock_path(&self.dir.join("ironcache"))).unwrap()
         }
 
         /// The version of the program with this name.
@@ -1167,6 +1207,25 @@ mod tests {
         let refused = refused.unwrap_err().to_string();
         assert!(refused.contains("is a symlink"), "{refused}");
         assert_eq!(machine.after(), ": 1.0.0 is installed, 1.0.0 runs");
+    }
+
+    /// Each would install the file that the other one has not checked yet, and keep the new version as the last good one.
+    #[test]
+    fn of_two_upgrades_one_has_to_wait() {
+        let machine = Machine::new("two", "");
+        let other = machine.lock().unwrap();
+        machine.install("ironcache.new", "1.5.0");
+        let refused = machine.upgrade(|_| ()).unwrap_err().to_string();
+        let expected = format!(
+            "another upgrade of {} is at work",
+            machine.dir.join("ironcache").display()
+        );
+        assert!(refused.starts_with(&expected), "{refused}");
+        assert_eq!(machine.after(), ": 1.0.0 is installed, 1.0.0 runs");
+        assert_eq!(machine.installed("ironcache.new"), "1.5.0");
+        drop(other);
+        machine.upgrade(|_| ()).unwrap();
+        assert_eq!(machine.installed("ironcache.old"), "1.0.0");
     }
 
     #[test]

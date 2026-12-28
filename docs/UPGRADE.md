@@ -247,7 +247,7 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 | `--binary` + `--sha256sums` | -- | LOCAL release archive + its signed checksum manifest |
 | `--from-url` + `--sums-url` | -- | REMOTE tarball + its `SHA256SUMS` URL (#394) |
 | `--to <TAG\|latest>` `--repo <owner/repo>` | repo `ELares/IronCache` | fetch a GitHub release tag |
-| `--target` | `/usr/local/bin/ironcache` | the program to replace, which has to be the one that the unit runs: `systemctl show --property=ExecStart ironcache` says it. The command has to be able to write to its folder, for the `.new` and `.old` beside it |
+| `--target` | `/usr/local/bin/ironcache` | the program to replace, which has to be the one that the unit runs: `systemctl show --property=ExecStart ironcache` says it. The command has to be able to write to its folder, for the `.new`, `.old` and `.lock` beside it. As long as the `.lock` is locked, a second upgrade of the same program is refused |
 | `--unit` | `ironcache` | systemd unit to restart |
 | `--readyz-addr` | `127.0.0.1:9121` | where the server answers for `/readyz`: its `--metrics-addr` |
 | `--resp-addr` | `127.0.0.1:6379` | where the server serves its clients, for the SAVE, and to ask which version runs |
