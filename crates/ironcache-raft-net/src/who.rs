@@ -22,7 +22,7 @@ use ironcache_runtime::Runtime;
 use crate::codec::is_place;
 use crate::entry::{Cursor, put_str, put_u16, put_u64};
 use crate::roll_call::RollCall;
-use crate::{Envelope, latest_term, parse_node};
+use crate::{Address, Envelope, latest_term, parse_node};
 
 /// The question. If the one who asks is a node that the others have to find, two more words say who that is ([`Caller`]).
 pub(crate) const RAFTWHO: &[u8] = b"RAFTWHO";
@@ -35,15 +35,15 @@ const MOST_MEMBERS: u64 = 1000;
 pub struct Caller {
     /// Its id.
     pub node: NodeId,
-    /// Where it listens for the others.
-    pub place: PeerEndpoint,
+    /// Where it can be reached, by its own configuration.
+    pub address: Address,
 }
 
 impl Caller {
     /// The same words with which every message of a node begins: its number, and then what is on the outside.
     fn to_words(&self) -> [Vec<u8>; 2] {
         let envelope = Envelope {
-            address: Some(self.place.clone()),
+            address: Some(self.address.clone()),
             ..Envelope::default()
         };
         [self.node.0.to_string().into_bytes(), envelope.to_bytes()]
@@ -56,7 +56,7 @@ impl Caller {
         };
         Some(Caller {
             node: parse_node(node)?,
-            place: Envelope::from_bytes(envelope)?.address?,
+            address: Envelope::from_bytes(envelope)?.address?,
         })
     }
 }
@@ -353,15 +353,15 @@ mod tests {
     fn a_node_that_asks_says_who_it_is() {
         let caller = Caller {
             node: NodeId(u64::MAX),
-            place: PeerEndpoint::new("cache-1.example", 16_379),
+            address: ("cache-1.example".to_owned(), 6379),
         };
         let words = caller.to_words();
         assert_eq!(Caller::from_words(&words), Some(caller));
         let [node, envelope] = words;
-        let without_place = Envelope::default().to_bytes();
+        let without_address = Envelope::default().to_bytes();
         for wrong in [
             vec![node.clone()],
-            vec![node.clone(), without_place],
+            vec![node.clone(), without_address],
             vec![node.clone(), envelope[..5].to_vec()],
             vec![b"x".to_vec(), envelope.clone()],
             vec![node.clone(), envelope, node],

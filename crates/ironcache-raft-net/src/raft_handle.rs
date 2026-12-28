@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use ironcache_cluster::SlotMap;
 use ironcache_raft::{EntryPayload, LogEntry, NodeId, ProposeOutcome, StateMachine as _};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    ClusterConfig, ConfigSm, Event, NodeHandle, Outcome, Outcomes, Status, View, WhyNot,
+    Address, ClusterConfig, ConfigSm, Event, NodeHandle, Outcome, Outcomes, Status, View, WhyNot,
     node_id_from_announce,
 };
 
@@ -103,6 +103,27 @@ impl RaftHandle {
             ..ClusterConfig::default()
         };
         self.inner.config = watch::channel(members).1;
+        self
+    }
+
+    /// For a test: whenever somebody asks, the other nodes have said this about where they are.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn that_hears(
+        mut self,
+        mut addresses: impl FnMut() -> Vec<(NodeId, Address)> + Send + 'static,
+    ) -> Self {
+        let (inbox, mut events) = mpsc::unbounded_channel();
+        let before = std::mem::replace(&mut self.inner.inbox, inbox);
+        std::thread::spawn(move || {
+            while let Some(event) = events.blocking_recv() {
+                if let Event::Addresses { answer } = event {
+                    let _ = answer.send(addresses());
+                } else {
+                    let _ = before.send(event);
+                }
+            }
+        });
         self
     }
 
@@ -220,6 +241,15 @@ impl RaftHandle {
     #[doc(hidden)]
     pub fn cut_off_for_test(&self, is_cut_off: bool) {
         self.inner.contact.set_lost(is_cut_off);
+    }
+
+    /// Where the other nodes say that clients find them, all those from which this one has heard in the last few seconds. If it
+    /// leads the cluster, these are all that are there, and otherwise mostly only the leader.
+    pub async fn addresses(&self) -> Vec<(NodeId, Address)> {
+        let (answer, addresses) = oneshot::channel();
+        // If the control plane has stopped, nobody says anything any more.
+        let _ = self.inner.inbox.send(Event::Addresses { answer });
+        addresses.await.unwrap_or_default()
     }
 
     /// Waits until THIS node has applied the entry `index` to its own state machine, and shows it

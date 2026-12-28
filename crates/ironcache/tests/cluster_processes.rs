@@ -11,6 +11,7 @@ use ironcache::cluster_upgrade::inventory::{self, Target};
 use ironcache::cluster_upgrade::nodes::{Seen, Servers, World, normalize_version};
 use ironcache::cluster_upgrade::programs::Installer;
 use ironcache::cluster_upgrade::roll::{Limits, Roll};
+use ironcache_clusterbus::bus_port;
 use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use ironcache_observe::SERVER_VERSION;
 use ironcache_protocol::key_slot;
@@ -20,6 +21,8 @@ use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, spawn_blocking, spawn_local};
 use tokio::time::{sleep, timeout};
 
@@ -1200,6 +1203,9 @@ fn a_primary_that_is_back_at_once_gives_way_to_a_replica_with_newer_data() {
             let replicas = [1, 2].map(|further| (primary + further) % 3);
             let views = replicas.map(led_by);
             let which = cluster.until_one_of(0..3, &[&views[0], &views[1]]).await;
+            // They are where all look for them.
+            let log = cluster.log(primary);
+            assert!(!log.contains("not at the address"), "{log}");
             primary = replicas[which];
             check_all_nodes(&cluster, primary, more).await;
         }
@@ -1260,13 +1266,34 @@ fn a_primary_finds_the_data_at_a_replica_that_has_moved() {
     });
 }
 
-/// The same, but nobody has told the cluster yet where the replica is.
+/// Whoever connects to the one port of this machine gets to the other one.
+fn pass_on(from: u16, to: u16) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", from)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let listener = TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut here, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                if let Ok(mut there) = TcpStream::connect(("127.0.0.1", to)).await {
+                    let _ = copy_bidirectional(&mut here, &mut there).await;
+                }
+            });
+        }
+    });
+}
+
+/// The same, but nobody tells the cluster where the replica is.
 #[test]
 fn a_primary_that_does_not_find_its_replica_hears_from_it() {
     run(async {
         let mut cluster = a_primary_with_two_replicas("not-found", [2, 1, 3], NEVER).await;
         cluster.nodes[1].stop();
+        let before = cluster.nodes[1].port;
         cluster.moves(1);
+        // The other nodes still find it at its old address, so they leave it at that. But the port for the data of its
+        // primary does not work there.
+        pass_on(bus_port(before), bus_port(cluster.nodes[1].port));
         cluster.nodes[1].start();
         // Before it has the log of the cluster again, the others can't do without each other.
         until_it_counts(&cluster, 1, 3).await;
@@ -1311,6 +1338,31 @@ fn a_node_with_the_address_of_a_dead_primary_does_not_hold_up_its_replica() {
         let taken_over = "0 copies 1, 1 has 0-16383, 2 has nothing, 3 has nothing, 4 has nothing";
         cluster.until_one_of(1..5, &[taken_over]).await;
         check_all(&mut cluster.nodes[1].client().await, 0).await;
+    });
+}
+
+/// Nobody tells the cluster about it.
+#[test]
+fn the_others_notice_that_a_node_has_moved() {
+    run(async {
+        let nodes: [(usize, &[[u16; 2]]); 3] = [(2, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("moved", "", &nodes);
+        cluster.start().await;
+        // Without its log, each of them needs the third node, which is still where its own configuration says.
+        for node in 0..2 {
+            cluster.nodes[node].stop();
+            cluster.moves(node);
+            cluster.nodes[node].start();
+            until_it_counts(&cluster, node, 3).await;
+            let port = cluster.nodes[node].port;
+            until_all_know_it_at(&cluster, "127.0.0.1", port).await;
+        }
+        let mut client = cluster.nodes[2].client().await;
+        for (key, slot, node) in [("b", 3300, 0), ("a", 15495, 1)] {
+            let port = cluster.nodes[node].port;
+            let expected = format!("-MOVED {slot} 127.0.0.1:{port}");
+            assert_eq!(client.ask(format!("GET {key}")).await, expected);
+        }
     });
 }
 

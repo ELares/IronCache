@@ -783,9 +783,10 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   most of the nodes have lost their disks, and all are up again, they go on with what the one
   knows that knows the most. As long as too many are missing for that, the node waits, and
   says so in its log.
-- **A node that gets another address** has to be made known: `CLUSTER MEET <new host> <new port>`
-  at any node, see "A node has another address" in [docs/RUNBOOK.md](docs/RUNBOOK.md). With names
-  that stay the same, as in Kubernetes and in Compose, there is nothing to do.
+- **A node that gets another address** needs the new one in its own configuration. The others notice
+  it by themselves within some seconds, see "A node has another address" in
+  [docs/RUNBOOK.md](docs/RUNBOOK.md). With names that stay the same, as in Kubernetes and in Compose,
+  there is nothing to do.
 - **Names**: peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
   abort another node's boot -- the others try again and again. If a name has an IPv4 and
   an IPv6 address, both are tried, the IPv4 one first. (If a topology declares

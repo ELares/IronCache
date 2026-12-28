@@ -45,8 +45,9 @@ use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
 use ironcache_env::{Env as _, Monotonic};
 use ironcache_raft::{Effects, NodeId, RaftNode, RaftRng, RaftStorage, Reached, StateMachine};
 use ironcache_runtime::Runtime;
+use tokio::sync::oneshot;
 
-use crate::links::Trouble;
+use crate::links::{Trouble, bus_of};
 use crate::{Caller, Event, RaftClusterBusNode, Who, node_id_from_announce, who_is};
 
 /// So long a node may take for its answer.
@@ -548,7 +549,8 @@ where
         }
         let nodes = self.roll_call.as_mut().map(|call| call.asks(now));
         let node = self.raft.id();
-        let caller = self.address.clone().map(|place| Caller { node, place });
+        let caller = self.address.clone();
+        let caller = caller.map(|address| Caller { node, address });
         for from in nodes.into_iter().flatten() {
             let places = self.all_places_of(from);
             let (rt, inbox) = (self.rt.clone(), self.inbox_tx.clone());
@@ -588,12 +590,27 @@ where
         self.call_the_roll(now);
     }
 
+    /// Somebody wants to know who this node is.
+    pub(crate) fn on_question(
+        &mut self,
+        caller: Option<Caller>,
+        answer: oneshot::Sender<Who>,
+        now: Monotonic,
+    ) {
+        if let Some(Caller { node, address }) = caller {
+            self.note_address(node, address, now);
+        }
+        if let Some(who) = self.who() {
+            let _ = answer.send(who);
+        }
+    }
+
     /// What this node says about itself, if it has a name ([`Self::set_name`]).
     pub(crate) fn who(&self) -> Option<Who> {
         let me = self.raft.id();
         let place_of = |node| {
             if node == me {
-                self.address.clone()
+                self.address.as_ref().map(bus_of)
             } else {
                 self.places_of(node).into_iter().next()
             }
@@ -639,7 +656,7 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::{Envelope, Member, NodeHandle, run_listener};
+    use crate::{Address, Envelope, Member, NodeHandle, run_listener};
     use ironcache_env::{SplitMix64, SystemEnv};
     use ironcache_raft::{
         EntryPayload, LogEnd, LogEntry, MemStorage, Members, RaftConfig, RaftMsg,
@@ -1360,7 +1377,7 @@ pub(crate) mod tests {
                     RaftClusterBusNode::new(raft, env, TokioRuntime::new(), BTreeMap::new());
                 assert_eq!(node.who(), None);
                 node.set_name("1".repeat(40));
-                node.set_address(PeerEndpoint::new("one", 1));
+                node.set_address(("one".to_owned(), 7001));
                 node.ask_first(OURS.map(NodeId).into(), true);
                 let effects = node.start(Monotonic::ZERO);
                 node.tell(effects);
@@ -1389,7 +1406,7 @@ pub(crate) mod tests {
             assert_eq!(names(&who), OURS.map(NodeId).into());
             assert_eq!(
                 who.members[&NodeId(1)].place,
-                Some(PeerEndpoint::new("one", 1))
+                Some(PeerEndpoint::new("one", 17_001))
             );
 
             let first_part = first_part(3, 1..=5);
@@ -1477,6 +1494,11 @@ pub(crate) mod tests {
         PeerEndpoint::new("127.0.0.1", port)
     }
 
+    /// The address of a node that listens for the others at this place.
+    pub(crate) fn address_of(PeerEndpoint { host, port }: &PeerEndpoint) -> Address {
+        (host.clone(), port - 10_000)
+    }
+
     pub(crate) fn id(name: u64) -> NodeId {
         node_id_from_announce(&name.to_string().repeat(40))
     }
@@ -1508,6 +1530,7 @@ pub(crate) mod tests {
                 RaftClusterBusNode::new(raft, env, rt, peers)
             };
             let [before, now] = [17_001, 17_005].map(|port| PeerEndpoint::new("one", port));
+            let address = ("one".to_owned(), 7005);
             let (mut other, handle) = node(2, BTreeMap::from([(id(1), before.clone())]));
             other.set_name("2".repeat(40));
             let mut inbox = other.inbox_rx.take().unwrap();
@@ -1517,12 +1540,13 @@ pub(crate) mod tests {
             assert_eq!(other.places_of(id(1)), std::slice::from_ref(&before));
 
             let (mut node, _handle) = node(1, BTreeMap::from([(id(2), place)]));
-            node.set_address(now.clone());
+            node.set_address(address.clone());
             node.ask_first([id(2)].into(), false);
             node.call_the_roll(Monotonic::ZERO);
             let question = inbox.recv().await.unwrap();
             assert!(other.take(question, Monotonic::ZERO).is_none());
             assert_eq!(other.places_of(id(1)), [now, before]);
+            assert_eq!(other.addresses(Monotonic::ZERO), [(id(1), address)]);
         });
     }
 
@@ -1564,7 +1588,7 @@ pub(crate) mod tests {
                     leader_commit: 0,
                 },
                 envelope: Envelope {
-                    address: Some(second.clone()),
+                    address: Some(address_of(&second)),
                     ..Envelope::default()
                 },
             };
