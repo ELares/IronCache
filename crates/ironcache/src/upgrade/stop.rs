@@ -1,20 +1,25 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What a signal does to `ironcache upgrade`: Ctrl-C, `kill`, or a terminal or an SSH session that is gone.
 //!
-//! - Before the server is held up, it ends the command, as it ends any program.
+//! - Before the server is held up, it ends the command, as it ends any program. Only the new program is removed again.
 //! - Then the server has to get its writes and its save policy back first, and the upgrade is called off.
 //! - Once the programs are swapped, the command goes on until one of them runs as it should, the new one or the old one,
 //!   also if nobody is there any more to see it. A second Ctrl-C ends it all the same, and leaves everything as it is.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::task::Poll;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::watch;
 
-/// The exit code of a command that was ended by Ctrl-C.
-const INTERRUPTED: i32 = 130;
+/// Those that end a program, and that can be heard.
+const SIGNALS: [(&str, SignalKind); 3] = [
+    ("SIGINT", SignalKind::interrupt()),
+    ("SIGTERM", SignalKind::terminate()),
+    ("SIGHUP", SignalKind::hangup()),
+];
 
 /// Whether somebody wants the upgrade to stop, and whether it still can.
 #[derive(Debug, Clone, Default)]
@@ -27,8 +32,19 @@ pub struct Stop {
 struct State {
     /// Somebody wants it to stop.
     is_asked: bool,
+    so_far: SoFar,
+}
+
+/// How far the upgrade has come.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SoFar {
+    /// Nobody has noticed anything.
+    #[default]
+    Nothing,
+    /// The server is held up.
+    HeldUp,
     /// The programs are swapped.
-    is_late: bool,
+    Swapped,
 }
 
 impl Stop {
@@ -41,12 +57,12 @@ impl Stop {
         }
     }
 
-    /// The server is about to be held up. From now on, a signal no longer ends the command by itself.
-    pub(super) fn begin(&self) {
+    /// Listen to signals from now on. If one ends the command at once, the file `staged` is removed.
+    pub(super) fn begin(&self, staged: PathBuf) {
         if !self.hears_signals {
             return;
         }
-        if let Err(e) = self.hear_signals() {
+        if let Err(e) = self.hear_signals(staged) {
             tracing::warn!(
                 error = %e,
                 "upgrade: a signal will end this command at once, and the server will hold up its \
@@ -55,42 +71,41 @@ impl Stop {
         }
     }
 
-    fn hear_signals(&self) -> io::Result<()> {
+    fn hear_signals(&self, staged: PathBuf) -> io::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .build()?;
         let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
         let signals = {
             let _context = runtime.enter();
-            let all = [
-                ("SIGINT", SignalKind::interrupt()),
-                ("SIGTERM", SignalKind::terminate()),
-                ("SIGHUP", SignalKind::hangup()),
-            ];
-            let heard = all.into_iter().filter(|(_, kind)| !ignores(&status, *kind));
-            let heard = heard.map(|(name, kind)| Ok((name, signal(kind)?)));
+            let heard = SIGNALS.into_iter();
+            let heard = heard.filter(|(_, kind)| !ignores(&status, *kind));
+            let heard = heard.map(|(name, kind)| Ok((name, kind, signal(kind)?)));
             heard.collect::<io::Result<Vec<_>>>()?
         };
         let stop = self.clone();
-        let hear = move || runtime.block_on(stop.hear(signals));
+        let hear = move || runtime.block_on(stop.hear(signals, staged));
         std::thread::Builder::new()
             .name("signals".to_owned())
             .spawn(hear)?;
         Ok(())
     }
 
-    async fn hear(self, mut signals: Vec<(&'static str, Signal)>) {
+    async fn hear(self, mut signals: Vec<(&'static str, SignalKind, Signal)>, staged: PathBuf) {
         loop {
             let next = std::future::poll_fn(|cx| {
                 let mut signals = signals.iter_mut();
-                let come = signals.find_map(|(name, signal)| {
+                let come = signals.find_map(|(name, kind, signal)| {
                     let has_come = signal.poll_recv(cx).is_ready();
-                    has_come.then_some(*name)
+                    has_come.then_some((*name, *kind))
                 });
                 come.map_or(Poll::Pending, Poll::Ready)
             });
-            if self.ask(next.await) {
-                std::process::exit(INTERRUPTED);
+            let (name, kind) = next.await;
+            if self.ask(name) {
+                let _ = std::fs::remove_file(staged);
+                // What a shell says of a program that this signal has ended.
+                std::process::exit(128 + kind.as_raw_value());
             }
         }
     }
@@ -102,21 +117,25 @@ impl Stop {
             before = *state;
             state.is_asked = true;
         });
-        match (before.is_late, before.is_asked) {
-            (false, false) => tracing::warn!(
+        match (before.so_far, before.is_asked) {
+            (SoFar::Nothing, _) => {
+                tracing::warn!(signal, "upgrade: ended by a signal; nothing was changed");
+                return true;
+            }
+            (SoFar::HeldUp, false) => tracing::warn!(
                 signal,
                 "upgrade: called off by a signal; the server gets back what was taken from it"
             ),
             // It is on its way.
-            (false, true) => (),
-            (true, false) => tracing::warn!(
+            (SoFar::HeldUp, true) => (),
+            (SoFar::Swapped, false) => tracing::warn!(
                 signal,
                 "upgrade: a signal to stop, but the programs are swapped already; this command goes \
                  on until one of them runs as it should (a second Ctrl-C ends it at once)"
             ),
             // One that has lost its terminal can get two of these.
-            (true, true) if signal == "SIGHUP" => (),
-            (true, true) => {
+            (SoFar::Swapped, true) if signal == "SIGHUP" => (),
+            (SoFar::Swapped, true) => {
                 tracing::error!(
                     signal,
                     "upgrade: ended by a second signal; nobody looks any more whether the server is \
@@ -134,11 +153,23 @@ impl Stop {
         let _ = self.state.subscribe().wait_for(|it| it.is_asked).await;
     }
 
+    /// The server is about to be held up. Returns whether nobody wants the upgrade to stop. From then on, the server has to
+    /// get something back first.
+    pub(super) fn may_hold_up(&self) -> bool {
+        self.goes_on(SoFar::HeldUp)
+    }
+
     /// The programs are about to be swapped. Returns whether nobody wants the upgrade to stop. After that it is too late.
     pub(super) fn may_swap(&self) -> bool {
+        self.goes_on(SoFar::Swapped)
+    }
+
+    fn goes_on(&self, so_far: SoFar) -> bool {
         self.state.send_if_modified(|state| {
-            state.is_late = !state.is_asked;
-            state.is_late
+            if !state.is_asked {
+                state.so_far = so_far;
+            }
+            !state.is_asked
         })
     }
 }
@@ -158,12 +189,19 @@ mod tests {
     #[test]
     fn a_signal_stops_the_upgrade_as_long_as_that_is_possible() {
         let stop = Stop::default();
+        assert!(stop.ask("SIGHUP"));
+        // The process ends a moment later. Until then nothing must happen to the server.
+        assert!(!stop.may_hold_up());
+
+        let stop = Stop::default();
+        assert!(stop.may_hold_up());
         assert!(!stop.ask("SIGINT"));
         // Ctrl-C twice in a row: the server has to get its writes back all the same.
         assert!(!stop.ask("SIGINT"));
         assert!(!stop.may_swap());
 
         let stop = Stop::default();
+        assert!(stop.may_hold_up());
         assert!(stop.may_swap());
         assert!(!stop.ask("SIGHUP"));
         assert!(!stop.ask("SIGHUP"));

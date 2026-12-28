@@ -192,6 +192,7 @@ impl Service {
         };
         let policy = within::<_, AskError>(Duration::from_secs(5), ask).unwrap();
         assert_eq!(policy, ["save", "900 1"]);
+        assert!(!self.dir.join("ironcache.new").exists());
     }
 
     /// Install `version` with `ironcache upgrade`.
