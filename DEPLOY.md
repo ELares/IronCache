@@ -992,7 +992,9 @@ that is about to move to that node, and `[5-<-<id>]` for one that is about to co
 - If slots do not arrive, the log of the new node says why it can't copy them, and the log of the old node
   why it does not give them away. Until then the old one goes on with them.
 - The new node needs memory for the keys. If it has too little (`maxmemory`), it evicts keys as usual, and these can be some
-  that have just arrived.
+  that have just arrived. If it may not evict anything (`maxmemory-policy noeviction`), it removes what it has of these slots
+  so far, so that its own clients can go on writing, says so in its log, and tries it again after a pause. The old node goes on
+  with them until then.
 - The new node has the keys only in its memory at first, like everything that clients write, and the old one removes its
   own. So send a `BGSAVE` to the new node when the slots are there. Its replicas copy the keys, too, but after a large move
   they may need a while.

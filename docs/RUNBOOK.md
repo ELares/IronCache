@@ -620,6 +620,9 @@ indexed below with the file that emits them. Message text is verbatim.
   same slots: this node was started again while they were on their way, or somebody has called the move off just before. Then
   nothing is lost. Otherwise this node had keys that did not belong to it, and they were in its last snapshot only: see
   [Keys that nobody can reach](#keys-that-nobody-can-reach).
+- WARN `ironcache: this node has no room for the slots that are about to move here: it is over maxmemory, and may not evict
+  anything. It has removed what it had of them so far, and tries it again after a pause. The other node goes on with them`
+  (fields `shard`, `node`, `pause`) -> see [Slots do not arrive at their new node](#slots-do-not-arrive-at-their-new-node).
 - WARN `ironcache: another node does not get the slots yet that are about to move there from this one. This node goes on with
   them, and tries it again` (fields `to`, `why`) -> it says so again only if the reason changes. See
   [Slots do not arrive at their new node](#slots-do-not-arrive-at-their-new-node).
@@ -801,7 +804,10 @@ long after `CLUSTER REBALANCE APPLY`, `MIGRATESLOTS`, or `SETSLOT`. The owner go
 is time.
 1. Look at the log of the new node. `ironcache: this shard can't copy from the other node now, and tries again` says why it gets
    nothing. Mostly it can't reach the replication port of the owner (its port + 20000). With `this node has ... databases`,
-   that is the number of the owner, and the new node needs the same (`databases`).
+   that is the number of the owner, and the new node needs the same (`databases`). `ironcache: this node has no room for the slots
+   that are about to move here` says what it means. Give the new node more memory (`CONFIG SET maxmemory`), or call the move
+   off (step 5). It tries it again by itself, but after a while only every 5 minutes. If you do not want to wait, call the move
+   off and begin it again.
 2. If it does copy, large slots take their time. `CLUSTER COUNTKEYSINSLOT <slot>` on both nodes shows how far it is. (Do not
    ask all the time: with 10 million keys on a shard, its other clients wait for about a second.)
 3. Look at the log of the owner. `ironcache: another node does not get the slots yet ...` says what has gone wrong at the end.

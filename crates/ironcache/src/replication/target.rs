@@ -37,6 +37,7 @@ use super::{
     MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, dial, in_time, read_block,
     unix_now, unknown,
 };
+use crate::coordinator;
 use crate::locks::{self, Access, Held, LockSet};
 use crate::serve::ShardStoreImpl;
 
@@ -49,6 +50,11 @@ const SILENT: u32 = 10;
 /// How long to wait before trying to connect again: this at first, and every time twice as long.
 const SHORTEST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(1);
+
+/// The same if this node had no room for what it wants to copy. Most likely it has none the next time either, and both nodes
+/// go through all of that again.
+const SHORTEST_PAUSE_WHEN_FULL: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE_WHEN_FULL: Duration = Duration::from_secs(300);
 
 /// What this node copies.
 #[derive(Debug, Clone)]
@@ -149,6 +155,8 @@ pub(super) async fn copy(shard: Rc<Shard>, what: What, mut stop: watch::Receiver
                 stop: stop_these.subscribe(),
                 session: None,
                 has_begun: false,
+                is_full: false,
+                pause_when_full: SHORTEST_PAUSE_WHEN_FULL,
             };
             running.spawn_local(stream.run());
         }
@@ -196,6 +204,12 @@ struct Stream {
     session: Option<(Session, u64)>,
     /// Whether anything of this copy may be here.
     has_begun: bool,
+    /// This node has no room for all of it. A part of it is good for nothing, and as long as it is here, the clients of this
+    /// node can't write anything, so it has to go. But the other node may be about to hand over the slots, because this one
+    /// has said that it has everything. So nothing goes before that one has agreed to begin from scratch.
+    is_full: bool,
+    /// How long to wait after that, before this node tries it again.
+    pause_when_full: Duration,
 }
 
 /// Why a connection is over.
@@ -206,6 +220,10 @@ enum End {
     OtherCount(u32),
     /// Something is wrong with it. The next one may be better.
     Broken(io::Error),
+    /// This node has no room for all of it.
+    Full,
+    /// So it has removed what it had.
+    GaveUp,
 }
 
 impl From<io::Error> for End {
@@ -249,23 +267,42 @@ impl Stream {
                 }
                 Err(end) => end,
             };
-            match end {
+            let (shard, node) = (self.shard.index, self.what.node());
+            let how_long = match end {
                 End::Stopped => return None,
                 End::OtherCount(count) => return Some(count),
                 End::Broken(why) => {
                     let why = why.to_string();
                     if why != reason {
-                        let (shard, node) = (self.shard.index, self.what.node());
                         tracing::warn!(shard, node, %why, "ironcache: this shard can't copy from the other node now, and tries again");
                         reason = why;
                     }
+                    let twice = LONGEST_PAUSE.min(2 * pause);
+                    std::mem::replace(&mut pause, twice)
                 }
-            }
+                End::Full => {
+                    self.is_full = true;
+                    self.session = None;
+                    continue;
+                }
+                End::GaveUp => {
+                    let pause = self.pause_when_full;
+                    tracing::warn!(
+                        shard,
+                        node,
+                        ?pause,
+                        "ironcache: this node has no room for the slots that are about to move here: it is over maxmemory, and \
+                         may not evict anything. It has removed what it had of them so far, and tries it again after a pause. \
+                         The other node goes on with them"
+                    );
+                    self.pause_when_full = LONGEST_PAUSE_WHEN_FULL.min(2 * pause);
+                    pause
+                }
+            };
             tokio::select! {
                 () = until(&mut stop) => return None,
-                () = sleep(pause) => {}
+                () = sleep(how_long) => {}
             }
-            pause = LONGEST_PAUSE.min(2 * pause);
         }
     }
 
@@ -416,6 +453,9 @@ impl Copying<'_> {
         if !goes_on {
             self.begin().await?;
         }
+        if take(&mut self.stream.is_full) {
+            return Err(End::GaveUp);
+        }
         let mut decoder = Decoder::default();
         let mut silent = 0;
         // Clients had their turn after so many bytes.
@@ -511,6 +551,15 @@ impl Copying<'_> {
         Ok(())
     }
 
+    /// Make room for so many bytes, as before a command of a client. A replica needs none of this: it has what its primary
+    /// has. Returns whether they may be added.
+    fn make_room(&self, bytes: u64) -> bool {
+        match self.stream.what {
+            What::Everything { .. } => true,
+            What::Slots { .. } => coordinator::make_room(&self.stream.shard.ctx, bytes),
+        }
+    }
+
     /// Whether all keys of this shard come from the other one.
     fn is_alone(&self) -> bool {
         let is_replica = matches!(self.stream.what, What::Everything { .. });
@@ -536,8 +585,7 @@ impl Copying<'_> {
                 }
                 Message::Change(change) => self.unit.push(change),
                 Message::Complete { position, after } => {
-                    self.apply(true).await?;
-                    self.applied = decoder.taken();
+                    self.apply(true, decoder.taken()).await?;
                     // If this node stood still, that may be long ago.
                     self.complete(position, after.clamp(self.asked_after, now));
                     self.say_position().await?;
@@ -556,20 +604,24 @@ impl Copying<'_> {
             None => STEP as u64,
         };
         if decoder.taken() - self.applied >= most {
-            self.apply(false).await?;
-            self.applied = decoder.taken();
+            self.apply(false, decoder.taken()).await?;
         }
         Ok(())
     }
 
-    /// Apply what has come of the unit. Clients see the shard as it was before that, or as it is afterwards. `is_all`:
-    /// the unit is complete with this.
-    async fn apply(&mut self, is_all: bool) -> Result<(), End> {
+    /// Apply what has come of the unit, up to so many bytes. Clients see the shard as it was before that, or as it is
+    /// afterwards. `is_all`: the unit is complete with this.
+    async fn apply(&mut self, is_all: bool, up_to: u64) -> Result<(), End> {
         let unit = take(&mut self.unit);
+        let bytes = up_to.saturating_sub(std::mem::replace(&mut self.applied, up_to));
         if unit.is_empty() {
             return Ok(());
         }
         let turn = self.turn().await?;
+        if !self.make_room(bytes) {
+            self.stream.shard.follow_up(&turn);
+            return Err(End::Full);
+        }
         if let Some(link) = self.link.as_ref().filter(|_| !is_all) {
             // From now on until the end of the unit, this is not what the other shard had at any moment.
             if unit
@@ -630,6 +682,7 @@ impl Copying<'_> {
             return;
         }
         self.stream.session = Some((self.session.clone(), position));
+        self.stream.pause_when_full = SHORTEST_PAUSE_WHEN_FULL;
         let (shard, node) = (self.stream.shard.index, self.stream.what.node());
         tracing::info!(shard, node, "ironcache: this shard has a complete copy now");
     }
@@ -664,7 +717,7 @@ mod tests {
     use super::super::{is_current, is_incomplete, may_read};
     use super::*;
     use crate::test_log::begin_log;
-    use crate::test_shard::{LONG, until};
+    use crate::test_shard::{Client, LONG, until};
     use crate::test_support::{PRIMARY, REPLICA};
     use ironcache_raft::NodeId;
     use ironcache_repl::status::{NodeCopy, Point};
@@ -1054,6 +1107,110 @@ mod tests {
             source.until_closed().await;
             timeout(LONG, copying).await.unwrap().unwrap();
             assert_eq!(held(&shard), ["a=1", "b=2", "c=0", "d=0"]);
+        });
+    }
+
+    /// This node has the slot of `d`, and that of `a` is about to move here.
+    fn copies_a(shard: &Rc<Shard>, stop: &watch::Sender<bool>) -> JoinHandle<()> {
+        shard.map.give_slots(&[11298], REPLICA).unwrap();
+        shard.map.set_committed_epoch(6);
+        shard.map.move_slots(&[(&[15495], None, REPLICA)]).unwrap();
+        let what = What::Slots {
+            owner: PRIMARY.into(),
+            slots: [15495].into_iter().collect(),
+            as_of: 6,
+        };
+        spawn_local(copy(Rc::clone(shard), what, stop.subscribe()))
+    }
+
+    #[test]
+    fn a_node_without_room_for_the_slots_gives_them_up_for_a_while() {
+        with_a_primary(|shard, primary| async move {
+            let stop = watch::Sender::new(false);
+            let _copying = copies_a(&shard, &stop);
+            let mut client = Client::connect(&shard.ctx, &shard.inbox).await;
+            let value = "v".repeat(300_000);
+            let parts = ["a", "{a}1", "{a}2", "{a}3", "{a}4"].map(|key| put(key, &value));
+
+            // It makes room for them if it may, like for everything else.
+            assert_eq!(client.ask("SET d 1").await, "+OK");
+            assert_eq!(client.ask("CONFIG SET maxmemory 1mb").await, "+OK");
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source.send(&parts).await;
+            source.send(&[complete(5)]).await;
+            source.arrives(5).await;
+            let left = client.ask("DBSIZE").await;
+            assert!([":3", ":4", ":5"].contains(&&*left), "{left}");
+
+            // Every time it waits for twice as long. If all of it was here once, that begins again.
+            assert_eq!(client.ask("SET d 1").await, "+OK");
+            let noeviction = "CONFIG SET maxmemory-policy noeviction";
+            assert_eq!(client.ask(noeviction).await, "+OK");
+            let now = || shard.replication.now();
+            // The first one may still fit in as a whole.
+            let two = [&parts[..], &[complete(20)], &parts, &[complete(21)]].concat();
+            for (seconds, goes_well) in [(1, false), (2, true), (1, true)] {
+                source.send(&two).await;
+                source.until_closed().await;
+                // The owner has to agree first that this node begins from scratch.
+                source = primary.accept().await;
+                assert_eq!(source.hello.session, None);
+                source.welcome(1, 8, false).await;
+                source.until_closed().await;
+                let closed = now();
+                assert_eq!(client.ask("DBSIZE").await, ":1");
+                assert_eq!(client.ask("SET d 1").await, "+OK");
+
+                source = primary.accept().await;
+                let pause = now().saturating_duration_since(closed).as_secs_f64();
+                assert!((f64::from(seconds) - 0.1..3.5).contains(&pause), "{pause}");
+                assert_eq!(source.hello.session, None);
+                source.welcome(1, 8, false).await;
+                if goes_well {
+                    assert_eq!(client.ask("CONFIG SET maxmemory 0").await, "+OK");
+                    source.send(&parts).await;
+                    source.send(&[complete(9)]).await;
+                    source.arrives(9).await;
+                    assert_eq!(client.ask("DBSIZE").await, ":6");
+                    assert_eq!(client.ask("CONFIG SET maxmemory 1mb").await, "+OK");
+                }
+            }
+        });
+    }
+
+    /// This one has said that it has everything, so the owner may just have begun to hand over the slot.
+    #[test]
+    fn a_node_without_room_removes_nothing_on_its_own() {
+        with_a_primary(|shard, primary| async move {
+            let stop = watch::Sender::new(false);
+            let copying = copies_a(&shard, &stop);
+            let mut client = Client::connect(&shard.ctx, &shard.inbox).await;
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            let value = "v".repeat(300_000);
+            source
+                .send(&[put("a", &value), put("{a}1", "1"), complete(5)])
+                .await;
+            source.arrives(5).await;
+            let commands = [
+                "CONFIG SET maxmemory-policy noeviction",
+                "CONFIG SET maxmemory 100kb",
+            ];
+            for command in commands {
+                assert_eq!(client.ask(command).await, "+OK");
+            }
+            source.send(&[gone("{a}1"), complete(6)]).await;
+            source.until_closed().await;
+            for _ in 0..3 {
+                source = primary.accept().await;
+                assert_eq!(source.hello.session, None);
+                source.refuse(1, "it is about to go").await;
+                assert_eq!(held(&shard), ["a=vvvvv", "{a}1=1"]);
+            }
+            shard.map.give_slots(&[15495], REPLICA).unwrap();
+            until(|| copying.is_finished()).await;
+            assert_eq!(client.ask("EXISTS a").await, ":1");
         });
     }
 
