@@ -160,7 +160,14 @@ impl Client {
             };
         }
         let (cmd_upper, request) = (ascii_upper(self.request.command()), &self.request);
-        let has_moved = || replication::check(ctx, || LockSet::of_all([request])).err();
+        let touches = || LockSet::of_all([request]);
+        let has_moved = || match &ctx.raft {
+            // It has waited, so its slot may be at another node since the router has looked. That one has got
+            // what is here, too.
+            Some(_) => replication::check_slots(ctx, &touches()).err(),
+            // Slots only move by hand, and the router knows better who may use one meanwhile (`ASKING`).
+            None => replication::check(ctx, touches).err(),
+        };
         let refused = acl_enforce(user.as_deref(), &cmd_upper, request)
             .or_else(|| has_moved().map(Refusal::into_error))
             .or_else(|| write_guardrail(ctx, CommandClass::KeyedMulti, &cmd_upper, request));

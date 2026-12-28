@@ -553,6 +553,31 @@ mod tests {
         });
     }
 
+    /// The other node has it as well, and gives it to somebody there.
+    #[test]
+    fn whoever_waits_gets_nothing_out_of_a_slot_that_has_gone() {
+        with_slots_that_move(Others::Agree, async |node| {
+            let mut waits = Client::connect(&node.shard.ctx, &node.shard.inbox).await;
+            waits.send("BLPOP a 0").await;
+            assert!(waits.has_to_wait().await);
+            let mut target = node.target(&[A, B]).await;
+            target.left = 0;
+            // This push has begun before the writes are held up, and ends after that.
+            let first = is_writing("a").await;
+            node.client.send("RPUSH a 1").await;
+            assert!(node.client.has_to_wait().await);
+            let switch = node.switches();
+            until(|| node.is_holding_up().is_some()).await;
+            drop(first);
+            target.go_on_until(|| switch.is_finished()).await;
+            assert_eq!(node.client.reply().await, ":1");
+            assert_eq!(switch.await.unwrap(), Ok(()));
+            // The next command sees that there is something for those who wait.
+            assert_eq!(node.client.ask("SET c 1").await, "+OK");
+            assert_eq!(waits.reply().await, A_MOVED);
+        });
+    }
+
     /// The other node has everything, but here something is still going on that has begun before.
     #[test]
     fn a_node_finishes_everything_before_the_slots_go() {
