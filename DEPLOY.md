@@ -552,11 +552,10 @@ good cert live (the listener is never torn down), so re-issue a valid pair and `
 again.
 
 **Cluster bus (`cluster_tls`): still restart-only.** `SIGHUP` does not reload the
-intra-cluster cert. To rotate it, replace the cluster cert/key files and RESTART the
-node; in a cluster do a rolling restart (one node at a time, waiting for each to rejoin
-healthy). A node presenting a new cert signed by the same cluster CA is accepted by peers
-that have not yet rotated, so a rolling rotation needs no flag-day. See
-[`docs/TLS.md`](docs/TLS.md) for the full procedure.
+intra-cluster cert. To rotate it, replace the cluster cert/key files and restart the
+nodes, one after the other. That works as it is if the same CA has signed the new cert. A
+self-signed cert that all nodes share is its own CA, so all of them have to know the new one
+before the first node shows it: [`docs/TLS.md`](docs/TLS.md) section 4.2 has the steps.
 
 ---
 

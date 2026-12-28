@@ -223,8 +223,8 @@ pub use tls::{
 // transports. Behind the same `tls` feature (default ON).
 #[cfg(feature = "tls")]
 pub use tls::{
-    CLUSTER_TLS_SERVER_NAME, SecureStream, accept_cluster_tls, build_cluster_client_config,
-    connect_tls, constant_time_eq,
+    CLUSTER_TLS_SERVER_NAME, Judgement, SecureStream, accept_cluster_tls,
+    build_cluster_client_config, connect_tls, constant_time_eq, judge_cluster_certificate,
 };
 #[cfg(feature = "tls")]
 pub mod peer_auth;

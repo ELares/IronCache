@@ -41,8 +41,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor as RustlsAcceptor;
 use tokio_rustls::TlsConnector as RustlsConnector;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tokio_rustls::rustls::{self, ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::rustls::client::WebPkiServerVerifier;
+use tokio_rustls::rustls::client::danger::ServerCertVerifier as _;
+use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use tokio_rustls::rustls::{
+    self, AlertDescription, CertificateError, ClientConfig, RootCertStore, ServerConfig,
+};
 use tokio_rustls::server::TlsStream;
 
 /// Errors building the TLS server configuration from the configured cert/key PEM.
@@ -508,6 +512,64 @@ fn load_root_store(path: &str) -> Result<RootCertStore, TlsConfigError> {
     Ok(roots)
 }
 
+/// How the other nodes of a cluster judge the certificate of a node ([`judge_cluster_certificate`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Judgement {
+    /// They accept it.
+    Good,
+    /// They refuse it now, for this reason. That can change with the time, or if they trust other authorities than this node.
+    NotNow(String),
+    /// They always refuse it, for this reason.
+    Never(String),
+}
+
+/// Look at the certificate in `cert_path`, which this node shows the others, as one of them does that trusts the
+/// authorities in `ca_path`.
+///
+/// A node with a certificate that is no good can reach the others, but none of them can reach it, and only their logs would
+/// say why.
+///
+/// # Errors
+///
+/// One of the files can't be read, or there is no certificate in it.
+pub fn judge_cluster_certificate(
+    cert_path: &str,
+    ca_path: &str,
+) -> Result<Judgement, TlsConfigError> {
+    let certs = load_certs(cert_path)?;
+    let roots = Arc::new(load_root_store(ca_path)?);
+    let verifier = WebPkiServerVerifier::builder(roots).build();
+    let verifier = verifier.map_err(|e| TlsConfigError::Pem {
+        path: ca_path.to_owned(),
+        reason: e.to_string(),
+    })?;
+    // The other certificates in the file lead from this one to an authority.
+    let (own, others) = (&certs[0], &certs[1..]);
+    let name = ServerName::try_from(CLUSTER_TLS_SERVER_NAME).expect("it is a good name");
+    let judgement = match verifier.verify_server_cert(own, others, &name, &[], UnixTime::now()) {
+        Ok(_) => Judgement::Good,
+        Err(rustls::Error::InvalidCertificate(why)) => match why {
+            // It is the second one if there is an authority of the same name, but with another key.
+            CertificateError::UnknownIssuer | CertificateError::BadSignature => {
+                Judgement::NotNow(format!("no authority in '{ca_path}' has signed it"))
+            }
+            CertificateError::ExpiredContext { .. }
+            | CertificateError::NotValidYetContext { .. } => Judgement::NotNow(why.to_string()),
+            // The library has no name of its own for this mistake, which is the most likely one.
+            CertificateError::Other(why) if why.to_string() == "CaUsedAsEndEntity" => {
+                Judgement::Never(
+                    "it is marked as that of an authority (CA:TRUE). `openssl req -x509` does that unless it is told \
+                     -addext \"basicConstraints=critical,CA:FALSE\""
+                        .to_owned(),
+                )
+            }
+            why => Judgement::Never(why.to_string()),
+        },
+        Err(why) => Judgement::Never(why.to_string()),
+    };
+    Ok(judgement)
+}
+
 /// A rustls server-certificate verifier that ACCEPTS any presented certificate, used ONLY for the
 /// intra-cluster dial when no cluster CA is configured ([`build_cluster_client_config`] with
 /// `ca_path = None`). The link is still encrypted; peer authentication is delegated to the
@@ -591,8 +653,32 @@ pub async fn accept_cluster_tls(
 ) -> io::Result<SecureStream> {
     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS server handshake timed out"))??;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS server handshake timed out"))?
+        .map_err(say_who_refuses)?;
     Ok(SecureStream::ServerTls(Box::new(tls)))
+}
+
+/// "Received fatal alert: `CertificateUnknown`" does not say whose certificate is no good, nor who thinks so.
+fn say_who_refuses(e: io::Error) -> io::Error {
+    use AlertDescription as Alert;
+    let said = e.get_ref().and_then(|e| e.downcast_ref());
+    let Some(rustls::Error::AlertReceived(alert)) = said else {
+        return e;
+    };
+    match alert {
+        Alert::BadCertificate
+        | Alert::UnsupportedCertificate
+        | Alert::CertificateRevoked
+        | Alert::CertificateExpired
+        | Alert::CertificateUnknown
+        | Alert::UnknownCA
+        // Somebody else has signed it.
+        | Alert::DecryptError => {
+            let text = format!("the other node refuses the certificate of this one ({alert:?})");
+            io::Error::new(e.kind(), text)
+        }
+        _ => e,
+    }
 }
 
 /// A node-to-node intra-cluster stream: either a plain TCP connection (the DEFAULT, cluster
@@ -735,7 +821,7 @@ impl AsyncWrite for SecureStream {
 mod tests {
     use super::*;
     use crate::both_ways::nothing_comes;
-    use crate::peer_auth::tests::{plain, tls};
+    use crate::peer_auth::tests::{plain, tcp, tls};
     use std::cell::Cell;
 
     // A throwaway self-signed test cert + key generated ONCE with openssl and pasted here, so the
@@ -1046,6 +1132,73 @@ mod tests {
                 assert!(from_other == vec![2; LEN] && from_one == vec![1; LEN]);
             }
         });
+    }
+
+    /// A certificate with its key. `node` and `next` are their own authorities, and so are those that have something that
+    /// makes them useless.
+    fn of_a_node(name: &str) -> String {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tls/cluster");
+        format!("{folder}/{name}.pem")
+    }
+
+    /// A node that trusts `authorities` connects to one that has the certificate `own`. What each of them says to that.
+    async fn connect(own: &str, authorities: &str) -> [io::Result<SecureStream>; 2] {
+        let acceptor = build_acceptor(own, own).unwrap();
+        let connector = build_cluster_client_config(Some(authorities), false).unwrap();
+        let (dialer, listener) = tcp().await;
+        let (dialer, listener) = tokio::join!(
+            connect_tls(&connector, dialer),
+            accept_cluster_tls(&acceptor, listener)
+        );
+        [dialer, listener]
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_certificate_is_judged_as_the_other_nodes_do_it() {
+        use Judgement::{Never, NotNow};
+        let both = ["node", "next"].map(|name| std::fs::read_to_string(of_a_node(name)).unwrap());
+        let both = temp_pem("both", &both.concat());
+        let both = both.to_string_lossy().into_owned();
+        let own = |name| (name, of_a_node(name));
+        for ((name, authorities), refused) in [
+            (own("node"), None),
+            (("node", both.clone()), None),
+            // This one is to take the place of the other.
+            (("next", both.clone()), None),
+            // It has not been signed by `root` itself, but by one in between, which is in its file.
+            (("signed", of_a_node("root")), None),
+            (
+                ("next", of_a_node("node")),
+                Some(NotNow("has signed it".to_owned())),
+            ),
+            (
+                ("node", of_a_node("../cert")),
+                Some(NotNow("has signed it".to_owned())),
+            ),
+            (own("expired"), Some(NotNow("expired".to_owned()))),
+            (own("later"), Some(NotNow("not valid yet".to_owned()))),
+            (own("authority"), Some(Never("CA:TRUE".to_owned()))),
+            (own("another-name"), Some(Never("my-ironcache".to_owned()))),
+            (own("for-clients"), Some(Never("server".to_owned()))),
+        ] {
+            let certificate = of_a_node(name);
+            let judgement = judge_cluster_certificate(&certificate, &authorities).unwrap();
+            let [dialer, listener] = connect(&certificate, &authorities).await;
+            let is_right = match (&judgement, &refused) {
+                (Judgement::Good, None) => dialer.is_ok() && listener.is_ok(),
+                (NotNow(why), Some(NotNow(part))) | (Never(why), Some(Never(part))) => {
+                    why.contains(part) && dialer.is_err()
+                }
+                _ => false,
+            };
+            assert!(is_right, "{name}: {judgement:?}, {dialer:?}");
+            if refused.is_some() {
+                let said = listener.unwrap_err().to_string();
+                let expected = "the other node refuses the certificate of this one";
+                assert!(said.starts_with(expected), "{name}: {said}");
+            }
+        }
+        std::fs::remove_file(both).unwrap();
     }
 
     #[test]

@@ -52,7 +52,11 @@
 #![forbid(unsafe_code)]
 
 use core::time::Duration;
+#[cfg(feature = "tls")]
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+#[cfg(feature = "tls")]
+use std::rc::Rc;
 use std::sync::Arc;
 
 use ironcache_clusterbus::PeerEndpoint;
@@ -993,9 +997,12 @@ pub async fn run_listener_secure<R>(
     R::Error: std::fmt::Display,
 {
     let mut trouble = links::Trouble::default();
+    #[cfg(feature = "tls")]
+    let refused = Rc::new(RefCell::new(links::Refused::default()));
     loop {
-        let stream = match rt.accept(&listener).await {
-            Ok((stream, _peer)) => stream,
+        #[cfg_attr(not(feature = "tls"), allow(unused_variables))]
+        let (stream, from) = match rt.accept(&listener).await {
+            Ok((stream, from)) => (stream, from.ip()),
             Err(why) => {
                 // There are too many open files, for example. That can be better again in a moment, and
                 // without this listener the node would be cut off from the others until its next start.
@@ -1016,6 +1023,8 @@ pub async fn run_listener_secure<R>(
         let rt2 = rt.clone();
         let node2 = node.clone();
         let security2 = security.clone();
+        #[cfg(feature = "tls")]
+        let refused = Rc::clone(&refused);
         rt.spawn_on_shard(async move {
             // SECURITY (PROD-3): wrap the accepted stream. When configured, the rustls SERVER
             // handshake + the shared-secret verification run here, BEFORE serve_conn reads a single
@@ -1026,13 +1035,21 @@ pub async fn run_listener_secure<R>(
                 None => ironcache_clusterbus::BusStream::<R>::Runtime(stream),
                 #[cfg(feature = "tls")]
                 Some(sec) => match sec.accept(stream.into()).await {
-                    Ok(secure) => ironcache_clusterbus::BusStream::<R>::Secure(secure),
-                    Err(e) => {
-                        // A failed TLS / secret handshake: drop the connection. Logged loudly so an
-                        // operator sees a rejected (possibly hostile, or misconfigured) peer.
-                        tracing::warn!(
-                            "raft cluster-bus: rejected inbound peer (secure handshake): {e}"
-                        );
+                    Ok(secure) => {
+                        refused.borrow_mut().end(from);
+                        ironcache_clusterbus::BusStream::<R>::Secure(secure)
+                    }
+                    Err(why) => {
+                        // It may be a stranger, or a node with other settings. That one tries it again
+                        // all the time.
+                        let why = why.to_string();
+                        if refused.borrow_mut().note(from, &why) {
+                            tracing::warn!(
+                                %from,
+                                why,
+                                "raft cluster-bus: the handshake with another node has failed"
+                            );
+                        }
                         return;
                     }
                 },
