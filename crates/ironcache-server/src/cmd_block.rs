@@ -394,13 +394,14 @@ fn try_bpop<S: Store>(
             // Absent: skip (the Null sentinel keeps scanning).
             RmwEntry::Vacant => keep(Value::Null),
             RmwEntry::OccupiedMut(mut o) => {
+                let th = o.thresholds();
                 let Some(list) = o.as_list_mut() else {
                     return wrong_type();
                 };
                 let popped = if left {
-                    list.pop_front()
+                    list.pop_front(&th)
                 } else {
-                    list.pop_back()
+                    list.pop_back(&th)
                 };
                 let Some(elem) = popped else {
                     // An empty list is never stored, so this is unreachable; skip defensively.

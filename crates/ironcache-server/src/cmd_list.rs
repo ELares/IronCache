@@ -223,6 +223,7 @@ fn pop_generic<S: Store>(
             keep(reply)
         }
         RmwEntry::OccupiedMut(mut o) => {
+            let th = o.thresholds();
             let Some(list) = o.as_list_mut() else {
                 return wrong_type();
             };
@@ -231,9 +232,9 @@ fn pop_generic<S: Store>(
                     // Single-element pop -> a bulk (the list is non-empty here, since an
                     // empty list is never stored).
                     let popped = if front {
-                        list.pop_front()
+                        list.pop_front(&th)
                     } else {
-                        list.pop_back()
+                        list.pop_back(&th)
                     };
                     let reply = popped.map_or(Value::Null, bulk);
                     finish_pop(list, key, db, front, reply)
@@ -244,9 +245,9 @@ fn pop_generic<S: Store>(
                     let mut out: Vec<Value> = Vec::with_capacity(n.min(list.len()));
                     for _ in 0..n {
                         let popped = if front {
-                            list.pop_front()
+                            list.pop_front(&th)
                         } else {
-                            list.pop_back()
+                            list.pop_back(&th)
                         };
                         match popped {
                             Some(e) => out.push(bulk(e)),
@@ -508,10 +509,11 @@ pub fn cmd_lrem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     store.rmw_mut(db, key, now, move |entry| match entry {
         RmwEntry::Vacant => keep(Value::Integer(0)),
         RmwEntry::OccupiedMut(mut o) => {
+            let th = o.thresholds();
             let Some(list) = o.as_list_mut() else {
                 return wrong_type();
             };
-            let removed = list.remove_matching(count, &element);
+            let removed = list.remove_matching(count, &element, &th);
             if removed == 0 {
                 return keep(Value::Integer(0));
             }
@@ -547,10 +549,11 @@ pub fn cmd_ltrim<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
         // LTRIM on a missing key is +OK (no-op).
         RmwEntry::Vacant => keep(Value::ok()),
         RmwEntry::OccupiedMut(mut o) => {
+            let th = o.thresholds();
             let Some(list) = o.as_list_mut() else {
                 return wrong_type();
             };
-            list.trim(start, stop);
+            list.trim(start, stop, &th);
             // Also when nothing had to go, as in Redis.
             record(EventClass::List, "ltrim", key, db);
             let action = if list.is_empty() {
@@ -600,6 +603,7 @@ fn move_generic<S: Store>(
     let moved = store.rmw_mut(db, src, now, move |entry| match entry {
         RmwEntry::Vacant => keep(Value::Null),
         RmwEntry::OccupiedMut(mut o) => {
+            let th = o.thresholds();
             let Some(list) = o.as_list_mut() else {
                 return wrong_type();
             };
@@ -607,9 +611,9 @@ fn move_generic<S: Store>(
                 return wrong_type();
             }
             let popped = if from_left {
-                list.pop_front()
+                list.pop_front(&th)
             } else {
-                list.pop_back()
+                list.pop_back(&th)
             };
             // Redis pushes before it says that it has popped, so its events come in this order.
             record_push(dst, db, to_left);
@@ -641,9 +645,9 @@ fn rotate_in_place<S: Store>(
                 return wrong_type();
             };
             let moved = if from_left {
-                list.pop_front()
+                list.pop_front(&th)
             } else {
-                list.pop_back()
+                list.pop_back(&th)
             };
             let Some(elem) = moved else {
                 // An empty list is never stored, so this is unreachable in practice;
@@ -783,6 +787,7 @@ pub fn cmd_lmpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
             // A missing key contributes nothing; keep scanning (reply None signals "skip").
             RmwEntry::Vacant => keep(Value::Null),
             RmwEntry::OccupiedMut(mut o) => {
+                let th = o.thresholds();
                 let Some(list) = o.as_list_mut() else {
                     // WRONGTYPE: the first EXISTING key is the wrong type -> error, no pop.
                     return wrong_type();
@@ -790,9 +795,9 @@ pub fn cmd_lmpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
                 let mut out: Vec<Value> = Vec::with_capacity(parsed.count.min(list.len()));
                 for _ in 0..parsed.count {
                     let popped = if left {
-                        list.pop_front()
+                        list.pop_front(&th)
                     } else {
-                        list.pop_back()
+                        list.pop_back(&th)
                     };
                     match popped {
                         Some(e) => out.push(bulk(e)),

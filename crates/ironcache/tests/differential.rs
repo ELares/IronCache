@@ -25,9 +25,9 @@
 //! NORMALIZATION / ALLOWLIST: some differences are correct-by-design, not bugs. Each is encoded as
 //! the step's [`Cmp`] policy (see the variants) and DOCUMENTED at the call site. The classes:
 //!   * server-identity replies (INFO/CLIENT/version/run_id/pid/port) -- never compared by value.
-//!   * `OBJECT ENCODING` names -- IronCache's encodings legitimately differ from Redis's
-//!     (e.g. it does not implement the `listpack -> quicklist` promotion names), so we assert the
-//!     reply is a NON-ERROR bulk, not its text.
+//!   * `OBJECT ENCODING` of strings: what a command has changed in place is `raw` in Redis, so in the
+//!     corpus we assert that the reply is a NON-ERROR bulk, not its text. For collections see
+//!     `a_collection_has_the_encoding_that_it_has_in_redis`.
 //!   * SCAN/HSCAN/... cursors -- the cursor is an opaque server-internal token; we compare the
 //!     RESP SHAPE (a 2-element array whose 2nd element is an array), not the cursor value.
 //!   * error replies -- we compare the error PREFIX/code (`WRONGTYPE`, `ERR`, ...), not the full
@@ -291,10 +291,7 @@ enum Cmp {
     /// either side is still a failure (the COMMAND must error on both).
     ErrorPrefix,
     /// `OBJECT ENCODING`: the reply must be a NON-ERROR bulk string on BOTH, but its TEXT is not
-    /// compared. IronCache's internal encodings (and their names) are an implementation detail that
-    /// legitimately differs from Redis's listpack/quicklist/intset/skiplist taxonomy; matching the
-    /// names would assert an implementation, not wire compatibility. We still assert the command
-    /// SUCCEEDS and returns a string on both, so a key with no encoding (error/nil) is caught.
+    /// compared, since a string that was changed in place is `raw` in Redis only.
     EncodingName,
     /// SCAN-family reply: a 2-element array `[cursor, elements]`. The CURSOR is an opaque,
     /// server-internal token (the two servers iterate their keyspaces differently), so we compare
@@ -2540,6 +2537,125 @@ fn a_collection_is_scanned_as_in_redis() {
         let theirs = scan(&mut theirs, "HSCAN hh", options).await;
         assert_eq!(scan(&mut ours, "HSCAN hh", options).await, theirs);
         assert_eq!(theirs.len(), 3_000);
+        drop(ours);
+        iron.shutdown_and_join().expect("ironcache shutdown");
+    });
+}
+
+/// Commands with which collections grow over each limit, and lose members again. The second word is the key.
+fn grow_and_shrink() -> Vec<String> {
+    let many = |from: usize, to: usize, of: &str| -> String {
+        (from..to)
+            .map(|n| of.replace('#', &format!("{n}")))
+            .collect()
+    };
+    let long = |len: usize| "x".repeat(len);
+    let element = format!(" #{}", long(97));
+    let elements = |from: usize, to: usize| many(100 + from, 100 + to, &element);
+    vec![
+        // Hashes.
+        format!("HSET h{}", many(0, 512, " f# v")),
+        "HSET h f1 w".to_owned(),
+        "HSET h more v".to_owned(),
+        format!("HDEL h{}", many(0, 511, " f#")),
+        format!("HSET h2 f {}", long(64)),
+        format!("HSET h2 {} v", long(64)),
+        format!("HSET h2 f {}", long(65)),
+        "HSET h2 f v".to_owned(),
+        format!("HSETNX h3 {} v", long(65)),
+        format!("HSET h4{}", many(0, 513, " f# v")),
+        "HSET h5 f 1 g 2".to_owned(),
+        "HPEXPIRE h5 1000000 FIELDS 1 f".to_owned(),
+        format!("HSET h5{}", many(0, 511, " f# v")),
+        // Sets.
+        format!("SADD s{}", many(0, 512, " #")),
+        "SADD s 5".to_owned(),
+        "SADD s 512".to_owned(),
+        format!("SREM s{}", many(1, 513, " #")),
+        format!("SADD s2{}", many(0, 127, " #")),
+        "SADD s2 a".to_owned(),
+        "SADD s2 b".to_owned(),
+        format!("SREM s2{} a", many(0, 127, " #")),
+        "SADD s3 007".to_owned(),
+        "SREM s3 007".to_owned(),
+        "SADD s3 7".to_owned(),
+        "SADD s3 a".to_owned(),
+        "SREM s3 a".to_owned(),
+        format!("SADD s3 {}", long(64)),
+        format!("SADD s3 {}", long(65)),
+        format!("SADD s4{}", many(0, 128, " m#")),
+        "SADD s4 more".to_owned(),
+        format!("SADD s5{} a", many(0, 128, " #")),
+        "SUNIONSTORE s6 s3 s4".to_owned(),
+        "SINTERSTORE s7 s5 s5".to_owned(),
+        "SDIFFSTORE s8 s5 s3".to_owned(),
+        // Sorted sets.
+        format!("ZADD z{}", many(0, 128, " 1 m#")),
+        "ZADD z 2 m1".to_owned(),
+        "ZADD z 1 more".to_owned(),
+        format!("ZREM z{}", many(0, 128, " m#")),
+        format!("ZADD z2 1 {}", long(64)),
+        format!("ZADD z2 1 {}", long(65)),
+        format!("ZADD z3{}", many(0, 129, " 1 m#")),
+        "ZRANGESTORE z4 z3 0 127".to_owned(),
+        "ZUNIONSTORE z5 1 z3".to_owned(),
+        // Lists of elements with 100 bytes: 75 have less than 8 KB in both, 90 have more.
+        format!("RPUSH l{}", elements(0, 75)),
+        format!("RPUSH l{}", elements(75, 90)),
+        format!("RPUSH l{}", elements(90, 200)),
+        // Half of the 8 KB are 40.
+        "LPOP l 155".to_owned(),
+        "LPOP l 10".to_owned(),
+        format!("LPUSH l0{}", elements(0, 200)),
+        "RPOP l0 155".to_owned(),
+        "RPOP l0 10".to_owned(),
+        format!("RPUSH l{}", elements(0, 200)),
+        "LTRIM l -45 -1".to_owned(),
+        "LTRIM l -35 -1".to_owned(),
+        format!("RPUSH l{}", elements(0, 200)),
+        format!("LSET l 0 {}", long(9_000)),
+        "LPOP l 190".to_owned(),
+        "LPOP l 10".to_owned(),
+        format!("RPUSH l2 a b {}", long(9_000)),
+        "LINSERT l2 BEFORE b c".to_owned(),
+        format!("LREM l2 0 {}", long(9_000)),
+        format!("RPUSH l3{}", " a".repeat(5_000)),
+        "LREM l3 -4900 a".to_owned(),
+        "CONFIG SET list-max-listpack-size 10".to_owned(),
+        "RPUSH l4 0 1 2 3 4 5 6 7 8 9".to_owned(),
+        "RPUSH l4 10".to_owned(),
+        "LTRIM l4 0 5".to_owned(),
+        "LTRIM l4 0 4".to_owned(),
+        "CONFIG SET list-max-listpack-size -2".to_owned(),
+    ]
+}
+
+/// Near the limits of a list ours says something else than Redis, which counts a few bytes more for each element,
+/// and is a `quicklist` as long as what is left is in more than one node. So the lists here are not near them.
+#[test]
+fn a_collection_has_the_encoding_that_it_has_in_redis() {
+    let Some(redis) = redis_or_skip("a_collection_has_the_encoding_that_it_has_in_redis") else {
+        return;
+    };
+    common::run(async {
+        let (iron, port) = common::boot(1);
+        let mut ours = common::Client::connect(port).await;
+        let mut theirs = common::Client::connect(redis.port).await;
+        let (mut different, mut seen) = (Vec::new(), BTreeMap::new());
+        for step in grow_and_shrink() {
+            assert_eq!(ours.ask(&step).await, theirs.ask(&step).await, "{step:.80}");
+            let key = step.split(' ').nth(1).expect("it names a key");
+            let command = format!("OBJECT ENCODING {key}");
+            let (ours, theirs) = (ours.ask(&command).await, theirs.ask(&command).await);
+            if ours != theirs {
+                different.push(format!("{step:.80}: {ours} instead of {theirs}"));
+            }
+            *seen.entry(theirs).or_insert(0) += 1;
+        }
+        assert!(different.is_empty(), "{}", different.join("\n"));
+        for name in "intset listpack listpackex hashtable skiplist quicklist".split(' ') {
+            assert!(seen.contains_key(&format!("${name}")), "{name}: {seen:?}");
+        }
         drop(ours);
         iron.shutdown_and_join().expect("ironcache shutdown");
     });
