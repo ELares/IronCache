@@ -44,10 +44,9 @@ it, and the plaintext hot path is byte-unchanged when it is off.
   (`crates/ironcache/src/cluster_bus.rs`, `warn_if_unauthenticated`). Either run the
   cluster on a trusted / isolated network, or set `cluster_secret` (and ideally
   `cluster_tls = on`) as below.
-- **The built-in `ironcache cli` sub-command is a plaintext WIP smoke client.** It
-  dials a bare TCP socket (`crates/ironcache/src/main.rs`, `cmd_cli`) and CANNOT talk
-  to a TLS-only listener. Use a Redis-compatible client with TLS (for example
-  `redis-cli --tls`) against a `tls = on` server.
+- **`ironcache cli` only asks a server whether it answers (`PING`), for health checks.**
+  For a server with `tls = on` it needs `--tls-ca` (see "Connect a client" below). For
+  all other commands use a Redis-compatible client with TLS, such as `redis-cli --tls`.
 - **The CLIENT listener hot-reloads its cert on `SIGHUP` (#563); the cluster bus does
   not yet.** Replace the configured `tls_cert_path` / `tls_key_path` files and send the
   node `SIGHUP` to rotate the client-listener cert with no restart and no dropped
@@ -146,9 +145,17 @@ AUTH still applies inside the TLS session:
 redis-cli --tls --cacert server.cert.pem -h my-ironcache -p 6379 -a "$PASSWORD" PING
 ```
 
-The built-in `ironcache cli` sub-command is plaintext-only (see the note above); use a
-TLS-capable Redis client for a `tls = on` server. `ironcache upgrade` does use TLS, if it knows how
-to recognize the server ([`docs/UPGRADE.md`](UPGRADE.md), `--tls-ca`).
+`ironcache upgrade` ([`docs/UPGRADE.md`](UPGRADE.md)) and `ironcache cli` need to know how to
+recognize the server, too. `--tls-ca` is the file with its certificate, or with that of the
+authority that has signed it. `--tls-name` is the name in the certificate, if that is not the host
+to connect to. `ironcache cli` is what the health check of a container can use, because the image
+has no other client. It ends with an error if the server does not answer:
+
+```sh
+ironcache cli -p 6379 --tls-ca /etc/ironcache/server.cert.pem --tls-name my-ironcache
+```
+
+Version 0.1.0 cannot do that yet.
 
 ## 3. Enable TLS on the cluster bus + replication
 

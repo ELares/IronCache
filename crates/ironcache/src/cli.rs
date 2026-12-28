@@ -7,6 +7,8 @@
 //! (ADR-0020 "convenience, not the primary dispatch").
 
 use clap::{Parser, Subcommand};
+use ironcache::client::tls_for;
+use ironcache_runtime::{ClientTls, TlsConfigError};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -103,10 +105,11 @@ pub struct Cli {
 pub enum Command {
     /// Run the cache server (the daemon). This is the default mode.
     Server,
-    /// Interactive client REPL (aliased by a `redis-cli` invocation).
+    /// Ask a server whether it answers (`PING`), for the health checks of containers. An error is an answer, too:
+    /// the server may want a login, or still be loading its data. For other commands use `redis-cli`.
     ///
-    /// The auto-generated short help is disabled so `-h` carries the redis-cli
-    /// meaning (host); use `--help` for help.
+    /// A program with the name `redis-cli` does the same.
+    // Without the short help, because `-h` is the host, as in redis-cli.
     #[command(disable_help_flag = true)]
     Cli {
         /// Host to connect to (redis-cli compatible `-h`).
@@ -115,6 +118,11 @@ pub enum Command {
         /// Port to connect to.
         #[arg(short = 'p', long, default_value_t = ironcache_config::DEFAULT_PORT)]
         port: u16,
+        #[command(flatten)]
+        tls: TlsArgs,
+        /// The command. It knows no other one.
+        #[arg(value_parser = ["PING"], ignore_case = true, default_value = "PING")]
+        ping: String,
         /// Print help.
         #[arg(long, action = clap::ArgAction::Help)]
         help: Option<bool>,
@@ -130,6 +138,41 @@ pub enum Command {
     /// minisign AUTHENTICITY once a public key is pinned #386, health-gate, auto-rollback).
     /// Operator-run + privileged; NOT a RESP surface.
     Upgrade(UpgradeArgs),
+}
+
+/// How to recognize a server that has `tls = "on"`.
+#[derive(Debug, clap::Args)]
+pub struct TlsArgs {
+    /// For a server with `tls = "on"`: connect with TLS, and make sure that it is the right server. In this PEM file is
+    /// the certificate of the server itself, or that of the authority which has signed it.
+    #[arg(id = "tls_ca", long = "tls-ca", value_name = "FILE")]
+    pub ca: Option<PathBuf>,
+
+    /// With `--tls-ca`: the name or the IP address that the certificate is for, if that is not the host in the address of
+    /// the server.
+    #[arg(
+        id = "tls_name",
+        long = "tls-name",
+        value_name = "NAME",
+        requires = "tls_ca"
+    )]
+    pub name: Option<String>,
+
+    /// Instead of `--tls-ca`: connect with TLS, and take any certificate. Whoever gets in between can read everything,
+    /// also a password.
+    #[arg(id = "tls_insecure_skip_verify", long = "tls-insecure-skip-verify")]
+    pub insecure_skip_verify: bool,
+}
+
+impl TlsArgs {
+    /// How to connect with the server at this address, `None` for without TLS.
+    ///
+    /// # Errors
+    /// The file is no good, or this is no name.
+    pub fn for_server(&self, address: &str) -> Result<Option<ClientTls>, TlsConfigError> {
+        let (ca, name) = (self.ca.as_deref(), self.name.as_deref());
+        tls_for(address, ca, name, self.insecure_skip_verify)
+    }
 }
 
 /// Arguments for `ironcache upgrade` (the #387 mechanism). `--binary` + `--sha256sums` are the v1
@@ -201,27 +244,16 @@ pub struct UpgradeArgs {
 
     /// The user to log in as, if that is not `default`. It needs `+ping +info +save +lastsave +client|pause
     /// +client|unpause +config|get +config|set`.
-    #[arg(long, value_name = "NAME", conflicts_with = "cluster")]
+    #[arg(long, value_name = "NAME")]
     pub user: Option<String>,
 
     /// Path to a file holding the password of this user (kept out of argv/logs; the password is read
     /// from this FILE, never passed on the command line).
-    #[arg(long, value_name = "PATH", conflicts_with = "cluster")]
+    #[arg(long, value_name = "PATH")]
     pub auth_file: Option<PathBuf>,
 
-    /// For a server with `tls = "on"`: connect with TLS, and make sure that it is the right server. In this PEM file is
-    /// the certificate of the server itself, or that of the authority which has signed it.
-    #[arg(long, value_name = "FILE", conflicts_with = "cluster")]
-    pub tls_ca: Option<PathBuf>,
-
-    /// With `--tls-ca`: the name or the IP address that the certificate is for, if that is not the host in
-    /// `--resp-addr`.
-    #[arg(long, value_name = "NAME", requires = "tls_ca")]
-    pub tls_name: Option<String>,
-
-    /// Instead of `--tls-ca`: connect with TLS, and take any certificate. Whoever gets in between can read the password.
-    #[arg(long, conflicts_with = "cluster")]
-    pub tls_insecure_skip_verify: bool,
+    #[command(flatten)]
+    pub tls: TlsArgs,
 
     /// How long (seconds) to wait for the restarted server to come back ready + on the expected
     /// version before failing the upgrade (and, by default, auto-rolling-back).
@@ -262,7 +294,7 @@ pub struct UpgradeArgs {
     /// place before it is stopped. The command can be broken off at any time: run again, it goes on where it was.
     /// None of the options above matter then, because they are about the server on this machine. How to log in at the
     /// nodes is in the inventory.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["user", "auth_file", "tls_ca", "tls_insecure_skip_verify"])]
     pub cluster: bool,
 
     /// With `--cluster`: a TOML file with all nodes of the cluster, also those without data. Each `[[node]]` has an

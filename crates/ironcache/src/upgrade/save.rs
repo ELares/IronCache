@@ -298,6 +298,7 @@ fn refusal_of(command: &'static str, e: AskError) -> SaveError {
 mod tests {
     use super::*;
     use crate::client::made_up::{self, Commands};
+    use ironcache_env::{Clock as _, SystemEnv};
 
     /// What to do with a server that follows these `scripts`, and the commands that it has got so far.
     fn fake_server(scripts: Vec<Vec<Vec<u8>>>) -> (SaveTarget, Commands) {
@@ -398,7 +399,12 @@ mod tests {
                 line(then),
             ];
             let (target, commands) = fake_server(vec![script]);
+            let env = SystemEnv::new();
+            let start = env.now();
             let out = LoopbackSaver.save_first(&target);
+            // Any earlier, it could be the same second again.
+            let waited = env.now().saturating_duration_since(start);
+            assert!(waited >= Duration::from_secs(1), "{waited:?}");
             let is_right = match &out {
                 Ok(SaveOutcome::Confirmed { last_save }) => confirmed && *last_save == 201,
                 Err(SaveError::NotAdvanced { before, after }) => {

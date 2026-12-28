@@ -145,8 +145,9 @@ ironcache check --config /etc/ironcache/ironcache.toml
   ports are `EXPOSE`d (metadata only).
 
 Because the image is distroless (no shell/curl), container health checks probe via
-the binary's own tiny TCP client (`ironcache cli -p 6379`); Kubernetes uses the
-HTTP `/livez` + `/readyz` endpoints directly.
+the binary's own tiny TCP client (`ironcache cli -p 6379`, with `tls=on` also
+`--tls-ca`, see [`docs/TLS.md`](docs/TLS.md)); Kubernetes uses the HTTP `/livez` +
+`/readyz` endpoints directly.
 
 Publish: pushing a `v*` tag triggers `.github/workflows/image.yml`, which builds
 the musl binaries (same reproducible recipe as `release.yml`), then `docker buildx`
@@ -525,7 +526,7 @@ what is and is NOT covered, the client side, and the rotation story) is
 (plaintext clients are rejected). Server-auth only: client identity is AUTH / ACL
 inside the session, NOT a client cert (no mTLS on the client port yet). In Helm,
 `tls.enabled=true` + the cert/key. Connect with a TLS-capable Redis client
-(`redis-cli --tls --cacert ...`); the built-in `ironcache cli` is plaintext-only.
+(`redis-cli --tls --cacert ...`). For health checks there is `ironcache cli --tls-ca ...`.
 
 ### Cluster TLS + the shared secret (bus + replication)
 

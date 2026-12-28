@@ -19,8 +19,9 @@ design hangs off it.
 ### One binary, six modes
 
 The clap subcommands (ADR-0020) are `server`, `cli`, `bench`, `check`, `config`,
-and `upgrade`. `server` is the daemon; `cli` is the interactive client (with a
-`redis-cli` alias); `bench` is the benchmark harness (#8), which is not built yet
+and `upgrade`. `server` is the daemon; `cli` asks a server whether it answers
+(`PING`), for health checks, also under the name `redis-cli` (an interactive client
+is not built yet); `bench` is the benchmark harness (#8), which is not built yet
 (the command ends with an error); `check` validates a data directory; `config`
 reads/edits the config file; `upgrade` self-updates with verified rollback (#83).
 This collapses Redis's six separate binaries [redis-separate-binaries-symlinks]

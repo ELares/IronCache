@@ -97,14 +97,13 @@ pub static malloc_conf: Option<&'static libc::c_char> = Some(unsafe {
 });
 
 fn main() -> anyhow::Result<()> {
-    // redis-cli argv[0] alias: forward to `cli` (ADR-0020). If invoked as
-    // `redis-cli`, we synthesize a `cli` invocation from the remaining args.
-    let argv0 = std::env::args().next().unwrap_or_default();
-    if cli::invoked_as_redis_cli(&argv0) {
-        return run_cli_alias();
+    // With the name `redis-cli` this program is `ironcache cli` (ADR-0020).
+    let mut words: Vec<_> = std::env::args_os().collect();
+    let name = words.first().map(|name| name.to_string_lossy());
+    if name.is_some_and(|name| cli::invoked_as_redis_cli(&name)) {
+        words.insert(1, "cli".into());
     }
-
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(words);
 
     // STRUCTURED LOGGING (OBSERVABILITY.md, #152): install ONE tracing subscriber at boot,
     // filtered by `--log-level`, BEFORE any operational log fires. The operational `tracing::*`
@@ -127,7 +126,9 @@ fn main() -> anyhow::Result<()> {
 
     match command {
         None | Some(Command::Server) => cmd_server(&cli),
-        Some(Command::Cli { host, port, .. }) => cmd_cli(host, *port),
+        Some(Command::Cli {
+            host, port, tls, ..
+        }) => cmd_cli(host, *port, tls),
         Some(Command::Bench) => cmd_bench(),
         Some(Command::Check) => cmd_check(&cli),
         Some(Command::Config) => cmd_config(&cli),
@@ -411,56 +412,29 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_cli(host: &str, port: u16) -> anyhow::Result<()> {
-    // PR-1: the interactive REPL is a documented WIP. We provide a minimal,
-    // non-interactive smoke client so the mode is real: connect, PING, print.
-    tracing::info!(host, port, "ironcache cli (WIP): connecting");
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let answer = rt.block_on(async {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut stream = tokio::net::TcpStream::connect((host, port))
-            .await
-            .with_context(|| format!("connecting to {host}:{port}"))?;
-        stream.write_all(b"*1\r\n$4\r\nPING\r\n").await?;
-        let mut buf = [0u8; 64];
-        let n = stream.read(&mut buf).await?;
-        anyhow::Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
-    })?;
+/// Ask a server whether it answers.
+fn cmd_cli(host: &str, port: u16, tls: &cli::TlsArgs) -> anyhow::Result<()> {
+    use ironcache::client::{AskError, Connection, Server, within};
+
+    let host = host.trim_matches(['[', ']']);
+    let address = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let server = Server {
+        tls: tls.for_server(&address).context("--tls-ca or --tls-name")?,
+        ..Server::at(&address)
+    };
+    let ping = async { Connection::open(&server).await?.ask(&["PING"]).await };
     // Health checks go by the exit code. An error is an answer, too: the server may want a login, or still
     // be loading its data, and that is no reason to restart it.
-    if !answer.starts_with(['+', '-']) {
-        anyhow::bail!("{host}:{port} did not answer the PING (this client cannot use TLS)");
+    match within(std::time::Duration::from_secs(10), ping) {
+        Ok(answer) => println!("+{answer}"),
+        Err(AskError::Refused(why)) => println!("-{why}"),
+        Err(e) => return Err(e).with_context(|| format!("{address} did not answer the PING")),
     }
-    print!("{answer}");
     Ok(())
-}
-
-fn run_cli_alias() -> anyhow::Result<()> {
-    // Forward the remaining args (after argv[0]) to `cli`. For PR-1 we map the
-    // common -h/-p flags; the full redis-cli flag surface lands with the REPL.
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut host = "127.0.0.1".to_owned();
-    let mut port = ironcache_config::DEFAULT_PORT;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--host" if i + 1 < args.len() => {
-                host.clone_from(&args[i + 1]);
-                i += 2;
-            }
-            "-p" | "--port" if i + 1 < args.len() => {
-                // Surface a parse error instead of silently falling back to 6379.
-                port = args[i + 1]
-                    .parse()
-                    .with_context(|| format!("invalid -p/--port value '{}'", args[i + 1]))?;
-                i += 2;
-            }
-            _ => i += 1,
-        }
-    }
-    cmd_cli(&host, port)
 }
 
 fn cmd_bench() -> anyhow::Result<()> {
@@ -683,13 +657,10 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         // From a file, which keeps the secret out of argv/logs.
         password: upgrade::read_auth_file(args.auth_file.as_deref())
             .context("reading the --auth-file password")?,
-        tls: client::tls_for(
-            &args.resp_addr,
-            args.tls_ca.as_deref(),
-            args.tls_name.as_deref(),
-            args.tls_insecure_skip_verify,
-        )
-        .context("--tls-ca or --tls-name")?,
+        tls: args
+            .tls
+            .for_server(&args.resp_addr)
+            .context("--tls-ca or --tls-name")?,
     };
 
     // Resolve the binary source: a LOCAL `--binary` + `--sha256sums`, or a REMOTE `--from-url` +
