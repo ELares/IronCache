@@ -12,7 +12,7 @@
 //! enters only as the `now` deadline basis (ADR-0003); the command layer converts
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
-use crate::cmd_util::{ascii_upper, parse_f64, parse_i64, parse_i64_strict};
+use crate::cmd_util::{ascii_upper, parse_f64, parse_i64};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
@@ -882,7 +882,7 @@ fn incr_by<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8], incr: 
             RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
                 return keep_err(ErrorReply::wrong_type());
             }
-            RmwEntry::Occupied(o) => match parse_i64_strict(o.as_bytes()) {
+            RmwEntry::Occupied(o) => match parse_i64(o.as_bytes()) {
                 Some(n) => n,
                 None => return keep_err(ErrorReply::not_an_integer()),
             },
@@ -937,7 +937,7 @@ pub fn cmd_incrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("incrby"));
     }
-    let Some(incr) = parse_i64_strict(&req.args[2]) else {
+    let Some(incr) = parse_i64(&req.args[2]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     incr_by(store, db, now, &req.args[1], incr)
@@ -954,7 +954,7 @@ pub fn cmd_decrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("decrby"));
     }
-    let Some(decr) = parse_i64_strict(&req.args[2]) else {
+    let Some(decr) = parse_i64(&req.args[2]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     // Negate the decrement; i64::MIN has no positive i64, so its negation overflows

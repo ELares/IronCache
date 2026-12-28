@@ -32,7 +32,7 @@
 
 use crate::cmd_hash::value_of_field;
 use crate::cmd_keyspace::remove_key;
-use crate::cmd_util::{ascii_upper, parse_f64, parse_i64};
+use crate::cmd_util::{ascii_upper, parse_i64, parse_score};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, key_slot};
@@ -313,7 +313,7 @@ impl Sort {
 fn to_number(weight: Option<&[u8]>) -> Result<f64, ErrorReply> {
     match weight {
         None | Some(b"") => Ok(0.0),
-        Some(text) => parse_f64(text).ok_or_else(ErrorReply::sort_not_numbers),
+        Some(text) => parse_score(text).ok_or_else(ErrorReply::sort_not_numbers),
     }
 }
 

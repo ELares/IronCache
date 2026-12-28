@@ -4,6 +4,7 @@
 //! modules do not each re-roll case-folding and integer parsing.
 
 use ironcache_protocol::ErrorReply;
+pub use ironcache_protocol::parse_i64;
 use ironcache_storage::{Store, UnixMillis, ValueRef};
 use std::collections::HashMap;
 
@@ -209,114 +210,6 @@ pub fn ascii_lower(b: &[u8]) -> Vec<u8> {
     b.iter().map(u8::to_ascii_lowercase).collect()
 }
 
-/// Parse a base-10 i64 from an argument the way Redis `string2ll` (src/util.c)
-/// does: an optional single leading `-` then one or more ASCII digits, with NO
-/// leading `+`, no whitespace, and no other characters. The FULL i64 range
-/// including i64::MIN is accepted (the magnitude is accumulated as u64 and the
-/// negative case allows up to `i64::MIN`). Returns `None` on any non-`[-]?digits`
-/// form or overflow (the caller maps `None` to the appropriate error).
-///
-/// `str::parse::<i64>` is NOT used because it accepts a leading `+`, which Redis
-/// rejects.
-#[must_use]
-pub fn parse_i64(arg: &[u8]) -> Option<i64> {
-    if arg.is_empty() {
-        return None;
-    }
-    let (neg, digits) = if arg[0] == b'-' {
-        (true, &arg[1..])
-    } else {
-        (false, arg)
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    let mut acc: u64 = 0;
-    for &b in digits {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    if neg {
-        // Allow a magnitude up to (i64::MAX as u64) + 1, which is exactly i64::MIN.
-        const MIN_MAGNITUDE: u64 = (i64::MAX as u64) + 1;
-        if acc > MIN_MAGNITUDE {
-            return None;
-        }
-        if acc == MIN_MAGNITUDE {
-            return Some(i64::MIN);
-        }
-        Some(-(acc as i64))
-    } else {
-        if acc > i64::MAX as u64 {
-            return None;
-        }
-        Some(acc as i64)
-    }
-}
-
-/// Parse a base-10 i64 with the FULL `string2ll` (src/util.c) canonical rule that
-/// Redis applies to the INCR/INCRBY existing value AND the increment argument
-/// (`getLongLongFromObjectOrReply` -> `string2ll` for string objects). Stricter
-/// than [`parse_i64`]: it ALSO rejects leading zeros (`"007"`), since `string2ll`
-/// requires the first digit to be `1..=9` unless the whole string is exactly `"0"`.
-///
-/// Accepts: `"0"`, `"-0"` (string2ll sets the negative flag then takes the lone-`0`
-/// path, so `"-0"` parses to `0`), a lone `1..=9` leading digit then digits, and a
-/// single leading `-`. The full i64 range including `i64::MIN` is accepted.
-///
-/// Rejects: empty, a lone `"-"`, a leading `"+"`, leading zeros (`"007"`),
-/// surrounding whitespace, a non-digit byte, any float form, and overflow.
-///
-/// This is the parser the numeric RMW commands MUST use for both operands so that a
-/// non-canonical stored string (e.g. an embstr `"007"` or `"3.14"`) is the
-/// not-an-integer error, matching Redis. (`parse_i64` is kept for the SET expire
-/// arg, whose Redis path is `getLongLongFromObjectOrReply` too but where the
-/// existing tests pin the looser behavior; the numeric commands need the strict
-/// leading-zero rejection, so they call this.)
-#[must_use]
-pub fn parse_i64_strict(arg: &[u8]) -> Option<i64> {
-    if arg.is_empty() {
-        return None;
-    }
-    let (neg, digits) = if arg[0] == b'-' {
-        (true, &arg[1..])
-    } else {
-        (false, arg)
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    // The lone "0" (and "-0", which string2ll accepts as 0) is the only form that
-    // may start with '0'. Any other leading zero is rejected.
-    if digits[0] == b'0' {
-        return if digits.len() == 1 { Some(0) } else { None };
-    }
-    let mut acc: u64 = 0;
-    for &b in digits {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    if neg {
-        const MIN_MAGNITUDE: u64 = (i64::MAX as u64) + 1;
-        if acc > MIN_MAGNITUDE {
-            return None;
-        }
-        if acc == MIN_MAGNITUDE {
-            return Some(i64::MIN);
-        }
-        Some(-(acc as i64))
-    } else {
-        if acc > i64::MAX as u64 {
-            return None;
-        }
-        Some(acc as i64)
-    }
-}
-
 /// Parse a float argument the way Redis `string2ld` (src/util.c) does for
 /// INCRBYFLOAT, returning `None` on any input Redis rejects as not-a-valid-float.
 ///
@@ -334,11 +227,9 @@ pub fn parse_i64_strict(arg: &[u8]) -> Option<i64> {
 ///   then rejects an infinite RESULT with the NaN-or-Infinity error, matching the
 ///   literal-`inf` argument path.
 ///
-/// DIVERGENCE (documented): a magnitude that OVERFLOWS to infinity on parse (e.g.
-/// `1e4000`) is rejected by Redis `string2ld` as not-a-valid-float (it sees
-/// `ERANGE` + `HUGE_VAL`), whereas here it parses to `f64::INFINITY` and is caught
-/// one step later by the result NaN-or-Infinity check. Either way the operation is
-/// rejected; only the error class differs at the extreme overflow edge.
+/// A magnitude that is too large for an `f64` (`1e4000`) becomes Infinity here. Redis's long double takes a
+/// little more, and then it is the same error or the one for the result. For the scores of a sorted set, see
+/// [`parse_score`].
 #[must_use]
 pub fn parse_f64(arg: &[u8]) -> Option<f64> {
     if arg.is_empty() {
@@ -365,33 +256,30 @@ pub fn parse_f64(arg: &[u8]) -> Option<f64> {
     Some(v)
 }
 
-/// Parse a ZSET SCORE the way Redis `zslParseRange` parses a range bound's float:
-/// `+inf`/`inf`/`+infinity` -> `+f64::INFINITY`, `-inf`/`-infinity` ->
-/// `-f64::INFINITY`, otherwise [`parse_f64`]. Used for score-range bounds (after the
-/// `(` exclusive prefix is stripped). Returns `None` on a non-float (the caller maps it
-/// to the byte-exact `min or max is not a float`). Distinct from [`parse_f64`] only in
-/// the explicit `inf` token spellings Redis's range parser accepts.
+/// Parse a number that is kept as an `f64`: the score of a member, a weight, or what SORT compares. As in Redis
+/// (`string2d`), it is a [`parse_f64`] that also refuses what is too large (`1e400`) or so small that it would
+/// become 0 (`1e-400`). The bounds of a range may be such numbers.
 #[must_use]
 pub fn parse_score(arg: &[u8]) -> Option<f64> {
-    let lower = ascii_lower(arg);
-    match lower.as_slice() {
-        b"+inf" | b"inf" | b"+infinity" | b"infinity" => Some(f64::INFINITY),
-        b"-inf" | b"-infinity" => Some(f64::NEG_INFINITY),
-        _ => parse_f64(arg),
-    }
+    let score = parse_f64(arg)?;
+    let digits = arg.split(|byte| matches!(byte, b'e' | b'E')).next()?;
+    let has_digit_from = |least| digits.iter().any(|byte| (least..=b'9').contains(byte));
+    let is_too_large = score.is_infinite() && has_digit_from(b'0');
+    let is_too_small = score == 0.0 && has_digit_from(b'1');
+    (!is_too_large && !is_too_small).then_some(score)
 }
 
 /// Parse one end of a ZSET SCORE range (ZRANGEBYSCORE / ZCOUNT / ZRANGE BYSCORE):
 /// a leading `(` marks an EXCLUSIVE bound, otherwise the bound is INCLUSIVE; the rest is
-/// a score parsed via [`parse_score`] (so `+inf`/`-inf`/`5`/`(5` all parse). Returns
-/// `None` on a malformed bound (the caller maps it to `min or max is not a float`).
+/// a [`parse_f64`] (so `+inf`/`-inf`/`5`/`(5` all parse). Returns `None` on a malformed
+/// bound (the caller maps it to `min or max is not a float`).
 #[must_use]
 pub fn parse_score_bound(arg: &[u8]) -> Option<ironcache_storage::ScoreBound> {
     use ironcache_storage::ScoreBound;
     if let Some(rest) = arg.strip_prefix(b"(") {
-        parse_score(rest).map(ScoreBound::exclusive)
+        parse_f64(rest).map(ScoreBound::exclusive)
     } else {
-        parse_score(arg).map(ScoreBound::inclusive)
+        parse_f64(arg).map(ScoreBound::inclusive)
     }
 }
 
@@ -564,54 +452,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_i64_accepts_canonical_forms_and_full_range() {
-        assert_eq!(parse_i64(b"0"), Some(0));
-        assert_eq!(parse_i64(b"5"), Some(5));
-        assert_eq!(parse_i64(b"-5"), Some(-5));
-        assert_eq!(parse_i64(b"9223372036854775807"), Some(i64::MAX));
-        // The full i64 range including i64::MIN (Redis string2ll parity).
-        assert_eq!(parse_i64(b"-9223372036854775808"), Some(i64::MIN));
-    }
-
-    #[test]
-    fn parse_i64_rejects_leading_plus_and_non_canonical() {
-        // Redis string2ll rejects a leading '+'.
-        assert_eq!(parse_i64(b"+5"), None);
-        assert_eq!(parse_i64(b""), None);
-        assert_eq!(parse_i64(b"-"), None);
-        assert_eq!(parse_i64(b" 5"), None);
-        assert_eq!(parse_i64(b"5 "), None);
-        assert_eq!(parse_i64(b"abc"), None);
-        assert_eq!(parse_i64(b"1.5"), None);
-        // Overflow past the i64 range.
-        assert_eq!(parse_i64(b"9223372036854775808"), None);
-        assert_eq!(parse_i64(b"-9223372036854775809"), None);
-    }
-
-    #[test]
-    fn parse_i64_strict_matches_string2ll_canonical_rule() {
-        // Accepts the canonical forms plus "-0" (string2ll parses "-0" as 0).
-        assert_eq!(parse_i64_strict(b"0"), Some(0));
-        assert_eq!(parse_i64_strict(b"-0"), Some(0));
-        assert_eq!(parse_i64_strict(b"5"), Some(5));
-        assert_eq!(parse_i64_strict(b"-5"), Some(-5));
-        assert_eq!(parse_i64_strict(b"9223372036854775807"), Some(i64::MAX));
-        assert_eq!(parse_i64_strict(b"-9223372036854775808"), Some(i64::MIN));
-        // Rejects leading zeros (the stricter-than-parse_i64 case), plus sign,
-        // whitespace, lone '-', floats, non-digits, and overflow.
-        assert_eq!(parse_i64_strict(b"007"), None);
-        assert_eq!(parse_i64_strict(b"+7"), None);
-        assert_eq!(parse_i64_strict(b" 7"), None);
-        assert_eq!(parse_i64_strict(b"7 "), None);
-        assert_eq!(parse_i64_strict(b"-"), None);
-        assert_eq!(parse_i64_strict(b""), None);
-        assert_eq!(parse_i64_strict(b"3.14"), None);
-        assert_eq!(parse_i64_strict(b"abc"), None);
-        assert_eq!(parse_i64_strict(b"9223372036854775808"), None);
-        assert_eq!(parse_i64_strict(b"-9223372036854775809"), None);
-    }
-
-    #[test]
     fn parse_f64_accepts_valid_floats() {
         assert_eq!(parse_f64(b"10.5"), Some(10.5));
         assert_eq!(parse_f64(b"0"), Some(0.0));
@@ -634,5 +474,31 @@ mod tests {
         assert_eq!(parse_f64(b"abc"), None);
         assert_eq!(parse_f64(b"nan"), None);
         assert_eq!(parse_f64(b"NaN"), None);
+    }
+
+    #[test]
+    fn a_score_has_to_fit() {
+        for (text, score) in [
+            (&b"1e308"[..], 1e308),
+            (b"1e-320", 1e-320),
+            (b"0e5", 0.0),
+            (b"-0.0E-999", -0.0),
+            (b"inf", f64::INFINITY),
+            (b"-Infinity", f64::NEG_INFINITY),
+        ] {
+            assert_eq!(parse_score(text), Some(score));
+        }
+        for text in [
+            &b"1e309"[..],
+            b"-1e400",
+            b"1e-400",
+            b"-0.01e-400",
+            b"nan",
+            b"",
+        ] {
+            assert_eq!(parse_score(text), None, "{}", String::from_utf8_lossy(text));
+        }
+        // The bound of a range does not have to fit.
+        assert!(parse_score_bound(b"(1e400").is_some());
     }
 }

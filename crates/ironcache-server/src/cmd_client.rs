@@ -5,7 +5,7 @@
 //! What it sees of the others, and how it reaches them, is in [`ironcache_observe::clients`]. The texts
 //! and the order of the checks are those of Redis 7.4.
 
-use crate::cmd_util::{ascii_upper, parse_i64_strict};
+use crate::cmd_util::{ascii_upper, parse_i64};
 use crate::command_stats::{command_name, command_number};
 use crate::conn::{ConnState, ReplyMode};
 use crate::dispatch::ServerContext;
@@ -191,8 +191,7 @@ fn list(ctx: &ServerContext, now_ms: u64, args: &[Bytes]) -> Result<Value, Error
         [option, ids @ ..] if option.eq_ignore_ascii_case(b"ID") && !ids.is_empty() => {
             let mut clients = Vec::new();
             for id in ids {
-                let id =
-                    parse_i64_strict(id).ok_or_else(|| ErrorReply::err("Invalid client ID"))?;
+                let id = parse_i64(id).ok_or_else(|| ErrorReply::err("Invalid client ID"))?;
                 clients.extend(by_id(ctx, id));
             }
             clients
@@ -312,13 +311,13 @@ impl<'a> Wanted<'a> {
             };
             match ascii_upper(option).as_slice() {
                 b"ID" => {
-                    let id = parse_i64_strict(value).filter(|&id| id > 0);
+                    let id = parse_i64(value).filter(|&id| id > 0);
                     let id =
                         id.ok_or_else(|| ErrorReply::err("client-id should be greater than 0"))?;
                     wanted.id = Some(id as u64);
                 }
                 b"MAXAGE" => {
-                    let age = parse_i64_strict(value).ok_or_else(|| {
+                    let age = parse_i64(value).ok_or_else(|| {
                         ErrorReply::err("maxage is not an integer or out of range")
                     })?;
                     if age <= 0 {
@@ -413,7 +412,7 @@ fn unblock(ctx: &ServerContext, id: &[u8], how: Option<&Bytes>) -> Result<Value,
             return Err(ErrorReply::err(message));
         }
     };
-    let id = parse_i64_strict(id).ok_or_else(ErrorReply::not_an_integer)?;
+    let id = parse_i64(id).ok_or_else(ErrorReply::not_an_integer)?;
     let was_waiting = by_id(ctx, id).is_some_and(|client| client.unblock(how));
     Ok(Value::Integer(i64::from(was_waiting)))
 }
@@ -431,7 +430,7 @@ fn pause<E: Clock>(
         Some(b"WRITE") => true,
         Some(_) => return Err(ErrorReply::err("CLIENT PAUSE mode must be WRITE or ALL")),
     };
-    let ms = parse_i64_strict(ms)
+    let ms = parse_i64(ms)
         .ok_or_else(|| ErrorReply::err("timeout is not an integer or out of range"))?;
     let Ok(ms) = u64::try_from(ms) else {
         return Err(ErrorReply::err("timeout is negative"));
@@ -533,7 +532,7 @@ fn tracking_options(
                     let message = "A client can only redirect to a single other client";
                     return Err(ErrorReply::err(message));
                 }
-                let id = parse_i64_strict(id).ok_or_else(ErrorReply::not_an_integer)?;
+                let id = parse_i64(id).ok_or_else(ErrorReply::not_an_integer)?;
                 let target = by_id(ctx, id).ok_or_else(|| {
                     ErrorReply::err("The client ID you want redirect to does not exist")
                 })?;

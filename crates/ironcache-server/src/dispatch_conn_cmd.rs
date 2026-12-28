@@ -4,8 +4,9 @@
 //! is a self-contained handler returning a RESP `Value`. The commands about clients are in
 //! [`crate::cmd_client`].
 
-use super::{ServerContext, ascii_upper, parse_int_arg};
+use super::{ServerContext, ascii_upper};
 use crate::cmd_client::client_name;
+use crate::cmd_util::parse_i64;
 use crate::conn::ConnState;
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
 
@@ -193,7 +194,7 @@ pub(crate) fn cmd_hello(ctx: &ServerContext, state: &mut ConnState, req: &Reques
     if idx < req.args.len() {
         // The version token is only consumed if it parses as a number; otherwise
         // it must be an option keyword (AUTH/SETNAME).
-        if let Some(ver) = parse_int_arg(&req.args[idx]) {
+        if let Some(ver) = parse_i64(&req.args[idx]) {
             new_proto = match ver {
                 2 => ProtoVersion::Resp2,
                 3 => ProtoVersion::Resp3,
@@ -201,8 +202,8 @@ pub(crate) fn cmd_hello(ctx: &ServerContext, state: &mut ConnState, req: &Reques
             };
             idx += 1;
         } else if !is_hello_option(&req.args[idx]) {
-            // A non-numeric, non-option first token is an unsupported version.
-            return Value::error(ErrorReply::noproto());
+            let error = "Protocol version is not an integer or out of range";
+            return Value::error(ErrorReply::err(error));
         }
     }
 
@@ -340,7 +341,7 @@ pub(crate) fn cmd_select(ctx: &ServerContext, state: &mut ConnState, req: &Reque
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("select"));
     }
-    let Some(idx) = parse_int_arg(&req.args[1]) else {
+    let Some(idx) = parse_i64(&req.args[1]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
     if idx < 0 || idx >= i64::from(ctx.databases) {

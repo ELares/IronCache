@@ -604,6 +604,70 @@ fn corpus() -> Vec<Step> {
     v.push(s(&["ZADD", "z:2", "1", "x", "2", "y"], Exact));
     v.push(s(&["ZMPOP", "1", "z:2", "MIN"], Exact));
 
+    // ----- NUMBERS -----
+    // How a score is written depends on what number it is, and not every text is one.
+    for score in [
+        "100000000",
+        "-100000000",
+        "1735300000000",
+        "1e16",
+        "4e18",
+        "5e18",
+        "-1.25e20",
+        "1e100",
+        "1e-7",
+        "0.00001",
+        "123456789.125",
+        "inf",
+        "1e400",
+        "1e-400",
+        "1e",
+        "nan",
+    ] {
+        v.push(s(&["ZADD", "num:z", score, score], Exact));
+        v.push(s(&["ZSCORE", "num:z", score], Exact));
+    }
+    v.push(s(&["ZSCAN", "num:z", "0"], Exact)); // a small one comes as a whole and in order
+    v.push(s(&["SET", "num:s", "text"], Exact));
+    v.push(s(&["RPUSH", "num:l", "a", "b"], Exact));
+    for number in [
+        "010",
+        "+5",
+        "-0",
+        " 5",
+        "1.5",
+        "x",
+        "",
+        "9223372036854775808",
+    ] {
+        for command in [
+            &["EXPIRE", "num:s", number][..],
+            &["SET", "num:s", "v", "EX", number],
+            &["GETEX", "num:s", "PX", number],
+            &["SETBIT", "num:s", number, "1"],
+            &["LPOP", "num:l", number],
+            &["LREM", "num:l", number, "a"],
+            &["SPOP", "num:none", number],
+            &["SORT", "num:l", "LIMIT", number, "1", "ALPHA"],
+            &["COPY", "num:s", "num:t", "DB", number],
+            &["HEXPIRE", "num:none", number, "FIELDS", "1", "f"],
+            &["HINCRBY", "num:none", "f", number],
+            &["SELECT", number],
+            &["SWAPDB", "0", number],
+            &["HELLO", number],
+        ] {
+            v.push(s(command, Exact));
+        }
+    }
+    v.push(s(&["HINCRBYFLOAT", "num:none", "f", "inf"], Exact));
+    // What does not fit is no score and no weight, but it can be the bound of a range.
+    v.push(s(&["ZINCRBY", "num:z", "1e400", "1e16"], Exact));
+    v.push(s(&["ZUNION", "1", "num:z", "WEIGHTS", "1e400"], Exact));
+    v.push(s(&["ZCOUNT", "num:z", "(-1e400", "1e400"], Exact));
+    v.push(s(&["ZCOUNT", "num:z", "-1e400", "(1e400"], Exact));
+    v.push(s(&["RPUSH", "num:large", "1", "1e400"], Exact));
+    v.push(s(&["SORT", "num:large"], Exact));
+
     // ----- BITMAPS -----
     v.push(s(&["SETBIT", "bit:1", "7", "1"], Exact));
     v.push(s(&["GETBIT", "bit:1", "7"], Exact));

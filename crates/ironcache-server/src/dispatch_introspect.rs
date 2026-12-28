@@ -5,7 +5,7 @@
 //! preserving relocation: the bodies are byte-identical to their former in-`dispatch.rs` definitions.
 
 use super::{ServerContext, ascii_upper};
-use crate::cmd_util::{parse_i64, parse_i64_strict};
+use crate::cmd_util::parse_i64;
 use crate::command_stats::{render_command_stats, render_error_stats};
 use crate::replication::replication_info;
 use crate::subcommands::{help, no_such, split, syntax_error};
@@ -25,7 +25,7 @@ pub(crate) fn cmd_slowlog(ctx: &ServerContext, req: &Request) -> Value {
     let (sub, args) = split(req);
     match (sub.as_slice(), args) {
         (b"GET", []) => slowlog_get(ctx, 10),
-        (b"GET", [count]) => match parse_i64_strict(count) {
+        (b"GET", [count]) => match parse_i64(count) {
             Some(count @ -1..) => slowlog_get(ctx, count),
             _ => Value::error(ErrorReply::err(
                 "count should be greater than or equal to -1",
@@ -209,7 +209,7 @@ fn parse_hotkeys_start(req: &Request) -> Result<ironcache_observe::HotkeysConfig
 
 /// Parse a non-negative decimal integer argument, or `None` if it is not a valid `u64`.
 fn parse_u64_arg(arg: &[u8]) -> Option<u64> {
-    core::str::from_utf8(arg).ok().and_then(|s| s.parse().ok())
+    parse_i64(arg)?.try_into().ok()
 }
 
 /// A zero-arg closure that yields the standard syntax error `Value` (for `ok_or_else`).

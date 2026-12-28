@@ -57,7 +57,7 @@ use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{UpperToken, ascii_upper};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
-use ironcache_protocol::{ErrorReply, Request, Value};
+use ironcache_protocol::{ErrorReply, Request, Value, parse_i64};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
@@ -181,22 +181,6 @@ fn bitpos_in_range(data: &[u8], target: u8, start_bit: u64, end_bit: u64) -> Opt
         bit += 1;
     }
     None
-}
-
-// ---------------------------------------------------------------------------
-// Shared argument parsing.
-// ---------------------------------------------------------------------------
-
-/// Parse a base-10 i64 bit/field offset or value argument the way Redis parses the
-/// bit-command integer arguments: via `string2ll` (src/util.c), the STRICT canonical
-/// rule that REJECTS leading zeros (`"007"`) and a lone leading `+`. The bit commands
-/// (SETBIT/GETBIT offset, BITCOUNT/BITPOS start/end, BITFIELD `#`/plain offset and
-/// SET/INCRBY value) all route their integer arguments through `string2ll`, so they
-/// use the same strict parser the numeric RMW commands do, NOT the looser SET-expire
-/// form. Returns `None` on any non-integer form (the caller maps `None` to the right
-/// error).
-fn parse_i64(arg: &[u8]) -> Option<i64> {
-    crate::cmd_util::parse_i64_strict(arg)
 }
 
 // ---------------------------------------------------------------------------

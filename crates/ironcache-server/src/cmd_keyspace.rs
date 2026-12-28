@@ -427,8 +427,8 @@ pub fn parse_copy(ctx: &ServerContext, db: u32, req: &Request) -> Result<(u32, b
         match crate::cmd_util::ascii_upper(option).as_slice() {
             b"DB" => {
                 let number = options.next().ok_or_else(ErrorReply::syntax_error)?;
-                dst_db = match parse_i64(number) {
-                    Some(n) if n >= 0 && n < i64::from(ctx.databases) => n as u32,
+                dst_db = match parse_i64(number).ok_or_else(ErrorReply::not_an_integer)? {
+                    n if n >= 0 && n < i64::from(ctx.databases) => n as u32,
                     _ => return Err(ErrorReply::select_out_of_range()),
                 };
             }

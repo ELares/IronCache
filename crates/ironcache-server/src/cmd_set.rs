@@ -248,19 +248,20 @@ pub fn cmd_spop<S: Store>(
     now: UnixMillis,
     req: &Request,
 ) -> Value {
-    if req.args.len() < 2 || req.args.len() > 3 {
+    if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("spop"));
     }
-    // The optional count: a negative count is the value-out-of-range error (SPOP, unlike
-    // SRANDMEMBER, does not accept a negative count).
+    if req.args.len() > 3 {
+        return Value::error(ErrorReply::syntax_error());
+    }
+    // The optional count. Unlike SRANDMEMBER, SPOP does not accept a negative one, and Redis has the
+    // same error for that and for what is no number.
     let count: Option<i64> = if req.args.len() == 3 {
-        match parse_i64(&req.args[2]) {
-            Some(n) if n < 0 => {
-                return Value::error(ErrorReply::value_out_of_range_must_be_positive());
-            }
-            Some(n) => Some(n),
-            None => return Value::error(ErrorReply::not_an_integer()),
+        let count = parse_i64(&req.args[2]).filter(|count| *count >= 0);
+        if count.is_none() {
+            return Value::error(ErrorReply::value_out_of_range_must_be_positive());
         }
+        count
     } else {
         None
     };

@@ -322,27 +322,32 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-/// Parse the number in a header line (between the prefix and the CRLF). `None` if it is not written the way
-/// Redis wants it (`string2ll`): there may be neither a `+` nor zeros in front.
-fn parse_i64(line: &[u8]) -> Option<i64> {
-    let (is_negative, digits) = match line {
+/// The whole number that `text` says, or `None` if it is not written the way Redis wants it (`string2ll`):
+/// digits with at most a `-` in front, but no `+`, no zeros, and no `-0`. This is the rule for the headers of
+/// the protocol and for the arguments of commands, and for what `INCR` takes for a number.
+#[must_use]
+pub fn parse_i64(text: &[u8]) -> Option<i64> {
+    let (is_negative, digits) = match text {
         [b'0'] => return Some(0),
         [b'-', digits @ ..] => (true, digits),
-        _ => (false, line),
+        digits => (false, digits),
     };
-    if !matches!(digits, [b'1'..=b'9', ..]) {
+    // The largest numbers have 19 digits, and nothing with 19 digits is too large for a `u64`.
+    if !matches!(digits, [b'1'..=b'9', ..]) || digits.len() > 19 {
         return None;
     }
-    let mut number: i64 = 0;
+    let mut number: u64 = 0;
     for &digit in digits {
         if !digit.is_ascii_digit() {
             return None;
         }
-        number = number
-            .checked_mul(10)?
-            .checked_add(i64::from(digit - b'0'))?;
+        number = number * 10 + u64::from(digit - b'0');
     }
-    Some(if is_negative { -number } else { number })
+    if is_negative {
+        0i64.checked_sub_unsigned(number)
+    } else {
+        i64::try_from(number).ok()
+    }
 }
 
 fn decode_multibulk(
@@ -482,6 +487,48 @@ mod tests {
                 (request.args.iter().map(|b| b.to_vec()).collect(), consumed)
             }
             other => panic!("expected Complete, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_number_is_written_the_way_redis_wants_it() {
+        for number in [
+            0,
+            1,
+            -1,
+            10,
+            12_345,
+            -7,
+            i64::MAX,
+            i64::MAX - 1,
+            i64::MIN,
+            i64::MIN + 1,
+        ] {
+            assert_eq!(parse_i64(number.to_string().as_bytes()), Some(number));
+        }
+        for text in [
+            "",
+            "-",
+            "+5",
+            "-0",
+            "007",
+            "-07",
+            "00",
+            " 5",
+            "5 ",
+            "5x",
+            "x",
+            "--5",
+            "1.5",
+            "1e3",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "9999999999999999999",
+            "-9999999999999999999",
+            "10000000000000000000",
+            "18446744073709551617",
+        ] {
+            assert_eq!(parse_i64(text.as_bytes()), None, "{text:?}");
         }
     }
 
