@@ -472,6 +472,25 @@ fn one_live_upgrade_can_follow_another() {
     });
 }
 
+/// `systemctl kill` sends the signal to every process of the service that it finds, and the new one may be among them.
+#[test]
+fn a_signal_for_all_processes_does_not_end_the_new_one() {
+    run(async {
+        let mut server = Server::new("all");
+        server.start().await;
+        server.connect().await.ask_well("SET key 1").await;
+        server.install_script(&format!("kill -USR1 $$; exec {PROGRAM} \"$@\""));
+        let mut pid = server.pid();
+        // The new process hears the next signal like the first one.
+        for expected in [":2", ":3"] {
+            upgrade(pid);
+            pid = server.successor_of(pid).await;
+            assert_eq!(server.connect().await.ask("INCR key").await, expected);
+            server.until_only(&[pid]).await;
+        }
+    });
+}
+
 /// Only the folder that it uses belongs to it.
 #[test]
 fn a_new_process_can_have_another_data_dir() {
