@@ -5,13 +5,13 @@
 //! An operator runs this command on the machine of the server. The server has no part in it: the command talks to it as
 //! any client does, and has systemd restart it (which is no `fork` of the server, invariant 4).
 //!
-//! 1. Get the new program ([`source`], [`fetch`]) and check it ([`verify`]): its checksum, the signature of the
-//!    checksums, and that it runs on this machine.
+//! 1. Get the new program ([`source`], [`fetch`]), put it next to the old one ([`swap`]), and check it there ([`verify`]):
+//!    its checksum, the signature of the checksums, and that it runs on this machine.
 //! 2. Look at the server that runs ([`health`]), and ask the operator. Nobody has noticed anything so far, and what can't
 //!    work should have come to light by now.
 //! 3. Hold up the writes ([`pause`]), so that nothing gets lost that a client was told is done.
 //! 4. Have the server save ([`save`]).
-//! 5. Swap the programs ([`swap`]). The old one stays next to the new one.
+//! 5. Swap the programs. The old one stays next to the new one.
 //! 6. Restart the unit ([`service`]).
 //! 7. See whether the new version runs, and is well ([`health`]). If not, put the old program back.
 //!
@@ -42,7 +42,7 @@ use save::{LoopbackSaver, SaveError, SaveTarget, Saver};
 use service::{ServiceError, ServiceManager, SystemdManager};
 use source::{BinarySource, LocalFile};
 use stop::Stop;
-use swap::SwapError;
+use swap::{Staged, SwapError};
 use verify::{MinisignVerifier, Sha256Verifier, Verifier, VerifyError};
 
 /// A server may take so many times as long to load its data as it may take to save it (`--save-timeout`), and that does not
@@ -89,6 +89,9 @@ pub enum UpgradeError {
     /// The new program is not what it should be: its checksum or a signature is wrong, or it does not run.
     #[error("verifying the new binary: {0}")]
     Verify(#[from] VerifyError),
+    /// The new program could not be put next to the old one.
+    #[error("the new binary can't be installed. Nothing was changed: {0}")]
+    Stage(SwapError),
     /// This version is installed already, which is probably a mistake.
     #[error(
         "the new binary reports version {version}, which is already installed; \
@@ -156,11 +159,10 @@ pub enum UpgradeError {
         unfreeze: String,
     },
     /// The programs could not be swapped.
-    #[error("swapping the binary: {source}{unfreeze}")]
+    #[error("swapping the binary: {why}{unfreeze}")]
     Swap {
         /// What went wrong.
-        #[source]
-        source: SwapError,
+        why: SwapError,
         /// As in [`Self::Save`].
         unfreeze: String,
     },
@@ -317,20 +319,23 @@ where
         name = %resolved.name,
         "upgrade: resolved the new binary"
     );
-    let versions = check_programs(&verifier, &resolved, args)?;
+    stop.begin(swap::new_path(&args.target));
+    let (staged, versions) = check_programs(&verifier, &resolved, args)?;
     let before = look_at_the_server(&probe, args)?;
     ask_the_operator(args, &versions, &before, confirm)?;
 
-    stop.begin();
+    if !stop.may_hold_up() {
+        let unfreeze = String::new();
+        return Err(UpgradeError::Stopped { unfreeze });
+    }
     let (save_confirmed, held) = freeze_and_save(&pauser, &saver, args, &stop)?;
-
     if !stop.may_swap() {
         let unfreeze = release(&pauser, &saver, &held);
         return Err(UpgradeError::Stopped { unfreeze });
     }
-    if let Err(source) = swap::swap(&resolved.path, &args.target) {
+    if let Err(why) = staged.put_in_place() {
         let unfreeze = release(&pauser, &saver, &held);
-        return Err(UpgradeError::Swap { source, unfreeze });
+        return Err(UpgradeError::Swap { why, unfreeze });
     }
     tracing::info!(target = %args.target.display(), "upgrade: atomic swap complete (.old retained)");
 
@@ -374,27 +379,25 @@ struct Versions {
     installed: Option<String>,
 }
 
-/// Whether the new program is what it should be, and there is one that it can replace.
+/// Whether there is a program that can be replaced, and the new one is what it should be. That one is next to it then.
 fn check_programs<V: Verifier>(
     verifier: &V,
     resolved: &source::ResolvedBinary,
     args: &UpgradeArgs,
-) -> Result<Versions, UpgradeError> {
-    verifier.verify(&resolved.path, &resolved.name, &args.sha256sums)?;
-    tracing::info!(name = %resolved.name, "upgrade: sha256 verified against SHA256SUMS");
-    // This also shows that it runs on this machine.
-    let new = verify::probe_binary_version(&resolved.path)?;
-
-    swap::refuse_symlink(&args.target).map_err(|source| UpgradeError::Swap {
-        source,
-        unfreeze: String::new(),
-    })?;
+) -> Result<(Staged, Versions), UpgradeError> {
+    swap::refuse_symlink(&args.target).map_err(UpgradeError::Stage)?;
     if !args.target.is_file() {
         return Err(UpgradeError::NoTarget {
             target: args.target.clone(),
             unit: args.unit.clone(),
         });
     }
+    let staged = Staged::new(&resolved.path, &args.target).map_err(UpgradeError::Stage)?;
+    verifier.verify(staged.path(), &resolved.name, &args.sha256sums)?;
+    tracing::info!(name = %resolved.name, "upgrade: sha256 verified against SHA256SUMS");
+    staged.approve().map_err(UpgradeError::Stage)?;
+    // This also shows that it runs on this machine.
+    let new = verify::probe_binary_version(staged.path())?;
     let installed = match verify::probe_binary_version(&args.target) {
         Ok(version) => Some(version),
         Err(e) => {
@@ -415,7 +418,7 @@ fn check_programs<V: Verifier>(
     if installed.as_ref() == Some(&new) && !args.allow_same && !args.yes {
         return Err(UpgradeError::SameVersion { version: new });
     }
-    Ok(Versions { new, installed })
+    Ok((staged, Versions { new, installed }))
 }
 
 /// Which server runs, and whether we could see that a new one is well.
@@ -744,6 +747,8 @@ mod tests {
         starts: Cell<u32>,
         is_frozen: Cell<bool>,
         has_policy: Cell<bool>,
+        /// While the operator is asked, somebody puts another program where the new one came from.
+        source_changes: bool,
         /// What was done to the server.
         steps: RefCell<Vec<&'static str>>,
         /// What the operator was asked. They say yes unless it "confirm" fails.
@@ -768,6 +773,7 @@ mod tests {
                 starts: Cell::new(0),
                 is_frozen: Cell::new(false),
                 has_policy: Cell::new(true),
+                source_changes: false,
                 steps: RefCell::default(),
                 asked: RefCell::default(),
                 dir,
@@ -886,8 +892,10 @@ mod tests {
     }
 
     impl Verifier for &Machine {
-        fn verify(&self, _: &Path, name: &str, sha256sums: &Path) -> Result<(), VerifyError> {
-            assert_eq!((name, sha256sums), ("new", &*self.dir.join("SHA256SUMS")));
+        fn verify(&self, program: &Path, name: &str, sums: &Path) -> Result<(), VerifyError> {
+            assert_eq!((name, sums), ("new", &*self.dir.join("SHA256SUMS")));
+            // This is the one that will be installed.
+            assert_eq!(program, self.dir.join("ironcache.new"));
             self.may("checksum")
                 .map_err(|detail| VerifyError::VersionProbe {
                     path: name.to_owned(),
@@ -899,6 +907,13 @@ mod tests {
     impl Confirm for &Machine {
         fn confirm(&mut self, summary: &str) -> bool {
             summary.clone_into(&mut self.asked.borrow_mut());
+            if self.source_changes {
+                self.install("new", "3.0.0");
+            }
+            if self.signal_during == "confirm" {
+                let ends_at_once = self.stop.ask("SIGINT");
+                assert!(ends_at_once);
+            }
             self.may("confirm").is_ok()
         }
     }
@@ -1042,6 +1057,14 @@ mod tests {
         );
         assert!(!asked.contains("WARNING"), "{asked}");
 
+        // What was checked is what is installed. That it can't be run where it came from does not matter.
+        let mut machine = Machine::new("changes", "");
+        machine.source_changes = true;
+        let no_program = Permissions::from_mode(0o600);
+        std::fs::set_permissions(machine.dir.join("new"), no_program).unwrap();
+        machine.upgrade(|_| ()).unwrap();
+        assert_eq!(machine.installed("ironcache"), "2.0.0");
+
         // systemctl does not come back, but it has done its work.
         let machine = Machine::new("late", "end");
         machine.upgrade(|_| ()).unwrap();
@@ -1074,9 +1097,17 @@ mod tests {
             );
             let after = format!("{steps}: 1.0.0 is installed, 1.0.0 runs");
             assert_eq!(machine.after(), after);
+            assert!(!machine.dir.join("ironcache.new").exists());
         }
 
-        // Then the command has to see it through.
+        // This one ends the process, but not before the operator can say yes.
+        let mut machine = Machine::new("signal", "");
+        machine.signal_during = "confirm";
+        let stopped = machine.upgrade(|_| ()).unwrap_err().to_string();
+        assert_eq!(stopped, "called off by a signal. Nothing was changed");
+        assert_eq!(machine.after(), ": 1.0.0 is installed, 1.0.0 runs");
+
+        // In the end the command has to see it through.
         let mut machine = Machine::new("signal", "");
         machine.signal_during = "restart";
         machine.upgrade(|_| ()).unwrap();
@@ -1106,7 +1137,18 @@ mod tests {
                 "{fails}"
             );
             assert!(!machine.dir.join("ironcache.old").exists());
+            assert!(!machine.dir.join("ironcache.new").exists());
         }
+
+        // No room for the new program, or no right to put it there.
+        let machine = Machine::new("noroom", "");
+        std::fs::create_dir(machine.dir.join("ironcache.new")).unwrap();
+        let refused = machine.upgrade(|_| ()).unwrap_err().to_string();
+        assert!(
+            refused.contains("Nothing was changed: copying"),
+            "{refused}"
+        );
+        assert_eq!(machine.after(), ": 1.0.0 is installed, 1.0.0 runs");
 
         let machine = Machine::new("target", "");
         let refused = machine.upgrade(|args| args.target = machine.dir.join("other"));
@@ -1180,8 +1222,8 @@ mod tests {
             assert_eq!(machine.after(), format!("{steps}: {SAME}"));
         }
 
-        let machine = Machine::new("noroom", "");
-        std::fs::create_dir(machine.dir.join("ironcache.new")).unwrap();
+        let machine = Machine::new("noswap", "");
+        std::fs::create_dir(machine.dir.join("ironcache.old")).unwrap();
         let refused = machine.upgrade(|_| ()).unwrap_err();
         assert!(matches!(refused, UpgradeError::Swap { .. }), "{refused}");
         assert!(
@@ -1191,8 +1233,10 @@ mod tests {
         let steps = "freeze, save, stop saves, resume saves, unfreeze";
         assert_eq!(machine.after(), format!("{steps}: {SAME}"));
 
-        let machine = Machine::new("noroomnofreeze", "");
-        std::fs::create_dir(machine.dir.join("ironcache.new")).unwrap();
+        assert!(!machine.dir.join("ironcache.new").exists());
+
+        let machine = Machine::new("noswapnofreeze", "");
+        std::fs::create_dir(machine.dir.join("ironcache.old")).unwrap();
         machine.upgrade(|args| args.no_freeze = true).unwrap_err();
         assert_eq!(
             machine.after(),

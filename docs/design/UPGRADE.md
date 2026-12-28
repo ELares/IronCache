@@ -55,9 +55,12 @@ time.
 
 ### Atomic swap with one retained slot
 
-The verified new binary is written to a temporary file in the binary's own
-directory (the same filesystem, so `rename(2)` is atomic), then swapped onto the
-live `ironcache` path. We borrow the self-update atomic-rename pattern from #81:
+The new binary is written to a temporary file in the binary's own directory (the
+same filesystem, so `rename(2)` is atomic), verified there, and later swapped onto
+the live `ironcache` path. The copy is made before the node is held up. That makes
+the pause shorter, and a full disk or missing rights come to light while nothing
+has happened yet. What was verified is what is installed, whatever becomes of the
+file that it came from, and nobody can run the copy before it is verified. We borrow the self-update atomic-rename pattern from #81:
 the new file is placed next to the current executable and an atomic rename swap
 is performed, which on Unix you can do even though you cannot write into a
 running executable [self-replace-atomic-rename]. The self-update crate ecosystem
@@ -70,7 +73,7 @@ momentarily missing (a crash / power-loss in an absent window would leave system
 with no `ExecStart` binary and no auto-recovery). The earlier two-rename sequence
 (`rename(ironcache -> ironcache.old)` then `rename(ironcache.new -> ironcache)`)
 had exactly that absent window between the two renames and is rejected. Instead:
-(1) stage the verified new bytes to `ironcache.new` on the same filesystem,
+(1) stage the new bytes to `ironcache.new` on the same filesystem, verified and
 fsync'd; (2) while `ironcache` STILL exists, create the `ironcache.old` rollback
 slot by hard-linking the current `ironcache` inode into it (falling back to a
 durable byte copy when hard-linking is unavailable, e.g. `EXDEV`/`EMLINK`); (3)
