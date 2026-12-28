@@ -542,29 +542,34 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
             }
             Err(_) => SetOutcome::InvalidValue(format!("'{value}' is not a valid timeout")),
         },
-        // The per-connection output-buffer hard cap (PROD-SAFETY #5): a byte count accepted as a
-        // human size ("256mb") OR a plain integer; `0` disables it. A malformed value is rejected.
-        "output-buffer-limit" => match crate::parse_human_size(value) {
+        // The three limits for what a client may send and be sent: a human size ("256mb") or a plain
+        // number of bytes.
+        "output-buffer-limit" => match size(value, crate::check_buffer_limit) {
             Ok(bytes) => {
                 runtime.set_output_buffer_limit(bytes);
                 SetOutcome::Applied
             }
-            Err(e) => SetOutcome::InvalidValue(e.to_string()),
+            Err(reason) => SetOutcome::InvalidValue(reason),
+        },
+        "query-buffer-limit" => match size(value, crate::check_buffer_limit) {
+            Ok(bytes) => {
+                runtime.set_query_buffer_limit(bytes);
+                SetOutcome::Applied
+            }
+            Err(reason) => SetOutcome::InvalidValue(reason),
+        },
+        "proto-max-bulk-len" => match size(value, crate::check_proto_max_bulk_len) {
+            Ok(bytes) => {
+                runtime.set_proto_max_bulk_len(bytes);
+                SetOutcome::Applied
+            }
+            Err(reason) => SetOutcome::InvalidValue(reason),
         },
         // The #515 zero-copy GET size floor: a byte count accepted as a human size ("16kb") OR a
         // plain integer; `0` disables zero-copy. A malformed value is rejected.
         "zero-copy-get-threshold" => match crate::parse_human_size(value) {
             Ok(bytes) => {
                 runtime.set_zero_copy_get_threshold(bytes);
-                SetOutcome::Applied
-            }
-            Err(e) => SetOutcome::InvalidValue(e.to_string()),
-        },
-        // The per-connection query-buffer hard cap (#528, inbound analog): a byte count accepted as
-        // a human size ("128mb") OR a plain integer; `0` disables it. A malformed value is rejected.
-        "query-buffer-limit" => match crate::parse_human_size(value) {
-            Ok(bytes) => {
-                runtime.set_query_buffer_limit(bytes);
                 SetOutcome::Applied
             }
             Err(e) => SetOutcome::InvalidValue(e.to_string()),
@@ -635,20 +640,6 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
                 "Invalid argument '{bad}' for CONFIG SET 'notify-keyspace-events'"
             )),
         },
-        // The protocol bulk-string + string-growth ceiling (Redis `proto-max-bulk-len`): a byte
-        // count accepted as a human size ("512mb") OR a plain integer. `0` is rejected (a zero
-        // ceiling would reject every value), and so is more than the store can hold in one string; a
-        // malformed value is rejected.
-        "proto-max-bulk-len" => match crate::parse_human_size(value) {
-            Ok(bytes) => match crate::check_proto_max_bulk_len(bytes) {
-                Ok(()) => {
-                    runtime.set_proto_max_bulk_len(bytes);
-                    SetOutcome::Applied
-                }
-                Err(reason) => SetOutcome::InvalidValue(format!("proto-max-bulk-len {reason}")),
-            },
-            Err(e) => SetOutcome::InvalidValue(e.to_string()),
-        },
         // The TCP keepalive idle interval in seconds (Redis `tcp-keepalive`): a plain non-negative
         // integer; `0` disables keepalive. A negative / non-numeric value is rejected.
         "tcp-keepalive" => match value.parse::<u64>() {
@@ -686,6 +677,14 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
         // programming error, surfaced as an invalid value rather than a silent success.
         other => SetOutcome::InvalidValue(format!("no runtime setter for '{other}'")),
     }
+}
+
+/// How many bytes `value` stands for ("256mb", or a plain number), if `check` has nothing against it. Otherwise what is
+/// wrong with it.
+fn size(value: &str, check: fn(u64) -> Result<(), &'static str>) -> Result<u64, String> {
+    let bytes = crate::parse_human_size(value).map_err(|error| error.to_string())?;
+    check(bytes).map_err(|reason| format!("argument {reason}"))?;
+    Ok(bytes)
 }
 
 /// Apply a `CONFIG SET` to one of the 8 collection-encoding thresholds (#40). `allow_signed` is
@@ -1016,23 +1015,27 @@ mod tests {
         );
         // SET a plain byte count.
         assert_eq!(
-            apply_set("proto-max-bulk-len", "4096", &rc),
+            apply_set("proto-max-bulk-len", "2000000", &rc),
             SetOutcome::Applied
         );
-        assert_eq!(rc.proto_max_bulk_len(), 4096);
-        // `0` is rejected (a zero ceiling would reject every value).
-        assert!(matches!(
-            apply_set("proto-max-bulk-len", "0", &rc),
-            SetOutcome::InvalidValue(_)
-        ));
-        // So is garbage, and more than the store can hold; the prior value is untouched.
-        for value in ["huge", "1073741825", "2gb", "9223372036854775807"] {
+        assert_eq!(rc.proto_max_bulk_len(), 2_000_000);
+        // Less than anybody could work with is refused, and so is more than the store can hold. The value
+        // stays as it is.
+        for value in [
+            "0",
+            "1",
+            "1048575",
+            "huge",
+            "1073741825",
+            "2gb",
+            "9223372036854775807",
+        ] {
             assert!(matches!(
                 apply_set("proto-max-bulk-len", value, &rc),
                 SetOutcome::InvalidValue(_)
             ));
         }
-        assert_eq!(rc.proto_max_bulk_len(), 4096);
+        assert_eq!(rc.proto_max_bulk_len(), 2_000_000);
         assert!(lookup("PROTO-MAX-BULK-LEN").is_some());
     }
 

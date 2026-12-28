@@ -66,7 +66,8 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    rolling builds before 2026.1224, which ignored these things:
 
    - A file named with `--config` has to exist. They ran with the defaults if it did not.
-   - `proto_max_bulk_len` can be 1 GiB at most.
+   - `proto_max_bulk_len` can be 1 GiB at most and 1 MiB at least. `query_buffer_limit` and
+     `output_buffer_limit` can be 1 MiB at least, or 0 for no limit.
    - `databases` times `slots_per_db` can be 16,777,216 at most.
    - The limit on open files has to cover what the server needs for itself: 64, and 8 for
      each shard. The check does not look at this one, because the limit is that of the

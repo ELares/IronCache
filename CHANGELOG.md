@@ -328,10 +328,14 @@ these three:
 ### Changed
 
 - **The server does not start** with a `--config` file that is not there, a `data_dir` or a port
-  that another server uses, a `proto_max_bulk_len` over 1 GiB, more than 16,777,216 tables
-  (`databases` times `slots_per_db`), an `aclfile` with a pattern after `~*` or `&*`, fewer open
-  files allowed than it needs, a damaged log of the cluster, wrong slots or an address that two nodes
-  have in the `cluster_topology`, or a certificate for `cluster_tls` that no other node would accept.
+  that another server uses, a `proto_max_bulk_len` over 1 GiB or under 1 MiB, more than 16,777,216
+  tables (`databases` times `slots_per_db`), an `aclfile` with a pattern after `~*` or `&*`, fewer
+  open files allowed than it needs, a damaged log of the cluster, wrong slots or an address that two
+  nodes have in the `cluster_topology`, or a certificate for `cluster_tls` that no other node would
+  accept.
+- `query_buffer_limit` and `output_buffer_limit` can be 0 (no limit) or at least 1 MiB, also in a
+  `CONFIG SET`. A lower one, or a `proto-max-bulk-len` of a few bytes, locked out every client until
+  a restart.
 - **The port for the other nodes of a raft cluster listens at `bind`**, as in Redis. With the
   default (`127.0.0.1`) the nodes on other machines can't connect; a warning says so.
 - With replicas, as in Redis: `INFO replication` says `role:slave`, `min_replicas_max_lag` is in

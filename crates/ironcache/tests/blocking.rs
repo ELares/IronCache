@@ -761,7 +761,7 @@ fn commands_that_arrive_during_a_wait_run_after_it() {
 #[test]
 fn a_waiting_client_cannot_make_the_server_buffer_without_limit() {
     run(|| async {
-        const LIMIT: usize = 16 * 1024;
+        const LIMIT: usize = 1024 * 1024;
         for command in [
             &[b"BLPOP".as_slice(), b"none", b"0"][..],
             &[b"WAIT".as_slice(), b"1", b"0"][..],

@@ -193,7 +193,7 @@ fn idle_timeout_closes_idle_connection_but_not_an_active_one() {
 
 /// PROD-SAFETY #5: with a SMALL output-buffer cap, a single reply (or a pipelined batch) whose
 /// rendered output exceeds the cap causes the server to CLOSE the connection rather than buffer it
-/// unbounded. We set a tiny cap, store a value LARGER than the cap, then GET it: the reply would
+/// unbounded. We set the lowest cap there can be, store a value LARGER than it, then GET it: the reply would
 /// exceed the cap, so the connection is closed (EOF) without the server growing its output without
 /// bound. A reply UNDER the cap round-trips normally (the cap does not break legitimate replies).
 #[test]
@@ -201,8 +201,8 @@ fn output_buffer_limit_closes_a_connection_over_the_cap() {
     let (r, local) = rt();
     local.block_on(&r, async {
         let port = free_port();
-        // A small 4 KiB output cap; maxclients/timeout off.
-        let cap: u64 = 4096;
+        // A 1 MiB output cap; maxclients/timeout off.
+        let cap: u64 = 1024 * 1024;
         let server = run_server_with_limits_for_test(port, 1, 0, 0, cap);
 
         let mut c = connect_retry(port).await;
@@ -215,42 +215,29 @@ fn output_buffer_limit_closes_a_connection_over_the_cap() {
             "a reply under the output cap is unaffected"
         );
 
-        // Store a value LARGER than the cap, then GET it: the reply (bulk header + ~64 KiB body)
-        // exceeds the 4 KiB cap, so the server closes the connection instead of buffering it.
-        let big = "x".repeat(64 * 1024);
+        // Store a value LARGER than the cap, then GET it: the server closes the connection instead of
+        // sending the reply.
+        let big = "x".repeat(cap as usize + 1);
         assert_eq!(cmd(&mut c, &["SET", "big", &big]).await, b"+OK\r\n");
         c.write_all(&encode_args(&["GET", "big"])).await.unwrap();
-        // Read until EOF (or the outer timeout); the server must NOT deliver the full oversized
-        // reply -- it closes the connection. We bound the total bytes we are willing to read to a
-        // little over the cap; receiving far more than the cap would mean the limit was not enforced.
-        let result = tokio::time::timeout(Duration::from_secs(4), async {
-            let mut total = 0usize;
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = c.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break; // EOF: the server closed the connection (the limit fired).
-                }
-                total += n;
-                if total > (cap as usize) * 4 {
-                    // Far more than the cap arrived -> the limit was NOT enforced.
-                    return Err(total);
-                }
-            }
-            Ok(total)
-        })
-        .await
-        .expect("the over-cap connection must be closed well within the outer timeout");
-        let delivered = result
-            .expect("the server must close the connection, not deliver the full oversized reply");
-        assert!(
-            delivered <= (cap as usize) * 4,
-            "the server must not deliver an unbounded oversized reply (delivered {delivered} bytes \
-             for a {cap}-byte cap); the connection should be closed"
+        assert_eq!(
+            until_closed(&mut c).await,
+            0,
+            "bytes of a reply over the cap"
         );
 
         server.shutdown_and_join().unwrap();
     });
+}
+
+/// How many bytes the server still sends before it closes the connection.
+async fn until_closed(client: &mut TcpStream) -> usize {
+    let mut rest = Vec::new();
+    let end = client.read_to_end(&mut rest);
+    let end = tokio::time::timeout(Duration::from_secs(4), end).await;
+    // What the client has sent and nobody has read makes it a reset instead of an ordinary end.
+    let _ = end.expect("the connection is still open");
+    rest.len()
 }
 
 /// Dribble a never-completing multibulk into `client` and return the total inbound bytes the client
@@ -265,11 +252,8 @@ async fn dribble_until_closed(client: &mut TcpStream, max_bytes: usize) -> Resul
     if client.write_all(b"*1048576\r\n").await.is_err() {
         return Ok(10);
     }
-    // ~3 KiB of dribble per chunk (512 x the 6-byte "$1\r\nx\r\n" element).
-    let mut chunk = Vec::new();
-    for _ in 0..512 {
-        chunk.extend_from_slice(b"$1\r\nx\r\n");
-    }
+    // 112 KiB at a time.
+    let chunk = b"$1\r\nx\r\n".repeat(16 * 1024);
     let mut written = 10usize;
     loop {
         if client.write_all(&chunk).await.is_err() {
@@ -291,7 +275,7 @@ async fn dribble_until_closed(client: &mut TcpStream, max_bytes: usize) -> Resul
     }
 }
 
-/// #528: with a SMALL query-buffer cap, a connection that announces a large multibulk and then
+/// #528: with a low query-buffer cap, a connection that announces a large multibulk and then
 /// DRIBBLES the elements (never completing the frame) is CLOSED once its accumulated inbound buffer
 /// crosses the cap, rather than being allowed to buffer unbounded pre-auth memory. The connection is
 /// dropped well before an unbounded amount of dribble is accepted.
@@ -300,8 +284,8 @@ fn query_buffer_limit_closes_a_slow_dribble_multibulk() {
     let (r, local) = rt();
     local.block_on(&r, async {
         let port = free_port();
-        // A small 16 KiB query-buffer cap; single shard.
-        let cap: u64 = 16 * 1024;
+        // A 1 MiB query-buffer cap; single shard.
+        let cap: u64 = 1024 * 1024;
         let server = run_server_with_query_buffer_limit_for_test(port, 1, cap);
 
         let mut c = connect_retry(port).await;
@@ -309,8 +293,8 @@ fn query_buffer_limit_closes_a_slow_dribble_multibulk() {
         assert_eq!(cmd(&mut c, &["PING"]).await, b"+PONG\r\n");
 
         // Dribble a never-completing multibulk: the server must close the connection at the cap. We
-        // bound the bytes we will write to 8x the cap; the server should close far sooner.
-        let bound = (cap as usize) * 8;
+        // bound the bytes we will write to 4x the cap; the server should close far sooner.
+        let bound = (cap as usize) * 4;
         let written = dribble_until_closed(&mut c, bound)
             .await
             .expect("the dribbling connection must be closed at the query-buffer cap");
@@ -337,9 +321,9 @@ fn query_buffer_limit_is_config_settable_and_then_closes_a_dribble() {
         let server = run_server_with_query_buffer_limit_for_test(port, 1, 0);
 
         let mut c = connect_retry(port).await;
-        // Arm a small 16 KiB cap live; the setter accepts a human size and replies +OK.
+        // Arm a 1 MiB cap live; the setter accepts a human size and replies +OK.
         assert_eq!(
-            cmd(&mut c, &["CONFIG", "SET", "query-buffer-limit", "16kb"]).await,
+            cmd(&mut c, &["CONFIG", "SET", "query-buffer-limit", "1mb"]).await,
             b"+OK\r\n",
             "CONFIG SET query-buffer-limit must apply and ack"
         );
@@ -349,13 +333,13 @@ fn query_buffer_limit_is_config_settable_and_then_closes_a_dribble() {
             getreply
                 .windows(b"query-buffer-limit".len())
                 .any(|w| w == b"query-buffer-limit")
-                && getreply.windows(b"16384".len()).any(|w| w == b"16384"),
+                && getreply.windows(b"1048576".len()).any(|w| w == b"1048576"),
             "CONFIG GET must report the live query-buffer-limit in bytes, got {getreply:?}"
         );
 
         // Now the dribble is bounded and the connection is closed at the live cap.
-        let cap = 16 * 1024usize;
-        let bound = cap * 8;
+        let cap = 1024 * 1024usize;
+        let bound = cap * 4;
         let written = dribble_until_closed(&mut c, bound)
             .await
             .expect("the dribbling connection must be closed at the live query-buffer cap");
@@ -368,64 +352,31 @@ fn query_buffer_limit_is_config_settable_and_then_closes_a_dribble() {
     });
 }
 
-/// #529: with a SMALL output cap, a SINGLE pipelined batch of many large-reply commands is cut off
-/// MID-BATCH at the cap: the server stops accumulating replies and closes the connection rather than
-/// building the whole (potentially host-OOMing) batch output first. From the wire this reads as the
-/// connection being closed with far fewer than the full batch's reply bytes delivered. The prior
-/// code only checked the cap POST-batch, so it would have assembled the entire batch in memory first.
+/// #529: the replies of a pipeline go out in portions as they are made. But those that come from another shard come
+/// together, and if they are over the cap together, the connection is closed, too. Afterwards the server goes on.
 #[test]
 fn output_buffer_limit_cuts_off_a_pipelined_batch_mid_batch() {
     let (r, local) = rt();
     local.block_on(&r, async {
         let port = free_port();
-        // A small 4 KiB output cap; maxclients/timeout off.
-        let cap: u64 = 4096;
-        let server = run_server_with_limits_for_test(port, 1, 0, 0, cap);
-
+        let cap: u64 = 1024 * 1024;
+        let server = run_server_with_limits_for_test(port, 2, 0, 0, cap);
         let mut c = connect_retry(port).await;
-
-        // Store one moderate value (UNDER the cap so no single reply trips it): the batch must cross
-        // the cap only by ACCUMULATION across commands.
-        let val = "y".repeat(3000);
-        assert_eq!(cmd(&mut c, &["SET", "k", &val]).await, b"+OK\r\n");
-
-        // Pipeline 200 GETs of it in ONE write: ~600 KB of reply, which crosses the 4 KiB cap with the
-        // second command. (It must not take many of them: replies also go out when the connection has
-        // kept its shard to itself for a while.) The intra-batch check (#529) must cut the batch off
-        // there and close the connection, so the client sees EOF with far less than all of it.
+        // One of the two keys is on another shard than the connection.
+        let value = "y".repeat(600_000);
+        for key in ["a", "b"] {
+            assert_eq!(cmd(&mut c, &["SET", key, &value]).await, b"+OK\r\n");
+        }
         let mut batch = Vec::new();
-        for _ in 0..200 {
-            batch.extend_from_slice(&encode_args(&["GET", "k"]));
+        for key in ["a", "a", "b", "b"] {
+            batch.extend_from_slice(&encode_args(&["GET", key]));
         }
         c.write_all(&batch).await.unwrap();
+        let sent = until_closed(&mut c).await;
+        assert!(sent < 3 * value.len(), "{sent} bytes were sent");
 
-        // Read until EOF (or the outer timeout), bounding how much we will accept. Receiving the full
-        // oversized batch would mean the mid-batch cut did not fire.
-        let result = tokio::time::timeout(Duration::from_secs(4), async {
-            let mut total = 0usize;
-            let mut buf = [0u8; 8192];
-            loop {
-                let n = c.read(&mut buf).await.unwrap();
-                if n == 0 {
-                    break; // EOF: the server closed the connection (the cap fired mid-batch).
-                }
-                total += n;
-                if total > (cap as usize) * 4 {
-                    return Err(total); // far more than the cap arrived -> not cut off mid-batch.
-                }
-            }
-            Ok(total)
-        })
-        .await
-        .expect("the over-cap pipelined batch must close the connection within the outer timeout");
-        let delivered = result
-            .expect("the server must cut the batch off mid-flight, not deliver the full batch reply");
-        assert!(
-            delivered <= (cap as usize) * 4,
-            "a pipelined batch over the output cap must be cut off mid-batch (delivered {delivered} \
-             bytes for a {cap}-byte cap); the connection should be closed"
-        );
-
+        let mut c = connect_retry(port).await;
+        assert_eq!(cmd(&mut c, &["PING"]).await, b"+PONG\r\n");
         server.shutdown_and_join().unwrap();
     });
 }

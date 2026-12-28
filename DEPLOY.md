@@ -71,8 +71,8 @@ pass `--metrics-addr off`.
 | `maxclients` | `IRONCACHE_MAXCLIENTS` | max connections (default 10000; 0 = unlimited) |
 | `timeout` | `IRONCACHE_TIMEOUT` | disconnect a client after this many seconds without a command, or without taking anything of its replies (default 0 = never) |
 | `tcp_keepalive_secs` | `IRONCACHE_TCP_KEEPALIVE` | SO_KEEPALIVE idle interval (default 300; 0 = off) |
-| `output_buffer_limit` | `IRONCACHE_OUTPUT_BUFFER_LIMIT` | per-connection reply-buffer cap in bytes (default 1 GiB; 0 = unbounded) |
-| `query_buffer_limit` | `IRONCACHE_QUERY_BUFFER_LIMIT` | how many bytes a client may have sent that have not run yet (default 1 GiB; 0 = unbounded; at most 1 MiB until it has logged in) |
+| `output_buffer_limit` | `IRONCACHE_OUTPUT_BUFFER_LIMIT` | per-connection reply-buffer cap in bytes (default 1 GiB; at least 1 MiB; 0 = unbounded) |
+| `query_buffer_limit` | `IRONCACHE_QUERY_BUFFER_LIMIT` | how many bytes a client may have sent that have not run yet (default 1 GiB; at least 1 MiB; 0 = unbounded; at most 1 MiB until it has logged in) |
 | `notify_keyspace_events` | `IRONCACHE_NOTIFY_KEYSPACE_EVENTS` | keyspace-notification flags, e.g. `"KEA"` (default `""` = off) |
 | `databases` | (TOML only) | logical database count (default 16) |
 | `slots_per_db` | (TOML only) | per-DB store partitions (default 256; NOT the 16384 cluster slots) |
