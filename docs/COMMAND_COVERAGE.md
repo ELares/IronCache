@@ -52,9 +52,21 @@ hottest keys; `MSETEX` is a multi-set with a shared expiry; `DELIFEQ` is a compa
 The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 commands, and `HGETEX` /
 `HGETDEL` / `HSETEX` those of Redis 8.
 
-Some subcommands of Redis 7.4 are missing: `ACL DRYRUN` and `LOG`, `CLUSTER COUNT-FAILURE-REPORTS`,
-`LINKS`, `MYSHARDID`, `REPLICAS`, `SAVECONFIG` and `SLAVES`, `COMMAND GETKEYSANDFLAGS`, `LATENCY
-HISTOGRAM`, `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an empty map.
+## What is missing
+
+- **Lua scripts and functions**: `EVAL`, `EVALSHA`, `SCRIPT`, `FCALL`, `FUNCTION`.
+- **Streams**: `XADD`, `XREAD` and all others that begin with `X`.
+- **Geo commands**: `GEOADD`, `GEOSEARCH` and the others.
+- **Modules**, and `LCS`, `MONITOR`, `ROLE` and `TIME`.
+- **What belongs to the replication of Redis**: `REPLICAOF`, `SLAVEOF`, `FAILOVER`, `PSYNC`, `REPLCONF`.
+  Here `CLUSTER REPLICATE` and `CLUSTER FAILOVER` do that ([REPLICATION.md](design/REPLICATION.md)). A
+  Redis server cannot be a replica of an IronCache node, nor the other way round. `MIGRATE` is missing,
+  too; `CLUSTER SETSLOT` moves a slot with its keys.
+- **The append-only file**: `BGREWRITEAOF`, `WAITAOF`. There are only snapshots.
+- **Some subcommands** of Redis 7.4: `ACL DRYRUN` and `LOG`, `CLUSTER COUNT-FAILURE-REPORTS`, `LINKS`,
+  `MYSHARDID`, `REPLICAS`, `SAVECONFIG` and `SLAVES`, `COMMAND GETKEYSANDFLAGS`, `LATENCY HISTOGRAM`,
+  `MEMORY MALLOC-STATS` and `PURGE`. `COMMAND DOCS` answers with an empty map.
+- **ACL selectors**, and key patterns for reading or writing only (`%R~`, `%W~`).
 
 ## Notable behavior notes
 
