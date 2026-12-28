@@ -27,6 +27,7 @@ pub mod cluster_upgrade;
 /// What the serve loop needs of the connection to a client, with tokio or io_uring.
 mod connection;
 pub mod coordinator;
+mod data_dir;
 /// The save that a server makes before it ends, after a signal or for `SHUTDOWN`.
 pub mod final_save;
 /// After a start: are there keys whose slot belongs to another node?

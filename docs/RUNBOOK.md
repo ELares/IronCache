@@ -401,6 +401,15 @@ indexed below with the file that emits them. Message text is verbatim.
 - INFO `raised the open-file soft limit (RLIMIT_NOFILE) to fit maxclients plus reserved fds`
   -- benign; the requested ceiling was preserved by raising the soft limit.
 
+### Data dir (`crates/ironcache/src/data_dir.rs`)
+- `another process uses the data_dir '<data_dir>': every server needs one of its own` -- the server does not start,
+  because the two would replace each other's snapshots. -> Is the server running already, or does another one have
+  the same `data_dir`? On Linux `sudo fuser <data_dir>` says which process it is, on a Mac `lsof <data_dir>`.
+- ERROR `ironcache: the data_dir cannot be created, so nothing will be saved` (fields `data_dir`, `why`). The server runs,
+  but every save will fail. -> Fix permissions / the mount, and start it again.
+- WARN `ironcache: the data_dir cannot be locked, so nobody will notice if another server uses it, too` (fields
+  `data_dir`, `why`) -- the server may not read the folder, or its file system knows no locks.
+
 ### Snapshot that cannot be loaded (`crates/ironcache-persist/src/check.rs`, `crates/ironcache/src/boot_snapshot.rs`)
 - ERROR `ironcache: THE SNAPSHOT CANNOT BE LOADED AS A WHOLE` (fields `dir`, `problem`), one line for
   each file. -> A file is damaged or missing, or a newer version has written the snapshot. The node

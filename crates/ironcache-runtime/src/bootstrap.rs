@@ -34,6 +34,9 @@ use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
+#[cfg(unix)]
+use crate::folder_lock::FolderLock;
+
 /// A shard identity: which shard (`index`) of how many (`total`). Used for
 /// per-shard counters (OBSERVABILITY.md) and for the `k = HASH(KEY) % N` routing
 /// rule once a store exists (ADR-0002); PR-1 has no store, so it is identity only.
@@ -108,6 +111,8 @@ pub struct ShardSet {
     handles: Vec<std::thread::JoinHandle<()>>,
     /// The listening sockets for clients. The acceptors have them open for as long as they run.
     listeners: Vec<Weak<TcpListener>>,
+    #[cfg(unix)]
+    data_dir: Option<FolderLock>,
 }
 
 /// The grace window a shard waits for its in-flight connection tasks to finish
@@ -164,6 +169,19 @@ impl ShardSet {
         let listener = listener.upgrade();
         let is_closed = || io::Error::other("the server does not take connections any more");
         listener.ok_or_else(is_closed)?.try_clone()
+    }
+
+    /// Keep the folder with the data of these shards locked until all of them have ended.
+    #[cfg(unix)]
+    pub fn keep_locked(&mut self, data_dir: FolderLock) {
+        self.data_dir = Some(data_dir);
+    }
+
+    /// The folder that [`Self::keep_locked`] was called with.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn data_dir(&self) -> Option<&FolderLock> {
+        self.data_dir.as_ref()
     }
 }
 
@@ -359,6 +377,8 @@ mod start {
             shutdown,
             handles,
             listeners: weak_listeners,
+            #[cfg(unix)]
+            data_dir: None,
         })
     }
 
