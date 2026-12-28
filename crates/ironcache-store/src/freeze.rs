@@ -144,9 +144,9 @@ impl FrozenSlot {
     }
 
     /// Look up `key` of database `db` in `frozen`, which is what one [`ShardStore::freeze`] has
-    /// returned (#676): a changed key that is there becomes a PUT of the delta, and one that is not a
-    /// TOMBSTONE. This way a delta reads only the changed keys, and not everything there is. An expired
-    /// key is found, too ([`Entry::is_expired`]).
+    /// returned (#676), or [`ShardStore::freeze_for`] for this key: a changed key that is there becomes a
+    /// PUT of the delta, and one that is not a TOMBSTONE. This way a delta reads only the changed keys, and
+    /// not everything there is. An expired key is found, too ([`Entry::is_expired`]).
     #[must_use]
     pub fn find<'a>(frozen: &'a [FrozenSlot], db: u32, key: &[u8]) -> Option<&'a Entry> {
         let slot = slot_index(key, frozen.first()?.slots);

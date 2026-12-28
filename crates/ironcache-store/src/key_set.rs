@@ -97,7 +97,7 @@ impl KeySet {
         self.written + self.places.allocation_size()
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> + '_ {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> + Clone + '_ {
         self.chunks.iter().flat_map(|chunk| {
             let mut rest = chunk.as_slice();
             std::iter::from_fn(move || {
