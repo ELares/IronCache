@@ -39,7 +39,13 @@ single request, this bounds connections and buffers in aggregate.
 - Each shard counts what its data costs the allocator, and passes on every 8 KiB of
   change to a gauge that all shards share (`ProcessMemoryGauge`). The gauge also has
   the overhead: buffers and whatever else no shard counts. It is worked out every
-  100 ms from the allocator's own figure.
+  100 ms from the allocator's own figure, and is the lowest one of the last 300 to
+  600 ms. So what a command needs for a moment, or what is counted as data a moment
+  later, drives out nothing.
+- Before a shard evicts anything or refuses a write, it makes sure that the overhead is
+  not out of date: if the last figure is older than 5 ms, the allocator is asked again.
+- While a node loads its snapshot, nothing is evicted and nothing is refused. That
+  begins when the last shard has its part.
 - While the node is over its limit, a shard evicts before each write that may add
   data (`admit` in `crates/ironcache-server/src/memory.rs`), and in a background
   cycle every 100 ms, so a node without traffic also shrinks to a new, lower limit.

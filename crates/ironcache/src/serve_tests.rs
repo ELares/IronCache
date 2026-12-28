@@ -133,9 +133,8 @@ fn an_idle_shard_leaves_expired_keys_alone_when_it_is_told_to() {
 
 #[test]
 fn nothing_goes_on_its_own_during_a_pause() {
-    let gauge = Arc::new(ironcache_observe::ProcessMemoryGauge::new());
-    adopt_process_memory_gauge(&gauge);
     let ctx = context_of(ironcache_config::Config::default());
+    adopt_process_memory_gauge(&ctx.process_memory);
     let (env, _, state) = timer_fixtures();
     let store = Rc::new(RefCell::new(fresh_shard_store(16, "allkeys-lru")));
     let now = UnixMillis(env.borrow().now_unix_millis());
@@ -184,11 +183,11 @@ fn an_idle_shard_clears_away_the_timers_of_deleted_keys() {
     // A replica has the same to do.
     store.borrow_mut().set_passive(true);
     let before = store.borrow().timers();
-    housekeeping_tick(&store);
+    housekeeping_tick(&env, &store);
     let looked_at = before - store.borrow().timers();
     assert!(looked_at <= TIMERS_PER_CYCLE, "{looked_at} in one turn");
     for _ in 0..5 {
-        housekeeping_tick(&store);
+        housekeeping_tick(&env, &store);
     }
     let left = store.borrow().timers();
     assert!((100..=220).contains(&left), "{left} timers for 100 keys");
@@ -197,8 +196,8 @@ fn an_idle_shard_clears_away_the_timers_of_deleted_keys() {
 
 #[test]
 fn evict_cycle_tick_makes_room_on_an_idle_shard() {
-    let gauge = Arc::new(ironcache_observe::ProcessMemoryGauge::new());
-    adopt_process_memory_gauge(&gauge);
+    let ctx = context_of(ironcache_config::Config::default());
+    adopt_process_memory_gauge(&ctx.process_memory);
     let (env, _, state) = timer_fixtures();
     let store = Rc::new(RefCell::new(fresh_shard_store(16, "noeviction")));
     let now = UnixMillis(env.borrow().now_unix_millis());
@@ -209,8 +208,8 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
         store.upsert(0, &key, value, ExpireWrite::Clear, now);
     }
     let used = store.borrow().used_memory();
-    let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
-    let tick = || evict_cycle_tick(&env, &store, &state, &rt_cfg);
+    let rt_cfg = &ctx.runtime;
+    let tick = || evict_cycle_tick(&ctx, &env, &store, &state);
     let evicted = || state.borrow().counters.snapshot().evicted_keys;
 
     // No limit, a limit that is not reached, a policy that keeps everything.
@@ -227,6 +226,10 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
     store.borrow_mut().set_passive(true);
     assert!(!tick());
     store.borrow_mut().set_passive(false);
+    // Not all shards of this node have their data yet.
+    ctx.process_memory.begin_to_load();
+    assert!(!tick());
+    ctx.process_memory.has_loaded(0);
     assert_eq!((store.borrow().len(), evicted()), (20_000, 0));
 
     // The shard has seen no command since the policy was changed. It evicts in short turns.
@@ -243,7 +246,7 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
     // What is not data counts as well.
     rt_cfg.set_maxmemory(left);
     assert!(!tick());
-    gauge.publish(left + left / 4, 0);
+    ctx.process_memory.publish(left + left / 4, 0);
     while tick() {}
     let left_now = store.borrow().used_memory();
     assert!(left_now <= left * 3 / 4 + 10_000, "{left_now} of {left}");

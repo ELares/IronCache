@@ -226,12 +226,26 @@ impl ServerContext {
     }
 
     /// The current `maxmemory` with what it takes to keep it, or `None` when it is 0 (no
-    /// limit). It is read from the runtime overlay each time, so a `CONFIG SET maxmemory`
-    /// reaches every shard with its next write.
+    /// limit), or while the node is loading its data. It is read from the runtime overlay each
+    /// time, so a `CONFIG SET maxmemory` reaches every shard with its next write.
     #[must_use]
     pub fn memory_limit(&self) -> Option<MemoryLimit> {
+        if self.process_memory.is_loading() {
+            return None;
+        }
         let overhead = self.process_memory.overhead();
         MemoryLimit::new(self.maxmemory(), overhead, self.shards as u64)
+    }
+
+    /// The same, but only if the node is over it now, at `now`, when its shards count `counted`
+    /// bytes. Whoever evicts anything or refuses a write has to ask this, because
+    /// [`Self::memory_limit`] may go by a figure that is out of date.
+    #[must_use]
+    pub fn exceeded_limit(&self, counted: u64, now: UnixMillis) -> Option<MemoryLimit> {
+        let is_exceeded = |limit: &MemoryLimit| limit.excess(counted) > 0;
+        self.memory_limit().filter(is_exceeded)?;
+        self.process_memory.look_again(now.0);
+        self.memory_limit().filter(is_exceeded)
     }
 
     /// HOW the cluster's slot map is governed (HA-4c): the boot `cluster_mode`. The DEFAULT is

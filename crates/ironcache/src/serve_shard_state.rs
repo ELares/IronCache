@@ -12,11 +12,11 @@ use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking;
 use ironcache_server::{
-    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, MemoryLimit, Room,
-    ShardAccounting, TIMERS_PER_CYCLE, UnixMillis, make_room, maybe_hot_swap_policy,
+    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, Room, ShardAccounting,
+    TIMERS_PER_CYCLE, UnixMillis, make_room, maybe_hot_swap_policy,
 };
 use ironcache_storage::{ActiveExpiry, Admit};
-use ironcache_store::{ShardStore, process_memory};
+use ironcache_store::ShardStore;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -214,7 +214,7 @@ pub(crate) fn spawn_expire_task(
     }
     EXPIRE_TASK_SPAWNED.with(|c| c.set(true));
     // The limit has to be right from the first write on, not only after the first cycle.
-    refresh_process_memory_gauge();
+    refresh_process_memory_gauge(env.borrow().now_unix_millis());
     rt.spawn_on_shard(async move {
         let mut wait = EXPIRE_CYCLE_INTERVAL;
         let mut waited = Duration::ZERO;
@@ -225,7 +225,7 @@ pub(crate) fn spawn_expire_task(
             waited += wait;
             if waited >= EXPIRE_CYCLE_INTERVAL {
                 waited = Duration::ZERO;
-                housekeeping_tick(&store_rc);
+                housekeeping_tick(&env, &store_rc);
                 tracking_tick(&ctx);
             }
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
@@ -247,14 +247,17 @@ pub(crate) fn spawn_expire_task(
 ///
 /// This is SYNCHRONOUS, like the other steps of [`spawn_expire_task`], and releases every borrow
 /// before it returns.
-pub(crate) fn housekeeping_tick(store_rc: &Rc<RefCell<ShardStoreImpl>>) {
+pub(crate) fn housekeeping_tick(
+    env: &Rc<RefCell<SystemEnv>>,
+    store_rc: &Rc<RefCell<ShardStoreImpl>>,
+) {
     // Find out which tables a save or a live upgrade is done with. The next step asks how much memory
     // the others take.
     store_rc.borrow_mut().settle();
     // What is known of the process's memory comes from here, OFF the command hot path: read the
     // jemalloc `(allocated, resident)` pair once and publish it, so that the `maxmemory` gate knows
     // what the node uses beyond what the shards count. A no-op when the gauge is unadopted.
-    refresh_process_memory_gauge();
+    refresh_process_memory_gauge(env.borrow().now_unix_millis());
     let mut store = store_rc.borrow_mut();
     store.trim_timers(TIMERS_PER_CYCLE);
     // THIS shard's live key count for its metrics cell (OBSERVABILITY.md, #152), a GAUGE store OFF
@@ -292,7 +295,7 @@ pub(crate) fn make_way_tick(
         return false;
     }
     let more_to_expire = expire_cycle_tick(env, store_rc, state_rc, &ctx.runtime);
-    let more_to_evict = evict_cycle_tick(env, store_rc, state_rc, &ctx.runtime);
+    let more_to_evict = evict_cycle_tick(ctx, env, store_rc, state_rc);
     more_to_expire || more_to_evict
 }
 
@@ -303,34 +306,31 @@ pub(crate) fn make_way_tick(
 ///
 /// Like [`expire_cycle_tick`] this is SYNCHRONOUS and releases every borrow before it returns.
 pub(crate) fn evict_cycle_tick(
+    ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
     state_rc: &Rc<RefCell<ShardState>>,
-    runtime: &ironcache_config::RuntimeConfig,
 ) -> bool {
     // As in `expire_cycle_tick`.
     if is_shard_loading() {
         return false;
     }
-    let limit = PROCESS_MEMORY_GAUGE.with(|c| {
-        let gauge = c.borrow();
-        let gauge = gauge.as_ref()?;
-        MemoryLimit::new(runtime.maxmemory(), gauge.overhead(), gauge.shards())
-    });
-    let Some(limit) = limit else { return false };
     let mut store = store_rc.borrow_mut();
     // A passive replica holds what its primary holds.
-    if store.is_passive() || limit.excess(store.node_memory()) == 0 {
+    if store.is_passive() {
         return false;
     }
-    let mut state = state_rc.borrow_mut();
     let mut env = env.borrow_mut();
+    let now = UnixMillis(env.now_unix_millis());
+    let Some(limit) = ctx.exceeded_limit(store.node_memory(), now) else {
+        return false;
+    };
+    let mut state = state_rc.borrow_mut();
     let generation = &mut state.last_policy_generation;
-    maybe_hot_swap_policy(runtime, &mut *env, &mut *store, generation);
+    maybe_hot_swap_policy(&ctx.runtime, &mut *env, &mut *store, generation);
     if !store.policy_evicts() {
         return false;
     }
-    let now = UnixMillis(env.now_unix_millis());
     let (evicted, room) = make_room(limit, &mut *store, now, 0);
     state.counters.apply(CounterDeltas {
         evicted,
@@ -444,17 +444,13 @@ pub(crate) fn adopt_process_memory_gauge(
     });
 }
 
-/// Publish the latest PROCESS-GLOBAL allocator figure into the adopted gauge (PROD-SAFETY #1/#2),
-/// OFF the command hot path (called when the shard starts and from its background cycle). Reads the
-/// jemalloc `(allocated, resident)` pair via the store's mallctl ONCE per cycle and stores it, so
-/// the gate never has to advance the jemalloc epoch. A no-op when the gauge is unadopted (the
-/// default path before the first connection). In a build with no allocator to query,
-/// `process_memory()` reports 0, and the limit applies to what the shards count.
-fn refresh_process_memory_gauge() {
+/// Have the adopted gauge ask the allocator for its latest figures (PROD-SAFETY #1/#2), OFF the
+/// command hot path: when the shard starts, and in its background cycle. A no-op when the gauge is
+/// unadopted (the default path before the first connection).
+fn refresh_process_memory_gauge(now: u64) {
     PROCESS_MEMORY_GAUGE.with(|c| {
         if let Some(gauge) = c.borrow().as_ref() {
-            let (used_memory, used_memory_rss) = process_memory();
-            gauge.publish(used_memory, used_memory_rss);
+            gauge.read(now);
         }
     });
 }

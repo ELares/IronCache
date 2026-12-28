@@ -747,9 +747,11 @@ pub fn run_server_observed(
     // `Arc`. Every shard adds what it counts, and publishes the allocator's figure from its
     // background cycle, OFF the command path. The `maxmemory` gate of all shards decides by it. With
     // `maxmemory == 0` (the default) nothing reads it.
-    let process_memory = Arc::new(ironcache_observe::ProcessMemoryGauge::with_shards(
-        config.shards,
-    ));
+    let process_memory = ironcache_observe::ProcessMemoryGauge::with_shards(config.shards);
+    let process_memory = Arc::new(process_memory.asking(ironcache_store::process_memory));
+    if persist.is_some() && arrival.is_none() {
+        process_memory.begin_to_load();
+    }
 
     // The process-GLOBAL live-connection gate (PROD-SAFETY #3, the `maxclients` connection-
     // exhaustion DoS fix): ONE per node, shared by `Arc` onto every shard's accept path so the

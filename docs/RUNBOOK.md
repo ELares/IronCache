@@ -427,8 +427,8 @@ indexed below with the file that emits them. Message text is verbatim.
 
 ### Load-on-boot / maxmemory (`crates/ironcache/src/coordinator.rs`)
 - WARN `ironcache: the snapshot takes more memory than maxmemory allows. The node evicts what its policy lets it, and refuses
-  writes if that is not enough` (fields `used_memory`, `maxmemory`, `maxmemory_policy`; `evicted`: how many keys had gone by
-  then). `evicted_keys` in `INFO stats` goes on counting until the node is within its limit. -> To keep all of them, set a
+  writes if that is not enough` (fields `used_memory`, `maxmemory`, `maxmemory_policy`) -- all of the snapshot was loaded, and
+  now the node makes room. `evicted_keys` in `INFO stats` says how many keys that has cost. -> To keep all of them, set a
   higher `maxmemory` in the configuration, stop the server with `SHUTDOWN NOSAVE`, and start it again. That works as long as
   it has not saved since: until then the snapshot still has everything.
 - WARN `ironcache: the snapshot of this node has keys of slots that belong to other nodes. All clients go there, so nobody can
