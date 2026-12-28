@@ -721,6 +721,26 @@ fn nodes_that_have_lost_their_logs_find_the_others_with_an_old_configuration() {
     });
 }
 
+/// The leader only knows where the node was before. As long as there is nothing in its log, the node does not send anything
+/// that the leader would have to answer.
+#[test]
+fn a_node_without_a_log_is_found_where_it_is_now() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("elsewhere", "", nodes);
+        cluster.start().await;
+        let number = number_of(&cluster, 0).await;
+        cluster.nodes[2].stop();
+        cluster.moves(2);
+        cluster.nodes[2].start();
+        cluster
+            .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
+            .await;
+        until_it_counts(&cluster, 2, 3).await;
+        assert_eq!(number_of(&cluster, 2).await, number);
+    });
+}
+
 /// If some of them began before that, the last one could take the place of one that has lost its log, and nobody would
 /// know.
 #[test]

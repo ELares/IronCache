@@ -152,7 +152,7 @@ where
                 self.rt.spawn_on_shard(async move {
                     let who = async {
                         loop {
-                            match who_is(&rt, &place, security.as_ref()).await {
+                            match who_is(&rt, &place, security.as_ref(), None).await {
                                 Ok(who) if node_id_from_announce(&who.id) == node => return who,
                                 _ => rt.timer(PAUSE).await,
                             }

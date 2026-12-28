@@ -117,7 +117,7 @@ mod roll_call;
 use roll_call::RollCall;
 
 mod who;
-pub use who::{Member, Who, who_is};
+pub use who::{Caller, Member, Who, who_is};
 
 pub mod storage;
 pub use storage::FileStorage;
@@ -243,6 +243,8 @@ pub enum Event {
     },
     /// Somebody wants to know who this node is.
     Who {
+        /// The node that asks, if it is one, and it says so.
+        caller: Option<Caller>,
         /// Gets what the node says about itself. Nothing, if it has no name ([`RaftClusterBusNode::set_name`]).
         answer: oneshot::Sender<Who>,
     },
@@ -383,10 +385,10 @@ impl NodeHandle {
         self.id
     }
 
-    /// What this node says about itself. `None`: it has no name, or it has stopped.
-    async fn who(&self) -> Option<Who> {
+    /// What this node says about itself to `caller`. `None`: it has no name, or it has stopped.
+    async fn who(&self, caller: Option<Caller>) -> Option<Who> {
         let (answer, who) = oneshot::channel();
-        self.inbox.send(Event::Who { answer }).ok()?;
+        self.inbox.send(Event::Who { caller, answer }).ok()?;
         who.await.ok()
     }
 
@@ -820,7 +822,10 @@ where
                 self.on_membership_tick(now, &mut effects);
                 self.call_the_roll(now);
             }
-            Event::Who { answer } => {
+            Event::Who { caller, answer } => {
+                if let Some(Caller { node, place }) = caller {
+                    self.note_address(node, place);
+                }
                 if let Some(who) = self.who() {
                     let _ = answer.send(who);
                 }
@@ -1106,8 +1111,15 @@ where
 /// What `node` answers to a command: who it is, or to a [`RAFTMSG`] `+OK`, or why it does not take that one ([`refusal`]).
 /// `None`: the command makes no sense, or the node has stopped.
 async fn answer(node: &NodeHandle, command: &[Vec<u8>]) -> Option<Vec<u8>> {
-    if matches!(command, [verb] if verb.eq_ignore_ascii_case(who::RAFTWHO)) {
-        let who = node.who().await?.to_bytes();
+    if let Some((_, words)) = command
+        .split_first()
+        .filter(|(verb, _)| verb.eq_ignore_ascii_case(who::RAFTWHO))
+    {
+        let caller = match words {
+            [] => None,
+            words => Some(Caller::from_words(words)?),
+        };
+        let who = node.who(caller).await?.to_bytes();
         let length = format!("${}\r\n", who.len());
         return Some([length.as_bytes(), &who, b"\r\n"].concat());
     }
@@ -1161,8 +1173,13 @@ fn parse_raftmsg(command: &[Vec<u8>]) -> Option<(NodeId, ironcache_raft::RaftMsg
     if !verb.eq_ignore_ascii_case(RAFTMSG) {
         return None;
     }
-    let from: u64 = core::str::from_utf8(from).ok()?.parse().ok()?;
-    Some((NodeId(from), decode_raft_msg(msg)?, envelope))
+    Some((parse_node(from)?, decode_raft_msg(msg)?, envelope))
+}
+
+/// The node with this number, as a word of a command.
+fn parse_node(word: &[u8]) -> Option<NodeId> {
+    let number = core::str::from_utf8(word).ok()?.parse();
+    number.ok().map(NodeId)
 }
 
 /// A parsed RESP command: its bulk-string args plus the number of bytes it occupied.
@@ -1896,7 +1913,9 @@ mod tests {
                 node.set_name(name.to_owned());
                 node.ask_first(BTreeSet::new(), false);
                 tokio::task::spawn_local(node.run());
-                let who = who_is(&TokioRuntime::new(), &place, None).await.unwrap();
+                let who = who_is(&TokioRuntime::new(), &place, None, None)
+                    .await
+                    .unwrap();
                 assert_eq!((who.id.as_str(), who.is_waiting), (name, is_waiting));
                 assert_eq!(who.cluster.is_none(), is_waiting);
                 let voters: Vec<_> = who.members.into_keys().collect();
@@ -1907,7 +1926,11 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let place = PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
             tokio::task::spawn_local(async move { drop(listener.accept().await) });
-            assert!(who_is(&TokioRuntime::new(), &place, None).await.is_err());
+            assert!(
+                who_is(&TokioRuntime::new(), &place, None, None)
+                    .await
+                    .is_err()
+            );
         });
     }
 

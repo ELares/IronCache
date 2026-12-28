@@ -86,7 +86,7 @@ mechanics (#75).
 - A node with nothing in its log can't tell whether it is one of the first nodes of a new cluster, or has lost its disk, or
   is to join a cluster that is there already. So it asks the others how far they have got, and who belongs to the cluster
   (ADR-0041, `crates/ironcache-raft-net/src/roll_call.rs`): the nodes in its topology, those that they name, and whoever
-  writes to it.
+  writes to it. With the question it tells them where it is, since they may only know an old address.
   1. All nodes in its topology are there, have nothing in their logs either, and name the same nodes. Then they begin a
      cluster.
   2. Somebody has something in its log. Then the one whose log goes on the furthest says who the members are, whatever is in
