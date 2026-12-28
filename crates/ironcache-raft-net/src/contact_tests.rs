@@ -899,6 +899,55 @@ fn without_replicas_nobody_says_what_time_it_is() {
 }
 
 #[test]
+fn a_node_that_has_just_begun_is_not_in_contact() {
+    let contact = Contact::for_ever();
+    let is_there = || [contact.is_recent(contact.now()), !contact.is_lost()];
+    assert_eq!(is_there(), [true; 2]);
+    contact.begin();
+    assert_eq!(is_there(), [false; 2]);
+}
+
+/// Others leave nothing to it then.
+#[test]
+fn a_node_knows_within_a_second_that_it_does_not_hear_the_leader() {
+    for has_replicas in [true, false] {
+        on_a_local_set(|| {
+            let mut made = Made::new(13, 1, 3, &[5, 5, 5]);
+            made.has_replicas = has_replicas;
+            made.until("the cluster begins", |made| made.serves(0));
+            made.go_on_for(SECOND);
+            let hears = |made: &Made, node: usize| {
+                let now = made.time_of(node);
+                made.nodes[node].raft.contact.is_recent(now)
+            };
+            let all_but_2_do = |made: &mut Made, time: Duration, does_2: bool| {
+                let end = made.now + time;
+                while made.now < end {
+                    made.step();
+                    let hear = [0, 1, 2].map(|node| hears(made, node));
+                    assert_eq!(hear, [true, true, does_2], "{}", made.history.join("\n"));
+                }
+            };
+            all_but_2_do(&mut made, SECOND * 10, true);
+            // Only the link between these two is broken, and the leader still has a majority.
+            made.cut(1, 2, true);
+            made.cut(2, 1, true);
+            let took = made.until("it knows that", |made| !hears(made, 2));
+            assert!(took > SECOND / 2 && took < SECOND + LOOK, "{took:?}");
+            all_but_2_do(&mut made, SECOND * 10, false);
+            made.repair();
+            let took = made.until("it hears the leader again", |made| hears(made, 2));
+            assert!(took <= SECOND, "{took:?}");
+
+            // Its clock begins again.
+            made.cut(1, 2, true);
+            made.restart(2);
+            all_but_2_do(&mut made, SECOND * 2, false);
+        });
+    }
+}
+
+#[test]
 fn a_node_that_joins_can_make_the_others_a_majority() {
     for leader in 0..2 {
         for wait in [0, 50, 100, 150, 200, 250, 300, 400, 500, 3000] {

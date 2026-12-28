@@ -355,7 +355,7 @@ leading token, so the spelling is fixed. The catalog lives in
 | `-READONLY You can't write against a read only replica.` | A command for the whole database, such as `FLUSHALL`, was sent to a replica. | Send it to the primary (`INFO replication`, `master_host`). |
 | `-ERR CLUSTER FAILOVER refused: this replica is not in sync: <what it has>. ...` | A replica that lacks something does not take the place of its primary, since that would be lost. | Wait for `master_link_status:up` in its `INFO replication`. If the primary is gone, see [A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place). |
 | `-ERR CLUSTER FAILOVER refused: the primary does not answer: <why>. ...` | Only the primary can see to it that nothing is lost, and the replica can't reach it (port + 20000). | If it is there, look at the network between the two, and at the log of the replica. If it is gone, see [A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place). |
-| `-ERR CLUSTER FAILOVER refused by the primary: <why>` | The primary keeps its place, and goes on as before. The reason is in its log, too. | `the replica has not caught up within 5s`: it is too slow for what clients write, or takes nothing at the moment. Try again later. The other reasons say what to wait for. |
+| `-ERR CLUSTER FAILOVER refused by the primary: <why>` | The primary keeps its place, and goes on as before. The reason is in its log, too. | `the replica has not caught up within 5s`: it is too slow for what clients write, or takes nothing at the moment. Try again later. `the replica has no contact with the majority of the cluster`: it reaches the primary, but not the leader, so it would not hear that it has the place. Look at its connections with the others (cluster bus, port + 10000). The other reasons say what to wait for. |
 | `-CLUSTERDOWN The primary was asked to hand over, but it is not certain yet what has come of that. ...` | The connection with the primary broke at that moment, or the nodes have not agreed yet. | The replica may still get the place, so look at `CLUSTER NODES` before you try again. |
 | `-CLUSTERDOWN Hash slot <slot> is still on its way to node <id>, ...` | `CLUSTER SETSLOT <slot> NODE <id>` waits for 10 seconds until the slot is there with all its keys. | It goes on without the command, so look at `CLUSTER NODES` later. If the slot does not arrive, see [Slots do not arrive at their new node](#slots-do-not-arrive-at-their-new-node). |
 | `-ERR This instance has cluster support disabled` | A CLUSTER mutator (MEET/ADDSLOTS/SETSLOT/...) was run on a `cluster-enabled no` node. | Expected on a standalone node; the CLUSTER introspection verbs still work. |
@@ -799,7 +799,9 @@ is time.
 2. If it does copy, large slots take their time. `CLUSTER COUNTKEYSINSLOT <slot>` on both nodes shows how far it is.
 3. Look at the log of the owner. `ironcache: another node does not get the slots yet ...` says what has gone wrong at the end.
    With `it has not caught up within 5s` or `it still lacked something after ... without new writes`, the new node is too slow
-   for what clients write, or takes nothing at the moment. The owner tries it again by itself.
+   for what clients write, or takes nothing at the moment. With `it has no contact with the majority of the cluster`, the
+   new node reaches this one, but it does not hear the leader. Look at its connections with the others (their cluster bus, port
+   + 10000). In each case the owner tries it again by itself.
 4. If the owner is gone for good, and has no replica, its slots can't move any more, and their keys are lost. `CLUSTER
    DELSLOTSRANGE` takes the slots away from it, and `CLUSTER ADDSLOTSRANGE` at another node gives them to that one.
 5. `CLUSTER SETSLOT <slot> STABLE` calls a move off, and `CLUSTER CANCELSLOTMIGRATIONS` at the owner all moves of its slots. The

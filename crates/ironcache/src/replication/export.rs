@@ -50,6 +50,10 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
 const HAS_CHANGED: &str = "the cluster has changed in the meantime";
 
+/// It might not hear that it has the slots now. Then nobody would serve them: this node would send all clients there, and
+/// that one would send them back.
+const NO_CONTACT: &str = "it has no contact with the majority of the cluster";
+
 /// Slots that are about to move away, and since which change that is so.
 type Slots = BTreeMap<u16, u64>;
 
@@ -160,6 +164,9 @@ impl Switch<'_> {
     /// wait for longer than `limit`.
     async fn run(self, limit: Duration) -> Result<(), String> {
         let (ctx, replication) = (&self.shard.ctx, &self.shard.replication);
+        if !replication.is_in_contact(&self.names) {
+            return Err(NO_CONTACT.to_owned());
+        }
         // If it takes nothing at the moment, nobody has to wait for that.
         let is_not_far = self.has_everything(replication.wait_for_acks());
         if timeout(CATCH_UP, is_not_far).await.is_err() {
@@ -256,6 +263,9 @@ impl Switch<'_> {
         }
         if !changes.have_come_to(&self.names, &self.slots) {
             return Err("it has begun its copy again");
+        }
+        if !self.shard.replication.is_in_contact(&self.names) {
+            return Err(NO_CONTACT);
         }
         Ok(())
     }
@@ -650,6 +660,31 @@ mod tests {
                 node.goes_on().await;
             });
         }
+    }
+
+    #[test]
+    fn a_node_gets_no_slots_if_it_might_not_hear_of_that() {
+        with_slots_that_move(Others::Agree, async |node| {
+            let mut target = node.target(&[A, B]).await;
+            let switch = node.until_held_up(&mut target).await;
+            target.is_in_contact = false;
+            assert_eq!(target.changes().await, ["0 a"]);
+            assert_eq!(switch.await.unwrap(), Err(NO_CONTACT.to_owned()));
+            node.goes_on().await;
+            // It takes nothing more now, and nobody waits for it.
+            let switched = node.switches().await.unwrap();
+            assert_eq!(switched, Err(NO_CONTACT.to_owned()));
+            assert_eq!(node.has_asked(), 0);
+
+            target.is_in_contact = true;
+            target.left = 0;
+            assert_eq!(target.changes().await, ["0 a", "0 b"]);
+            let names = node.shard.map.names_of(REPLICA);
+            until(|| node.shard.replication.is_in_contact(&names)).await;
+            let switch = node.switches();
+            target.go_on_until(|| switch.is_finished()).await;
+            assert_eq!(switch.await.unwrap(), Ok(()));
+        });
     }
 
     #[test]

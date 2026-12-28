@@ -190,6 +190,14 @@ impl RaftHandle {
         self.inner.contact.is_lost()
     }
 
+    /// Whether this node has been in contact with the majority of the cluster within the last second, so that it will most
+    /// likely hear of what they decide on next, too. That is no before [`Self::is_cut_off`] is yes.
+    #[must_use]
+    pub fn is_in_contact(&self) -> bool {
+        let contact = &self.inner.contact;
+        contact.is_recent(contact.now())
+    }
+
     /// For how long nobody in the cluster has heard from the node with this id that it is well. If that one is a primary with
     /// replicas, it was serving its clients until then. That is [`Duration::MAX`] if nobody who is there ever has. `None`:
     /// this node does not know at the moment what the others have heard, or there are no replicas in the cluster.

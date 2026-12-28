@@ -568,8 +568,14 @@ impl Progress {
     /// The other shard has said this now.
     fn heard(&self, ack: Ack, now: Monotonic) {
         match self {
-            Progress::Replica(link) => link.heard(now),
-            Progress::Slots(link) => link.set_left(ack.left),
+            Progress::Replica(link) => {
+                link.heard(now);
+                link.set_in_contact(ack.is_in_contact);
+            }
+            Progress::Slots(link) => {
+                link.set_left(ack.left);
+                link.set_in_contact(ack.is_in_contact);
+            }
         }
     }
 }
@@ -1050,6 +1056,8 @@ pub(super) mod tests {
         time: Monotonic,
         /// How many slots are still about to move to its node, as far as that one knows.
         pub(crate) left: u32,
+        /// Whether its node has contact with the majority of the cluster.
+        pub(crate) is_in_contact: bool,
     }
 
     /// Connect with the only shard of this node, and begin with these words.
@@ -1118,6 +1126,7 @@ pub(super) mod tests {
                 position: 0,
                 time: Monotonic::ZERO,
                 left: 0,
+                is_in_contact: true,
             }
         }
 
@@ -1219,6 +1228,7 @@ pub(super) mod tests {
                 position: self.position,
                 time: self.time,
                 left: self.left,
+                is_in_contact: self.is_in_contact,
             };
             // If the connection is closed, that is clear from what comes next.
             let _ = stream.write_all(&ack.to_bytes()).await;

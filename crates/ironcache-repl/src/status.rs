@@ -167,6 +167,8 @@ pub struct NodeCopy {
     pairs: Pairs<PairCopy>,
     /// When something has come from the other node for the last time ([`to_time`]).
     heard_at: AtomicU64,
+    /// What the replica has said last about that ([`Self::is_in_contact`]).
+    is_in_contact: AtomicBool,
 }
 
 impl NodeCopy {
@@ -175,6 +177,7 @@ impl NodeCopy {
             node: node.into(),
             pairs: Pairs::new(pairing),
             heard_at: AtomicU64::new(0),
+            is_in_contact: AtomicBool::new(false),
         })
     }
 
@@ -275,6 +278,13 @@ impl NodeCopy {
     pub fn is_linked(&self) -> bool {
         self.pairs.iter().all(PairCopy::is_linked)
     }
+
+    /// As far as the replica that has this copy has said, it was in contact with the majority of the cluster just before. If
+    /// not, it might not hear that it has the place of its primary now.
+    #[must_use]
+    pub fn is_in_contact(&self) -> bool {
+        self.is_in_contact.load(Ordering::Acquire)
+    }
 }
 
 /// There is a connection for one part of a copy as long as this is there.
@@ -302,6 +312,13 @@ impl Link {
     /// Something has come from the other node.
     pub fn heard(&self, now: Monotonic) {
         self.copy.heard(now);
+    }
+
+    /// The replica has said this ([`NodeCopy::is_in_contact`]).
+    pub fn set_in_contact(&self, is_in_contact: bool) {
+        self.copy
+            .is_in_contact
+            .store(is_in_contact, Ordering::Release);
     }
 }
 
@@ -342,6 +359,8 @@ pub struct SlotCopy {
     said_at: AtomicU64,
     /// As far as the other node has said, so many of `slots` are still about to move there.
     left: AtomicU32,
+    /// What it has said last about that ([`Replication::is_in_contact`]).
+    is_in_contact: AtomicBool,
 }
 
 impl SlotCopy {
@@ -354,6 +373,11 @@ impl SlotCopy {
     /// The other node has said how many of these slots are still about to move there.
     pub fn set_left(&self, left: u32) {
         self.left.store(left, Ordering::Release);
+    }
+
+    /// The other node has said whether it was in contact with the majority of the cluster just before.
+    pub fn set_in_contact(&self, is_in_contact: bool) {
+        self.is_in_contact.store(is_in_contact, Ordering::Release);
     }
 
     /// Whether it is good for the slot `slot`, if that is about to move since the change `since`.
@@ -620,6 +644,7 @@ impl Replication {
             copy: PairCopy::default(),
             said_at: AtomicU64::new(0),
             left: AtomicU32::new(u32::MAX),
+            is_in_contact: AtomicBool::new(false),
         });
         lock(&self.slot_copies).push(Arc::clone(&copy));
         SlotLink {
@@ -668,6 +693,15 @@ impl Replication {
                 .filter(|&(&slot, &since)| copy.is_for(slot, since));
             copy.left.load(Ordering::Acquire) as usize <= left.count()
         })
+    }
+
+    /// As far as the node with these ids has said, it was in contact with the majority of the cluster just before. If not, it
+    /// might not hear that it has some slots now.
+    #[must_use]
+    pub fn is_in_contact(&self, names: &[Box<str>]) -> bool {
+        let copies = self.slot_copies_of(names);
+        let mut says = copies.iter().map(|copy| &copy.is_in_contact);
+        says.all(|is_in_contact| is_in_contact.load(Ordering::Acquire))
     }
 
     /// The copies of all replicas that have a connection.
@@ -1352,6 +1386,33 @@ mod tests {
         drop(links);
         assert!(!changes.have_come_to(&names, &all));
         assert_eq!(copied(&all), nothing);
+    }
+
+    #[test]
+    fn a_node_is_in_contact_if_all_its_shards_say_so() {
+        let (replication, _heads) = at_changes([10, 20]);
+        let names = names();
+        let links = [(0, "a"), (1, "b"), (2, "c")]
+            .map(|(target, node)| link_to(&replication, node, target));
+        links[2].set_in_contact(true);
+        for (says, is_so) in [
+            ([true, false], false),
+            ([false, true], false),
+            ([true; 2], true),
+        ] {
+            for (link, is_in_contact) in links.iter().zip(says) {
+                link.set_in_contact(is_in_contact);
+            }
+            assert_eq!(replication.is_in_contact(&names), is_so);
+        }
+
+        let link = replication.link_to_replica("d", pairing(2, 2), (0, 0));
+        let its = || replication.replicas()[0].is_in_contact();
+        assert!(!its(), "it has said nothing yet");
+        for is_in_contact in [true, false] {
+            link.set_in_contact(is_in_contact);
+            assert_eq!(its(), is_in_contact);
+        }
     }
 
     #[test]

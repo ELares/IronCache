@@ -522,17 +522,21 @@ pub struct Ack {
     /// How many of the slots that it copies ([`Wants::Slots`]) are still about to move to its node, as far as that one
     /// knows. It serves the others itself by now, or they stay where they are.
     pub left: u32,
+    /// Its node has just been in contact with the majority of the cluster. If not, nobody may give anything to it now: it
+    /// might not hear of that.
+    pub is_in_contact: bool,
 }
 
 impl Ack {
     /// Its length.
-    pub const LEN: usize = 21;
+    pub const LEN: usize = 22;
 
     /// Nothing has come yet.
     pub const NONE: Self = Ack {
         position: 0,
         time: Monotonic::ZERO,
         left: u32::MAX,
+        is_in_contact: false,
     };
 
     /// What it looks like.
@@ -541,7 +545,8 @@ impl Ack {
         let mut bytes = [ACK; Self::LEN];
         bytes[1..9].copy_from_slice(&self.position.to_le_bytes());
         bytes[9..17].copy_from_slice(&nanos(self.time).to_le_bytes());
-        bytes[17..].copy_from_slice(&self.left.to_le_bytes());
+        bytes[17..21].copy_from_slice(&self.left.to_le_bytes());
+        bytes[21] = self.is_in_contact.into();
         bytes
     }
 
@@ -554,6 +559,7 @@ impl Ack {
             position: rest.take_u64()?,
             time: time(rest.take_u64()?),
             left: rest.take_u32()?,
+            is_in_contact: rest.take_u8()? == 1,
         })
     }
 }
@@ -938,6 +944,7 @@ mod tests {
                 position,
                 time,
                 left,
+                is_in_contact: position == 1,
             };
             assert_eq!(Ack::from_bytes(ack.to_bytes()), Some(ack));
         }
