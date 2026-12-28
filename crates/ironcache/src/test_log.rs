@@ -4,8 +4,17 @@
 use std::io::{Result, Write};
 use std::sync::{Arc, Mutex};
 
+use tracing::subscriber::DefaultGuard;
+
+/// What a thread has written into the log ([`begin_log`]).
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Log {
+    pub(crate) fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
 
 impl Write for Log {
     fn write(&mut self, bytes: &[u8]) -> Result<usize> {
@@ -17,8 +26,8 @@ impl Write for Log {
     }
 }
 
-/// Do this, and return with its result what it has written into the log. What other threads write is not in there.
-pub(crate) fn log_of<T>(work: impl FnOnce() -> T) -> (T, String) {
+/// From now on until the guard is dropped, the log gets what this thread writes.
+pub(crate) fn begin_log() -> (DefaultGuard, Log) {
     let log = Log::default();
     let writer = log.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -26,7 +35,12 @@ pub(crate) fn log_of<T>(work: impl FnOnce() -> T) -> (T, String) {
         .with_max_level(tracing::Level::INFO)
         .with_ansi(false)
         .finish();
-    let result = tracing::subscriber::with_default(subscriber, work);
-    let written = log.0.lock().unwrap().clone();
-    (result, String::from_utf8(written).unwrap())
+    (tracing::subscriber::set_default(subscriber), log)
+}
+
+/// Do this, and return with its result what it has written into the log. What other threads write is not in there.
+pub(crate) fn log_of<T>(work: impl FnOnce() -> T) -> (T, String) {
+    let (_guard, log) = begin_log();
+    let result = work();
+    (result, log.text())
 }

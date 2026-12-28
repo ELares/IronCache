@@ -119,9 +119,10 @@ pub(super) async fn run(shard: &Rc<Shard>, role: u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::made_up::{Source, complete, emptied, held, put, with_a_primary};
+    use super::super::made_up::{Source, complete, emptied, held, put, with_a_primary, write};
     use super::super::{PATIENCE, leftovers};
     use super::*;
+    use crate::test_log::begin_log;
     use crate::test_shard::{Client, until};
     use crate::test_support::REPLICA;
     use ironcache_repl::wire::Wants;
@@ -246,6 +247,43 @@ mod tests {
                 .saturating_duration_since(called_off);
             assert!(waited < PATIENCE / 2, "{waited:?}");
         });
+    }
+
+    /// Maybe nobody else has them.
+    #[test]
+    fn the_log_says_that_other_keys_were_there_before_a_copy() {
+        for keys in [2, 0] {
+            with_a_primary(move |shard, primary| async move {
+                let (_guard, log) = begin_log();
+                write(&shard, "b");
+                for key in ["a", "{a}1"].iter().take(keys) {
+                    write(&shard, key);
+                }
+                shard.map.give_slots(&[0], REPLICA).unwrap();
+                shard.map.set_committed_epoch(5);
+                shard.map.move_slots(&[(&[A], None, REPLICA)]).unwrap();
+                let (its, role) = (Rc::clone(&shard), shard.map.role_number());
+                spawn_local(async move { run(&its, role).await });
+                // The second time all of this has come from the other node.
+                for number in 1..=2 {
+                    let mut source = primary.accept().await;
+                    source.welcome(1, number, false).await;
+                    until(|| held(&shard) == ["b=0"]).await;
+                    let unit = [put("a", "1"), put("{a}1", "1"), complete(number)];
+                    source.send(&unit).await;
+                    source.arrives(number).await;
+                    assert_eq!(held(&shard), ["a=1", "b=0", "{a}1=1"]);
+                }
+                let log = log.text();
+                let its = log
+                    .lines()
+                    .filter(|line| line.contains("there were keys here"));
+                let its: Vec<&str> = its.collect();
+                assert_eq!(its.len(), usize::from(keys > 0), "{log}");
+                let says = |line: &&str| line.contains("WARN") && line.contains("keys=2");
+                assert!(its.iter().all(says), "{log}");
+            });
+        }
     }
 
     #[test]

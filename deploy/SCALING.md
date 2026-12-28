@@ -173,16 +173,19 @@ Do this **before** reducing the replica count. To drain the highest-ordinal node
    once. Each survivor copies its slots, and
    the target gives them away as soon as it has everything. Wait until
    `CLUSTER SLOTS` shows the target owns **zero** slots.
-2. **Leave the quorum cleanly.** `CLUSTER FORGET <target-id>` once, on any node:
+2. **Have the survivors save.** The keys that have moved are only in their memory so far, and
+   the target removes its own. Send `BGSAVE` to each of them, and wait until `LASTSAVE` gives
+   another number than before.
+3. **Leave the quorum cleanly.** `CLUSTER FORGET <target-id>` once, on any node:
    the others hear of it through the Raft log. FORGET is **refused while the node
    still owns any slot** (`Can't forget node ... while it still serves slots`), which
    enforces step 1 (`docs/design/NODE_LIFECYCLE.md`: "a node is never removed from the
    map while it still owns a slot"). Otherwise it also takes the vote away from the
    node. If the target is the leader, the others elect another one.
-3. **Only now** reduce the count: `kubectl scale statefulset/<name>
+4. **Only now** reduce the count: `kubectl scale statefulset/<name>
    --replicas N-1` (or `helm upgrade`), and shrink the topology ConfigMap to
    match.
-4. **The PVC is retained by design** (the chart's
+5. **The PVC is retained by design** (the chart's
    `persistentVolumeClaimRetentionPolicy`). If the decommission is permanent,
    delete the leftover PVC manually: `kubectl delete pvc data-<name>-<N>`.
 

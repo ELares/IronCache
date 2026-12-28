@@ -411,8 +411,9 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
   more. A replica may have saved a newer snapshot, but it does not load that to take over.
 - **Parts of a transaction over several shards.** A replica gets every shard for itself. After a failover,
   what the transaction did on one shard may be there, and what it did on another one may not.
-- **The keys of a slot that has just moved, if its new node crashes** before its next snapshot, and has no replica. It has
-  copied them into its memory. The old node does not serve them any more, and has begun to remove them.
+- **The keys of a slot that has just moved, if its new node crashes** before its next snapshot. It has copied them into its
+  memory. The old node does not serve them any more, and has begun to remove them. A replica of the new node copies them,
+  too, but it may still lack some after a large move, or be busy with a copy from scratch.
 - **Two slots of a replica can show different moments,** if they are on different shards. Two keys of the
   same slot cannot.
 - A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that
