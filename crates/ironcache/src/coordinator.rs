@@ -554,6 +554,7 @@ pub async fn run_drain_loop(
         ) {
             crate::turnkey_bootstrap::spawn_on_shard(cluster, raft, topology);
             tokio::task::spawn_local(crate::serve::say_where_this_node_is(ctx.clone()));
+            tokio::task::spawn_local(crate::serve::look_after_addresses(ctx.clone()));
         }
     }
     // THE STOP (#139, SHUTDOWN.md). Every shard looks at the shutdown flag on each turn of this loop, a

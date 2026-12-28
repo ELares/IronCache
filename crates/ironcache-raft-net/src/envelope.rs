@@ -17,20 +17,23 @@
 
 use core::time::Duration;
 
-use ironcache_clusterbus::PeerEndpoint;
 use ironcache_raft::{NodeId, RaftMsg, RaftNode, RaftStorage, StateMachine};
 
 use crate::Times;
 use crate::contact::{Silent, nanos};
 use crate::entry::{Cursor, put_node, put_str, put_u16, put_u64};
 
+/// Where clients find a node: its host, and its port. It listens for the other nodes at the same host, at the port that goes
+/// with this one ([`bus_port`](ironcache_clusterbus::bus_port)).
+pub type Address = (String, u16);
+
 /// See the module docs. The sender says what it knows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Envelope {
     /// Who the message is for.
     pub to: Option<NodeId>,
-    /// Where its sender can be reached.
-    pub address: Option<PeerEndpoint>,
+    /// Where its sender can be reached, by its own configuration.
+    pub address: Option<Address>,
     /// What its sender says about the time.
     pub times: Option<Times>,
     /// The number of the cluster that the message is about ([`cluster_of`]). 0: whoever asks has nothing in its log yet
@@ -121,10 +124,10 @@ impl Envelope {
             out[0] |= Self::HAS_TO;
             put_node(&mut out, to);
         }
-        if let Some(address) = &self.address {
+        if let Some((host, port)) = &self.address {
             out[0] |= Self::HAS_ADDRESS;
-            put_str(&mut out, &address.host);
-            put_u16(&mut out, address.port);
+            put_str(&mut out, host);
+            put_u16(&mut out, *port);
         }
         if let Some(times) = &self.times {
             out[0] |= Self::HAS_TIMES;
@@ -154,8 +157,7 @@ impl Envelope {
             envelope.to = Some(cur.node()?);
         }
         if flags & Self::HAS_ADDRESS != 0 {
-            let host = cur.string()?;
-            envelope.address = Some(PeerEndpoint::new(host, cur.u16()?));
+            envelope.address = Some((cur.string()?, cur.u16()?));
         }
         if flags & Self::HAS_TIMES != 0 {
             envelope.times = Some(Times::get(&mut cur)?);
@@ -325,7 +327,7 @@ mod tests {
     #[test]
     fn an_envelope_arrives_as_it_was_written() {
         let to = [None, Some(NodeId(0)), Some(NodeId(u64::MAX))];
-        let address = [None, Some(PeerEndpoint::new("cache-1.example", 16_379))];
+        let address = [None, Some(("cache-1.example".to_owned(), 6379))];
         let mut times = vec![None];
         for (sent, is_well, known) in [
             (None, false, None),

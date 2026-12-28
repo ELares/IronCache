@@ -192,8 +192,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roll_call::tests::{blank, id, member, run, says, says_at};
-    use ironcache_env::SystemEnv;
+    use crate::roll_call::tests::{address_of, blank, id, member, run, says, says_at};
+    use ironcache_env::{Monotonic, SystemEnv};
     use ironcache_raft::{LogEntry, MemStorage, Members, RaftConfig, RaftNode};
     use ironcache_runtime::TokioRuntime;
     use ironcache_runtime::test_ports::free_port;
@@ -322,7 +322,7 @@ mod tests {
             let (mut node, _handle) =
                 RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers);
             // The last thing that it has heard of this one is not true any more: another one is there.
-            node.told.insert(id(2), third.clone());
+            node.note_address(id(2), address_of(&third), Monotonic::ZERO);
             let ask = async |node: &RaftClusterBusNode<_, _, _>| {
                 let (answer, others) = oneshot::channel();
                 node.ask_others(answer);
@@ -338,12 +338,12 @@ mod tests {
             assert_eq!(lives.collect::<Vec<_>>(), expected);
 
             // One of them stands still, and another one is only just starting.
-            let here = |port| PeerEndpoint::new("127.0.0.1", port);
+            let here = |port: u16| ("127.0.0.1".to_owned(), port - 10_000);
             let hangs = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = hangs.local_addr().unwrap().port();
-            node.told.insert(id(2), here(port));
+            node.note_address(id(2), here(port), Monotonic::ZERO);
             let port = free_port();
-            node.told.insert(id(3), here(port));
+            node.note_address(id(3), here(port), Monotonic::ZERO);
             node.peers.clear();
             let (others, _) = tokio::join!(ask(&node), async {
                 tokio::time::sleep(2 * PAUSE).await;

@@ -171,11 +171,11 @@ async fn new_keys_get_in_on_every_shard_of_a_full_node() {
 async fn a_live_change_of_policy_reaches_every_shard_and_spares_the_keys_in_use() {
     let (_node, mut c) = full_node().await;
     let hot = names("hot", 200);
-    // A new key that has not been read yet can still be evicted, so give them a few rounds.
-    for _ in 0..10 {
+    // While there is room for more, the hand does not go round. So nobody forgets that they were read.
+    c.send("CONFIG SET maxmemory 64mb").await;
+    for _ in 0..4 {
         c.fetch(&hot).await;
     }
-    assert_eq!(c.fetch(&hot).await, hot.len());
     for policy in [
         "allkeys-lfu",
         "allkeys-random",
@@ -191,6 +191,7 @@ async fn a_live_change_of_policy_reaches_every_shard_and_spares_the_keys_in_use(
         assert_eq!(freq.as_deref(), Some("3"), "{key} was in use under LRU");
     }
     // Three times as many new keys as there is room for, while the hot ones stay in use.
+    c.send(&format!("CONFIG SET maxmemory {MAXMEMORY}")).await;
     for batch in names("one-off", 15_000).chunks(750) {
         assert_eq!(c.fetch(&hot).await, hot.len());
         c.fetch(batch).await;

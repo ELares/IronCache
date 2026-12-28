@@ -9,13 +9,15 @@
 //!
 //! If only the first of the two comes about, no harm is done, and the same command does the rest when it is sent again.
 //!
-//! `CLUSTER MEET` is also what tells the cluster that a node has another address now.
+//! `CLUSTER MEET` also tells the cluster that a node has another address now, if it does not notice that itself
+//! ([`super::serve_addresses`]).
 //!
 //! Every node can be asked for it. What this one knows of the others may be a moment old, so it only looks for reasons
 //! against a change, and leaves it to the leader whether there is anything left to do.
 
+use super::serve_addresses::is_worse;
 use super::serve_cluster_cmd::{decide, has_own_copy, index_of, just_changed, refused, slot_map};
-use crate::raft_boot::{build_cluster_security, is_always_here, node_id_from_announce};
+use crate::raft_boot::{build_cluster_security, node_id_from_announce};
 use bytes::Bytes;
 use ironcache_cluster::{CLUSTER_SLOTS, SlotMap, SlotMutError};
 use ironcache_clusterbus::{PeerEndpoint, bus_port};
@@ -62,7 +64,7 @@ pub(super) async fn meet(
     let (View::Shown, Some(own)) = (now.view, now.cluster) else {
         return Err(knows_too_little());
     };
-    let who = ask(ctx, &place).await?;
+    let who = ask(ctx, &place, PATIENCE).await?;
     let node = node_id_from_announce(&who.id);
     let is_member = has(&members(raft).await?, node);
     let map = slot_map(ctx)?;
@@ -83,11 +85,6 @@ pub(super) async fn meet(
     }
 
     let_in(ctx, raft, &who.id, &host, port).await
-}
-
-/// Whether a node at `known` can't be found at `host` by all that find it there now.
-fn is_worse(host: &str, known: &str) -> bool {
-    is_always_here(host) && !known.is_empty() && !is_always_here(known)
 }
 
 /// The node `id`, whose clients find it at this address, belongs to the cluster from now on. If it does already, it may have
@@ -123,35 +120,6 @@ async fn let_in(
         }
     }
     Err(just_changed())
-}
-
-/// If the others look for this node where nobody can find it ([`SlotMap::me_if_nobody_finds_it`]), it tells them where it is.
-pub(crate) async fn say_where_this_node_is(ctx: ServerContext) {
-    let (Ok(map), Some(raft)) = (slot_map(&ctx), &ctx.raft) else {
-        return;
-    };
-    // Before that it may have an old state.
-    while raft.until(|now| now.view == View::Shown).await.view != View::Shown {
-        sleep(PAUSE).await;
-    }
-    while let Some(me) = map.me_if_nobody_finds_it() {
-        let (id, host, port) = (me.id.to_string(), me.host.to_string(), me.port);
-        match decide(&ctx, raft, ConfigCmd::SetAddress { id, host, port }).await {
-            Ok(Ok(())) => tracing::info!(
-                "ironcache: an older version told the cluster that this node was at 0.0.0.0. Now clients are sent to {}:{port}",
-                me.host
-            ),
-            Ok(Err(why)) => {
-                tracing::warn!(
-                    "ironcache: an older version told the cluster that this node was at 0.0.0.0, and clients may be sent there. \
-                     That can't be changed now: {why}"
-                );
-                return;
-            }
-            // Nobody leads the cluster at the moment.
-            Err(_) => sleep(PAUSE).await,
-        }
-    }
 }
 
 /// `CLUSTER FORGET <id>`: this node does not belong to the cluster any more.
@@ -271,9 +239,13 @@ fn not_agreed() -> ErrorReply {
 }
 
 /// Asks the node that listens for the others at `place` who it is. It may only just be starting, so whatever goes
-/// wrong is tried again. And if there is nothing in its log, it may still be about to find out from others that it has to
-/// wait until a cluster lets it in.
-async fn ask(ctx: &ServerContext, place: &PeerEndpoint) -> Result<Who, ErrorReply> {
+/// wrong is tried again for so long. And if there is nothing in its log, it may still be about to find out from others that it
+/// has to wait until a cluster lets it in.
+pub(super) async fn ask(
+    ctx: &ServerContext,
+    place: &PeerEndpoint,
+    patience: Duration,
+) -> Result<Who, ErrorReply> {
     let security = build_cluster_security(&ctx.boot);
     let security = security.map_err(|why| ErrorReply::err(why.to_string()))?;
     let mut last = Err("it does not answer".to_owned());
@@ -287,7 +259,7 @@ async fn ask(ctx: &ServerContext, place: &PeerEndpoint) -> Result<Who, ErrorRepl
             sleep(PAUSE).await;
         }
     };
-    let _ = timeout(PATIENCE, answer).await;
+    let _ = timeout(patience, answer).await;
     last.map_err(|why| {
         ErrorReply::err(format!(
             "Nothing was changed. The node that should listen for the others at {place} can not be asked who it is: {why}"
@@ -375,7 +347,7 @@ mod tests {
             };
             tokio::select! {
                 () = hangs_up => {}
-                answer = ask(&ctx, &place) => panic!("{answer:?}"),
+                answer = ask(&ctx, &place, PATIENCE) => panic!("{answer:?}"),
             }
         });
     }
@@ -476,84 +448,6 @@ mod tests {
         }
         // It is where it was.
         assert_eq!(moves("10.0.0.1", 2, |_, _| {}), (vec![lets_in], true));
-    }
-
-    /// The others have it from this node when it was one of version 0.1.0.
-    #[test]
-    fn a_node_that_nobody_finds_says_where_it_is() {
-        let me = "0".repeat(40);
-        let entry = |id: &str, host: &str| NodeEntry {
-            id: id.into(),
-            host: host.into(),
-            port: 7000,
-        };
-        // Returns what it proposes, and where the others look for it in the end.
-        let says = |known_at: Option<&str>, is_known_twice: bool| {
-            let map = Arc::new(SlotMap::empty_self(&me, "node-1.example", 7000));
-            if let Some(host) = known_at {
-                map.meet(entry(&me, host));
-                if is_known_twice {
-                    map.meet(entry(&ironcache_cluster::made_up_id(host, 7000), host));
-                }
-            }
-            let (tell, proposals) = mpsc::channel();
-            let mut has_leader = false;
-            let raft = RaftHandle::with_a_log(NodeId(1), Arc::clone(&map), move |log, what| {
-                tell.send(what.clone()).unwrap();
-                if std::mem::replace(&mut has_leader, true) {
-                    log.append(what)
-                } else {
-                    ProposeOutcome::NotLeader
-                }
-            });
-            let mut ctx = context_of(Config::default());
-            ctx.cluster = Some(Arc::clone(&map));
-            ctx.raft = Some(raft);
-            run(say_where_this_node_is(ctx));
-            let is_at = map.address_of(&me).map(|(host, _)| host);
-            (proposals.try_iter().collect::<Vec<_>>(), is_at)
-        };
-        let (id, host) = (me.clone(), "node-1.example".to_owned());
-        let is_here = EntryPayload::from(ConfigCmd::SetAddress {
-            id,
-            host: host.clone(),
-            port: 7000,
-        });
-        // It tries again until somebody leads the cluster.
-        let twice = vec![is_here.clone(), is_here];
-        assert_eq!(says(Some("0.0.0.0"), false), (twice.clone(), Some(host)));
-        // That can't be changed, so it does not go on for ever.
-        assert_eq!(says(Some("0.0.0.0"), true), (twice, Some("0.0.0.0".into())));
-        // Wherever they know it otherwise, that may be right for them.
-        for known_at in ["10.0.0.1", "127.0.0.1", "another.example"] {
-            let unchanged = Some(known_at.to_owned());
-            assert_eq!(says(Some(known_at), false), (Vec::new(), unchanged));
-        }
-        assert_eq!(says(None, false), (Vec::new(), None));
-    }
-
-    /// Everybody would look for the node on their own machine.
-    #[test]
-    fn a_node_that_all_can_reach_does_not_get_an_address_that_is_always_here() {
-        let here = [
-            "127.0.0.1",
-            "127.1.2.3",
-            "::1",
-            "localhost",
-            "0.0.0.0",
-            "::",
-        ];
-        let there = ["10.0.0.1", "node-1.example", "fd00::7", "128.0.0.1"];
-        for host in here {
-            assert!(there.iter().all(|known| is_worse(host, known)), "{host}");
-            // It is no worse than it was.
-            assert!(here.iter().all(|known| !is_worse(host, known)), "{host}");
-            assert!(!is_worse(host, ""), "{host}");
-        }
-        for host in there {
-            let mut known = here.iter().chain(&there).chain(&[""]);
-            assert!(known.all(|known| !is_worse(host, known)), "{host}");
-        }
     }
 
     /// Whether a node can go is certain when the nodes apply that. What the one that is asked knows may be a moment old.

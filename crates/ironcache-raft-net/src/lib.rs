@@ -105,10 +105,10 @@ use contact::{Contact, Heard, Word};
 pub use contact::{IsAtWork, Silent, Times};
 
 mod envelope;
-pub use envelope::Envelope;
+pub use envelope::{Address, Envelope};
 
 mod links;
-use links::Link;
+use links::{Link, Told};
 
 mod proposals;
 use proposals::{Asker, Pending};
@@ -247,6 +247,11 @@ pub enum Event {
         caller: Option<Caller>,
         /// Gets what the node says about itself. Nothing, if it has no name ([`RaftClusterBusNode::set_name`]).
         answer: oneshot::Sender<Who>,
+    },
+    /// Somebody wants to know where the others say that they are ([`RaftHandle::addresses`]).
+    Addresses {
+        /// Gets what they have said lately.
+        answer: oneshot::Sender<Vec<(NodeId, Address)>>,
     },
     /// This node may have forgotten something, and has asked another one how far that has got
     /// ([`RaftClusterBusNode::ask_first`]).
@@ -522,15 +527,15 @@ where
     name: Option<String>,
     /// See [`Who::life`].
     life: u64,
-    /// Where the others can reach this one, if anybody has said so ([`RaftClusterBusNode::set_address`]).
-    address: Option<PeerEndpoint>,
+    /// Where this one can be reached, if anybody has said so ([`RaftClusterBusNode::set_address`]).
+    address: Option<Address>,
     /// The nodes in the configuration of this one, and where they listen. That is not all there is to know
     /// ([`RaftClusterBusNode::places_of`]). Held as host + port (NOT a pre-resolved `SocketAddr`) so a
     /// hostname-addressed peer is RE-RESOLVED on every (re)dial -- a restarted k8s pod that kept its
     /// stable DNS name but got a NEW IP is reached at its new address.
     peers: BTreeMap<NodeId, PeerEndpoint>,
     /// Where other nodes can be reached, as they say themselves.
-    told: BTreeMap<NodeId, PeerEndpoint>,
+    told: BTreeMap<NodeId, Told>,
     /// Nodes that have sent something about another cluster, and about which one.
     strangers: BTreeSet<(NodeId, u64)>,
     /// Which cluster the message is about that this node takes in right now ([`Envelope::cluster`]).
@@ -677,8 +682,8 @@ where
         self.name = Some(name);
     }
 
-    /// The others can reach this node here. It tells them with every message.
-    pub fn set_address(&mut self, address: PeerEndpoint) {
+    /// This node can be reached here, by its own configuration. It tells the others with every message.
+    pub fn set_address(&mut self, address: Address) {
         self.address = Some(address);
     }
 
@@ -768,7 +773,7 @@ where
                     return None;
                 }
                 if let Some(address) = envelope.address {
-                    self.note_address(from, address);
+                    self.note_address(from, address, now);
                 }
                 if let Some(call) = &mut self.roll_call {
                     if !call.listens_to(from, now) {
@@ -823,12 +828,11 @@ where
                 self.call_the_roll(now);
             }
             Event::Who { caller, answer } => {
-                if let Some(Caller { node, place }) = caller {
-                    self.note_address(node, place);
-                }
-                if let Some(who) = self.who() {
-                    let _ = answer.send(who);
-                }
+                self.on_question(caller, answer, now);
+                return None;
+            }
+            Event::Addresses { answer } => {
+                let _ = answer.send(self.addresses(now));
                 return None;
             }
             Event::Answer { from, answer } => self.on_answer(from, answer, now, &mut effects),
@@ -1658,7 +1662,7 @@ mod tests {
 
         let envelope = Envelope {
             to: Some(NodeId(3)),
-            address: Some(PeerEndpoint::new("two", 17_002)),
+            address: Some(("two".to_owned(), 7002)),
             ..Envelope::default()
         };
         let bytes = envelope.to_bytes();

@@ -183,7 +183,8 @@ impl Replicas {
                         node = %replica,
                         address = %format_args!("{}:{}", node.host, node.port),
                         "ironcache: that replica is not at the address that the cluster knows. Clients and other nodes are \
-                         sent there, too, and can't find it. Tell the cluster where it is now: CLUSTER MEET <host> <port>"
+                         sent there, too, and can't find it. If it is where its own configuration says, the others notice \
+                         that within some seconds. If not, tell them where it is: CLUSTER MEET <host> <port>"
                     );
                 }
                 Some(ConfigCmd::FailOver {
@@ -324,6 +325,7 @@ mod tests {
     use super::super::source::say;
     use super::Next::{GiveWay, GoOn, Wait};
     use super::*;
+    use crate::test_log::begin_log;
     use crate::test_shard::{on_a_shard, until};
     use crate::test_support::{PRIMARY, REPLICA, one_of_two_at};
     use ironcache_raft::NodeId;
@@ -554,29 +556,41 @@ mod tests {
             let mut replicas = Replicas::of(&shard, PRIMARY);
             let mut look = || replicas.look(&shard, &shard.map);
             let start = shard.replication.now();
-            let since = || shard.replication.now().saturating_duration_since(start);
+            let since = |start| shard.replication.now().saturating_duration_since(start);
             // It does run: the others hear from it. So nobody goes on without it.
             raft.is_well_for_test(REPLICA);
             until(|| {
                 assert_eq!(look(), None);
-                since() > 2 * ASK_AGAIN
+                since(start) > 2 * ASK_AGAIN
             })
             .await;
 
+            // It only comes about once a second, so what it says has to count for longer than that.
             shard.replication.note_hello(REPLICA, has(7));
+            let came = shard.replication.now();
             let gives_way = ConfigCmd::FailOver {
                 from: PRIMARY.to_owned(),
                 to: REPLICA.to_owned(),
                 run: None,
                 on_its_own: None,
             };
-            assert_eq!(look(), Some(gives_way));
+            until(|| {
+                let says = look();
+                // This thread may have had to wait for the others of this machine.
+                let is_over = since(came) > LONGEST_PAUSE;
+                assert!(is_over || says.as_ref() == Some(&gives_way), "{says:?}");
+                is_over
+            })
+            .await;
 
             // It does not come any more. It may have gone in the meantime, and after a while that is certain.
             until(|| look().is_none()).await;
+            let (_guard, log) = begin_log();
             until(|| look().is_some()).await;
             assert!(matches!(look(), Some(ConfigCmd::Serves { .. })));
-            assert!(since() >= GONE, "{:?}", since());
+            assert!(since(start) >= GONE, "{:?}", since(start));
+            let log = log.text();
+            assert!(log.contains("no replica has newer data"), "{log}");
         });
     }
 

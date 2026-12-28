@@ -316,8 +316,8 @@ If nobody listens at the address of a replica, it may not be running. Then it ha
 nobody waits for it. But it may also be somewhere else now, and the cluster has not heard of it. Then it comes by itself. So
 the primary only goes on without it if the others have not heard from it for 3 seconds either. If it does not know that,
 because the cluster has just got a new leader, it gives the replica 2 seconds to come. The same goes for an address that
-another node has by now. If a replica that has moved gets the place, clients only find it when the cluster hears where it is
-(`CLUSTER MEET`, "A node has another address" in the runbook).
+another node has by now. If a replica that has moved gets the place, clients find it when the cluster has noticed where it is.
+That takes some seconds (CONTROL_PLANE.md, "Between the nodes").
 
 A replica that is there but says nothing may hang, or be cut off. The primary waits for it until the time in step 3 is over.
 

@@ -38,6 +38,8 @@ use std::rc::Rc;
 // self-contained group of items; the `use` re-exports below keep every call site in `serve` +
 // `serve_tests` (which does `use super::*`) + `main.rs` (`serve::wait_for_signal` /
 // `serve::SignalOutcome`) resolving exactly as before.
+#[path = "serve_addresses.rs"]
+mod serve_addresses;
 #[path = "serve_admin_cmd.rs"]
 mod serve_admin_cmd;
 #[path = "serve_blocking.rs"]
@@ -115,7 +117,8 @@ pub(crate) use serve_admin_cmd::{
     handle_acl_command, handle_persist_command, handle_shutdown_command,
 };
 pub(crate) use serve_cluster_cmd::{is_cluster_change, just_changed, try_raft_cluster_mutator};
-pub(crate) use serve_members::say_where_this_node_is;
+// Where the nodes are.
+pub(crate) use serve_addresses::{look_after_addresses, say_where_this_node_is};
 // These cluster builders are referenced ONLY by the cluster unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports are `#[cfg(test)]` (mirrors the serve_shard_state /
 // serve_signal test-only re-exports).

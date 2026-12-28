@@ -52,7 +52,7 @@ use ironcache_config::{ClusterMode, ClusterTopology, Config, TlsMode};
 use ironcache_env::SystemEnv;
 use ironcache_raft::{NodeId, RaftConfig, RaftNode, RaftStorage};
 use ironcache_raft_net::{
-    ConfigSm, FileStorage, IsAtWork, NodeHandle, RaftClusterBusNode, RaftHandle,
+    Address, ConfigSm, FileStorage, IsAtWork, NodeHandle, RaftClusterBusNode, RaftHandle,
     run_listener_secure,
 };
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
@@ -334,9 +334,10 @@ fn spawn_control_plane_inner(
         })
         .collect();
     // What is left are the others.
-    let own = peers
-        .remove(&self_node_id)
-        .expect("the topology names this node, too");
+    peers.remove(&self_node_id);
+    let own = topo.nodes.iter().find(|node| node.id == self_id);
+    let own = own.map(|node| (node.host.clone(), node.port));
+    let own = own.expect("the topology names this node, too");
     // The others connect to this one at the address that the topology names. That does not have to be one of its machine:
     // there may be a router in between, or the name means something else here than elsewhere (Debian gives a machine's own
     // name the address 127.0.1.1). So this node listens where it listens for its clients, and for its replicas.
@@ -359,7 +360,7 @@ fn spawn_control_plane_inner(
     // would not find its log again. An OS path read / dir create is allowed by the determinism invariant
     // (which forbids only clocks/entropy); the directory is created on the control-plane thread
     // beside FileStorage::open.
-    let storage_path = raft_log_path(config.data_dir.as_deref(), own.port);
+    let storage_path = raft_log_path(config.data_dir.as_deref(), bus_port(own.1));
 
     // The PRODUCTION RaftConfig: the engine's own default `snapshot_threshold` is 0 (compaction
     // OFF, so the determinism sweep + direct-`RaftConfig` tests stay byte-identical), but a real
@@ -435,7 +436,7 @@ struct ControlPlaneParams {
     /// All 40 digits of its id.
     name: String,
     /// Where the others reach this node.
-    own: PeerEndpoint,
+    own: Address,
     /// Whether this node joins a cluster that is there already.
     joining: bool,
     /// The FULL set of node ids the topology derives under the CURRENT id scheme (every topology

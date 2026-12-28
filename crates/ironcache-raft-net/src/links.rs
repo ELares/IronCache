@@ -15,7 +15,8 @@
 //! Every node has to find all the others: any of them may have to lead the cluster one day, or need just this vote. There are
 //! three ways to know where a node is ([`RaftClusterBusNode::places_of`]):
 //!
-//! - It says so itself, with every message ([`Envelope`]). But until it does, after a start for example, nobody knows.
+//! - It says so itself, with every message ([`Envelope`]). But until it does, after a start for example, nobody knows. If it
+//!   has moved, that is also how the rest of the cluster hears of it ([`RaftHandle::addresses`](crate::RaftHandle::addresses)).
 //! - The configuration has the nodes with which the cluster has begun. It is as old as the last start.
 //! - The log has the address of each node that has joined later (`CLUSTER MEET`), once it has arrived here.
 //!
@@ -38,7 +39,9 @@ use ironcache_runtime::Runtime;
 use tokio::sync::mpsc;
 
 use crate::envelope::cluster_of;
-use crate::{Envelope, RAFTMSG, RaftClusterBusNode, encode_raft_msg, node_id_from_announce};
+use crate::{
+    Address, Envelope, RAFTMSG, RaftClusterBusNode, encode_raft_msg, node_id_from_announce,
+};
 
 /// So many messages can wait for one node. They go together as soon as the ones before them are confirmed, so there are
 /// never many, unless the node hangs. Then it has no use for them any more when it is back.
@@ -57,6 +60,22 @@ pub(crate) const PAUSE: Duration = Duration::from_millis(100);
 /// A node remembers of so many others what they have said about their address, or why they were refused. There are never so
 /// many in a cluster, but anybody could say something, or come.
 const MOST_TOLD: usize = 1_000;
+
+/// What a node has said about its address is only looked at for so long, unless there is no other way to find it. The leader hears
+/// from all others many times in that time, and they from the leader.
+const LATELY: Duration = Duration::from_secs(5);
+
+/// What a node has said last about where it is.
+#[derive(Debug)]
+pub(crate) struct Told {
+    address: Address,
+    at: Monotonic,
+}
+
+/// Where a node with this address listens for the others.
+pub(crate) fn bus_of((host, port): &Address) -> PeerEndpoint {
+    PeerEndpoint::new(host.clone(), bus_port(*port))
+}
 
 /// What did not work the last time. The next attempts fail for the same reason, many of them in a second, and the log is
 /// to say it once.
@@ -114,8 +133,8 @@ where
         self.raft.members().has(node)
     }
 
-    /// `node` says that the others can reach it at `address`.
-    pub(crate) fn note_address(&mut self, node: NodeId, address: PeerEndpoint) {
+    /// `node` has just said that this is its address.
+    pub(crate) fn note_address(&mut self, node: NodeId, address: Address, at: Monotonic) {
         if self.told.len() >= MOST_TOLD && !self.told.contains_key(&node) {
             // The right ones are here again with their next message.
             self.told.clear();
@@ -123,7 +142,15 @@ where
             links.retain(|&node, _| self.is_member(node));
             self.links = links;
         }
-        self.told.insert(node, address);
+        self.told.insert(node, Told { address, at });
+    }
+
+    /// What the others have said about their addresses, all those from which this node has heard lately.
+    pub(crate) fn addresses(&self, now: Monotonic) -> Vec<(NodeId, Address)> {
+        let told = self.told.iter();
+        let lately = told.filter(|(_, told)| now.saturating_duration_since(told.at) <= LATELY);
+        let addresses = lately.map(|(&node, told)| (node, told.address.clone()));
+        addresses.collect()
     }
 
     /// Where `node` can be, what is most likely first: where it says itself, where the configuration says, and what the
@@ -138,13 +165,12 @@ where
             .rev()
             .map(|entry| address_in(entry, node));
         let joined = joined.chain([raft.state_machine().address_of(node)]);
-        let joined = joined
-            .flatten()
-            .map(|(host, port)| PeerEndpoint::new(host, bus_port(port)));
+        let joined = joined.flatten().map(|address| bus_of(&address));
 
         let mut places = Vec::new();
-        let known = [self.told.get(&node), self.peers.get(&node)];
-        for place in known.into_iter().flatten().cloned().chain(joined) {
+        let told = self.told.get(&node).map(|told| bus_of(&told.address));
+        let known = told.into_iter().chain(self.peers.get(&node).cloned());
+        for place in known.chain(joined) {
             if !places.contains(&place) {
                 places.push(place);
             }
@@ -190,7 +216,8 @@ where
         if self.strangers.len() >= MOST_TOLD || !self.strangers.insert((node, other)) {
             return;
         }
-        let address = envelope.address.as_ref().map(ToString::to_string);
+        let address = envelope.address.as_ref();
+        let address = address.map(|(host, port)| format!("{host}:{port}"));
         tracing::warn!(
             node = %format_args!("{:016x}", node.0),
             address,
@@ -229,8 +256,8 @@ where
     }
 }
 
-/// The host and the port of `node` for clients, if this entry says so.
-fn address_in(entry: &LogEntry, node: NodeId) -> Option<(String, u16)> {
+/// The address of `node`, if this entry says it.
+fn address_in(entry: &LogEntry, node: NodeId) -> Option<Address> {
     let EntryPayload::Config(command) = &entry.payload else {
         return None;
     };
@@ -508,7 +535,7 @@ mod tests {
         let peers = BTreeMap::from([(id(2), PeerEndpoint::new("two", 17_002))]);
         let mut node =
             RaftClusterBusNode::new(raft, SystemEnv::new(), TokioRuntime::new(), peers).0;
-        node.set_address(PeerEndpoint::new("one", 17_001));
+        node.set_address(("one".to_owned(), 7001));
         node
     }
 
@@ -591,9 +618,11 @@ mod tests {
             assert_eq!(node.places_of(id(2)), two);
 
             // What a node says itself comes first, and the last word counts.
-            for said in [at("moved", 17_002), at("two", 17_002), at("moved", 17_003)] {
-                node.note_address(id(2), said[0].clone());
-                node.note_address(id(3), said[0].clone());
+            for (host, port) in [("moved", 7002), ("two", 7002), ("moved", 7003)] {
+                for node_id in [id(2), id(3)] {
+                    node.note_address(node_id, (host.to_owned(), port), Monotonic::ZERO);
+                }
+                let said = at(host, port + 10_000);
                 let mut expected = [&said[..], &two].concat();
                 expected.dedup();
                 assert_eq!(node.places_of(id(2)), expected);
@@ -610,7 +639,7 @@ mod tests {
         };
         let envelope = Envelope {
             to: Some(to),
-            address: Some(PeerEndpoint::new("one", 17_001)),
+            address: Some(("one".to_owned(), 7001)),
             ..Envelope::default()
         };
         let bytes = encode_command(&[
@@ -666,7 +695,7 @@ mod tests {
             let mut node = node_with(MemStorage::new());
             for stranger in [5, 6] {
                 let (listener, _) = another_node().await;
-                let port = listener.local_addr().unwrap().port();
+                let port = listener.local_addr().unwrap().port() - 10_000;
                 // This node does not know it, but it has joined while this one was away, and needs its vote now.
                 let event = Event::Inbound {
                     from: id(stranger),
@@ -678,7 +707,7 @@ mod tests {
                     },
                     envelope: Envelope {
                         to: Some(id(1)),
-                        address: Some(PeerEndpoint::new("127.0.0.1", port)),
+                        address: Some(("127.0.0.1".to_owned(), port)),
                         ..Envelope::default()
                     },
                 };
@@ -702,7 +731,7 @@ mod tests {
             for (cluster, is_heard, named) in
                 [(8, false, 1), (9, false, 2), (8, false, 2), (7, true, 2)]
             {
-                let place = PeerEndpoint::new("elsewhere", 1);
+                let address = ("elsewhere".to_owned(), 1);
                 let event = Event::Inbound {
                     from: id(5),
                     msg: RaftMsg::RequestVote {
@@ -713,7 +742,7 @@ mod tests {
                     },
                     envelope: Envelope {
                         cluster: Some(cluster),
-                        address: Some(place.clone()),
+                        address: Some(address.clone()),
                         ..Envelope::default()
                     },
                 };
@@ -721,8 +750,8 @@ mod tests {
                 assert_eq!(effects.is_some(), is_heard);
                 let term = if is_heard { 4 } else { 0 };
                 assert_eq!(node.raft.current_term(), term);
-                let places = if is_heard { vec![place] } else { vec![] };
-                assert_eq!(node.places_of(id(5)), places);
+                let places = is_heard.then(|| bus_of(&address));
+                assert_eq!(node.places_of(id(5)), Vec::from_iter(places));
                 assert_eq!(node.strangers.len(), named);
                 let Some(effects) = effects else { continue };
                 let (to, answer) = &effects.sends[0];
@@ -732,6 +761,48 @@ mod tests {
         });
     }
 
+    /// The leader hears from all others, and they from the leader.
+    #[test]
+    fn a_node_knows_what_the_others_have_said_lately() {
+        let mut node = node_with(MemStorage::new());
+        let at = |millis| Monotonic::from_since_origin(Duration::from_millis(millis));
+        let says = |node: &mut RaftClusterBusNode<_, _, _>, from, port, now| {
+            let event = Event::Inbound {
+                from: id(from),
+                msg: RaftMsg::AppendEntries {
+                    term: 1,
+                    leader: id(from),
+                    prev_log_index: 0,
+                    prev_log_term: 0,
+                    entries: Vec::new(),
+                    leader_commit: 0,
+                },
+                envelope: Envelope {
+                    address: Some(("moved".to_owned(), port)),
+                    ..Envelope::default()
+                },
+            };
+            node.take(event, now).unwrap();
+        };
+        let address = |port| ("moved".to_owned(), port);
+        assert_eq!(node.addresses(at(0)), []);
+        says(&mut node, 2, 7002, at(0));
+        says(&mut node, 3, 7003, at(1000));
+        let both = [(id(2), address(7002)), (id(3), address(7003))];
+        assert_eq!(node.addresses(at(5000)), both);
+        assert_eq!(node.addresses(at(5001)), both[1..]);
+        // It may still be there.
+        let place = |port| PeerEndpoint::new("moved", port);
+        assert_eq!(
+            node.places_of(id(2)),
+            [place(17_002), PeerEndpoint::new("two", 17_002)]
+        );
+        says(&mut node, 2, 8002, at(6000));
+        let now = [(id(2), address(8002)), (id(3), address(7003))];
+        assert_eq!(node.addresses(at(6000)), now);
+        assert_eq!(node.addresses(at(6001)), now[..1]);
+    }
+
     #[test]
     fn strangers_can_not_fill_the_memory() {
         run(async {
@@ -739,10 +810,10 @@ mod tests {
             let (msg, _) = a_vote_for(id(2));
             node.send_to_peer(id(2), &msg);
             for number in 0..3 * MOST_TOLD as u64 {
-                let (stranger, place) = (NodeId(number), PeerEndpoint::new("nowhere", 1));
-                node.note_address(stranger, place.clone());
+                let (stranger, address) = (NodeId(number), ("nowhere".to_owned(), 1));
+                node.note_address(stranger, address.clone(), Monotonic::ZERO);
                 node.send_to_peer(stranger, &msg);
-                assert_eq!(node.places_of(stranger), [place]);
+                assert_eq!(node.places_of(stranger), [bus_of(&address)]);
                 assert!(node.told.len() <= MOST_TOLD);
                 assert!(node.links.len() <= MOST_TOLD + 1);
                 // This one is a member.

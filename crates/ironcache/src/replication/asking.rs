@@ -300,4 +300,33 @@ mod tests {
             assert_eq!(asking.refused_since(&node.id), since);
         });
     }
+
+    #[test]
+    fn a_node_that_is_there_again_was_not_away_all_the_time() {
+        with_a_primary(|shard, other| async move {
+            let node = shard.map.my_primary().unwrap();
+            let mut asking = Asking::about("somebody", EVERY);
+            assert!(asking.last_answer(&shard, &node).is_none());
+            let nothing = Has {
+                copy: None,
+                is_leaving: false,
+            };
+            let mut away_since = None;
+            // It is there again, and says something. The next time it takes the question, but it does not say anything.
+            for answer in [Some(nothing.to_bytes()), None] {
+                let (mut stream, _) = other.hears().await;
+                say(&mut stream, &NOT_ME).await.unwrap();
+                until(|| asking.refused_since(&node.id).is_some()).await;
+                assert!(asking.refused_since(&node.id) > away_since);
+                away_since = asking.refused_since(&node.id);
+
+                let (mut stream, _) = other.hears().await;
+                if let Some(answer) = answer {
+                    say(&mut stream, &answer).await.unwrap();
+                }
+                drop(stream);
+                until(|| asking.refused_since(&node.id).is_none()).await;
+            }
+        });
+    }
 }

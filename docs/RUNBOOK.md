@@ -577,6 +577,13 @@ indexed below with the file that emits them. Message text is verbatim.
   everything up to this entry` (field `entry`) -> it helps the others to elect a leader, which then tells it the rest.
 - INFO `ironcache: the new cluster has the nodes and slots of the configuration now` -> once in the life
   of a cluster, on the node that leads it at that moment.
+- INFO `ironcache: a node has another address now, and the whole cluster knows it` (fields `node`, `was_at`, `is_at`) -> the
+  others have noticed that a node has moved. Nobody has to do anything.
+- WARN `ironcache: a node is not at the address that the cluster knows, and at the one that is in its own configuration, it does
+  not answer either` (fields `node`, `known_at`, `says_at`) -> clients are sent to `known_at`, and don't find the node there:
+  [A node has another address](#a-node-has-another-address).
+- INFO `ironcache: an older version told the cluster that this node was at ... Now clients are sent to ...` -> once after an
+  upgrade from 0.1.0.
 - WARN `raft: from now on this node is the only member of a new cluster, as somebody has told it to go on without the
   others` (field `cluster`: its new number) -> the node got a `CLUSTER RECOVER`
   ([Lost raft quorum](#lost-raft-quorum-no-leader), step 7). If the others were not gone after all, there are two clusters
@@ -652,8 +659,9 @@ indexed below with the file that emits them. Message text is verbatim.
     the snapshot is; `replicas`: how far each of them is) -> normal after a crash. This node becomes a replica of that
     one, and copies the newer data.
   - After that WARN `ironcache: that replica is not at the address that the cluster knows. Clients and other nodes are sent
-    there, too, and can't find it. Tell the cluster where it is now: CLUSTER MEET <host> <port>` (fields `node`, `address`)
-    -> do that at once: [A node has another address](#a-node-has-another-address). Until then nobody reaches these keys.
+    there, too, and can't find it. ...` (fields `node`, `address`) -> it has moved. Until the cluster notices that, nobody
+    reaches these keys. If `CLUSTER NODES` does not show its new address after 10 seconds, see
+    [A node has another address](#a-node-has-another-address).
   - WARN `ironcache: this primary goes on, although some of its replicas have not said whether they have newer data`
     (field `silent`) -> they did not answer within `failover_timeout_secs`, or 10 seconds if that is less. If one of
     them had more, that is lost.
@@ -818,19 +826,30 @@ Symptom: clients see constant `-MOVED <slot> <ip:port>` redirects and throughput
 ### A node has another address
 Symptom: `CLUSTER NODES` shows a node at an address where it is not any more. Clients are sent there (`-MOVED`) and can't connect.
 If the node is a primary, its replicas can't find it, and the log says `ironcache: this shard can't copy from the other node now,
-and tries again`. If it is a replica, nothing seems to be wrong at first. But as soon as it takes the place of its primary, clients
-are sent to the old address, and so are the nodes that want to copy it.
-1. Change the address in the configuration of the node itself: `host` and `port` of its own entry in `cluster_topology`, and
-   `port` if that is another one. If it gets another port, do this with one node after the other: its log of the cluster has
-   the port in its name, so it begins without one and has to get everything from the others.
-2. Start it. The others hear from it again by themselves, because it says where it is.
-3. Send `CLUSTER MEET <new host> <new port>` to any node, at once. That changes the address for all of them. The node that gets
-   the command asks at the new address who is there. It refuses an address like `127.0.0.1`, at which each of the others would
-   look for the node on its own machine.
-4. `CLUSTER NODES` shows the new address on every node. A node always shows its own address as its own configuration names it.
-5. Change it in the configurations of the others as well. They only need it if they lose their own logs.
+and tries again`.
 
-If the configurations have names for the nodes, and a name leads to another address now, there is nothing to do.
+When a node moves, only its own configuration has to be right. It tells the others where it is, and they look for it there if it
+is not at the old address any more. After about 5 seconds, `CLUSTER NODES` shows the new address on every node, and the log of
+one of them says `ironcache: a node has another address now, and the whole cluster knows it`. So:
+1. Change the address in the configuration of the node itself: `host` and `port` of its own entry in `cluster_topology`, and
+   `port` if that is another one. Clients and all other nodes have to reach it there. If it gets another port, do this with one
+   node after the other: its log of the cluster has the port in its name, so it begins without one and has to get everything
+   from the others.
+2. Start it.
+3. Change the address in the configurations of the others as well. They only need it if they lose their own logs.
+
+If the old address does not go away:
+1. Look for `ironcache: a node is not at the address that the cluster knows, and at the one that is in its own configuration, it
+   does not answer either` in the logs of the others, above all in that of the leader (`cluster_raft_leader` in `CLUSTER INFO`).
+   Then they do not reach the node at `says_at`. Correct its configuration, or let them through to its cluster bus (its port
+   + 10000).
+2. If its configuration names an address like `127.0.0.1`, `localhost` or `0.0.0.0`, the others leave it at the old one, because
+   each of them would look for the node on its own machine.
+3. `CLUSTER MEET <host> <port>` at any node tells all of them another address. The node that gets the command asks there who it
+   is. The address stays as long as the node can be found there, whatever its own configuration says.
+
+A node always shows its own address as its own configuration names it. If the configurations have names for the nodes, and a name
+leads to another address now, there is nothing to do.
 
 ### Slots do not arrive at their new node
 Symptom: `CLUSTER NODES` on their owner still shows slots on their way to another node (`[5->-<id>]` at the end of its own line)

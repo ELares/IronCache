@@ -145,8 +145,9 @@ these three:
 - Two nodes that came back after a restart with the address of each other both served the slots of
   both, and so did a new node with the address of a lost one. What was written there was lost. A node
   is only known by its id now, also when a replica looks for its primary.
-- `CLUSTER MEET` with the new address of a node that the cluster knows already said `OK` and changed
-  nothing, so clients were sent to the old address for ever. Now all nodes know the new one.
+- A node that came back with another address was lost for clients: they were sent to the old one for
+  ever, and `CLUSTER MEET` with the new one said `OK` and changed nothing. Now the others notice by
+  themselves within some seconds that it has moved, and the command works, too.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
   exist in the `cluster_topology` crashed every node at each start.
 - `CLUSTER ADDSLOTS` took slots away from other nodes without a word, `CLUSTER SETSLOT` said `OK` to
