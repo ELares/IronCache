@@ -6,11 +6,11 @@ mod common;
 use common::cluster::{AGREEMENT, change, id, view, with_slots};
 use common::processes::{PROGRAM, Processes, READY};
 use common::{Client, DEADLINE, free_port, run};
+use ironcache::client::AskError;
 use ironcache::cluster_upgrade::inventory::{self, Target};
 use ironcache::cluster_upgrade::nodes::{Seen, Servers, World, normalize_version};
 use ironcache::cluster_upgrade::programs::Installer;
 use ironcache::cluster_upgrade::roll::{Limits, Roll};
-use ironcache::upgrade::resp::AskError;
 use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use ironcache_observe::SERVER_VERSION;
 use ironcache_protocol::key_slot;
@@ -1769,6 +1769,7 @@ fn an_upgrade_of_a_cluster_loses_nothing() {
         let settings = "failover_timeout_secs = 60";
         let nodes: [(usize, &[[u16; 2]]); 5] = [(2, LOW), (2, HIGH), (3, &[]), (3, &[]), (1, &[])];
         let mut cluster = Processes::new("upgrade", settings, &nodes);
+        add_operator(&cluster);
         cluster.start().await;
         for (replica, primary) in [(2, 0), (3, 1)] {
             let replicate = format!("CLUSTER REPLICATE {}", id(primary));
@@ -1855,6 +1856,20 @@ async fn wait_for_the_replica(cluster: &Processes, primary: usize) {
     assert_eq!(client.ask("WAIT 1 15000").await, ":1");
 }
 
+/// From its next start on, each node has a user who may only do what is necessary for `ironcache upgrade --cluster`.
+fn add_operator(cluster: &Processes) {
+    let users = cluster.dir.join("users.acl");
+    let rights = "+info +cluster|nodes +cluster|failover";
+    let lines = format!("user default on nopass ~* &* +@all\nuser operator on >secret {rights}\n");
+    std::fs::write(&users, lines).unwrap();
+    for node in 0..cluster.nodes.len() {
+        let config = cluster.dir.join(format!("{node}.toml"));
+        let lines = std::fs::read_to_string(&config).unwrap();
+        let lines = format!("aclfile = '{}'\n{lines}", users.display());
+        std::fs::write(config, lines).unwrap();
+    }
+}
+
 /// The file with all of these nodes for `ironcache upgrade --cluster`.
 fn write_inventory(path: &Path, cluster: &Processes) {
     let mut lines = String::new();
@@ -1862,7 +1877,8 @@ fn write_inventory(path: &Path, cluster: &Processes) {
         let id = id(node);
         write!(
             lines,
-            "[[node]]\nid = {id:?}\nresp_addr = \"127.0.0.1:{port}\"\nssh_target = \"-\"\nupgrade_source = \"-\"\n"
+            "[[node]]\nid = {id:?}\nresp_addr = \"127.0.0.1:{port}\"\nuser = \"operator\"\nauth = \"secret\"\n\
+             ssh_target = \"-\"\nupgrade_source = \"-\"\n"
         )
         .unwrap();
     }
@@ -1898,7 +1914,7 @@ fn restart_all(cluster: Processes, targets: Vec<Target>) -> (Processes, Vec<Stri
         looks: 240,
     };
     let mut restarts = Restarts {
-        servers: Servers::new(patience, Installer::Ssh).unwrap(),
+        servers: Servers::new(patience, Installer::Ssh),
         cluster,
         is_new: [false; 5],
     };

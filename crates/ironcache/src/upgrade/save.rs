@@ -2,11 +2,10 @@
 //! SAVE-FIRST: the data-safety step of `ironcache upgrade` (the operator's core concern).
 //!
 //! Before swapping the binary and restarting, we make the running server's in-memory working set
-//! durable so it survives the restart. We do this by connecting to the running server over RESP on
-//! loopback and issuing a synchronous, fsync'd `SAVE` (the existing #58 persistence path: each shard
+//! durable so it survives the restart. We do this by connecting to the running server like a client
+//! and issuing a synchronous, fsync'd `SAVE` (the existing #58 persistence path: each shard
 //! dumps its partition + the manifest commits before `+OK`). To KNOW the snapshot is current (not a
-//! stale prior one) we read `LASTSAVE` before and after and confirm it ADVANCED (or, when the
-//! pre-save value is `0`, that it became non-zero).
+//! stale prior one) we read `LASTSAVE` before and after and confirm it ADVANCED.
 //!
 //! ## The old server must not save again
 //!
@@ -28,57 +27,31 @@
 //! orchestrator gates on `--yes`), NOT a silent success. A server that has a `data_dir` and fails to
 //! save is another matter: that is [`SaveError::Failed`], and no flag makes us go on.
 //!
-//! ## Credentials
-//!
-//! An optional `requirepass` is sent via `AUTH` as the FIRST command. The password comes from a file
-//! (read by the caller) and is sent only over the loopback socket -- it is never placed in argv or
-//! logged. We treat a connect/auth/protocol failure as a hard [`SaveError`] (we will not swap over a
-//! server we could not even talk to).
-//!
-//! ## Determinism seam
-//!
-//! The connect/IO timeout is driven through the `ironcache-runtime` timer seam (the sanctioned timer
-//! boundary, like `persist.rs`), never wall-clock; no `std::time::Instant`/`SystemTime` is read here.
+//! Whatever goes wrong with the connection or the login is a hard [`SaveError`], too: we will not swap
+//! over a server that we could not even talk to.
 
+use std::io::{self, ErrorKind};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use crate::client::{AskError, Connection, Server, within};
 
 /// How long reading and changing the save policy may take (connect + AUTH + the commands).
 const POLICY_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait before the next `SAVE` when the server is still busy with another one.
+const ANOTHER_SAVE_POLL: Duration = Duration::from_millis(100);
 
 /// A typed SAVE-first failure (no stringly-typed errors). Distinct from the "no persistence
 /// configured" case, which is an [`SaveOutcome`], not an error: a `SaveError` means we could not
 /// reason about data safety at all (connect/auth/protocol), which is fatal regardless of `--yes`.
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
-    /// Could not connect to the running server on the RESP address.
-    #[error("connecting to the running server at {addr}: {detail}")]
-    Connect {
-        /// The RESP address.
-        addr: String,
-        /// Why the connect failed.
-        detail: String,
-    },
-    /// An IO error during the exchange (write/read on the socket).
-    #[error("RESP IO during SAVE-first: {0}")]
-    Io(String),
-    /// The server rejected `AUTH` (wrong/missing password).
-    #[error("AUTH failed during SAVE-first: {0}")]
-    Auth(String),
-    /// A reply was not the RESP shape we expected.
-    #[error("unexpected RESP reply during SAVE-first ({context}): {detail}")]
-    Protocol {
-        /// Which step produced it.
-        context: String,
-        /// The unexpected reply (lossy).
-        detail: String,
-    },
-    /// The whole exchange exceeded its time limit.
-    #[error(
-        "the running server did not answer within {0:?} (with --save-timeout a save may take longer)"
-    )]
-    Timeout(Duration),
+    /// The server cannot be reached, does not let us in, or gives an answer that makes no sense.
+    #[error(transparent)]
+    Server(#[from] AskError),
+    /// The save takes too long.
+    #[error("{0} (with --save-timeout a save may take longer)")]
+    Timeout(io::Error),
     /// The server could not save, because the disk is full, for example.
     #[error("the running server could not save: {0}")]
     Failed(String),
@@ -126,13 +99,11 @@ pub enum SaveOutcome {
     },
 }
 
-/// What the SAVE-first step needs: the RESP `host:port` and an optional loopback password.
+/// What the SAVE-first step needs.
 #[derive(Debug, Clone)]
 pub struct SaveTarget {
-    /// The RESP `host:port` of the running server.
-    pub resp_addr: String,
-    /// An optional `requirepass` (sent only over loopback, never logged).
-    pub auth: Option<String>,
+    /// The running server.
+    pub server: Server,
     /// How long the whole SAVE-first exchange (connect + AUTH + INFO + LASTSAVE + SAVE + LASTSAVE) may
     /// take. A real `SAVE` blocks for the dump; this is bounded so a wedged server does not hang the
     /// upgrade indefinitely (the operator can re-run).
@@ -140,8 +111,7 @@ pub struct SaveTarget {
 }
 
 /// The SAVE-first seam, so the orchestrator's data-safety step is unit-testable with a mock (a real
-/// loopback SAVE needs a live server). v1 ships [`LoopbackSaver`]; the #388 lossless write-freeze
-/// will introduce a `WriteFreezeSaver` behind the same trait.
+/// SAVE needs a live server). The real one is [`LoopbackSaver`].
 pub trait Saver {
     /// Make the running server's in-memory working set durable, returning a [`SaveOutcome`].
     ///
@@ -172,22 +142,25 @@ pub trait Saver {
     fn resume_saves(&self, target: &SaveTarget, policy: &str) -> Result<(), SaveError>;
 }
 
-/// The v1 saver: `SAVE`, confirmed by `LASTSAVE`, and `CONFIG SET save` over a loopback connection.
+/// `SAVE`, confirmed by `LASTSAVE`, and `CONFIG SET save` over a connection to the server.
 pub struct LoopbackSaver;
 
 impl Saver for LoopbackSaver {
     fn save_first(&self, target: &SaveTarget) -> Result<SaveOutcome, SaveError> {
-        bounded(
-            target.save_timeout,
-            save_exchange(&target.resp_addr, target.auth.as_deref()),
-        )
+        let saved = within(target.save_timeout, save_exchange(&target.server));
+        saved.map_err(|e| match e {
+            SaveError::Server(AskError::Connection(e)) if e.kind() == ErrorKind::TimedOut => {
+                SaveError::Timeout(e)
+            }
+            e => e,
+        })
     }
 
     fn stop_saves(&self, target: &SaveTarget) -> Result<Option<String>, SaveError> {
         let mut policy = None;
-        let stopped = bounded(
+        let stopped = within(
             POLICY_EXCHANGE_TIMEOUT,
-            stop_exchange(&target.resp_addr, target.auth.as_deref(), &mut policy),
+            stop_exchange(&target.server, &mut policy),
         );
         if let (Err(_), Some(policy)) = (&stopped, &policy) {
             // The server may have done it although its answer did not reach us.
@@ -203,395 +176,137 @@ impl Saver for LoopbackSaver {
     }
 
     fn resume_saves(&self, target: &SaveTarget, policy: &str) -> Result<(), SaveError> {
-        bounded(
+        within(
             POLICY_EXCHANGE_TIMEOUT,
-            resume_exchange(&target.resp_addr, target.auth.as_deref(), policy),
+            resume_exchange(&target.server, policy),
         )
     }
 }
 
-/// Run `exchange` on a throwaway current-thread tokio runtime (this is the short-lived CLI process;
-/// no shard executor is involved) and give up after `limit`, measured by the runtime timer seam.
-fn bounded<T>(
-    limit: Duration,
-    exchange: impl Future<Output = Result<T, SaveError>>,
-) -> Result<T, SaveError> {
-    use ironcache_runtime::Runtime as _;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| SaveError::Io(format!("building the SAVE-first runtime: {e}")))?;
-    rt.block_on(async {
-        let clock = ironcache_runtime::TokioRuntime::new();
-        tokio::select! {
-            biased;
-            result = exchange => result,
-            () = clock.timer(limit) => Err(SaveError::Timeout(limit)),
-        }
-    })
-}
-
-/// Connect to the running server, and `AUTH` if there is a password.
-async fn connect(
-    resp_addr: &str,
-    password: Option<&str>,
-) -> Result<tokio::net::TcpStream, SaveError> {
-    let mut stream = tokio::net::TcpStream::connect(resp_addr)
-        .await
-        .map_err(|e| SaveError::Connect {
-            addr: resp_addr.to_owned(),
-            detail: e.to_string(),
-        })?;
-
-    // AUTH first (if a password was supplied). The password rides only the loopback socket; it is
-    // never logged or placed in argv.
-    if let Some(pw) = password {
-        write_command(&mut stream, &[b"AUTH", pw.as_bytes()]).await?;
-        let reply = read_reply(&mut stream).await?;
-        match reply {
-            Reply::Simple(s) if s.eq_ignore_ascii_case("OK") => {}
-            Reply::Error(e) => return Err(SaveError::Auth(e)),
-            other => {
-                return Err(SaveError::Protocol {
-                    context: "AUTH".to_owned(),
-                    detail: other.to_string(),
-                });
-            }
-        }
-    }
-
-    Ok(stream)
-}
-
-/// How long to wait before the next `SAVE` when the server is still busy with another one.
-const ANOTHER_SAVE_POLL: Duration = Duration::from_millis(100);
-
 /// The conversation that makes the snapshot current: `INFO`, `LASTSAVE`, `SAVE`, `LASTSAVE`.
-async fn save_exchange(resp_addr: &str, password: Option<&str>) -> Result<SaveOutcome, SaveError> {
-    let mut stream = connect(resp_addr, password).await?;
+async fn save_exchange(server: &Server) -> Result<SaveOutcome, SaveError> {
+    let mut connection = Connection::open(server).await?;
 
     // Ask first: an older server without a data_dir answers `SAVE` with `+OK` and does nothing.
-    if has_no_data_dir(&mut stream).await? {
+    if has_no_data_dir(&mut connection).await? {
         return Ok(SaveOutcome::NoPersistence {
             reason: "the server has no data_dir".to_owned(),
         });
     }
 
-    // LASTSAVE before, to detect advancement.
-    let before = lastsave(&mut stream).await?;
-
-    // SAVE (blocking, fsync'd) into the data_dir; not `SAVE HANDOFF`, see the module docs.
-    loop {
-        write_command(&mut stream, &[b"SAVE"]).await?;
-        match read_reply(&mut stream).await? {
-            Reply::Simple(s) if s.eq_ignore_ascii_case("OK") => break,
-            // Another save is running, for the save policy for example. It may have begun before the last
-            // writes, so it is not enough. `save_timeout` ends the wait.
-            Reply::Error(reason) if reason.contains("save already in progress") => {
-                tokio::time::sleep(ANOTHER_SAVE_POLL).await;
-            }
-            Reply::Error(reason) => return Err(SaveError::Failed(reason)),
-            other => {
-                return Err(SaveError::Protocol {
-                    context: "SAVE".to_owned(),
-                    detail: other.to_string(),
-                });
-            }
-        }
+    let before = last_save(&mut connection).await?;
+    save(&mut connection).await?;
+    let mut after = last_save(&mut connection).await?;
+    if after == before {
+        // This counts in seconds, and the server may have saved in the same one already, for its save
+        // policy. The next second is another one.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        save(&mut connection).await?;
+        after = last_save(&mut connection).await?;
     }
-
-    // LASTSAVE after; confirm it advanced (or moved off 0).
-    let after = lastsave(&mut stream).await?;
-    if after > before || (before == 0 && after != 0) {
+    if after > before {
         Ok(SaveOutcome::Confirmed { last_save: after })
     } else {
         Err(SaveError::NotAdvanced { before, after })
     }
 }
 
+/// `SAVE` (blocking, fsync'd) into the data_dir; not `SAVE HANDOFF`, see the module docs.
+async fn save(connection: &mut Connection) -> Result<(), SaveError> {
+    loop {
+        match connection.ask(&["SAVE"]).await {
+            Ok(_done) => return Ok(()),
+            // Another save is running, for the save policy for example. It may have begun before the last
+            // writes, so it is not enough. `save_timeout` ends the wait.
+            Err(AskError::Refused(why)) if why.contains("save already in progress") => {
+                tokio::time::sleep(ANOTHER_SAVE_POLL).await;
+            }
+            Err(AskError::Refused(why)) => return Err(SaveError::Failed(why)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// Whether the server says that it has no `data_dir`.
-async fn has_no_data_dir(stream: &mut tokio::net::TcpStream) -> Result<bool, SaveError> {
-    write_command(stream, &[b"INFO", b"persistence"]).await?;
-    Ok(match read_reply(stream).await? {
-        Reply::Bulk(info) => info.lines().any(|line| line == "persistence_enabled:0"),
-        // Nothing we can use (the user may not be allowed to run INFO): `SAVE` will tell.
-        _ => false,
-    })
+async fn has_no_data_dir(connection: &mut Connection) -> Result<bool, AskError> {
+    match connection.ask(&["INFO", "persistence"]).await {
+        Ok(info) => Ok(info.lines().any(|line| line == "persistence_enabled:0")),
+        // The user may not be allowed to run INFO. `SAVE` will tell.
+        Err(AskError::Refused(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// `LASTSAVE`: when the last save was that went well, in seconds since 1970.
+async fn last_save(connection: &mut Connection) -> Result<i64, AskError> {
+    let time = connection.ask(&["LASTSAVE"]).await?;
+    let time = time
+        .parse()
+        .map_err(|_| io::Error::other(format!("LASTSAVE is {time:?}, and that is no time")));
+    Ok(time?)
 }
 
 /// Switch the save policy off. `policy` gets the one that is in force as soon as we know it, so that
 /// the caller can put it back if we fail after that. It stays `None` if there is no policy.
-async fn stop_exchange(
-    resp_addr: &str,
-    password: Option<&str>,
-    policy: &mut Option<String>,
-) -> Result<(), SaveError> {
-    let mut stream = connect(resp_addr, password).await?;
-    let current = save_policy(&mut stream).await?;
+async fn stop_exchange(server: &Server, policy: &mut Option<String>) -> Result<(), SaveError> {
+    let mut connection = Connection::open(server).await?;
+    let current = save_policy(&mut connection).await?;
     if current.is_empty() {
         return Ok(());
     }
     *policy = Some(current);
-    set_save_policy(&mut stream, "").await
+    set_save_policy(&mut connection, "").await
 }
 
 /// Put `policy` back, unless the server has one.
-async fn resume_exchange(
-    resp_addr: &str,
-    password: Option<&str>,
-    policy: &str,
-) -> Result<(), SaveError> {
-    let mut stream = connect(resp_addr, password).await?;
-    if save_policy(&mut stream).await?.is_empty() {
-        set_save_policy(&mut stream, policy).await?;
+async fn resume_exchange(server: &Server, policy: &str) -> Result<(), SaveError> {
+    let mut connection = Connection::open(server).await?;
+    if save_policy(&mut connection).await?.is_empty() {
+        set_save_policy(&mut connection, policy).await?;
     }
     Ok(())
 }
 
 /// `CONFIG GET save`: the save policy (`"900 1"`), empty if the server saves only when it is told to.
-async fn save_policy(stream: &mut tokio::net::TcpStream) -> Result<String, SaveError> {
+async fn save_policy(connection: &mut Connection) -> Result<String, SaveError> {
     const COMMAND: &str = "CONFIG GET save";
-    write_command(stream, &[b"CONFIG", b"GET", b"save"]).await?;
-    let reply = match read_reply(stream).await? {
-        // The name of the setting, then its value.
-        Reply::Array(2) => {
-            read_reply(stream).await?;
-            read_reply(stream).await?
-        }
-        Reply::Array(0) => Reply::Error("it does not know this setting".to_owned()),
-        other => other,
-    };
-    match reply {
-        Reply::Bulk(policy) => Ok(policy),
-        Reply::Error(detail) => Err(SaveError::PolicyRefused {
-            command: COMMAND,
-            detail,
-        }),
-        other => Err(SaveError::Protocol {
-            context: COMMAND.to_owned(),
-            detail: other.to_string(),
-        }),
-    }
+    let setting = connection.ask_for_list(&["CONFIG", "GET", "save"]).await;
+    // The name of the setting, then its value.
+    let policy = setting.and_then(|mut words| {
+        let unknown = || AskError::Refused("it does not know this setting".to_owned());
+        words.pop().ok_or_else(unknown)
+    });
+    policy.map_err(|e| refusal_of(COMMAND, e))
 }
 
 /// `CONFIG SET save <policy>`; an empty policy switches it off.
-async fn set_save_policy(
-    stream: &mut tokio::net::TcpStream,
-    policy: &str,
-) -> Result<(), SaveError> {
+async fn set_save_policy(connection: &mut Connection, policy: &str) -> Result<(), SaveError> {
     const COMMAND: &str = "CONFIG SET save";
-    write_command(stream, &[b"CONFIG", b"SET", b"save", policy.as_bytes()]).await?;
-    match read_reply(stream).await? {
-        Reply::Simple(s) if s.eq_ignore_ascii_case("OK") => Ok(()),
-        Reply::Error(detail) => Err(SaveError::PolicyRefused {
-            command: COMMAND,
-            detail,
-        }),
-        other => Err(SaveError::Protocol {
-            context: COMMAND.to_owned(),
-            detail: other.to_string(),
-        }),
+    let done = connection.ask(&["CONFIG", "SET", "save", policy]).await;
+    done.map(|_ok| ()).map_err(|e| refusal_of(COMMAND, e))
+}
+
+/// The error for a `command` about the save policy that has not worked.
+fn refusal_of(command: &'static str, e: AskError) -> SaveError {
+    match e {
+        AskError::Refused(detail) => SaveError::PolicyRefused { command, detail },
+        e @ AskError::Connection(_) => e.into(),
     }
-}
-
-/// Issue `LASTSAVE` and parse its integer reply (the unix-seconds of the last successful save).
-async fn lastsave(stream: &mut tokio::net::TcpStream) -> Result<i64, SaveError> {
-    write_command(stream, &[b"LASTSAVE"]).await?;
-    match read_reply(stream).await? {
-        Reply::Integer(n) => Ok(n),
-        Reply::Error(e) => Err(SaveError::Protocol {
-            context: "LASTSAVE".to_owned(),
-            detail: e,
-        }),
-        other => Err(SaveError::Protocol {
-            context: "LASTSAVE".to_owned(),
-            detail: other.to_string(),
-        }),
-    }
-}
-
-/// Encode `args` as a RESP2 command array and write it. Small, self-contained encoder (the codebase
-/// already hand-builds RESP in `cmd_cli`); we only need the request side.
-async fn write_command(
-    stream: &mut tokio::net::TcpStream,
-    args: &[&[u8]],
-) -> Result<(), SaveError> {
-    let mut buf = Vec::with_capacity(32);
-    buf.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
-    for a in args {
-        buf.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
-        buf.extend_from_slice(a);
-        buf.extend_from_slice(b"\r\n");
-    }
-    stream
-        .write_all(&buf)
-        .await
-        .map_err(|e| SaveError::Io(e.to_string()))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| SaveError::Io(e.to_string()))
-}
-
-/// The minimal RESP reply shapes SAVE-first needs. One that does not fit its command is surfaced as a
-/// protocol error by the caller.
-#[derive(Debug)]
-enum Reply {
-    /// `+<text>\r\n`
-    Simple(String),
-    /// `-<text>\r\n`
-    Error(String),
-    /// `:<int>\r\n`
-    Integer(i64),
-    /// `$<len>\r\n<bytes>\r\n`
-    Bulk(String),
-    /// `*<count>\r\n`. The items follow, each as a reply of its own.
-    Array(i64),
-    /// Any other leading byte, captured for the error message.
-    Other(u8),
-}
-
-impl std::fmt::Display for Reply {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Reply::Simple(s) => write!(f, "+{s}"),
-            Reply::Error(e) => write!(f, "-{e}"),
-            Reply::Integer(n) => write!(f, ":{n}"),
-            Reply::Bulk(s) => write!(f, "the string {s:?}"),
-            Reply::Array(n) => write!(f, "an array of {n}"),
-            // Render the unexpected RESP leading byte (the captured field) so that it is diagnosable.
-            Reply::Other(b) => write!(f, "unexpected RESP type byte '{}'", *b as char),
-        }
-    }
-}
-
-/// Read ONE RESP reply (of an array only the header, see [`Reply::Array`]). Reads byte-by-byte until
-/// the terminating CRLF of the first line, then the body of a bulk string. A connection close
-/// mid-reply is an IO error.
-async fn read_reply(stream: &mut tokio::net::TcpStream) -> Result<Reply, SaveError> {
-    let first = read_one(stream).await?;
-    let line = read_line(stream).await?;
-    match first {
-        b'+' => Ok(Reply::Simple(line)),
-        b'-' => Ok(Reply::Error(line)),
-        b':' => number(&line).map(Reply::Integer),
-        b'*' => number(&line).map(Reply::Array),
-        b'$' => match usize::try_from(number(&line)?) {
-            Ok(len) if len <= MAX_BULK => {
-                let mut body = vec![0u8; len + 2]; // + CRLF
-                stream
-                    .read_exact(&mut body)
-                    .await
-                    .map_err(|e| SaveError::Io(e.to_string()))?;
-                body.truncate(len);
-                Ok(Reply::Bulk(String::from_utf8_lossy(&body).into_owned()))
-            }
-            // Null (-1), or far more than any answer we ask for.
-            _ => Ok(Reply::Other(first)),
-        },
-        other => Ok(Reply::Other(other)),
-    }
-}
-
-/// The longest bulk string we accept. `INFO persistence` is a few hundred bytes.
-const MAX_BULK: usize = 1024 * 1024;
-
-/// The number in the first line of a reply.
-fn number(line: &str) -> Result<i64, SaveError> {
-    line.trim().parse().map_err(|_| SaveError::Protocol {
-        context: "the number in a reply".to_owned(),
-        detail: line.to_owned(),
-    })
-}
-
-/// Read one byte, mapping EOF to an IO error (a closed connection mid-reply).
-async fn read_one(stream: &mut tokio::net::TcpStream) -> Result<u8, SaveError> {
-    let mut b = [0u8; 1];
-    let n = stream
-        .read(&mut b)
-        .await
-        .map_err(|e| SaveError::Io(e.to_string()))?;
-    if n == 0 {
-        return Err(SaveError::Io("connection closed mid-reply".to_owned()));
-    }
-    Ok(b[0])
-}
-
-/// Read up to and including the line's terminating `\r\n`, returning the line WITHOUT the CRLF. A
-/// bounded read (a single RESP status/integer line is tiny); a stray lone `\n` is tolerated.
-async fn read_line(stream: &mut tokio::net::TcpStream) -> Result<String, SaveError> {
-    let mut out = Vec::with_capacity(32);
-    loop {
-        let b = read_one(stream).await?;
-        if b == b'\n' {
-            break;
-        }
-        if b == b'\r' {
-            // Expect the following '\n'; consume it.
-            let nl = read_one(stream).await?;
-            if nl == b'\n' {
-                break;
-            }
-            // A bare '\r' not followed by '\n': keep both bytes and continue (very defensive).
-            out.push(b'\r');
-            out.push(nl);
-            continue;
-        }
-        out.push(b);
-        if out.len() > 4096 {
-            return Err(SaveError::Io("reply line exceeded 4 KiB".to_owned()));
-        }
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader, Write as _};
-    use std::sync::{Arc, Mutex};
+    use crate::client::made_up::{self, Commands};
 
-    /// A scripted server on a thread of its own: it takes one connection per script, answers every
-    /// command with the next reply, and hangs up after the last one. An empty reply is an answer that
-    /// gets lost. Returns where it listens, and the commands it has got so far.
-    fn fake_server(scripts: Vec<Vec<Vec<u8>>>) -> (SaveTarget, Arc<Mutex<Vec<String>>>) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    /// What to do with a server that follows these `scripts`, and the commands that it has got so far.
+    fn fake_server(scripts: Vec<Vec<Vec<u8>>>) -> (SaveTarget, Commands) {
+        let (server, commands) = made_up::server(scripts);
         let target = SaveTarget {
-            resp_addr: listener.local_addr().unwrap().to_string(),
-            auth: None,
+            server,
             save_timeout: Duration::from_secs(20),
         };
-        let commands = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&commands);
-        std::thread::spawn(move || {
-            for script in scripts {
-                let (mut sock, _) = listener.accept().unwrap();
-                let mut from = BufReader::new(sock.try_clone().unwrap());
-                for reply in script {
-                    log.lock().unwrap().push(read_command(&mut from));
-                    sock.write_all(&reply).unwrap();
-                }
-            }
-        });
         (target, commands)
-    }
-
-    /// Read one command, its words joined by spaces.
-    fn read_command(from: &mut impl BufRead) -> String {
-        fn header(from: &mut impl BufRead, kind: char) -> usize {
-            let mut line = String::new();
-            from.read_line(&mut line).unwrap();
-            line.trim_end().strip_prefix(kind).unwrap().parse().unwrap()
-        }
-        let words: Vec<String> = (0..header(from, '*'))
-            .map(|_| {
-                let mut word = vec![0u8; header(from, '$') + 2]; // + CRLF
-                from.read_exact(&mut word).unwrap();
-                word.truncate(word.len() - 2);
-                String::from_utf8(word).unwrap()
-            })
-            .collect();
-        words.join(" ")
     }
 
     fn line(reply: &str) -> Vec<u8> {
@@ -670,20 +385,33 @@ mod tests {
         );
     }
 
+    /// The server has just saved on its own, and the time of the last save is still the same after ours.
     #[test]
-    fn not_advanced_is_an_error() {
-        let (target, _) = fake_server(vec![vec![info(1), line(":200"), line("+OK"), line(":200")]]);
-        let err = LoopbackSaver.save_first(&target).expect_err("must error");
-        assert!(
-            matches!(
-                err,
-                SaveError::NotAdvanced {
-                    before: 200,
-                    after: 200
+    fn a_second_save_within_a_second_is_repeated() {
+        for (then, confirmed) in [(":201", true), (":200", false)] {
+            let script = vec![
+                info(1),
+                line(":200"),
+                line("+OK"),
+                line(":200"),
+                line("+OK"),
+                line(then),
+            ];
+            let (target, commands) = fake_server(vec![script]);
+            let out = LoopbackSaver.save_first(&target);
+            let is_right = match &out {
+                Ok(SaveOutcome::Confirmed { last_save }) => confirmed && *last_save == 201,
+                Err(SaveError::NotAdvanced { before, after }) => {
+                    !confirmed && (*before, *after) == (200, 200)
                 }
-            ),
-            "{err:?}"
-        );
+                _ => false,
+            };
+            assert!(is_right, "{out:?}");
+            assert_eq!(
+                commands.lock().unwrap()[1..],
+                ["LASTSAVE", "SAVE", "LASTSAVE", "SAVE", "LASTSAVE"]
+            );
+        }
     }
 
     /// A user who may not run INFO can still save.
@@ -710,44 +438,36 @@ mod tests {
     }
 
     #[test]
-    fn auth_is_sent_and_failure_is_typed() {
-        let (mut target, commands) = fake_server(vec![vec![line("-WRONGPASS invalid password")]]);
-        target.auth = Some("bad".to_owned());
-        let err = LoopbackSaver.save_first(&target).expect_err("auth failure");
-        assert!(matches!(err, SaveError::Auth(_)), "{err:?}");
-        assert_eq!(*commands.lock().unwrap(), ["AUTH bad"]);
-    }
-
-    #[test]
-    fn auth_ok_then_confirmed() {
+    fn it_logs_in_before_it_does_anything() {
         // From 0 to anything counts as advanced.
-        let (mut target, _) = fake_server(vec![vec![
-            line("+OK"),
-            info(1),
-            line(":0"),
-            line("+OK"),
-            line(":50"),
-        ]]);
-        target.auth = Some("s3cr3t".to_owned());
+        let save = [info(1), line(":0"), line("+OK"), line(":50")];
+        let script = [vec![line("+OK")], save.to_vec()].concat();
+        let refused = vec![line("-WRONGPASS invalid password")];
+        let (mut target, commands) = fake_server(vec![script, refused]);
+        target.server.password = Some("s3cr3t".to_owned());
         let out = LoopbackSaver.save_first(&target).expect("ok");
         assert!(
             matches!(out, SaveOutcome::Confirmed { last_save: 50 }),
             "{out:?}"
         );
+        assert_eq!(commands.lock().unwrap()[0], "AUTH s3cr3t");
+
+        target.server.user = Some("saver".to_owned());
+        let err = LoopbackSaver.save_first(&target).expect_err("no login");
+        assert_eq!(err.to_string(), "WRONGPASS invalid password");
+        assert_eq!(commands.lock().unwrap()[5..], ["AUTH saver s3cr3t"]);
     }
 
     #[test]
-    fn connect_failure_is_typed() {
+    fn a_server_that_is_not_there_is_an_error() {
+        let (mut target, _) = fake_server(vec![]);
         // Nothing listening on this port.
-        let target = SaveTarget {
-            resp_addr: "127.0.0.1:1".to_owned(),
-            auth: None,
-            save_timeout: Duration::from_secs(20),
-        };
+        target.server.address = "127.0.0.1:1".to_owned();
         let err = LoopbackSaver
             .save_first(&target)
             .expect_err("connect must fail");
-        assert!(matches!(err, SaveError::Connect { .. }), "{err:?}");
+        let said = err.to_string();
+        assert!(said.starts_with("no connection to 127.0.0.1:1: "), "{said}");
     }
 
     #[test]
@@ -791,7 +511,8 @@ mod tests {
             vec![policy(""), line("+OK")],
         ]);
         let err = LoopbackSaver.stop_saves(&target).expect_err("no answer");
-        assert!(matches!(err, SaveError::Io(_)), "{err:?}");
+        let is_lost = matches!(err, SaveError::Server(AskError::Connection(_)));
+        assert!(is_lost, "{err:?}");
         assert_eq!(
             *commands.lock().unwrap(),
             [

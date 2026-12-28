@@ -147,7 +147,8 @@ redis-cli --tls --cacert server.cert.pem -h my-ironcache -p 6379 -a "$PASSWORD" 
 ```
 
 The built-in `ironcache cli` sub-command is plaintext-only (see the note above); use a
-TLS-capable Redis client for a `tls = on` server.
+TLS-capable Redis client for a `tls = on` server. `ironcache upgrade` does use TLS, if it knows how
+to recognize the server ([`docs/UPGRADE.md`](UPGRADE.md), `--tls-ca`).
 
 ## 3. Enable TLS on the cluster bus + replication
 

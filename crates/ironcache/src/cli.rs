@@ -199,11 +199,29 @@ pub struct UpgradeArgs {
     #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:6379")]
     pub resp_addr: String,
 
-    /// Path to a file holding the `requirepass` password for the loopback SAVE / PING connections
-    /// (kept out of argv/logs; the password is read from this FILE, never passed on the command
-    /// line).
-    #[arg(long, value_name = "PATH")]
+    /// The user to log in as, if that is not `default`. It needs `+ping +info +save +lastsave +client|pause
+    /// +client|unpause +config|get +config|set`.
+    #[arg(long, value_name = "NAME", conflicts_with = "cluster")]
+    pub user: Option<String>,
+
+    /// Path to a file holding the password of this user (kept out of argv/logs; the password is read
+    /// from this FILE, never passed on the command line).
+    #[arg(long, value_name = "PATH", conflicts_with = "cluster")]
     pub auth_file: Option<PathBuf>,
+
+    /// For a server with `tls = "on"`: connect with TLS, and make sure that it is the right server. In this PEM file is
+    /// the certificate of the server itself, or that of the authority which has signed it.
+    #[arg(long, value_name = "FILE", conflicts_with = "cluster")]
+    pub tls_ca: Option<PathBuf>,
+
+    /// With `--tls-ca`: the name or the IP address that the certificate is for, if that is not the host in
+    /// `--resp-addr`.
+    #[arg(long, value_name = "NAME", requires = "tls_ca")]
+    pub tls_name: Option<String>,
+
+    /// Instead of `--tls-ca`: connect with TLS, and take any certificate. Whoever gets in between can read the password.
+    #[arg(long, conflicts_with = "cluster")]
+    pub tls_insecure_skip_verify: bool,
 
     /// How long (seconds) to wait for the restarted server to come back ready + on the expected
     /// version before failing the upgrade (and, by default, auto-rolling-back).
@@ -242,12 +260,14 @@ pub struct UpgradeArgs {
     /// Upgrade all nodes of a cluster (`cluster_mode = "raft"`), one after the other, while clients go on
     /// reading and writing. Needs `--inventory` and `--to`. Every primary must have a replica, which takes its
     /// place before it is stopped. The command can be broken off at any time: run again, it goes on where it was.
-    /// None of the options above matter then, because they are about the server on this machine.
+    /// None of the options above matter then, because they are about the server on this machine. How to log in at the
+    /// nodes is in the inventory.
     #[arg(long)]
     pub cluster: bool,
 
     /// With `--cluster`: a TOML file with all nodes of the cluster, also those without data. Each `[[node]]` has an
-    /// `id`, a `resp_addr`, an `ssh_target` and an `upgrade_source`, and an `auth` if there is a password.
+    /// `id`, a `resp_addr`, an `ssh_target` and an `upgrade_source`, a `user` and an `auth` (the password) if it needs a
+    /// login, and a `tls_ca` and a `tls_name` like the options above if it has `tls = "on"`.
     #[arg(long, value_name = "FILE")]
     pub inventory: Option<PathBuf>,
 
@@ -488,6 +508,29 @@ mod tests {
             .require_cluster_inputs()
             .expect_err("cluster needs --to");
         assert!(err.contains("--to"), "{err}");
+    }
+
+    /// Whoever gives one of these means it for all nodes. If it were ignored, passwords could go out in plain text.
+    #[test]
+    fn what_is_in_the_inventory_is_no_option_of_a_cluster() {
+        let refused = |options: &[&str]| {
+            let program = ["ironcache", "upgrade", "--to", "v1"];
+            let words = program.iter().chain(options);
+            Cli::try_parse_from(words).is_err()
+        };
+        for option in [
+            &["--user", "a"][..],
+            &["--auth-file", "a"],
+            &["--tls-ca", "a"],
+            &["--tls-insecure-skip-verify"],
+        ] {
+            assert!(!refused(option), "{option:?}");
+            let of_a_cluster = [option, &["--cluster", "--inventory", "a"]].concat();
+            assert!(refused(&of_a_cluster), "{option:?}");
+        }
+        // Without the file, nobody would check the name.
+        assert!(refused(&["--tls-name", "a"]));
+        assert!(!refused(&["--tls-name", "a", "--tls-ca", "a"]));
     }
 
     #[test]

@@ -38,7 +38,6 @@ pub mod health;
 pub mod minisign;
 pub mod pause;
 pub mod proc;
-pub mod resp;
 pub mod save;
 pub mod service;
 pub mod source;
@@ -48,8 +47,9 @@ pub mod verify;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::client::{AskError, Server};
 use health::{HealthProbe, HealthTarget, LoopbackProbe};
-use pause::{LoopbackPauser, PauseError, PauseTarget, Pauser};
+use pause::{LoopbackPauser, PauseTarget, Pauser};
 use save::{LoopbackSaver, SaveError, SaveTarget, Saver};
 use service::{ServiceManager, SystemdManager};
 use source::{BinarySource, LocalFile};
@@ -95,11 +95,8 @@ pub struct UpgradeArgs {
     pub unit: String,
     /// The ops endpoint the health gate probes `/readyz` on (default [`DEFAULT_READYZ_ADDR`]).
     pub readyz_addr: String,
-    /// The RESP `host:port` for the SAVE-first connection and the `PING` health probe.
-    pub resp_addr: String,
-    /// An optional `requirepass` for the loopback SAVE / PING connections, read from a FILE so it
-    /// never lands in argv/logs.
-    pub auth: Option<String>,
+    /// Where the server serves clients, for the save, the write-freeze and the `PING` health probe.
+    pub server: Server,
     /// The health-gate budget (default [`DEFAULT_HEALTH_TIMEOUT`]).
     pub health_timeout: Duration,
     /// How long the old server may take for the SAVE before the upgrade is called off.
@@ -171,13 +168,11 @@ pub enum UpgradeError {
         /// `--no-freeze`).
         unfreeze: String,
     },
-    /// The lossless write-freeze (#388) could not be established (connect/auth/protocol/timeout on
-    /// the loopback `CLIENT PAUSE`). FATAL: we promised no acknowledged write would be lost, and we
-    /// could not freeze writes, so we refuse to swap (no on-disk change was made). The old process is
-    /// untouched (it was never frozen). Use `--no-freeze` to accept the tiny window and proceed
-    /// SAVE-first-only.
+    /// The lossless write-freeze (#388) could not be established. FATAL: we promised no acknowledged
+    /// write would be lost, and we could not freeze writes, so we refuse to swap (no on-disk change was
+    /// made). Use `--no-freeze` to accept the tiny window and proceed SAVE-first-only.
     #[error("the lossless write-freeze failed: {0}")]
-    Freeze(#[from] PauseError),
+    Freeze(#[source] AskError),
     /// The atomic swap (or its rollback) hit a filesystem error: a cross-device rename (EXDEV), a
     /// permission error, or a missing slot (the [`swap`] seam). The swap runs AFTER the write-freeze,
     /// while the old process is still alive, so on a failure the orchestrator UNPAUSEs it (best
@@ -215,9 +210,8 @@ pub enum UpgradeError {
     /// The `/readyz` endpoint is not reachable BEFORE the swap, so the health gate could never run.
     /// Failed early (no on-disk change) rather than swapping then auto-rolling-back a healthy binary.
     #[error(
-        "the unit does not expose /readyz at {addr}; the health gate cannot run -- add \
-         `--metrics-addr {addr}` to the unit's ExecStart (no on-disk change was made): \
-         {reason}{unfreeze}"
+        "there is no /readyz at {addr}, so the health gate cannot run -- --readyz-addr has to be the \
+         `--metrics-addr` in the unit's ExecStart (no on-disk change was made): {reason}{unfreeze}"
     )]
     ReadyzPreflight {
         /// The readyz address that was unreachable.
@@ -486,10 +480,9 @@ where
     // version, or the budget elapses.
     let htarget = HealthTarget {
         readyz_addr: args.readyz_addr.clone(),
-        resp_addr: args.resp_addr.clone(),
+        server: args.server.clone(),
         binary: args.target.clone(),
         expected_version: target_version.clone(),
-        auth: args.auth.clone(),
         baseline_uptime,
     };
     match probe.gate(&htarget, args.health_timeout) {
@@ -620,13 +613,12 @@ fn freeze_save_preflight<Pz: Pauser, Sv: Saver, P: HealthProbe>(
     args: &UpgradeArgs,
 ) -> Result<(bool, Held), UpgradeError> {
     let ptarget = PauseTarget {
-        resp_addr: args.resp_addr.clone(),
-        auth: args.auth.clone(),
+        server: args.server.clone(),
         window_ms: pause::derive_pause_window(args.save_timeout, args.health_timeout),
     };
 
     // 4a. FREEZE writes BEFORE the SAVE (unless opted out). A freeze failure is FATAL and made BEFORE
-    // any on-disk change; the old process was never frozen, so there is nothing to unpause.
+    // any on-disk change; the old process is not frozen then, so there is nothing to unpause.
     let frozen = if args.no_freeze {
         tracing::warn!(
             "upgrade: --no-freeze: skipping the lossless write-freeze; proceeding SAVE-first only \
@@ -634,7 +626,7 @@ fn freeze_save_preflight<Pz: Pauser, Sv: Saver, P: HealthProbe>(
         );
         false
     } else {
-        pauser.freeze(&ptarget)?;
+        pauser.freeze(&ptarget).map_err(UpgradeError::Freeze)?;
         tracing::info!(
             window_ms = ptarget.window_ms,
             "upgrade: write-freeze engaged (CLIENT PAUSE WRITE); in-flight writes drained"
@@ -649,8 +641,7 @@ fn freeze_save_preflight<Pz: Pauser, Sv: Saver, P: HealthProbe>(
         frozen,
         ptarget,
         starget: SaveTarget {
-            resp_addr: args.resp_addr.clone(),
-            auth: args.auth.clone(),
+            server: args.server.clone(),
             save_timeout: args.save_timeout,
         },
         save_policy: None,
@@ -670,7 +661,7 @@ fn freeze_save_preflight<Pz: Pauser, Sv: Saver, P: HealthProbe>(
 struct Held {
     /// Whether a freeze is actually in place (false under `--no-freeze`).
     frozen: bool,
-    /// The loopback pause target (resp addr / auth / window) for an abort-time unpause.
+    /// Where the writes are frozen, for an abort-time unpause.
     ptarget: PauseTarget,
     /// Where the save policy is switched off and put back.
     starget: SaveTarget,
@@ -729,11 +720,13 @@ fn save_then_preflight<Sv: Saver, P: HealthProbe>(
     // an actionable error BEFORE any on-disk change.
     probe
         .preflight(&args.readyz_addr)
-        .map_err(|e| UpgradeError::ReadyzPreflight {
-            addr: args.readyz_addr.clone(),
-            reason: e.to_string(),
-            unfreeze: String::new(),
-        })?;
+        .map_err(
+            |health::ProbeError::NotHealthy { reason }| UpgradeError::ReadyzPreflight {
+                addr: args.readyz_addr.clone(),
+                reason,
+                unfreeze: String::new(),
+            },
+        )?;
 
     Ok(save_confirmed)
 }
@@ -864,10 +857,9 @@ fn perform_rollback<M: ServiceManager, P: HealthProbe>(
     // readiness only (the previous binary's version is whatever it was).
     let htarget = HealthTarget {
         readyz_addr: args.readyz_addr.clone(),
-        resp_addr: args.resp_addr.clone(),
+        server: args.server.clone(),
         binary: args.target.clone(),
         expected_version: previous_version.unwrap_or_default().to_owned(),
-        auth: args.auth.clone(),
         baseline_uptime: rollback_baseline,
     };
     let reprobe = if previous_version.is_some() {
@@ -1041,10 +1033,10 @@ mod tests {
     /// step does not perturb the existing flow.
     struct NoopPauser;
     impl Pauser for NoopPauser {
-        fn freeze(&self, _t: &PauseTarget) -> Result<(), PauseError> {
+        fn freeze(&self, _t: &PauseTarget) -> Result<(), AskError> {
             Ok(())
         }
-        fn unfreeze(&self, _t: &PauseTarget) -> Result<(), PauseError> {
+        fn unfreeze(&self, _t: &PauseTarget) -> Result<(), AskError> {
             Ok(())
         }
     }
@@ -1069,18 +1061,15 @@ mod tests {
         freeze_err: bool,
     }
     impl Pauser for RecordingPauser {
-        fn freeze(&self, _t: &PauseTarget) -> Result<(), PauseError> {
+        fn freeze(&self, _t: &PauseTarget) -> Result<(), AskError> {
             record(&self.ev, "pause");
             if self.freeze_err {
-                Err(PauseError::Connect {
-                    addr: "127.0.0.1:6379".to_owned(),
-                    detail: "forced".to_owned(),
-                })
+                Err(AskError::Refused("forced freeze failure".to_owned()))
             } else {
                 Ok(())
             }
         }
-        fn unfreeze(&self, _t: &PauseTarget) -> Result<(), PauseError> {
+        fn unfreeze(&self, _t: &PauseTarget) -> Result<(), AskError> {
             record(&self.ev, "unpause");
             Ok(())
         }
@@ -1098,7 +1087,7 @@ mod tests {
         fn save_first(&self, _t: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
             record(&self.ev, "save");
             if self.err {
-                Err(SaveError::Io("forced save failure".to_owned()))
+                Err(SaveError::Failed("forced save failure".to_owned()))
             } else {
                 Ok(self.outcome.clone())
             }
@@ -1203,8 +1192,7 @@ mod tests {
             target: target.to_path_buf(),
             unit: "ironcache".to_owned(),
             readyz_addr: "127.0.0.1:9121".to_owned(),
-            resp_addr: "127.0.0.1:6379".to_owned(),
-            auth: None,
+            server: Server::at("127.0.0.1:6379"),
             health_timeout: Duration::from_millis(50),
             save_timeout: Duration::from_secs(20),
             no_rollback: false,
@@ -1663,10 +1651,7 @@ mod tests {
         struct ErringSaver;
         impl Saver for ErringSaver {
             fn save_first(&self, _t: &SaveTarget) -> Result<save::SaveOutcome, SaveError> {
-                Err(SaveError::Connect {
-                    addr: "127.0.0.1:6379".to_owned(),
-                    detail: "connection refused".to_owned(),
-                })
+                Err(AskError::Refused("NOAUTH".to_owned()).into())
             }
             fn stop_saves(&self, _t: &SaveTarget) -> Result<Option<String>, SaveError> {
                 unreachable!("nothing was saved")

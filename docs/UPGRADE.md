@@ -251,7 +251,11 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 | `--unit` | `ironcache` | systemd unit to restart |
 | `--readyz-addr` | `127.0.0.1:9121` | ops endpoint the health gate probes `/readyz` on |
 | `--resp-addr` | `127.0.0.1:6379` | RESP addr for the SAVE-first + `PING` probe |
-| `--auth-file` | -- | file holding the password of the `default` user (kept out of argv/logs) |
+| `--user` | `default` | the user to log in as, see LOGIN below |
+| `--auth-file` | -- | file holding the password of this user (kept out of argv/logs) |
+| `--tls-ca` | -- | for a server with `tls = on`: connect with TLS, and check its certificate with the one in this PEM file, which is the same one or that of the authority that has signed it |
+| `--tls-name` | the host in `--resp-addr` | with `--tls-ca`: the name or the IP address that the certificate is for |
+| `--tls-insecure-skip-verify` | off | connect with TLS, and take any certificate |
 | `--health-timeout` | `30` (s) | how long to wait for the restarted server before failing/rolling back |
 | `--save-timeout` | `60` (s) | how long the SAVE may take before the upgrade is called off; writes wait meanwhile, and a large data set on a slow disk needs more |
 | `--no-rollback` | off | leave the new binary in place on a failed gate (debug in situ) |
@@ -263,16 +267,26 @@ Exactly one source (`--binary`, `--from-url`, or `--to`) must be given. If persi
 NOT configured, `ironcache upgrade` refuses unless `--yes` (you are accepting a cold
 restart).
 
-> LOGIN: the command logs in as the `default` user, to the old server and to the new one.
-> `requirepass` is that user's password unless the `aclfile` says otherwise, because the file
-> wins:
+> LOGIN: without `--user` the command logs in as the `default` user, to the old server and to the
+> new one. `requirepass` is that user's password unless the `aclfile` says otherwise, because the
+> file wins:
 >
 > - The file gives `default` a password of its own: use that one in `--auth-file`. 0.1.0 and the
 >   rolling builds before 2026.1224 ignore it, so when you upgrade from one of them, first run
 >   `CONFIG SET requirepass <the password from the file>` on the running server. Otherwise one of
 >   the two servers refuses the login, and the old binary is put back.
-> - The file switches `default` off: the command cannot log in. Switch the user on for the time of
->   the upgrade, or replace the binary by hand.
+> - The file switches `default` off: give the command another user with `--user`, and the password
+>   of that one in `--auth-file`.
+>
+> This line in the `aclfile` makes a user that can do an upgrade, and nothing with the keys.
+> (`CONFIG SET` changes any setting, so its password is worth as much as that of an administrator.)
+>
+> ```
+> user operator on >PASSWORD +ping +info +save +lastsave +client|pause +client|unpause +config|get +config|set
+> ```
+
+> TLS: a server with `tls = on` needs `--tls-ca`. If its certificate is not for the host in
+> `--resp-addr`, which is `127.0.0.1` by default, say in `--tls-name` for what name it is.
 
 > SIGNED RELEASES ONLY: nothing is installed without a valid signature. The formal releases
 > have one, the rolling builds do not have one yet. Install those
@@ -557,7 +571,10 @@ in it, also those without data. (The values here are only examples.)
 [[node]]
 id             = "1111111111111111111111111111111111111111"  # as in CLUSTER NODES
 resp_addr      = "10.0.0.1:6379"          # where it serves clients
-auth           = "REQUIREPASS"            # the password of the `default` user, if there is one
+user           = "operator"               # if that is not the `default` user
+auth           = "PASSWORD"               # the password of this user, if there is one
+tls_ca         = "/etc/ironcache/ca.pem"  # if it has `tls = on`, like `--tls-ca` above; a file on this machine
+tls_name       = "node-a.example"         # like `--tls-name`, if the certificate is not for the host in `resp_addr`
 ssh_target     = "deploy@node-a.example"  # user@host, or an alias that ssh knows
 upgrade_source = "--to v1.2.3"            # the arguments for `ironcache upgrade` on this node
 
@@ -578,9 +595,9 @@ What a node does is not in there, because the cluster knows that. The command do
 is missing, if there is one too many, or if an address is that of another node. The file may have
 passwords, so nobody else should be able to read it.
 
-> TLS: neither this command nor `ironcache upgrade` can connect to a server with `tls = on`. Such a
-> cluster is upgraded [by hand](#by-hand-one-node-after-the-other), and each of its nodes
-> [with `redis-cli --tls`](#from-an-older-release-or-by-hand).
+The `user` needs no more than `+info +cluster|nodes +cluster|failover`. The login for the upgrade of
+a single node is another one: it is in `upgrade_source`, such as
+`--to v1.2.3 --user operator --auth-file /etc/ironcache/operator`.
 
 **Preview first, then run.** With `--dry-run` the command shows all steps, and changes nothing:
 
@@ -613,7 +630,8 @@ how far the nodes are, and goes on from there.
 | `--max-ticks <N>` | `7200` | how many times to look, twice in a second, while there is nothing to do but wait, for example for a complete copy (7200: an hour). Then the upgrade stops |
 
 The flags of the upgrade of [a single server](#the-upgrade) (`--target`, `--unit`, `--auth-file` and
-so on) are about the server on this machine. They go into the `upgrade_source` of a node.
+so on) are about the server on this machine. They go into the `upgrade_source` of a node. Those for
+the login and for TLS are refused together with `--cluster`.
 
 **How a node gets the new version.** For each node the command runs `ssh <ssh_target> ironcache
 upgrade <upgrade_source> --yes`. So everything happens there that is described in

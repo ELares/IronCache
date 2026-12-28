@@ -5,14 +5,14 @@
 //! After the restart, the new server must clear a bar before the `.old` slot is considered safely
 //! superseded; a miss triggers auto-rollback. The [`LoopbackProbe`] confirms, within the budget:
 //!
-//! 1. RESTART HAPPENED (no false positive): the scraped `ironcache_uptime_seconds` must be SMALL and
-//!    STRICTLY LESS than the pre-restart baseline `U0` (captured before `systemctl restart`). On-disk
+//! 1. RESTART HAPPENED (no false positive): the scraped `ironcache_uptime_seconds` must be STRICTLY
+//!    LESS than what the old process would show by now, which is the pre-restart baseline `U0`
+//!    (captured before `systemctl restart`) plus the time that the gate has been waiting. On-disk
 //!    `--version` + `/readyz` + `PING` alone CANNOT prove the new binary is the running process: if
 //!    `systemctl restart` no-ops, or a stale/old process still holds the port, `/readyz` + `PING`
 //!    answer from the OLD server while the on-disk `--version` reads the NEW bytes -- the gate would
-//!    pass while old code serves. A no-op restart / stale process shows a LARGE, increasing uptime
-//!    (>= `U0`), which fails the gate. This is one extra GET on the same `/metrics` endpoint; no
-//!    engine change.
+//!    pass while old code serves. This is one extra GET on the same `/metrics` endpoint; no engine
+//!    change.
 //! 2. STABILIZATION (no crash-loop greenlight): the gate does not return on the FIRST passing poll.
 //!    It requires SUSTAINED health -- the scraped uptime must reach `>= STABILIZATION_WINDOW` (a
 //!    binary that passes once then crash-loops never lets uptime cross the window, because each
@@ -30,10 +30,6 @@
 //!    NOT the stamped build version, so it is NOT a reliable over-the-wire version signal; the
 //!    authoritative version check is the on-disk binary's `--version`. The uptime-reset check (1) is
 //!    what ties that on-disk binary to the RUNNING process.
-//!
-//! The poll loop measures elapsed time through the `ironcache-env` monotonic clock seam (ADR-0003,
-//! NOT `std::time::Instant`) and sleeps between polls through the `ironcache-runtime` timer seam, so
-//! the determinism invariant lint is satisfied.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -41,12 +37,14 @@ use std::time::Duration;
 use ironcache_env::{Clock as _, SystemEnv};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+use crate::client::{Connection, Server};
+
 /// How long to wait between health polls. Short enough to catch a fast-booting server promptly,
-/// long enough not to hammer the endpoint. Driven through the runtime timer seam.
+/// long enough not to hammer the endpoint.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// The per-attempt connect/IO timeout for one probe round (so a single hung connect does not eat the
-/// whole budget). Driven through the runtime timer seam.
+/// How long one question may take, with the connection (so a single hung connect does not eat the
+/// whole budget).
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The STABILIZATION window (UPGRADE.md default): the restarted server must stay up + healthy until
@@ -59,27 +57,24 @@ pub const STABILIZATION_WINDOW: Duration = Duration::from_secs(5);
 /// does not know this difference ignores what comes after the question mark.
 const READYZ: &str = "/readyz?exclude=copy";
 
-/// What the health gate probes: the ops `/readyz`+`/metrics` address, the RESP address (for `PING`),
-/// the on-disk binary path (for the `--version` check), the expected version, an optional auth
-/// password, and the pre-restart uptime baseline `U0`.
+/// What the health gate probes: the ops `/readyz`+`/metrics` address, the server (for `PING`), the
+/// on-disk binary path (for the `--version` check), the expected version, and the pre-restart uptime
+/// baseline `U0`.
 #[derive(Debug, Clone)]
 pub struct HealthTarget {
     /// `host:port` of the ops endpoint serving `/readyz` + `/metrics`.
     pub readyz_addr: String,
-    /// `host:port` of the RESP listener, for the `PING` liveness check.
-    pub resp_addr: String,
+    /// Where it serves clients, for the `PING` liveness check.
+    pub server: Server,
     /// The on-disk binary now installed at the target path, whose `--version` must equal
     /// [`Self::expected_version`].
     pub binary: PathBuf,
     /// The exact version the upgrade targeted (from the new binary's `--version` pre-swap).
     pub expected_version: String,
-    /// An optional `requirepass` for the `PING` connection (sent only over loopback, never logged).
-    pub auth: Option<String>,
     /// The pre-restart `ironcache_uptime_seconds` baseline (scraped BEFORE `systemctl restart`).
-    /// `None` when no baseline was available (no metrics endpoint then); treated as 0, so the
-    /// restart-happened check still requires a small post-restart uptime. The gate requires the
-    /// post-restart uptime to be STRICTLY LESS than this baseline (so a no-op restart / stale process
-    /// showing a large increasing uptime fails).
+    /// `None` when no baseline was available (no metrics endpoint then); then, and for 0, nothing says
+    /// that the restart has happened. Otherwise the uptime has to be less than that of the old process
+    /// would be by now, so a no-op restart / stale process fails the gate.
     pub baseline_uptime: Option<u64>,
 }
 
@@ -100,15 +95,15 @@ pub enum ProbeError {
 /// healthy on the expected version (and actually restarted + stabilized) within `budget`; tests
 /// inject a mock.
 pub trait HealthProbe {
-    /// PRE-FLIGHT the `/readyz` endpoint BEFORE the swap (review fix #3): confirm SOMETHING is
-    /// listening on `readyz_addr` and answers an HTTP request, so the health gate can actually run.
-    /// If nothing is listening (a unit that does not expose `--metrics-addr`), fail EARLY with an
-    /// actionable error rather than swapping and then auto-rolling-back a healthy binary on a
-    /// gate that could never have passed.
+    /// PRE-FLIGHT the `/readyz` endpoint BEFORE the swap (review fix #3): confirm that a server answers
+    /// for `/readyz` at `readyz_addr`, ready or not, so the health gate can actually run. If nothing is
+    /// listening (a unit that does not expose `--metrics-addr`), or something else (the port for the
+    /// clients), fail EARLY with an actionable error rather than swapping and then auto-rolling-back a
+    /// healthy binary on a gate that could never have passed.
     ///
     /// # Errors
     ///
-    /// Returns [`ProbeError::NotHealthy`] when the `/readyz` endpoint is unreachable.
+    /// Returns [`ProbeError::NotHealthy`] when there is no `/readyz` at this address.
     fn preflight(&self, readyz_addr: &str) -> Result<(), ProbeError>;
 
     /// Scrape the pre-restart `ironcache_uptime_seconds` baseline `U0` from `/metrics` (review fix
@@ -134,7 +129,7 @@ pub trait HealthProbe {
     fn gate_ready_only(&self, target: &HealthTarget, budget: Duration) -> Result<(), ProbeError>;
 }
 
-/// The v1 probe: poll the loopback `/metrics` (uptime) + `/readyz` + `PING` + on-disk `--version`.
+/// Poll `/metrics` (uptime) + `/readyz` + `PING` + on-disk `--version`.
 pub struct LoopbackProbe;
 
 impl HealthProbe for LoopbackProbe {
@@ -145,20 +140,13 @@ impl HealthProbe for LoopbackProbe {
             .map_err(|e| ProbeError::NotHealthy {
                 reason: format!("could not build the preflight runtime: {e}"),
             })?;
-        // We only need to confirm the endpoint ANSWERS (any HTTP response): a 503 is fine here (the
-        // server may be loading), what matters is that the readyz endpoint EXISTS so the gate can
-        // run. A connect refusal means the unit does not expose /readyz.
-        rt.block_on(async {
-            match http_get(readyz_addr, READYZ).await {
-                Ok(_) => Ok(()),
-                Err(e) => Err(ProbeError::NotHealthy {
-                    reason: format!(
-                        "the unit does not expose /readyz at {readyz_addr}; the health gate cannot \
-                         run (add --metrics-addr {readyz_addr} to the unit's ExecStart): {e}"
-                    ),
-                }),
+        let looked = rt.block_on(attempt(READYZ, async {
+            match ask_readyz(readyz_addr).await? {
+                (Some(200 | 503), _) => Ok(()),
+                (_, line) => Err(format!("this is no answer for /readyz: {line:?}")),
             }
-        })
+        }));
+        looked.map_err(|reason| ProbeError::NotHealthy { reason })
     }
 
     fn baseline_uptime(&self, readyz_addr: &str) -> Option<u64> {
@@ -184,7 +172,7 @@ pub fn scrape_uptime(readyz_addr: &str) -> Option<u64> {
         .enable_all()
         .build()
         .ok()?;
-    rt.block_on(async { http_metrics_uptime(readyz_addr).await.ok() })
+    rt.block_on(uptime(readyz_addr)).ok()
 }
 
 /// Drive the polling gate on a throwaway current-thread runtime. `check_version` gates the exact
@@ -208,19 +196,15 @@ fn run_gate(
     rt.block_on(poll_until_healthy(target, budget, check_version))
 }
 
-/// Poll until the server is restarted + stabilized + ready + live (+ version) or the monotonic
-/// budget elapses. Elapsed time is measured through the `ironcache-env` monotonic clock; the
-/// inter-poll sleep through the `ironcache-runtime` timer. Returns the LAST failing reason on
-/// timeout.
+/// Poll until the server is restarted + stabilized + ready + live (+ version) or the budget elapses.
+/// Returns the LAST failing reason on timeout.
 async fn poll_until_healthy(
     target: &HealthTarget,
     budget: Duration,
     check_version: bool,
 ) -> Result<(), ProbeError> {
-    use ironcache_runtime::Runtime as _;
     let env = SystemEnv::new();
     let start = env.now();
-    let rt = ironcache_runtime::TokioRuntime::new();
 
     // The version check is on-disk + constant across polls, so evaluate it ONCE up front; a mismatch
     // never resolves by waiting, so fail fast rather than burning the whole budget.
@@ -233,14 +217,17 @@ async fn poll_until_healthy(
     let baseline = target.baseline_uptime.unwrap_or(0);
     let window_secs = STABILIZATION_WINDOW.as_secs();
     loop {
+        // If the old process is still there, this is what it shows at least. (It may show more, because
+        // it is asked a moment later.)
+        let waited = env.now().saturating_duration_since(start);
+        let old = baseline.saturating_add(waited.as_secs());
         let last_reason = match probe_once(target).await {
             Ok(uptime) => {
-                // (1) restart-detected: a small uptime STRICTLY below the pre-restart baseline. A
-                // no-op restart / stale process shows uptime >= baseline (large, increasing) -> fail.
-                if baseline > 0 && uptime >= baseline {
+                // (1) restart-detected: a no-op restart / stale process -> fail.
+                if baseline > 0 && uptime >= old {
                     format!(
-                        "restart not detected: scraped uptime {uptime}s >= pre-restart baseline \
-                         {baseline}s (the old/stale process is still serving)"
+                        "restart not detected: scraped uptime {uptime}s >= {old}s, which the old \
+                         process has by now (the old/stale process is still serving)"
                     )
                 } else if uptime < window_secs {
                     // (2) stabilization: keep polling until uptime crosses the window. A crash-loop
@@ -255,13 +242,12 @@ async fn poll_until_healthy(
             }
             Err(reason) => reason,
         };
-        // Budget check via the monotonic seam (never std::time).
         if env.now().saturating_duration_since(start) >= budget {
             return Err(ProbeError::NotHealthy {
                 reason: format!("timed out after {budget:?}; last: {last_reason}"),
             });
         }
-        rt.timer(POLL_INTERVAL).await;
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 
@@ -285,47 +271,46 @@ fn check_disk_version(target: &HealthTarget) -> Result<(), String> {
 /// only when `/readyz` is 200 AND `PING` answers `+PONG` AND uptime scrapes; otherwise the failing
 /// reason.
 async fn probe_once(target: &HealthTarget) -> Result<u64, String> {
-    use ironcache_runtime::Runtime as _;
-    let rt = ironcache_runtime::TokioRuntime::new();
-
-    // /readyz must be 200.
-    let readyz = tokio::select! {
-        biased;
-        r = http_readyz(&target.readyz_addr) => r,
-        () = rt.timer(ATTEMPT_TIMEOUT) => Err("/readyz attempt timed out".to_owned()),
-    };
-    readyz?;
-
-    // PING must answer +PONG.
-    let ping = tokio::select! {
-        biased;
-        r = resp_ping(&target.resp_addr, target.auth.as_deref()) => r,
-        () = rt.timer(ATTEMPT_TIMEOUT) => Err("PING attempt timed out".to_owned()),
-    };
-    ping?;
-
-    // /metrics uptime (the restart-detected + stabilization signal).
-    let uptime = tokio::select! {
-        biased;
-        r = http_metrics_uptime(&target.readyz_addr) => r,
-        () = rt.timer(ATTEMPT_TIMEOUT) => Err("/metrics attempt timed out".to_owned()),
-    };
-    uptime
+    attempt("/readyz", http_readyz(&target.readyz_addr)).await?;
+    attempt("PING", ping(&target.server)).await?;
+    uptime(&target.readyz_addr).await
 }
 
-/// `GET /readyz` and require a `200` status (STRICT parse). Reuses the same minimal hand-rolled
-/// HTTP/1.1 request the metrics endpoint serves; we read the status line and parse it as
-/// `HTTP/x.y <code> <reason>`, requiring the code token to be exactly `200`. Any connect/IO error or
-/// non-200 is a failing reason.
+/// Ask this, and give up after [`ATTEMPT_TIMEOUT`].
+async fn attempt<T>(
+    what: &str,
+    question: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let answer = tokio::time::timeout(ATTEMPT_TIMEOUT, question).await;
+    answer.unwrap_or_else(|_late| Err(format!("{what} attempt timed out")))
+}
+
+/// How long the server has been running, in seconds.
+async fn uptime(addr: &str) -> Result<u64, String> {
+    attempt("/metrics", http_metrics_uptime(addr)).await
+}
+
+/// `GET /readyz` and require a `200` status. Any connect/IO error or non-200 is a failing reason.
 async fn http_readyz(addr: &str) -> Result<(), String> {
+    match ask_readyz(addr).await? {
+        (Some(200), _) => Ok(()),
+        (_, line) => Err(format!("/readyz not ready (status line: {line:?})")),
+    }
+}
+
+/// `GET /readyz`: the status code, if this is an answer of an HTTP server, and the first line, or as much
+/// of it as is good for a message.
+async fn ask_readyz(addr: &str) -> Result<(Option<u16>, String), String> {
     let raw = http_get(addr, READYZ).await?;
     let text = String::from_utf8_lossy(&raw);
-    let status_line = text.lines().next().unwrap_or_default();
-    if status_code(status_line) == Some(200) {
-        Ok(())
-    } else {
-        Err(format!("/readyz not ready (status line: {status_line:?})"))
-    }
+    let line: String = text
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(80)
+        .collect();
+    Ok((status_code(&line), line))
 }
 
 /// Parse the numeric status code from an HTTP status line `HTTP/x.y <code> <reason>`: split on
@@ -394,69 +379,14 @@ async fn http_get(addr: &str, path: &str) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-/// Connect over RESP, optionally `AUTH`, then `PING` and require `+PONG`. The auth password rides
-/// only the loopback socket; it is never logged.
-async fn resp_ping(addr: &str, password: Option<&str>) -> Result<(), String> {
-    let mut stream = tokio::net::TcpStream::connect(addr)
-        .await
-        .map_err(|e| format!("PING connect to {addr} failed: {e}"))?;
-    if let Some(pw) = password {
-        write_resp(&mut stream, &[b"AUTH", pw.as_bytes()])
-            .await
-            .map_err(|e| format!("AUTH write failed: {e}"))?;
-        let reply = read_simple_line(&mut stream).await?;
-        if !reply.starts_with('+') {
-            return Err(format!("AUTH for PING rejected: {reply}"));
-        }
+/// Log in, then `PING`, and require `+PONG`.
+async fn ping(server: &Server) -> Result<(), String> {
+    let answer = async { Connection::open(server).await?.ask(&["PING"]).await };
+    match answer.await {
+        Ok(answer) if answer == "PONG" => Ok(()),
+        Ok(other) => Err(format!("PING did not return PONG, but {other:?}")),
+        Err(e) => Err(format!("PING: {e}")),
     }
-    write_resp(&mut stream, &[b"PING"])
-        .await
-        .map_err(|e| format!("PING write failed: {e}"))?;
-    let reply = read_simple_line(&mut stream).await?;
-    if reply.eq_ignore_ascii_case("+PONG") {
-        Ok(())
-    } else {
-        Err(format!("PING did not return +PONG (got {reply:?})"))
-    }
-}
-
-/// Encode + write a RESP2 command array.
-async fn write_resp(stream: &mut tokio::net::TcpStream, args: &[&[u8]]) -> std::io::Result<()> {
-    let mut buf = Vec::with_capacity(32);
-    buf.extend_from_slice(format!("*{}\r\n", args.len()).as_bytes());
-    for a in args {
-        buf.extend_from_slice(format!("${}\r\n", a.len()).as_bytes());
-        buf.extend_from_slice(a);
-        buf.extend_from_slice(b"\r\n");
-    }
-    stream.write_all(&buf).await?;
-    stream.flush().await
-}
-
-/// Read a single RESP status/error line (up to and including its CRLF), returning it WITHOUT the
-/// trailing CRLF but WITH its leading type byte (so the caller can check the `+`/`-`).
-async fn read_simple_line(stream: &mut tokio::net::TcpStream) -> Result<String, String> {
-    let mut out = Vec::with_capacity(16);
-    let mut b = [0u8; 1];
-    loop {
-        let n = stream
-            .read(&mut b)
-            .await
-            .map_err(|e| format!("reply read failed: {e}"))?;
-        if n == 0 {
-            return Err("connection closed before a full reply line".to_owned());
-        }
-        if b[0] == b'\n' {
-            break;
-        }
-        if b[0] != b'\r' {
-            out.push(b[0]);
-        }
-        if out.len() > 4096 {
-            return Err("reply line exceeded 4 KiB".to_owned());
-        }
-    }
-    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(test)]
@@ -491,10 +421,9 @@ mod tests {
     fn target(readyz: &str, resp: &str) -> HealthTarget {
         HealthTarget {
             readyz_addr: readyz.to_owned(),
-            resp_addr: resp.to_owned(),
+            server: Server::at(resp),
             binary: PathBuf::from("/nonexistent"),
             expected_version: "9.9.9".to_owned(),
-            auth: None,
             baseline_uptime: None,
         }
     }
@@ -618,34 +547,71 @@ mod tests {
         assert_eq!(status_code("HTTP/1.1 notacode OK"), None);
     }
 
-    /// PING -> +PONG passes liveness.
-    #[tokio::test(flavor = "current_thread")]
-    async fn resp_ping_accepts_pong() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    /// Otherwise the new version could never pass, however good it is.
+    #[test]
+    fn the_address_of_readyz_has_to_be_right() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 64];
-            let _ = s.read(&mut buf).await;
-            s.write_all(b"+PONG\r\n").await.unwrap();
-            let _ = s.flush().await;
-        });
-        resp_ping(&addr, None).await.expect("+PONG passes");
+        let long = "x".repeat(1_000);
+        for (reply, refused) in [
+            ("HTTP/1.1 200 OK\r\n\r\n", None),
+            ("HTTP/1.1 503 Service Unavailable\r\n\r\n", None),
+            (
+                "HTTP/1.1 404 Not Found\r\n\r\n",
+                Some("HTTP/1.1 404 Not Found"),
+            ),
+            // The port for the clients.
+            ("-ERR no\r\n-ERR no\r\n", Some("-ERR no")),
+            ("", Some("")),
+            (&long, Some(&long[..80])),
+        ] {
+            let looked = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (mut client, _) = listener.accept().unwrap();
+                    let mut request = [0; 1_024];
+                    std::io::Read::read(&mut client, &mut request).unwrap();
+                    std::io::Write::write_all(&mut client, reply.as_bytes()).unwrap();
+                });
+                LoopbackProbe.preflight(&addr)
+            });
+            let expected = refused.map(|line| format!("this is no answer for /readyz: {line:?}"));
+            let said = looked.err().map(|ProbeError::NotHealthy { reason }| reason);
+            assert_eq!(said, expected);
+        }
+        drop(listener);
+        let ProbeError::NotHealthy { reason } = LoopbackProbe.preflight(&addr).unwrap_err();
+        assert!(reason.contains("connect to"), "{reason}");
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn resp_ping_rejects_non_pong() {
+    async fn a_server_is_alive_if_it_answers_a_ping_with_pong() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = Server::at(&listener.local_addr().unwrap().to_string());
+        for (reply, expected) in [
+            ("+PONG\r\n", Ok(())),
+            ("+OK\r\n", Err("PING did not return PONG, but \"OK\"")),
+            ("-LOADING not yet\r\n", Err("PING: LOADING not yet")),
+        ] {
+            let answer = async {
+                let (mut client, _) = listener.accept().await.unwrap();
+                client.write_all(reply.as_bytes()).await.unwrap();
+                client.read_exact(&mut [0; 14]).await.unwrap();
+            };
+            let (said, ()) = tokio::join!(ping(&server), answer);
+            assert_eq!(said, expected.map_err(str::to_owned));
+        }
+    }
+
+    /// Nobody may wait for ever, least of all while the clients of the old server can't write.
+    #[test]
+    fn a_question_without_an_answer_ends() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 64];
-            let _ = s.read(&mut buf).await;
-            s.write_all(b"-LOADING\r\n").await.unwrap();
-            let _ = s.flush().await;
+        std::thread::scope(|scope| {
+            scope.spawn(|| assert_eq!(LoopbackProbe.baseline_uptime(&addr), None));
+            let unreachable = LoopbackProbe.preflight(&addr).unwrap_err().to_string();
+            assert!(unreachable.ends_with("timed out"), "{unreachable}");
         });
-        let err = resp_ping(&addr, None).await.expect_err("non-PONG fails");
-        assert!(err.contains("PONG"), "{err}");
     }
 
     /// `http_metrics_uptime` parses the gauge line (and skips the # HELP/# TYPE comment lines).
@@ -694,10 +660,9 @@ mod tests {
         let (addr, _) = spawn_ops_server("200 OK", vec![1000]);
         let t = HealthTarget {
             readyz_addr: addr.clone(),
-            resp_addr: addr,
+            server: Server::at(&addr),
             binary: PathBuf::from("/nonexistent"),
             expected_version: "x".to_owned(),
-            auth: None,
             baseline_uptime: Some(900),
         };
         // check_version=false (ready-only) so the /nonexistent binary is not probed; we are testing
@@ -719,10 +684,9 @@ mod tests {
         let (addr, _) = spawn_ops_server("200 OK", vec![0, 1, window, window]);
         let t = HealthTarget {
             readyz_addr: addr.clone(),
-            resp_addr: addr,
+            server: Server::at(&addr),
             binary: PathBuf::from("/nonexistent"),
             expected_version: "x".to_owned(),
-            auth: None,
             baseline_uptime: Some(500), // small post-restart uptime is < baseline -> restart detected
         };
         run_gate(&t, Duration::from_secs(5), false).expect("crosses the window -> healthy");
@@ -732,10 +696,9 @@ mod tests {
         let (addr2, _) = spawn_ops_server("200 OK", vec![0, 1, 0, 1, 0]);
         let t2 = HealthTarget {
             readyz_addr: addr2.clone(),
-            resp_addr: addr2,
+            server: Server::at(&addr2),
             binary: PathBuf::from("/nonexistent"),
             expected_version: "x".to_owned(),
-            auth: None,
             baseline_uptime: Some(500),
         };
         let err =
@@ -745,6 +708,17 @@ mod tests {
             reason.contains("stable") || reason.contains("timed out"),
             "{reason}"
         );
+
+        // CASE C: the old server had only just been started when it was asked. It would be older by now
+        // than this one, although this one is older than it was then.
+        let (addr3, _) = spawn_ops_server("200 OK", vec![window]);
+        let t3 = HealthTarget {
+            readyz_addr: addr3.clone(),
+            server: Server::at(&addr3),
+            baseline_uptime: Some(window - 1),
+            ..t2
+        };
+        run_gate(&t3, Duration::from_secs(20), false).expect("the restart has happened");
     }
 
     /// `scrape_uptime` returns the value when the endpoint serves it, and `None` when unreachable.

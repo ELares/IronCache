@@ -13,7 +13,7 @@
 
 use ironcache_repl::wire;
 
-use crate::upgrade::resp::AskError;
+use crate::client::AskError;
 
 pub mod inventory;
 pub mod nodes;

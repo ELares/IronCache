@@ -9,7 +9,7 @@ use super::UpgradeError;
 use super::inventory::Target;
 use super::nodes::{World, normalize_version};
 use super::plan::{Cluster, Step};
-use crate::upgrade::resp::AskError;
+use crate::client::AskError;
 
 /// How long to wait before the next look at the cluster.
 const LOOK: Duration = Duration::from_millis(500);
@@ -121,7 +121,7 @@ impl<W: World> Roll<W> {
             if one.id != node.id {
                 return Err(UpgradeError::WrongNode {
                     node: node.id.clone(),
-                    address: node.resp_addr.clone(),
+                    address: node.server.address.clone(),
                     found: one.id,
                 });
             }
@@ -220,6 +220,7 @@ impl<W: World> Roll<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Server;
     use crate::cluster_upgrade::nodes::{Member, Seen};
     use ironcache_env::Monotonic;
     use std::io::{Error, ErrorKind};
@@ -300,7 +301,7 @@ mod tests {
 
         fn node(&mut self, target: &Target) -> &mut Node {
             let mut nodes = self.nodes.iter_mut();
-            let node = nodes.find(|node| node.role.address == target.resp_addr);
+            let node = nodes.find(|node| node.role.address == target.server.address);
             node.unwrap()
         }
 
@@ -444,8 +445,7 @@ mod tests {
         let world = Made::new(text);
         let nodes = world.roles().into_iter().map(|role| Target {
             id: role.id,
-            resp_addr: role.address,
-            auth: None,
+            server: Server::at(&role.address),
             ssh_target: String::new(),
             upgrade_source: String::new(),
         });
@@ -578,7 +578,7 @@ mod tests {
         );
         says(
             FIVE,
-            |roll| roll.nodes[1].resp_addr = "c:1".to_owned(),
+            |roll| roll.nodes[1].server = Server::at("c:1"),
             "c:1 is not the node b, as the inventory says, but c",
         );
         says(

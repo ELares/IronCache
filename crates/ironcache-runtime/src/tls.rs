@@ -41,11 +41,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor as RustlsAcceptor;
 use tokio_rustls::TlsConnector as RustlsConnector;
-use tokio_rustls::rustls::client::WebPkiServerVerifier;
-use tokio_rustls::rustls::client::danger::ServerCertVerifier as _;
+use tokio_rustls::rustls::client::danger::{
+    HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
+};
+use tokio_rustls::rustls::client::{WebPkiServerVerifier, verify_server_name};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use tokio_rustls::rustls::server::ParsedCertificate;
 use tokio_rustls::rustls::{
-    self, AlertDescription, CertificateError, ClientConfig, RootCertStore, ServerConfig,
+    self, AlertDescription, CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore,
+    ServerConfig, SignatureScheme,
 };
 use tokio_rustls::server::TlsStream;
 
@@ -74,6 +78,8 @@ pub enum TlsConfigError {
     },
     /// rustls rejected the assembled cert chain + key (bad key, mismatch, etc.).
     Rustls(rustls::Error),
+    /// A server can't have this name.
+    Name(String),
 }
 
 impl std::fmt::Display for TlsConfigError {
@@ -86,6 +92,12 @@ impl std::fmt::Display for TlsConfigError {
                 write!(f, "TLS PEM at {path}: {reason}")
             }
             TlsConfigError::Rustls(e) => write!(f, "rustls rejected the TLS config: {e}"),
+            TlsConfigError::Name(name) => {
+                write!(
+                    f,
+                    "{name:?} is neither the name of a host nor an IP address"
+                )
+            }
         }
     }
 }
@@ -95,7 +107,7 @@ impl std::error::Error for TlsConfigError {
         match self {
             TlsConfigError::Io { source, .. } => Some(source),
             TlsConfigError::Rustls(e) => Some(e),
-            TlsConfigError::Pem { .. } => None,
+            TlsConfigError::Pem { .. } | TlsConfigError::Name(_) => None,
         }
     }
 }
@@ -555,14 +567,12 @@ pub fn judge_cluster_certificate(
             }
             CertificateError::ExpiredContext { .. }
             | CertificateError::NotValidYetContext { .. } => Judgement::NotNow(why.to_string()),
-            // The library has no name of its own for this mistake, which is the most likely one.
-            CertificateError::Other(why) if why.to_string() == "CaUsedAsEndEntity" => {
-                Judgement::Never(
-                    "it is marked as that of an authority (CA:TRUE). `openssl req -x509` does that unless it is told \
-                     -addext \"basicConstraints=critical,CA:FALSE\""
-                        .to_owned(),
-                )
-            }
+            // This is the most likely mistake.
+            why if is_that_of_an_authority(&why) => Judgement::Never(
+                "it is marked as that of an authority (CA:TRUE). `openssl req -x509` does that unless it is told \
+                 -addext \"basicConstraints=critical,CA:FALSE\""
+                    .to_owned(),
+            ),
             why => Judgement::Never(why.to_string()),
         },
         Err(why) => Judgement::Never(why.to_string()),
@@ -570,45 +580,176 @@ pub fn judge_cluster_certificate(
     Ok(judgement)
 }
 
+/// Whether a server's certificate is refused because it is marked as that of an authority. The library has no name of its
+/// own for that.
+fn is_that_of_an_authority(why: &CertificateError) -> bool {
+    matches!(why, CertificateError::Other(why) if why.to_string() == "CaUsedAsEndEntity")
+}
+
+/// How a client of a server, such as `ironcache upgrade`, connects with TLS and makes sure that it is the right server.
+/// Unlike the nodes among themselves ([`build_cluster_client_config`]), it looks for the name of the server in the
+/// certificate, and also accepts TLS 1.2.
+#[derive(Clone)]
+pub struct ClientTls {
+    connector: RustlsConnector,
+    name: ServerName<'static>,
+}
+
+impl ClientTls {
+    /// Talk only to a server that has a certificate for `name` (that of a host, or an IP address) which one of the
+    /// authorities in the file `ca_path` has signed, or which is in this file itself.
+    ///
+    /// # Errors
+    ///
+    /// The file can't be read or has no certificate that can be used, or this is no name.
+    pub fn new(ca_path: &str, name: &str) -> Result<Self, TlsConfigError> {
+        let certs = load_certs(ca_path)?;
+        let mut roots = RootCertStore::empty();
+        // The file with all authorities that a system trusts may have some that the library can't read.
+        roots.add_parsable_certificates(certs.iter().cloned());
+        let library = WebPkiServerVerifier::builder(Arc::new(roots)).build();
+        let library = library.map_err(|e| TlsConfigError::Pem {
+            path: ca_path.to_owned(),
+            reason: e.to_string(),
+        })?;
+        Self::with_verifier(Arc::new(KnownServer { library, certs }), name)
+    }
+
+    /// Talk to every server. Nobody can listen, but whoever gets in between can read everything, also the password.
+    ///
+    /// # Errors
+    ///
+    /// This is no name.
+    pub fn with_anybody(name: &str) -> Result<Self, TlsConfigError> {
+        Self::with_verifier(Arc::new(AcceptAnyServerCert), name)
+    }
+
+    fn with_verifier(
+        verifier: Arc<dyn ServerCertVerifier>,
+        name: &str,
+    ) -> Result<Self, TlsConfigError> {
+        let name = ServerName::try_from(name.to_owned())
+            .map_err(|_| TlsConfigError::Name(name.to_owned()))?;
+        let config = ClientConfig::builder().dangerous();
+        let config = config.with_custom_certificate_verifier(verifier);
+        let connector = RustlsConnector::from(Arc::new(config.with_no_client_auth()));
+        Ok(Self { connector, name })
+    }
+
+    /// Begin to talk TLS over this new connection.
+    ///
+    /// # Errors
+    ///
+    /// It is the wrong server, or it does not speak TLS, or it does not answer within [`HANDSHAKE_TIMEOUT`].
+    pub async fn connect(&self, tcp: TcpStream) -> io::Result<SecureStream> {
+        shake_hands(&self.connector, self.name.clone(), tcp)
+            .await
+            .map_err(|e| {
+                let said = e.get_ref().and_then(|e| e.downcast_ref());
+                match said {
+                    Some(rustls::Error::InvalidMessage(_)) => {
+                        io::Error::new(e.kind(), "the server does not speak TLS")
+                    }
+                    _ => e,
+                }
+            })
+    }
+}
+
+/// Judges as the library does, except that a certificate from the file of the user may be marked as that of an authority.
+/// `openssl req -x509` marks a certificate that signs itself like this unless it is told not to, and most clients accept
+/// that, because it is the very one that they were told to trust.
+#[derive(Debug)]
+struct KnownServer {
+    library: Arc<WebPkiServerVerifier>,
+    /// What is in the file.
+    certs: Vec<CertificateDer<'static>>,
+}
+
+impl ServerCertVerifier for KnownServer {
+    fn verify_server_cert(
+        &self,
+        own: &CertificateDer<'_>,
+        others: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let library = &self.library;
+        match library.verify_server_cert(own, others, name, ocsp_response, now) {
+            Err(rustls::Error::InvalidCertificate(why))
+                if is_that_of_an_authority(&why) && self.certs.contains(own) =>
+            {
+                // The library has looked at the time before, and would have looked at the name later.
+                verify_server_name(&ParsedCertificate::try_from(own)?, name)?;
+                Ok(ServerCertVerified::assertion())
+            }
+            judgement => judgement,
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.library.verify_tls12_signature(message, cert, signed)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.library.verify_tls13_signature(message, cert, signed)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.library.supported_verify_schemes()
+    }
+}
+
 /// A rustls server-certificate verifier that ACCEPTS any presented certificate, used ONLY for the
 /// intra-cluster dial when no cluster CA is configured ([`build_cluster_client_config`] with
-/// `ca_path = None`). The link is still encrypted; peer authentication is delegated to the
-/// shared-secret handshake. This is NEVER used by the public client listener (which has no client
-/// side here) and never by a CA-configured cluster; it is the self-signed-cluster-cert v1 path.
+/// `ca_path = None`), and for a client that was told to ([`ClientTls::with_anybody`]). The link is
+/// still encrypted; between nodes, the shared-secret handshake authenticates the peer. It is never
+/// used by a CA-configured cluster.
 #[derive(Debug)]
 struct AcceptAnyServerCert;
 
-impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
+impl ServerCertVerifier for AcceptAnyServerCert {
     fn verify_server_cert(
         &self,
         _end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
         _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: rustls_pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
         _message: &[u8],
         _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
     }
 
     fn verify_tls13_signature(
         &self,
         _message: &[u8],
         _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
     }
 
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         // Advertise the ring provider's full default scheme set so a tls12 or tls13 server cert is
         // accepted regardless of its signature algorithm (we accept the cert anyway).
         rustls::crypto::ring::default_provider()
@@ -630,9 +771,17 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
 /// [`std::io::ErrorKind::TimedOut`] if the handshake does not complete within [`HANDSHAKE_TIMEOUT`].
 pub async fn connect_tls(connector: &RustlsConnector, tcp: TcpStream) -> io::Result<SecureStream> {
     let server_name = ServerName::try_from(CLUSTER_TLS_SERVER_NAME)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
-        .to_owned();
-    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    shake_hands(connector, server_name, tcp).await
+}
+
+/// The handshake as the client of a server that should have this name, for at most [`HANDSHAKE_TIMEOUT`].
+async fn shake_hands(
+    connector: &RustlsConnector,
+    name: ServerName<'static>,
+    tcp: TcpStream,
+) -> io::Result<SecureStream> {
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connector.connect(name, tcp))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS client handshake timed out"))??;
     Ok(SecureStream::ClientTls(Box::new(tls)))
@@ -1199,6 +1348,111 @@ mod tests {
             }
         }
         std::fs::remove_file(both).unwrap();
+    }
+
+    /// A client that means the server `name` connects to one with this configuration. What it says to that.
+    async fn meet(server: ServerConfig, client: &ClientTls) -> Result<(), String> {
+        let acceptor = RustlsAcceptor::from(Arc::new(server));
+        let (one, other) = tcp().await;
+        let (client, _) = tokio::join!(client.connect(one), accept_cluster_tls(&acceptor, other));
+        client.map(|_stream| ()).map_err(|e| e.to_string())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_talks_only_to_the_server_that_it_means() {
+        use rustls::version::{TLS12, TLS13};
+        let node = "ironcache-cluster";
+        for (own, trusted, name, refused) in [
+            ("node", "node", node, None),
+            // This one is marked as an authority, but it is the very one that the client trusts.
+            ("authority", "authority", node, None),
+            // It has not been signed by `root` itself, but by one in between, which is in its file.
+            ("signed", "root", node, None),
+            ("../both", "../cert", "localhost", None),
+            ("../both", "../cert", "127.0.0.1", None),
+            ("node", "node", "127.0.0.1", Some("not valid for name")),
+            (
+                "authority",
+                "authority",
+                "a.example",
+                Some("not valid for name"),
+            ),
+            ("authority", "node", node, Some("CaUsedAsEndEntity")),
+            ("next", "node", node, Some("BadSignature")),
+            ("node", "../cert", node, Some("UnknownIssuer")),
+            ("expired", "expired", node, Some("expired")),
+            (
+                "expired-authority",
+                "expired-authority",
+                node,
+                Some("expired"),
+            ),
+            ("later", "later", node, Some("not valid yet")),
+        ] {
+            let (own, trusted) = (of_a_node(own), of_a_node(trusted));
+            let (certs, key) = (own.replace("both", "cert"), own.replace("both", "key"));
+            for version in [&TLS12, &TLS13] {
+                let server = ServerConfig::builder_with_protocol_versions(&[version])
+                    .with_no_client_auth()
+                    .with_single_cert(load_certs(&certs).unwrap(), load_key(&key).unwrap())
+                    .unwrap();
+                let client = ClientTls::new(&trusted, name).unwrap();
+                let met = meet(server.clone(), &client).await;
+                let is_right = match (&met, refused) {
+                    (Ok(()), None) => true,
+                    (Err(why), Some(expected)) => why.contains(expected),
+                    _ => false,
+                };
+                assert!(is_right, "{own} for {name}: {met:?}");
+                // Without a check it is any server.
+                let client = ClientTls::with_anybody("somebody").unwrap();
+                assert_eq!(meet(server, &client).await, Ok(()));
+            }
+        }
+    }
+
+    /// Everybody can have the certificate of a server, because it shows it to everybody. Only the server has the key.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_certificate_without_its_key_is_worth_nothing() {
+        use rustls::crypto::ring::sign::any_supported_type;
+        use rustls::sign::{CertifiedKey, SingleCertAndKey};
+        use rustls::version::{TLS12, TLS13};
+        for name in ["node", "authority"] {
+            let own = of_a_node(name);
+            let another_key = load_key(&of_a_node("next")).unwrap();
+            let another_key = any_supported_type(&another_key).unwrap();
+            for version in [&TLS12, &TLS13] {
+                let certs = load_certs(&own).unwrap();
+                let pair = CertifiedKey::new(certs, Arc::clone(&another_key));
+                let server = ServerConfig::builder_with_protocol_versions(&[version])
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(SingleCertAndKey::from(pair)));
+                let client = ClientTls::new(&own, "ironcache-cluster").unwrap();
+                let why = meet(server, &client).await.unwrap_err();
+                assert!(why.contains("BadSignature"), "{name}: {why}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_says_why_it_cannot_talk_tls() {
+        // A server without TLS answers the first message with an error.
+        let (one, mut other) = tcp().await;
+        let client = ClientTls::new(&of_a_node("node"), "a.example").unwrap();
+        other.write_all(b"-ERR unknown command\r\n").await.unwrap();
+        let why = client.connect(one).await.unwrap_err();
+        assert_eq!(why.to_string(), "the server does not speak TLS");
+
+        let error = |ca: &str, name: &str| {
+            let made = ClientTls::new(&of_a_node(ca), name);
+            made.map(|_client| ()).unwrap_err().to_string()
+        };
+        let expected = "\"no name\" is neither the name of a host nor an IP address";
+        assert_eq!(error("node", "no name"), expected);
+        let nothing = error("../key", "a.example");
+        assert!(nothing.contains("no certificates"), "{nothing}");
+        let missing = error("no-such-file", "a.example");
+        assert!(missing.contains("no-such-file.pem"), "{missing}");
     }
 
     #[test]

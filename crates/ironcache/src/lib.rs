@@ -21,6 +21,7 @@ pub mod affinity;
 /// relatives), and how they get it.
 pub mod blocking;
 pub mod boot_snapshot;
+pub mod client;
 /// `ironcache upgrade --cluster`: all nodes of a cluster get a new version, one after the other.
 pub mod cluster_upgrade;
 /// What the serve loop needs of the connection to a client, with tokio or io_uring.

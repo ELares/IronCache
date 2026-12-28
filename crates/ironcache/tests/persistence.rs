@@ -7,6 +7,7 @@
 //! cross-shard `__ICSAVE` fan-out (each shard dumps its own partition via the forkless
 //! `snapshot_chunk`) -> the atomic manifest commit -> load-on-boot in each shard's drain loop.
 
+use ironcache::client::Server;
 use ironcache::test_support::{
     run_persist_server_for_test, run_persist_server_with_auth_for_test,
     run_persist_server_with_deltas_for_test, run_server_for_test,
@@ -1175,8 +1176,7 @@ async fn the_upgrade_saves_once_and_then_holds_the_save_policy() {
         f: impl FnOnce(&SaveTarget) -> Result<T, SaveError> + Send + 'static,
     ) -> Result<T, SaveError> {
         let target = SaveTarget {
-            resp_addr: format!("127.0.0.1:{port}"),
-            auth: None,
+            server: Server::at(&format!("127.0.0.1:{port}")),
             save_timeout: Duration::from_secs(20),
         };
         tokio::task::spawn_blocking(move || f(&target))
