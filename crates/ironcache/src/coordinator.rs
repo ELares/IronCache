@@ -2018,120 +2018,57 @@ fn spawn_periodic_save(
     });
 }
 
-/// Fan a `PUBLISH <channel> <payload>` out to EVERY shard's LOCAL subscriber table and SUM the
-/// per-shard receiver counts into the PUBLISH integer reply (SERVER_PUSH.md #20 / COORDINATOR.md
-/// #107). Modeled on [`fan_out_all`]: classic Pub/Sub channels are NOT slotted, so a
-/// PUBLISH must reach subscribers on ANY core; it broadcasts the SAME `__ICPUBLISH channel
-/// payload` request to every shard.
+/// `PUBLISH` and `SPUBLISH`: leave a message for all who listen to `channel`, on whatever shard their connections are.
+/// Returns how many that are. `verb` is what the shards are asked with, [`ironcache_server::ICPUBLISH`] or, for a sharded
+/// channel, [`ironcache_server::ICSPUBLISH`].
 ///
-/// The HOME shard's delivery runs LOCALLY + SYNCHRONOUSLY via [`run_local_publish`] (no
-/// self-channel hop, exactly like `fan_out_all`'s `local` closure); every OTHER shard gets a
-/// [`ShardWork`] carrying the `__ICPUBLISH` request (its [`run_remote`] pub/sub branch delivers
-/// to that shard's local subscribers and returns its local count). The home core then SUMS all
-/// the per-shard integer counts. A shard whose drain loop is gone (send error / cancelled
-/// oneshot, only at shutdown / a shard panic) contributes 0 (it cannot have delivered), so a
-/// degraded shard never hangs the PUBLISH.
+/// Only those shards are asked where anybody listens to any channel ([`Feed::may_want`]). In an average program few
+/// clients listen, and each shard that has to be asked costs several times as much as all the rest.
 ///
-/// `db` is carried for envelope symmetry with the other fan-outs (classic Pub/Sub channels are
-/// a single cross-DB namespace this pass, so delivery itself ignores it). The `local` closure
-/// (`run_local_publish`) returns before any `.await`, so NO RefCell borrow of the home shard's
-/// subscription table is held across the awaits (the no-borrow-across-await contract).
-pub async fn fan_out_publish(
+/// A shard that is gone (only when the server stops) has nobody who listens.
+pub(crate) async fn fan_out_publish(
     inbox: &Inbox,
+    verb: &'static [u8],
     channel: &[u8],
     payload: &[u8],
-    db: u32,
     home: usize,
 ) -> i64 {
-    let n_shards = inbox.len();
-    // The broadcast request the coordinator issues to every shard: the internal verb the
-    // run_remote pub/sub branch + the home `run_local_publish` both decode.
+    let is_sharded = verb == ironcache_server::ICSPUBLISH;
     let request = Request {
         args: vec![
-            bytes::Bytes::from_static(ironcache_server::ICPUBLISH),
+            bytes::Bytes::from_static(verb),
             bytes::Bytes::copy_from_slice(channel),
             bytes::Bytes::copy_from_slice(payload),
         ],
     };
-
-    // Enqueue to every NON-home shard first (each with its own oneshot), so the shards deliver
-    // concurrently while the home core then delivers its OWN subset locally and gathers.
-    let mut pending: Vec<oneshot::Receiver<ShardReply>> = Vec::with_capacity(n_shards);
-    let mut total: i64 = 0;
-    for target in 0..n_shards {
-        if target == home {
+    let mut asked = Vec::new();
+    for (shard, feed) in inbox.feeds().iter().enumerate() {
+        if shard == home || !feed.may_want(is_sharded) {
             continue;
         }
-        let (tx, rx) = oneshot::channel::<ShardReply>();
+        let (reply, replied) = oneshot::channel::<ShardReply>();
+        let request = request.clone();
         let work = ShardWork::Single {
-            request: request.clone(),
-            db,
-            reply: tx,
+            request,
+            db: 0,
+            reply,
         };
-        // Await-on-full back-pressure on the INBOX. A send error means that shard's drain loop is gone
-        // (shutdown): it contributes 0 (it delivered to nobody), never a hang.
-        if inbox[target].send(work).await.is_ok() {
-            pending.push(rx);
+        // If its queue is full, this waits.
+        if inbox[shard].send(work).await.is_ok() {
+            asked.push(replied);
         }
     }
 
-    // The HOME shard's delivery: LOCAL + SYNCHRONOUS (no self-channel hop), exactly like the
-    // single-key local fast path. The closure returns before the awaits below.
+    // What has happened before comes first.
     keyspace_events::take_in(inbox, home);
-    total += publish_count(&run_local_publish(&request));
-
-    // Gather the remote per-shard counts. A cancelled oneshot (a shard's drain loop went away
-    // after we enqueued) contributes 0, never a hang/panic.
-    for rx in pending {
-        if let Ok(reply) = rx.await {
-            total += publish_count(&reply.value);
-        }
-    }
-    total
-}
-
-/// Fan a SHARDED publish (`SPUBLISH channel payload`) out to every shard's LOCAL shard-channel
-/// table and SUM the per-shard receiver counts (#410), the SPUBLISH analog of [`fan_out_publish`].
-/// Broadcasts the internal `__ICSPUBLISH <channel> <payload>` (whose [`run_remote`] branch calls
-/// [`run_local_spublish`], delivering to `shard_channels` with NO pattern delivery); the home
-/// shard delivers its own subset LOCALLY + synchronously. Because IronCache Pub/Sub is node-local
-/// (no cross-node bus), an SPUBLISH is already confined to this node, which is the sharded-Pub/Sub
-/// "no cluster-bus amplification" property at the node boundary.
-pub async fn fan_out_spublish(
-    inbox: &Inbox,
-    channel: &[u8],
-    payload: &[u8],
-    db: u32,
-    home: usize,
-) -> i64 {
-    let n_shards = inbox.len();
-    let request = Request {
-        args: vec![
-            bytes::Bytes::from_static(ironcache_server::ICSPUBLISH),
-            bytes::Bytes::copy_from_slice(channel),
-            bytes::Bytes::copy_from_slice(payload),
-        ],
+    let here = if is_sharded {
+        run_local_spublish(&request)
+    } else {
+        run_local_publish(&request)
     };
-    let mut pending: Vec<oneshot::Receiver<ShardReply>> = Vec::with_capacity(n_shards);
-    let mut total: i64 = 0;
-    for target in 0..n_shards {
-        if target == home {
-            continue;
-        }
-        let (tx, rx) = oneshot::channel::<ShardReply>();
-        let work = ShardWork::Single {
-            request: request.clone(),
-            db,
-            reply: tx,
-        };
-        if inbox[target].send(work).await.is_ok() {
-            pending.push(rx);
-        }
-    }
-    keyspace_events::take_in(inbox, home);
-    total += publish_count(&run_local_spublish(&request));
-    for rx in pending {
-        if let Ok(reply) = rx.await {
+    let mut total = publish_count(&here);
+    for replied in asked {
+        if let Ok(reply) = replied.await {
             total += publish_count(&reply.value);
         }
     }

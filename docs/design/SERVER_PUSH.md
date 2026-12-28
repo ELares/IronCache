@@ -41,6 +41,10 @@ client-visible cluster contract (#70, the slot-math reference here).
   on any core. Delivery is a fan-out message handed to peer shards through the cross-shard
   coordinator (COORDINATOR.md), never a shared lock: each shard has the message for its own clients.
   Pattern matching (PSUBSCRIBE) is evaluated per shard against that shard's pattern table.
+- Only those shards are asked on which anybody listens to any channel or pattern, or, for SPUBLISH,
+  to any sharded channel. Each shard says that in a flag that all can read
+  (`crates/ironcache/src/keyspace_events.rs`, `Feed::may_want`). It is set before the client gets
+  the reply to its SUBSCRIBE, so whoever has heard from that client reaches it.
 - Sharded Pub/Sub confines a message to the shard owning the channel's slot [sharded-pubsub-7.0].
   SSUBSCRIBE and SPUBLISH route by the same CRC16/XMODEM-over-16384 slotting with hash-tag
   co-location as keys [redis-cluster-crc16-xmodem-rrc][redis-cluster-hash-tag-rule][redis-cluster-hash-slots-16384],
