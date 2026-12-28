@@ -97,8 +97,10 @@ thiserror = "2.0"
 anyhow = "1.0"
 # Allocator, ADR-0006. Pinned to the 5.3.x jemalloc series the ADR specifies; the
 # stats (and profiling) features are enabled so the PR-3 mallctl accounting path
-# (epoch + stats.allocated) compiles in.
-tikv-jemallocator = { version = "0.6", features = ["background_threads", "stats", "profiling"] }
+# (epoch + stats.allocated) compiles in. NOT `background_threads`: it switches them on for every
+# system, and on a Mac, which has none, jemalloc then stops half way through its own start. The
+# server asks for them itself where they exist (`malloc_conf` in crates/ironcache/src/main.rs).
+tikv-jemallocator = { version = "0.6", features = ["stats", "profiling"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
 # Options of sockets that the standard library does not have, like keepalive and the length of the queue.
 socket2 = { version = "0.6", features = ["all"] }

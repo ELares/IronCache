@@ -40,6 +40,11 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // dirty pages return to the OS faster under eviction churn. The exact decay value
 // is a config knob (#85); 5 s is a sensible sub-10 s default until that lands.
 //
+// NOT ON A MAC: jemalloc has no background threads there. Asked for them, it prints a line about
+// that, and stops half way through its own start. It works all the same, but from then on every
+// allocation of every thread takes the lock of that start, and all threads share one arena. With 8
+// shards, loading 2 million keys took 5.3 s instead of 0.2 s.
+//
 // TRANSPARENT HUGE PAGES (#512). On Linux, the default-off `hugepages` Cargo
 // feature appends `thp:always,metadata_thp:auto`, so jemalloc backs its extents
 // (the per-shard hashbrown store tables AND the value blobs, all of which flow
@@ -83,9 +88,14 @@ const MALLOC_CONF_CSTR: &core::ffi::CStr =
 // warning-free, and keeps THP off by default even on Linux (opt-in per the tradeoff).
 #[cfg(all(
     not(target_env = "msvc"),
+    not(target_vendor = "apple"),
     not(all(target_os = "linux", feature = "hugepages"))
 ))]
 const MALLOC_CONF_CSTR: &core::ffi::CStr = c"background_thread:true,dirty_decay_ms:5000";
+
+// On a Mac, without the background threads.
+#[cfg(target_vendor = "apple")]
+const MALLOC_CONF_CSTR: &core::ffi::CStr = c"dirty_decay_ms:5000";
 
 #[cfg(not(target_env = "msvc"))]
 #[allow(non_upper_case_globals)]
@@ -1042,6 +1052,18 @@ mod tests {
         install_tracing("nonsense");
     }
 
+    /// With a setting that it cannot follow, jemalloc stops before it makes the arenas for the threads, and every
+    /// allocation takes a lock.
+    #[cfg(not(target_env = "msvc"))]
+    #[test]
+    fn the_allocator_has_finished_its_start() {
+        let arenas = tikv_jemalloc_ctl::arenas::narenas::read().unwrap();
+        let processors = std::thread::available_parallelism().unwrap().get();
+        assert!(arenas > 1 || processors == 1, "{arenas} arena");
+        let purges_on_its_own = tikv_jemalloc_ctl::opt::background_thread::read().unwrap();
+        assert_eq!(purges_on_its_own, !cfg!(target_vendor = "apple"));
+    }
+
     // The exported `malloc_conf` string (#512, ADR-0006). Asserts the compile-time
     // string always carries the ADR-0006 background-purge + decay defaults, and that
     // the `thp:` huge-page token appears IF AND ONLY IF this is a Linux build with the
@@ -1055,9 +1077,10 @@ mod tests {
         let conf = MALLOC_CONF_CSTR
             .to_str()
             .expect("malloc_conf is valid UTF-8");
-        // The ADR-0006 defaults are always present.
-        assert!(
+        // The ADR-0006 defaults are always present, except what a Mac does not have.
+        assert_eq!(
             conf.contains("background_thread:true"),
+            !cfg!(target_vendor = "apple"),
             "malloc_conf keeps the background purge thread: {conf}"
         );
         assert!(
