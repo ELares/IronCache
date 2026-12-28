@@ -2,10 +2,17 @@
 //! Ports for the servers that tests start.
 //!
 //! A test that lets the system choose a port, and closes it again so that its server can open it, may find that another
-//! test has got the same one in between. The ports here are not among those that the system chooses, a process never
-//! gets the same one twice, and processes that run at the same time begin at different places.
+//! test has got the same one in between. The ports here are not among those that the system chooses, and a process
+//! never gets the same one twice.
+//!
+//! **A port belongs to a process until that ends**, whether somebody listens there or not. Many tests stop a node of a
+//! cluster and start it again later. If the node of another test came up at its port meanwhile, the others would take
+//! it for the one that they miss: all tests give their nodes the same ids.
 
+use std::fs::File;
 use std::net::TcpListener;
+use std::os::fd::AsRawFd as _;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Linux chooses ports from 32,768 on, and all others begin further up.
@@ -31,7 +38,7 @@ impl Ports {
         }
     }
 
-    /// The first of `count` in a row that nobody uses.
+    /// The first of `count` in a row that nobody uses. From now on they belong to this process.
     fn next(&self, count: u16) -> u16 {
         /// Processes with consecutive numbers begin so far from each other.
         const APART: u32 = 20;
@@ -48,14 +55,39 @@ impl Ports {
                 continue;
             }
             let ports = self.first + place - count..self.first + place;
-            let is_free =
-                |port| is_open(port) && self.more.iter().all(|&more| is_open(port + more));
+            let is_free = |port| {
+                let mut all = self.more.iter().map(|&more| port + more);
+                is_open(port) && all.all(is_open) && belongs_to_us(port)
+            };
             if ports.clone().all(is_free) {
                 return ports.start;
             }
         }
         panic!("there are no {count} free ports in a row");
     }
+}
+
+/// Whether `port` belongs to this process, from now on if it belonged to nobody. For each port there is a byte in a
+/// file that all of them know, and whoever has locked it has the port. The system takes the lock away when the process
+/// ends. Without such a file nobody can say anything against it.
+fn belongs_to_us(port: u16) -> bool {
+    /// It stays open: closing it would end all its locks.
+    static FILE: OnceLock<Option<File>> = OnceLock::new();
+    let file = FILE.get_or_init(|| {
+        let path = std::env::temp_dir().join("ironcache-test-ports");
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        options.open(path).ok()
+    });
+    let Some(file) = file else { return true };
+    // SAFETY: this is a C struct, and all zeros are valid.
+    let mut byte: libc::flock = unsafe { std::mem::zeroed() };
+    byte.l_type = libc::F_WRLCK as _;
+    byte.l_whence = libc::SEEK_SET as _;
+    byte.l_start = port.into();
+    byte.l_len = 1;
+    // SAFETY: the file is open, and the struct is valid for the whole call.
+    unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETLK, &raw const byte) == 0 }
 }
 
 /// A port for a server.
@@ -76,6 +108,7 @@ pub fn port_for_node() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn nobody_gets_a_port_that_somebody_has() {
@@ -103,5 +136,32 @@ mod tests {
                 .map(|_| PORTS.next(1))
                 .any(|port| is_taken(&port))
         );
+    }
+
+    #[test]
+    fn a_port_belongs_to_a_process_until_it_ends() {
+        const NAME: &str = "test_ports::tests::a_port_belongs_to_a_process_until_it_ends";
+        const IS_ANOTHER: &str = "IRONCACHE_TEST_PORT_OF_ANOTHER";
+        // All processes begin at the first one.
+        static PORTS: Ports = Ports::new(12_900, 20, &[]);
+        // Nobody listens there.
+        let port = PORTS.next(1);
+        if std::env::var_os(IS_ANOTHER).is_some() {
+            println!("{IS_ANOTHER}={port}.");
+            return;
+        }
+        // The same test once more, in a process of its own.
+        let of_another = || {
+            let mut test = Command::new(std::env::current_exe().unwrap());
+            test.args(["--exact", NAME, "--nocapture"]);
+            let output = test.env(IS_ANOTHER, "1").output().unwrap();
+            let output = String::from_utf8(output.stdout).unwrap();
+            let (_, port) = output.split_once(&format!("{IS_ANOTHER}=")).unwrap();
+            let (port, _) = port.split_once('.').unwrap();
+            port.parse::<u16>().unwrap()
+        };
+        let next = of_another();
+        assert!(next > port, "{next} is not after {port}");
+        assert_eq!(of_another(), next, "the other process has ended");
     }
 }
