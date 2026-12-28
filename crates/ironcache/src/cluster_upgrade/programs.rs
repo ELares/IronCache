@@ -61,12 +61,12 @@ impl Installer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::Server;
 
     fn node() -> Target {
         Target {
             id: "node-a".to_owned(),
-            resp_addr: "127.0.0.1:6379".to_owned(),
-            auth: Some("secret".to_owned()),
+            server: Server::at("127.0.0.1:6379"),
             ssh_target: "deploy@host".to_owned(),
             upgrade_source: "--to v2".to_owned(),
         }

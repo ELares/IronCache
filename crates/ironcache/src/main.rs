@@ -658,7 +658,7 @@ fn cmd_config(cli: &Cli) -> anyhow::Result<()> {
 /// argv/logs), then drives the orchestrator. A failure is surfaced as a nonzero exit via the
 /// returned `anyhow::Result`; the structured per-step logging lives in the module.
 fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
-    use ironcache::upgrade;
+    use ironcache::{client, upgrade};
 
     // CLUSTER MODE (#392): a completely separate orchestrator path. Branch FIRST so the single-node
     // flow below is byte-unchanged when `--cluster` is absent.
@@ -677,9 +677,20 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         );
     }
 
-    // Read the optional auth password from its file (keeps the secret out of argv/logs).
-    let auth = upgrade::read_auth_file(args.auth_file.as_deref())
-        .context("reading the --auth-file password")?;
+    let server = client::Server {
+        address: args.resp_addr.clone(),
+        user: args.user.clone(),
+        // From a file, which keeps the secret out of argv/logs.
+        password: upgrade::read_auth_file(args.auth_file.as_deref())
+            .context("reading the --auth-file password")?,
+        tls: client::tls_for(
+            &args.resp_addr,
+            args.tls_ca.as_deref(),
+            args.tls_name.as_deref(),
+            args.tls_insecure_skip_verify,
+        )
+        .context("--tls-ca or --tls-name")?,
+    };
 
     // Resolve the binary source: a LOCAL `--binary` + `--sha256sums`, or a REMOTE `--from-url` +
     // `--sums-url` fetch (#394). `fetched` owns the downloaded temp dir; it is held for the whole
@@ -692,8 +703,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         target: args.target.clone(),
         unit: args.unit.clone(),
         readyz_addr: args.readyz_addr.clone(),
-        resp_addr: args.resp_addr.clone(),
-        auth,
+        server,
         health_timeout: std::time::Duration::from_secs(args.health_timeout),
         save_timeout: std::time::Duration::from_secs(args.save_timeout),
         no_rollback: args.no_rollback,
@@ -761,7 +771,7 @@ fn cmd_upgrade_cluster(args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         most_missing: args.max_lag,
         looks: args.max_ticks,
     };
-    let servers = Servers::new(Duration::from_secs(args.per_node_timeout), installer)?;
+    let servers = Servers::new(Duration::from_secs(args.per_node_timeout), installer);
     let mut roll = Roll::new(servers, nodes, version, limits);
 
     if args.dry_run {

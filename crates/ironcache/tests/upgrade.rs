@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `ironcache upgrade` with a real server, which wants TLS and a login, and with a client that goes on writing. Only
+//! systemd is a made-up one, and nobody has signed the new versions.
+
+mod common;
+
+use ironcache::client::{AskError, Connection, Server, tls_for, within};
+use ironcache::upgrade::health::LoopbackProbe;
+use ironcache::upgrade::pause::LoopbackPauser;
+use ironcache::upgrade::save::LoopbackSaver;
+use ironcache::upgrade::service::{ServiceError, ServiceManager};
+use ironcache::upgrade::source::LocalFile;
+use ironcache::upgrade::verify::{Verifier, VerifyError};
+use ironcache::upgrade::{
+    Confirm, UpgradeArgs, UpgradeDeps, UpgradeError, UpgradeOutcome, run_with,
+};
+use std::cell::RefCell;
+use std::fs::{File, Permissions};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const PROGRAM: &str = env!("CARGO_BIN_EXE_ironcache");
+
+/// What a user must be allowed to do for an upgrade (`--user`).
+const RIGHTS: &str =
+    "+ping +info +save +lastsave +client|pause +client|unpause +config|get +config|set";
+
+/// For this name, and marked as that of an authority, as `openssl req -x509` does it.
+const CERTIFICATE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../ironcache-runtime/tests/tls/cluster/authority.pem"
+);
+const NAME: &str = "ironcache-cluster";
+
+/// A server that is installed on this machine.
+struct Service {
+    /// All its files.
+    dir: PathBuf,
+    port: u16,
+    metrics_port: u16,
+    process: RefCell<Option<Child>>,
+}
+
+impl Service {
+    /// Version 1 runs, with 1,000 keys.
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ic-upgrade-{name}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let service = Self {
+            port: common::free_port(),
+            metrics_port: common::free_port(),
+            process: RefCell::new(None),
+            dir,
+        };
+        let users = format!(
+            "user default off\nuser app on >app ~* &* +@all\nuser operator on >secret {RIGHTS}\n"
+        );
+        std::fs::write(service.dir.join("users.acl"), users).unwrap();
+        let config = format!(
+            "port = {}\nshards = 2\ndata_dir = '{dir}/data'\naclfile = '{dir}/users.acl'\n\
+             save_interval_secs = 900\nsave_min_changes = 1\n\
+             tls = 'on'\ntls_cert_path = '{CERTIFICATE}'\ntls_key_path = '{CERTIFICATE}'\n",
+            service.port,
+            dir = service.dir.display(),
+        );
+        std::fs::write(service.dir.join("config.toml"), config).unwrap();
+        service.write_version("ironcache", "1.0.0", true);
+        service.start();
+        service.until_ready();
+        let server = service.as_user("app", "app");
+        let write = async {
+            let mut connection = Connection::open(&server).await?;
+            for key in 0..1_000 {
+                let (name, value) = (format!("key:{key}"), key.to_string());
+                connection.ask(&["SET", &name, &value]).await?;
+            }
+            Ok::<_, AskError>(())
+        };
+        within(Duration::from_secs(20), write).unwrap();
+        service
+    }
+
+    /// A program with this version. It is the one of this test, or one that does not start.
+    fn write_version(&self, file: &str, version: &str, starts: bool) -> PathBuf {
+        let path = self.dir.join(file);
+        let run = if starts {
+            format!("exec '{PROGRAM}' \"$@\"")
+        } else {
+            "exit 1".to_owned()
+        };
+        let says = format!("if [ \"$1\" = --version ]; then echo ironcache {version}; exit; fi");
+        std::fs::write(&path, format!("#!/bin/sh\n{says}\n{run}\n")).unwrap();
+        std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    fn start(&self) {
+        let mut log = File::options();
+        let log = log.create(true).append(true);
+        let log = log.open(self.dir.join("log")).unwrap();
+        let process = Command::new(self.dir.join("ironcache"))
+            .args(["server", "--metrics-addr"])
+            .arg(format!("127.0.0.1:{}", self.metrics_port))
+            .arg("--config")
+            .arg(self.dir.join("config.toml"))
+            // Whoever runs this test may be a service of systemd.
+            .env_remove("INVOCATION_ID")
+            .env_remove("SYSTEMD_EXEC_PID")
+            .env_remove("NOTIFY_SOCKET")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        *self.process.borrow_mut() = Some(process);
+    }
+
+    fn stop(&self) {
+        let Some(mut process) = self.process.borrow_mut().take() else {
+            return;
+        };
+        // It may have ended already.
+        let id = process.id().to_string();
+        let _ = Command::new("kill")
+            .args(["-TERM", &id])
+            .stderr(Stdio::null())
+            .status();
+        process.wait().unwrap();
+    }
+
+    fn as_user(&self, user: &str, password: &str) -> Server {
+        let address = format!("127.0.0.1:{}", self.port);
+        let ca = Some(Path::new(CERTIFICATE));
+        Server {
+            tls: tls_for(&address, ca, Some(NAME), false).unwrap(),
+            user: Some(user.to_owned()),
+            password: Some(password.to_owned()),
+            address,
+        }
+    }
+
+    fn until_ready(&self) {
+        let server = self.as_user("app", "app");
+        let ready = within(Duration::from_secs(20), async {
+            while Connection::open(&server).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Ok::<_, AskError>(())
+        });
+        ready.expect("the server does not start");
+    }
+
+    /// The reply to a command, whose words are separated by spaces.
+    fn ask(&self, command: &str) -> String {
+        let server = self.as_user("app", "app");
+        let words: Vec<&str> = command.split(' ').collect();
+        let ask = async { Connection::open(&server).await?.ask(&words).await };
+        // Nobody holds up the writes any more when this is called.
+        within::<_, AskError>(Duration::from_secs(5), ask).unwrap()
+    }
+
+    /// The server is what it was before the upgrade: it has all its keys, saves on its own, and takes writes.
+    fn is_as_before(&self) {
+        assert_eq!(self.ask("DBSIZE"), "1000");
+        assert_eq!(self.ask("GET key:999"), "999");
+        assert_eq!(self.ask("SET key:0 0"), "OK");
+        let server = self.as_user("app", "app");
+        let ask = async {
+            let mut connection = Connection::open(&server).await?;
+            connection.ask_for_list(&["CONFIG", "GET", "save"]).await
+        };
+        let policy = within::<_, AskError>(Duration::from_secs(5), ask).unwrap();
+        assert_eq!(policy, ["save", "900 1"]);
+    }
+
+    /// Install `version` with `ironcache upgrade`.
+    fn upgrade(
+        &self,
+        version: &Path,
+        change: impl FnOnce(&mut UpgradeArgs),
+    ) -> Result<UpgradeOutcome, UpgradeError> {
+        let mut args = UpgradeArgs {
+            binary: version.to_owned(),
+            sha256sums: self.dir.join("SHA256SUMS"),
+            target: self.dir.join("ironcache"),
+            unit: "ironcache".to_owned(),
+            readyz_addr: format!("127.0.0.1:{}", self.metrics_port),
+            server: self.as_user("operator", "secret"),
+            health_timeout: Duration::from_secs(15),
+            save_timeout: Duration::from_secs(20),
+            no_rollback: false,
+            yes: false,
+            allow_same: false,
+            no_freeze: false,
+        };
+        change(&mut args);
+        let deps = UpgradeDeps {
+            source: LocalFile::new(args.binary.clone()),
+            verifier: Unsigned,
+            service: self,
+            probe: LoopbackProbe,
+            saver: LoopbackSaver,
+            pauser: LoopbackPauser,
+        };
+        run_with(&args, deps, &mut Yes)
+    }
+}
+
+impl ServiceManager for &Service {
+    fn restart(&self, _unit: &str) -> Result<(), ServiceError> {
+        self.stop();
+        self.start();
+        Ok(())
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop();
+        if !std::thread::panicking() {
+            std::fs::remove_dir_all(&self.dir).unwrap();
+        }
+    }
+}
+
+struct Unsigned;
+
+impl Verifier for Unsigned {
+    fn verify(&self, _: &Path, _: &str, _: &Path) -> Result<(), VerifyError> {
+        Ok(())
+    }
+}
+
+struct Yes;
+
+impl Confirm for Yes {
+    fn confirm(&mut self, _summary: &str) -> bool {
+        true
+    }
+}
+
+/// Count in `counter` until it is time to `stop`. Returns the last number that the server has said.
+fn count(server: &Server, stop: &AtomicBool) -> u64 {
+    let mut last = 0;
+    let counting = async {
+        while !stop.load(Ordering::Relaxed) {
+            // Between the old server and the new one there is none.
+            let Ok(mut connection) = Connection::open(server).await else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            while let Ok(number) = connection.ask(&["INCR", "counter"]).await {
+                last = number.parse().unwrap();
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        }
+        Ok::<_, AskError>(())
+    };
+    within(Duration::from_secs(60), counting).unwrap();
+    last
+}
+
+#[test]
+fn an_upgrade_loses_nothing_that_a_client_was_told_is_done() {
+    let service = Service::new("counts");
+    let version_2 = service.write_version("new", "2.0.0", true);
+
+    // This is the port for the clients. Nobody there could say whether the new version is ready.
+    let wrong_port = |args: &mut UpgradeArgs| args.readyz_addr = args.server.address.clone();
+    let called_off = service.upgrade(&version_2, wrong_port).unwrap_err();
+    let is_right = matches!(called_off, UpgradeError::ReadyzPreflight { .. });
+    assert!(is_right, "{called_off}");
+    service.is_as_before();
+
+    let (stop, server) = (AtomicBool::new(false), service.as_user("app", "app"));
+    let counted = std::thread::scope(|scope| {
+        let counts = scope.spawn(|| count(&server, &stop));
+        let upgraded = service.upgrade(&version_2, |_| ());
+        // Some more with the new server.
+        std::thread::sleep(Duration::from_millis(200));
+        stop.store(true, Ordering::Relaxed);
+        let upgraded = upgraded.unwrap();
+        assert_eq!(upgraded.installed_version, "2.0.0");
+        assert_eq!(upgraded.previous_version.as_deref(), Some("1.0.0"));
+        assert!(upgraded.save_confirmed);
+        counts.join().unwrap()
+    });
+    assert!(counted > 0);
+    // The last command may have been carried out without an answer.
+    let now: u64 = service.ask("GET counter").parse().unwrap();
+    assert!(now >= counted, "{now} is less than {counted}");
+    assert!(now <= counted + 2, "{now} is more than {counted}");
+    service.ask("DEL counter");
+    service.is_as_before();
+}
+
+#[test]
+fn a_version_that_does_not_start_is_taken_back() {
+    let service = Service::new("goes-back");
+    let broken = service.write_version("new", "2.0.0", false);
+    let failed = service.upgrade(&broken, |_| ()).unwrap_err().to_string();
+    let expected = "auto-rolled back to the prior binary, which is back and healthy";
+    assert!(failed.contains(expected), "{failed}");
+    service.is_as_before();
+}

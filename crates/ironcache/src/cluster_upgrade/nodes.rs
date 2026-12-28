@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! What the nodes of a cluster say about it, and how they are told to do something.
 
-use std::io::{self, ErrorKind};
 use std::time::Duration;
 
 use ironcache_env::{Clock as _, Monotonic, SystemEnv};
-use tokio::runtime::{Builder, Runtime};
 
 use super::inventory::Target;
 use super::programs::Installer;
-use crate::upgrade::resp::{AskError, Connection};
+use crate::client::{AskError, Connection, within};
 
 /// A node, as another one or itself sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,7 +175,6 @@ pub trait World {
 
 /// The real nodes.
 pub struct Servers {
-    runtime: Runtime,
     /// So long one of them may take for an answer.
     patience: Duration,
     installer: Installer,
@@ -186,16 +183,13 @@ pub struct Servers {
 
 impl Servers {
     /// They get the new version from this `installer`, and may take so long for an answer.
-    ///
-    /// # Errors
-    /// If this process cannot open connections.
-    pub fn new(patience: Duration, installer: Installer) -> io::Result<Self> {
-        Ok(Self {
-            runtime: Builder::new_current_thread().enable_all().build()?,
+    #[must_use]
+    pub fn new(patience: Duration, installer: Installer) -> Self {
+        Self {
             patience,
             installer,
             clock: SystemEnv::new(),
-        })
+        }
     }
 
     /// Connect with `node` and send it these commands. Returns the replies.
@@ -204,17 +198,14 @@ impl Servers {
         node: &Target,
         commands: [&[&str]; N],
     ) -> Result<[String; N], AskError> {
-        let all = async {
-            let mut connection = Connection::open(&node.resp_addr, node.auth.as_deref()).await?;
+        within(self.patience, async {
+            let mut connection = Connection::open(&node.server).await?;
             let mut replies = [const { String::new() }; N];
             for (reply, command) in replies.iter_mut().zip(commands) {
                 *reply = connection.ask(command).await?;
             }
             Ok(replies)
-        };
-        let limited = async { tokio::time::timeout(self.patience, all).await };
-        let replies = self.runtime.block_on(limited);
-        replies.unwrap_or_else(|_| Err(io::Error::from(ErrorKind::TimedOut).into()))
+        })
     }
 }
 

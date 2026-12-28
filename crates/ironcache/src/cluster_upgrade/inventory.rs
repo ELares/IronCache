@@ -5,7 +5,10 @@
 //! [[node]]
 //! id             = "0123456789abcdef0123456789abcdef01234567" # as in CLUSTER NODES
 //! resp_addr      = "10.0.0.1:6379"                            # where it serves clients
-//! auth           = "a password"                               # of the default user, if there is one
+//! user           = "operator"                                 # if that is not the default user
+//! auth           = "a password"                               # of this user, if there is one
+//! tls_ca         = "/etc/ironcache/ca.pem"                    # if clients need TLS: who has signed its certificate
+//! tls_name       = "node-a.example"                           # and the name in it, if that is not the host above
 //! ssh_target     = "deploy@node-a.example"                    # for ssh, or for a command of your own
 //! upgrade_source = "--to v1.2.3"                              # what `ironcache upgrade` gets on this node
 //! ```
@@ -13,25 +16,45 @@
 //! The nodes that have no data belong in here as well. What each node does is not written down: the cluster is asked.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use ironcache_runtime::TlsConfigError;
 use serde::Deserialize;
 
-/// How a node is reached. (This cannot be printed, because it may have a password.)
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+use crate::client::{Server, tls_for};
+
+/// How a node is reached.
+#[derive(Debug, Clone)]
 pub struct Target {
     /// What the cluster calls it.
     pub id: String,
-    /// The host and the port where it serves clients.
-    pub resp_addr: String,
-    /// The password of the default user.
-    #[serde(default)]
-    pub auth: Option<String>,
+    /// Where it serves clients.
+    pub server: Server,
     /// Where to log in for the upgrade.
     pub ssh_target: String,
     /// The arguments for `ironcache upgrade` on this node.
     pub upgrade_source: String,
+}
+
+/// A `[[node]]`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Node {
+    id: String,
+    resp_addr: String,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    auth: Option<String>,
+    #[serde(default)]
+    tls_ca: Option<PathBuf>,
+    #[serde(default)]
+    tls_name: Option<String>,
+    /// Use TLS, but take any certificate. This only matters without `tls_ca`.
+    #[serde(default)]
+    tls_insecure_skip_verify: bool,
+    ssh_target: String,
+    upgrade_source: String,
 }
 
 #[derive(Deserialize)]
@@ -41,7 +64,7 @@ struct Inventory {
     #[serde(default, rename = "seeds")]
     _seeds: Vec<String>,
     #[serde(default, rename = "node")]
-    nodes: Vec<Target>,
+    nodes: Vec<Node>,
 }
 
 /// What is wrong with an inventory.
@@ -80,6 +103,17 @@ pub enum InventoryError {
         /// What there is.
         address: String,
     },
+    /// Without the file this node would be asked without TLS, and get the password in plain text.
+    #[error("the node {0:?} has a tls_name, but no tls_ca")]
+    NoCa(String),
+    /// The certificate of a node cannot be checked.
+    #[error("TLS of the node {id:?}: {why}")]
+    Tls {
+        /// The id of the node.
+        id: String,
+        /// What is wrong.
+        why: TlsConfigError,
+    },
 }
 
 /// The nodes in the file `path`.
@@ -99,34 +133,55 @@ fn parse(text: &str) -> Result<Vec<Target>, InventoryError> {
             why: error.message().to_owned(),
         }
     })?;
-    let mut nodes = inventory.nodes;
-    if nodes.is_empty() {
+    if inventory.nodes.is_empty() {
         return Err(InventoryError::NoNodes);
     }
-    for node in &mut nodes {
-        let id = node.id.trim().to_owned();
-        node.auth.take_if(|password| password.is_empty());
-        for (field, text) in [
-            ("id", &mut node.id),
-            ("resp_addr", &mut node.resp_addr),
-            ("ssh_target", &mut node.ssh_target),
-            ("upgrade_source", &mut node.upgrade_source),
-        ] {
-            *text = text.trim().to_owned();
-            if text.is_empty() {
-                return Err(InventoryError::Empty { id, field });
-            }
-        }
-        if !is_address(&node.resp_addr) {
-            let address = node.resp_addr.clone();
-            return Err(InventoryError::NoAddress { id, address });
-        }
-    }
+    let nodes = inventory.nodes.into_iter().map(target);
+    let mut nodes = nodes.collect::<Result<Vec<_>, _>>()?;
     nodes.sort_unstable_by(|one, other| one.id.cmp(&other.id));
     match nodes.windows(2).find(|pair| pair[0].id == pair[1].id) {
         Some(pair) => Err(InventoryError::SameId(pair[0].id.clone())),
         None => Ok(nodes),
     }
+}
+
+fn target(mut node: Node) -> Result<Target, InventoryError> {
+    let id = node.id.trim().to_owned();
+    for (field, text) in [
+        ("id", &mut node.id),
+        ("resp_addr", &mut node.resp_addr),
+        ("ssh_target", &mut node.ssh_target),
+        ("upgrade_source", &mut node.upgrade_source),
+    ] {
+        *text = text.trim().to_owned();
+        if text.is_empty() {
+            return Err(InventoryError::Empty { id, field });
+        }
+    }
+    let address = node.resp_addr;
+    if !is_address(&address) {
+        return Err(InventoryError::NoAddress { id, address });
+    }
+    let (ca, name) = (node.tls_ca.as_deref(), node.tls_name.as_deref());
+    if name.is_some() && ca.is_none() {
+        return Err(InventoryError::NoCa(id));
+    }
+    let tls = match tls_for(&address, ca, name, node.tls_insecure_skip_verify) {
+        Ok(tls) => tls,
+        Err(why) => return Err(InventoryError::Tls { id, why }),
+    };
+    let is_there = |text: &String| !text.is_empty();
+    Ok(Target {
+        id,
+        server: Server {
+            address,
+            user: node.user.filter(is_there),
+            password: node.auth.filter(is_there),
+            tls,
+        },
+        ssh_target: node.ssh_target,
+        upgrade_source: node.upgrade_source,
+    })
 }
 
 /// Whether this is a host and a port.
@@ -144,6 +199,7 @@ mod tests {
         [[node]]
         id             = "b"
         resp_addr      = "10.0.0.2:6379"
+        user           = "operator"
         auth           = "secret"
         ssh_target     = "deploy@b.example"
         upgrade_source = "--to v1.2.3"
@@ -153,6 +209,7 @@ mod tests {
         [[node]]
         id             = " a "
         resp_addr      = "[::1]:6379"
+        user           = ""
         auth           = ""
         ssh_target     = "a.example"
         upgrade_source = "--to v1.2.3 --unit cache"
@@ -163,21 +220,50 @@ mod tests {
         for seeds in ["", "seeds = [\"b\"]\n"] {
             let nodes = parse(&format!("{seeds}{NODE_B}{NODE_A}")).unwrap();
             let nodes = nodes.iter().map(|node| {
-                let auth = node.auth.as_deref().unwrap_or("-");
-                let (id, address) = (&node.id, &node.resp_addr);
+                let (id, server) = (&node.id, &node.server);
+                let user = server.user.as_deref().unwrap_or("-");
+                let password = server.password.as_deref().unwrap_or("-");
                 format!(
-                    "{id} {address} {auth} {} {}",
-                    node.ssh_target, node.upgrade_source
+                    "{id} {} {user} {password} {} {}",
+                    server.address, node.ssh_target, node.upgrade_source
                 )
             });
             assert_eq!(
                 nodes.collect::<Vec<_>>(),
                 [
-                    "a [::1]:6379 - a.example --to v1.2.3 --unit cache",
-                    "b 10.0.0.2:6379 secret deploy@b.example --to v1.2.3",
+                    "a [::1]:6379 - - a.example --to v1.2.3 --unit cache",
+                    "b 10.0.0.2:6379 operator secret deploy@b.example --to v1.2.3",
                 ]
             );
         }
+    }
+
+    #[test]
+    fn a_node_with_tls_says_how_to_recognize_it() {
+        let tls = |lines: &str| {
+            let nodes = parse(&format!("{NODE_B}{lines}\n"));
+            let nodes = nodes.map_err(|error| error.to_string());
+            nodes.map(|nodes| nodes[0].server.tls.is_some())
+        };
+        let ca = format!(
+            "tls_ca = '{}/../ironcache-runtime/tests/tls/cert.pem'",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        assert_eq!(tls(""), Ok(false));
+        assert_eq!(tls("tls_insecure_skip_verify = true"), Ok(true));
+        assert_eq!(tls(&ca), Ok(true));
+        assert_eq!(tls(&format!("{ca}\ntls_name = 'b.example'")), Ok(true));
+
+        let no_name =
+            "TLS of the node \"b\": \"no name\" is neither the name of a host nor an IP address";
+        let wrong = tls(&format!("{ca}\ntls_name = 'no name'"));
+        assert_eq!(wrong, Err(no_name.to_owned()));
+        let missing = tls("tls_ca = '/no/such/file'").unwrap_err();
+        assert!(missing.starts_with("TLS of the node \"b\": "), "{missing}");
+        assert!(missing.contains("/no/such/file"), "{missing}");
+        // This is not the same as no TLS, which would give away the password.
+        let no_ca = "the node \"b\" has a tls_name, but no tls_ca";
+        assert_eq!(tls("tls_name = 'b.example'"), Err(no_ca.to_owned()));
     }
 
     #[test]
@@ -207,10 +293,10 @@ mod tests {
         }
         // A setting that is not known, and a password without its second quotation mark.
         let unknown = without("auth", "atuh");
-        assert!(unknown.starts_with("line 5: "), "{unknown}");
+        assert!(unknown.starts_with("line 6: "), "{unknown}");
         assert!(unknown.contains("atuh"), "{unknown}");
         let open = without("\"secret\"", "\"secret");
-        assert!(open.starts_with("line 5: "), "{open}");
+        assert!(open.starts_with("line 6: "), "{open}");
         assert!(!open.contains("secret"), "{open}");
 
         let missing = load(Path::new("/no/such/file")).err().unwrap();
