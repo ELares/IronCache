@@ -239,9 +239,8 @@ keys) -- the built-in periodic-save default is OFF (section 8).
 `maxclients` (`fd_budget.rs`). It keeps 64 for itself and 8 for each shard, RAISES
 the soft limit toward the hard limit to fit `maxclients` on top of that, and
 otherwise CLAMPS `maxclients` with a loud WARN. If the limit does not even cover its
-own share, it does not start. Under the shipped unit the `@resources` syscall filter
-BLOCKS that self-raise (`setrlimit` is filtered), so the unit provisions
-`LimitNOFILE=65535` instead -- raise that line if you raise `maxclients` past ~65k.
+own share, it does not start. The shipped unit sets both limits to 65535
+(`LimitNOFILE=65535`): raise that line if you raise `maxclients` past ~65k.
 Running WITHOUT systemd, make sure the HARD limit (`ulimit -Hn`) is at least
 `maxclients + 64 + 8 * shards`; the server can only self-raise the soft limit up to
 it.
@@ -685,6 +684,10 @@ serving core and steals serving time, stretching the request-latency tail during
 `persist_cpu` (env `IRONCACHE_PERSIST_CPU`, CLI `--persist-cpu`) dedicates a core to it so
 the encode runs off the datapath cores. It is Linux-only (a no-op elsewhere) and defaults
 to `off` (no pin, unchanged behavior).
+
+**Under systemd** the unit has to allow it: `SystemCallFilter=sched_setaffinity`. The packaged
+one does since 2026.1224. With an older copy of it, or without that line in a filter of your
+own, systemd kills the server at its first save.
 
 The recommended deployment gives the server ONE extra core: pin the datapath (shards) to
 `0..N-1` with `taskset` and set `persist_cpu` to core `N`. `sched_setaffinity` is bounded

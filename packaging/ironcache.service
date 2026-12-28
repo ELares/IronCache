@@ -60,9 +60,8 @@ Environment=RUST_BACKTRACE=1
 # --- File descriptors (#532). Give the server a high open-file ceiling so its
 #     `maxclients` (Redis default 10000) is not silently clamped down to fit a low
 #     inherited `ulimit -n` (the boot-time RLIMIT_NOFILE budget logs LOUDLY when it
-#     has to clamp). systemd applies this limit directly, which matters because the
-#     `@resources` syscall group is filtered below: the server CANNOT self-raise via
-#     setrlimit under this sandbox, so the unit must provision the budget for it.
+#     has to clamp). This is the soft and the hard limit. The server can raise the soft
+#     one itself, but not the hard one.
 LimitNOFILE=65535
 
 # --- Identity: transient, allocated-per-start UID/GID, no persistent account.
@@ -101,8 +100,13 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
+# A system call that is not allowed fails (EPERM), and the server goes on without it. Without
+# this line systemd would kill the server at that moment, with everything that it has not saved.
+SystemCallErrorNumber=EPERM
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources
+# For `persist_cpu` (DEPLOY.md, section 8).
+SystemCallFilter=sched_setaffinity
 UMask=0077
 
 # --- Persisted-data deployments only: uncomment to grant a writable state dir
