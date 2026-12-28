@@ -168,7 +168,8 @@ mod tests {
         let ok = b"+OK\r\n".to_vec();
         let pause = "CLIENT PAUSE 1000 WRITE";
         for (scripts, expected) in [
-            (vec![vec![refusal]], vec![pause]),
+            // Somebody else may have paused the clients, and it is not for us to end that.
+            (vec![vec![refusal], vec![ok.clone()]], vec![pause]),
             (vec![vec![vec![]], vec![ok]], vec![pause, "CLIENT UNPAUSE"]),
         ] {
             let (server, commands) = made_up::server(scripts);

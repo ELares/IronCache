@@ -18,6 +18,7 @@ use ironcache::test_support::run_tls_server_for_test;
 use ironcache_runtime::test_ports::free_port;
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -136,6 +137,46 @@ fn tls_round_trip_ping_and_set_get() {
         );
     });
 
+    set.shutdown_and_join().expect("clean shutdown");
+}
+
+/// The health checks of containers use `ironcache cli`, and go by whether it ends with an error.
+#[test]
+fn the_small_client_makes_sure_that_it_is_the_right_server() {
+    let port = free_port();
+    let set = run_tls_server_for_test(port, 1, cert_path(), key_path());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async { drop(connect_tls_retry(port).await) });
+    let ca = cert_path();
+    let ca = ca.to_str().unwrap();
+    let port = port.to_string();
+    for (options, refused) in [
+        (&["--tls-ca", ca][..], None),
+        (&["--tls-ca", ca, "-h", "localhost"], None),
+        (&["--tls-insecure-skip-verify"], None),
+        (
+            &["--tls-ca", ca, "--tls-name", "a.example"],
+            Some("not valid for name"),
+        ),
+        (&[], Some("the server expects TLS")),
+    ] {
+        let mut client = Command::new(env!("CARGO_BIN_EXE_ironcache"));
+        let output = client.args(["cli", "-p", &port]).args(options).output();
+        let output = output.unwrap();
+        let (said, errors) = (output.stdout, String::from_utf8_lossy(&output.stderr));
+        if let Some(why) = refused {
+            assert!(
+                !output.status.success() && errors.contains(why),
+                "{options:?}: {errors}"
+            );
+        } else {
+            assert!(output.status.success(), "{options:?}: {errors}");
+            assert_eq!(said, b"+PONG\n", "{options:?}");
+        }
+    }
     set.shutdown_and_join().expect("clean shutdown");
 }
 

@@ -656,9 +656,9 @@ impl ClientTls {
     }
 }
 
-/// Judges as the library does, except that a certificate from the file of the user may be marked as that of an authority.
-/// `openssl req -x509` marks a certificate that signs itself like this unless it is told not to, and most clients accept
-/// that, because it is the very one that they were told to trust.
+/// Judges as the library does, except that a certificate from the file of the user is good whoever has signed it, because
+/// it is the very one that the client was told to trust. It may also be marked as that of an authority: `openssl req -x509`
+/// does that unless it is told not to, and most clients accept it.
 #[derive(Debug)]
 struct KnownServer {
     library: Arc<WebPkiServerVerifier>,
@@ -678,7 +678,9 @@ impl ServerCertVerifier for KnownServer {
         let library = &self.library;
         match library.verify_server_cert(own, others, name, ocsp_response, now) {
             Err(rustls::Error::InvalidCertificate(why))
-                if is_that_of_an_authority(&why) && self.certs.contains(own) =>
+                if self.certs.contains(own)
+                    && (is_that_of_an_authority(&why)
+                        || why == CertificateError::UnknownIssuer) =>
             {
                 // The library has looked at the time before, and would have looked at the name later.
                 verify_server_name(&ParsedCertificate::try_from(own)?, name)?;
@@ -1409,6 +1411,30 @@ mod tests {
                 assert_eq!(meet(server, &client).await, Ok(()));
             }
         }
+    }
+
+    /// Whoever has signed it, and whether that one is in the file as well.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_knows_the_certificate_that_is_in_its_file() {
+        let own = of_a_node("signed");
+        let certs = std::fs::read_to_string(&own).unwrap();
+        let end = "-----END CERTIFICATE-----";
+        let (first, _) = certs.split_once(end).unwrap();
+        let only_this = temp_pem("only-this", &format!("{first}{end}\n"));
+        let server = build_server_config(&own, &own).unwrap();
+        for (name, expected) in [
+            ("ironcache-cluster", None),
+            ("a.example", Some("not valid for name")),
+        ] {
+            let client = ClientTls::new(&only_this.to_string_lossy(), name).unwrap();
+            let refused = meet((*server).clone(), &client).await.err();
+            let is_right = match (&refused, expected) {
+                (Some(why), Some(expected)) => why.contains(expected),
+                (refused, expected) => refused.is_none() && expected.is_none(),
+            };
+            assert!(is_right, "{name}: {refused:?}");
+        }
+        std::fs::remove_file(only_this).unwrap();
     }
 
     /// Everybody can have the certificate of a server, because it shows it to everybody. Only the server has the key.
