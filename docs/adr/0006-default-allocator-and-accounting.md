@@ -75,3 +75,11 @@ thread keeps at hand.
 
 The limit is on live allocations, as the Decision says. RSS is not counted
 against `maxmemory`, contrary to the last point of the Consequences.
+
+## Amendment (#41, 2026-12-27): no background thread on a Mac
+
+jemalloc has no background threads on macOS. Unused pages are returned there by
+the threads that allocate and free. The option must not be set: jemalloc then
+stops half way through its own start, and from then on all threads share one
+arena, and take a lock for every allocation. The option is part of the server's
+`malloc_conf` for the other systems, and no Cargo feature switches it on.
