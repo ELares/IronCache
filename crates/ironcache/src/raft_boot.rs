@@ -598,11 +598,14 @@ fn run_control_plane_thread(
 /// Whether the others can't reach a node that listens on `bind`: only programs on its own machine can, but this host of
 /// the topology is another one.
 fn out_of_reach(bind: IpAddr, topology: &ClusterTopology) -> Option<&str> {
-    let is_here = |host: &str| {
-        host == "localhost" || (host.parse::<IpAddr>()).is_ok_and(|address| address.is_loopback())
-    };
     let mut hosts = topology.nodes.iter().map(|node| node.host.as_str());
-    hosts.find(|host| bind.is_loopback() && !is_here(host))
+    hosts.find(|host| bind.is_loopback() && !is_always_here(host))
+}
+
+/// Whether this host is, for whoever connects to it, always the own machine.
+pub(crate) fn is_always_here(host: &str) -> bool {
+    let is_here = |address: IpAddr| address.is_loopback() || address.is_unspecified();
+    host == "localhost" || host.parse().is_ok_and(is_here)
 }
 
 /// The F1 node-id-scheme guard (PURE, so it is unit-tested directly): given the RECOVERED committed

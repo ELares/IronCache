@@ -56,6 +56,8 @@ const CFG_MOVE_SLOTS: u8 = 16;
 const CFG_KEEP_SLOTS: u8 = 17;
 // Slots that have moved.
 const CFG_HAND_OVER_SLOTS: u8 = 18;
+// A node that is somewhere else now.
+const CFG_SET_ADDRESS: u8 = 19;
 
 /// Append a [`LogEntry`]: its term, index, then its payload.
 pub(crate) fn put_entry(out: &mut Vec<u8>, entry: &LogEntry) {
@@ -188,6 +190,7 @@ fn kind_of(cmd: &ConfigCmd) -> u8 {
         ConfigCmd::MoveSlots { .. } => CFG_MOVE_SLOTS,
         ConfigCmd::KeepSlots { .. } => CFG_KEEP_SLOTS,
         ConfigCmd::HandOverSlots { .. } => CFG_HAND_OVER_SLOTS,
+        ConfigCmd::SetAddress { .. } => CFG_SET_ADDRESS,
         ConfigCmd::SetSlotMigrating { .. } => CFG_SET_SLOT_MIGRATING,
         ConfigCmd::SetSlotImporting { .. } => CFG_SET_SLOT_IMPORTING,
         ConfigCmd::SetSlotStable { .. } => CFG_SET_SLOT_STABLE,
@@ -199,7 +202,7 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
     out.push(kind_of(cmd));
     match cmd {
         ConfigCmd::Form { nodes } => put_founding_nodes(out, nodes),
-        ConfigCmd::AddNode { id, host, port } => {
+        ConfigCmd::AddNode { id, host, port } | ConfigCmd::SetAddress { id, host, port } => {
             put_str(out, id);
             put_str(out, host);
             put_u16(out, *port);
@@ -479,6 +482,11 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
             nodes: get_founding_nodes(cur)?,
         }),
         CFG_ADD_NODE => Some(ConfigCmd::AddNode {
+            id: cur.string()?,
+            host: cur.string()?,
+            port: cur.u16()?,
+        }),
+        CFG_SET_ADDRESS => Some(ConfigCmd::SetAddress {
             id: cur.string()?,
             host: cur.string()?,
             port: cur.u16()?,
@@ -851,6 +859,15 @@ pub(crate) mod tests {
                     as_of: 3,
                 }),
             },
+            LogEntry {
+                term: 12,
+                index: 39,
+                payload: EntryPayload::Config(ConfigCmd::SetAddress {
+                    id: "2".repeat(40),
+                    host: "fd00::7".to_owned(),
+                    port: 6380,
+                }),
+            },
         ]
     }
 
@@ -888,6 +905,7 @@ pub(crate) mod tests {
             (34, 2088, 0xd2cc_b71d),
             (37, 2338, 0x8e5c_0ec2),
             (38, 2480, 0xdd4e_bf59),
+            (39, 2563, 0xc17e_c646),
         ]
         .into_iter()
         .peekable();

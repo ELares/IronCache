@@ -189,8 +189,8 @@ impl ConfigSm {
                 Ok(())
             }
             ConfigCmd::AddNode { id, host, port } => {
-                // Idempotent: a node applying AddNode for its OWN id (already in its empty_self
-                // table) is a no-op in the cluster crate.
+                // Without effect if the node is known already. Its own id is one that a node has always known. For that,
+                // this says where the others find it.
                 self.map.meet(NodeEntry {
                     id: id.as_str().into(),
                     host: host.as_str().into(),
@@ -198,6 +198,7 @@ impl ConfigSm {
                 });
                 Ok(())
             }
+            ConfigCmd::SetAddress { id, host, port } => self.map.set_address(id, host, *port),
             ConfigCmd::RemoveNode { id } => self.map.forget(id),
             ConfigCmd::SetSlotOwner { slot, node } => self.map.set_slot_node(*slot, node),
             // Without effect if somebody else was faster.
@@ -771,6 +772,14 @@ mod tests {
         assert!(map0.owns(0) && map1.owns(1) && map2.owns(2));
     }
 
+    fn set_address(id: &str, port: u16) -> ConfigCmd {
+        ConfigCmd::SetAddress {
+            id: id.to_owned(),
+            host: "127.0.0.1".to_owned(),
+            port,
+        }
+    }
+
     fn add(id: &str, port: u16) -> ConfigCmd {
         ConfigCmd::AddNode {
             id: id.to_owned(),
@@ -999,6 +1008,7 @@ mod tests {
         let mut its = ConfigSm::new(other);
         let log = [
             add(ID0, 7000),
+            add(ID1, 7001),
             assign(ID0, &[5]),
             set_primary(ID1, ID0),
             serves(ID0, 1),
@@ -1007,7 +1017,7 @@ mod tests {
         let (mut sm, shared) = a_primary_that_is_back();
         sm.restore(&its.snapshot());
         assert!(!sm.is_shown() && sm.map().owns(5));
-        apply_all(&mut its, 5, &[serves(ID0, 2)]);
+        apply_all(&mut its, 6, &[serves(ID0, 2)]);
         sm.restore(&its.snapshot());
         assert!(sm.is_shown() && shared.owns(5) && !shared.owns(0));
     }
@@ -1191,6 +1201,8 @@ mod tests {
             // Somebody else has done the same a moment before.
             (fail_over_in(ID0, Some(5), ID2), Ok(())),
             (unassign, Ok(())),
+            (set_address(ID1, 8001), Ok(())),
+            (set_address("x", 8001), Err(Why::UnknownNode(id("x")))),
             // From the logs of older versions.
             (
                 ConfigCmd::AssignReplica {

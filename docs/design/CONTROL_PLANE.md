@@ -104,6 +104,10 @@ mechanics (#75).
   it waits to be let in. If it belongs to another cluster, or is about to begin one, or can't be asked, nothing changes. At
   first an id was made up if there was no answer at once. Then the cluster had a member that did not exist, and the node
   itself was not let in.
+- If the cluster knows the node already, but at another address, the same command tells it the new one
+  (`ConfigCmd::SetAddress`). That is an entry of its own, because a node may propose at any time that it is there itself, and
+  then it names the address in its own configuration, which may be of no use for the others. An address that only means the
+  own machine, like `127.0.0.1`, does not replace one that is good for all.
 - `CLUSTER FORGET` lets a node go. Both commands change two things, first the table with the addresses and the slots, and then
   who the members are. A node with slots stays in the table, so it stays a member, too: otherwise it would go on to serve
   them, and would not hear when somebody else gets them. If only the first change comes about, the same command does the
@@ -147,9 +151,9 @@ mechanics (#75).
      others that have joined meanwhile, but one of them may need its vote now, and what it has missed only comes from a
      leader that hears from it.
   2. At the address in its own configuration.
-  3. At the address with which the node has joined (`CLUSTER MEET`). That is in the log, and entries count here that
-     are not known to be committed yet: after a start, a node hears what is committed only from a leader, and there may
-     be none without that vote.
+  3. At the address on which the nodes have agreed: the one with which the node has joined, or a later one (`CLUSTER MEET`).
+     That is in the log, and entries count here that are not known to be committed yet: after a start, a node hears what is
+     committed only from a leader, and there may be none without that vote.
 
   None of the three is always right. They are tried one after the other, but first the one where the node was the last
   time. The port is always the one for clients plus 10,000 (minus 10,000 if there is no such port).
@@ -160,9 +164,18 @@ mechanics (#75).
   committed, and stores that. From then on it takes nothing that is about another one. Before that it follows any leader,
   since the entry can still be replaced. Whoever asks names the cluster of its own log, and an answer names the one that
   was named in the question. So a vote that somebody has asked for in one cluster never counts in another one.
-- A node has the address for itself that its own configuration names in the topology. That is what it tells clients, and
-  what is in the state that it sends to others. The address on which it listens is `0.0.0.0` in most cases, which is no
-  address for anybody else.
+- A node has the address for itself that its own configuration names in the topology. That is what it tells clients. The
+  address on which it listens is `0.0.0.0` in most cases, which is no address for anybody else.
+- That may not be the address at which the others know it, if it has moved and nobody has told them. So a node keeps that one,
+  too (`crates/ironcache-cluster/src/addresses.rs`), and only that one is in the state that it sends to others. As long as
+  they do not know a node at all, it is not in that state either.
+- Raft finds a node that has moved by itself, since the node says where it is. But everything that looks into the slot map
+  goes by the agreed address: what clients are told (`MOVED`, `CLUSTER NODES`), and where a node asks for data. So somebody has
+  to tell the cluster with `CLUSTER MEET`. A node does not do that itself: the others may know it at another address for a good
+  reason, such as a router that clients have to use.
+- There is one exception. Version 0.1.0 put the address on which it listened into the state that it stored and sent to others.
+  If that is `0.0.0.0`, nobody can find the node there, so it tells the cluster where it is as soon as it has the state again
+  (`say_where_this_node_is`, `crates/ironcache/src/serve_members.rs`).
 - A node listens for the others where it listens for its clients (`bind`), and not at its address in the topology. That
   one may belong to a router, or mean something else on the machine itself: Debian gives a machine's own name the address
   `127.0.1.1`, where nobody else can connect.

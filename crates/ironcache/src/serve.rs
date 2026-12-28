@@ -115,6 +115,7 @@ pub(crate) use serve_admin_cmd::{
     handle_acl_command, handle_persist_command, handle_shutdown_command,
 };
 pub(crate) use serve_cluster_cmd::{is_cluster_change, just_changed, try_raft_cluster_mutator};
+pub(crate) use serve_members::say_where_this_node_is;
 // These cluster builders are referenced ONLY by the cluster unit tests in `serve_tests.rs`
 // (via `use super::*`), so their re-exports are `#[cfg(test)]` (mirrors the serve_shard_state /
 // serve_signal test-only re-exports).

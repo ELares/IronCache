@@ -313,7 +313,8 @@ primary has written another one to the log in the meantime, that failover comes 
 primary that is allowed to go on cannot lose its place because of something that was decided before.
 
 A replica that says nothing may be gone for good. The answer "connection refused" says that no server is there, so there
-is no copy either, for a copy is only in memory.
+is no copy either, for a copy is only in memory. This is about the address at which the cluster knows the replica. If that one
+is somewhere else now, the cluster has to hear of it (`CLUSTER MEET`, "A node has another address" in the runbook).
 
 A primary without replicas goes on at once. But if some of its slots are about to move to another node, it has to write
 its new run to the log before it does: what it had said in its last run about these slots may still arrive ("Slots that

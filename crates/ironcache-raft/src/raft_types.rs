@@ -234,12 +234,25 @@ pub enum ConfigCmd {
     /// Add a node to the cluster's node table (drives `SlotMap::meet`). Must be
     /// committed BEFORE any [`ConfigCmd::SetSlotOwner`] / [`ConfigCmd::AddSlots`]
     /// that names this node; the committed-log order guarantees that ordering.
+    ///
+    /// Without effect if the node is known already, whatever address this has: a node proposes it for itself again and
+    /// again, and then it only has the address that its own configuration names. See [`ConfigCmd::SetAddress`].
     AddNode {
         /// The node's stable 40-hex id (the `SlotMap` node identity).
         id: String,
         /// The advertised host clients dial.
         host: String,
         /// The advertised TCP port clients dial.
+        port: u16,
+    },
+    /// A node that is known has another address from now on (drives `SlotMap::set_address`). Somebody has found it there.
+    /// Without effect if nobody knows it.
+    SetAddress {
+        /// The id of the node.
+        id: String,
+        /// The host at which clients and the other nodes reach it.
+        host: String,
+        /// The port for clients.
         port: u16,
     },
     /// Remove a node from the table (drives `SlotMap::forget`). The node must own no

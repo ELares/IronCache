@@ -236,7 +236,11 @@ fn address_in(entry: &LogEntry, node: NodeId) -> Option<(String, u16)> {
     };
     let is_it = |id: &str| node_id_from_announce(id) == node;
     match command {
-        ConfigCmd::AddNode { id, host, port } if is_it(id) => Some((host.clone(), *port)),
+        ConfigCmd::AddNode { id, host, port } | ConfigCmd::SetAddress { id, host, port }
+            if is_it(id) =>
+        {
+            Some((host.clone(), *port))
+        }
         ConfigCmd::Form { nodes } => {
             let node = nodes.iter().find(|node| is_it(&node.id))?;
             Some((node.host.clone(), node.port))
@@ -569,6 +573,20 @@ mod tests {
             assert_eq!(node.places_of(id(3)), []);
             hears(node, (4, joined("elsewhere", 9003)), 4);
             let elsewhere = at("elsewhere", 19_003);
+            assert_eq!(node.places_of(id(3)), elsewhere);
+            // It moves away and comes back. As long as the nodes have not agreed on that, it can be in either place.
+            let moves = |host: &str| ConfigCmd::SetAddress {
+                id: name(3),
+                host: host.to_owned(),
+                port: 9003,
+            };
+            hears(node, (5, moves("away")), 4);
+            let either = [at("away", 19_003), elsewhere.clone()].concat();
+            assert_eq!(node.places_of(id(3)), either);
+            hears(node, (6, moves("elsewhere")), 5);
+            let either = [elsewhere.clone(), at("away", 19_003)].concat();
+            assert_eq!(node.places_of(id(3)), either);
+            hears(node, (7, joined("away", 9003)), 7);
             assert_eq!(node.places_of(id(3)), elsewhere);
             assert_eq!(node.places_of(id(2)), two);
 

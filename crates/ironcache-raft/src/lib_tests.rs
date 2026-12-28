@@ -3430,6 +3430,9 @@ impl StateMachine for ConfigSm {
                     port: *port,
                 });
             }
+            ConfigCmd::SetAddress { id, host, port } => {
+                let _ = self.map.set_address(id, host, *port);
+            }
             ConfigCmd::RemoveNode { id } => {
                 // Deterministic across nodes (same table + same command). The
                 // scenarios move ownership away first, so this never orphans.
