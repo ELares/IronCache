@@ -357,13 +357,13 @@ impl PersistState {
     }
 
     /// One more shard has its part of the snapshot. After the last one, nobody needs what an older build has
-    /// left for this start any more.
-    pub fn note_shard_loaded(&self) {
+    /// left for this start any more. Returns whether this was the last one.
+    pub fn note_shard_loaded(&self) -> bool {
         // fetch_sub returns the PRE-decrement value; `== 1` means this call took it to 0 (last shard).
         let is_last = self.shards_pending_load.fetch_sub(1, Ordering::AcqRel) == 1;
         let boot = self.boot.get().filter(|_| is_last);
         let Some(folder) = boot.and_then(|boot| boot.delete_after_load.as_deref()) else {
-            return;
+            return is_last;
         };
         if let Err(error) = std::fs::remove_dir_all(folder) {
             tracing::warn!(
@@ -373,6 +373,7 @@ impl PersistState {
                  deleted; it takes up memory"
             );
         }
+        is_last
     }
 }
 
@@ -1054,9 +1055,9 @@ mod tests {
             ..BootSnapshot::default()
         };
         assert!(state.boot.set(boot).is_ok());
-        state.note_shard_loaded();
+        assert!(!state.note_shard_loaded());
         assert!(state.is_loading() && left.exists());
-        state.note_shard_loaded();
+        assert!(state.note_shard_loaded());
         assert!(!state.is_loading() && !left.exists());
     }
 

@@ -40,13 +40,11 @@ use ironcache_runtime::Runtime;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking::{self, OnBehalf, Tracking};
-// `Admit` (evict_to_fit) + `Store` (used_memory) are brought into scope for the load-on-boot
-// maxmemory enforcement (durability fix #4); the concrete shard store implements both.
 use ironcache_server::{
     CommandClass, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, admit, classify,
     dispatch_remote_keyed, dispatch_remote_whole_keyspace, maybe_hot_swap_policy, room_needed,
 };
-use ironcache_storage::{Admit, Store, Watch, WatchEntry};
+use ironcache_storage::{Watch, WatchEntry};
 use ironcache_store::{BeginsWith, ChangedKeys, FollowerId};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -513,8 +511,8 @@ pub async fn run_drain_loop(
     // Mark this shard's data complete: a stop before that has nothing to save. The last shard also deletes the
     // snapshot that an older build has left for this start, if there was one. Shard 0 has read the time of the last
     // save from it before (above).
-    if let Some(persist) = &persist {
-        persist.note_shard_loaded();
+    if persist.as_ref().is_some_and(|its| its.note_shard_loaded()) {
+        note_if_full(&ctx);
     }
     // READINESS SIGNAL (OBSERVABILITY.md, #152): this shard has now finished its load-on-boot --
     // either it has got its data above, or there was none (persistence off). Decrement the per-shard readiness
@@ -1897,6 +1895,9 @@ pub async fn run_local_save(ctx: &ServerContext, request: &Request) -> ShardRepl
 ///
 /// The store is borrowed and released here, without an `.await` in between. `now` comes from the clock of
 /// this shard's env (ADR-0003). A key that has expired by then is left out. Returns how many keys there were.
+///
+/// Nothing is evicted here. What the snapshot holds may be too much for the node, but that is not for one shard to say
+/// ([`note_if_full`]).
 fn load_shard_on_boot(
     ctx: &ServerContext,
     persist: &Arc<crate::persist::PersistState>,
@@ -1909,36 +1910,15 @@ fn load_shard_on_boot(
     // The first shard that comes here chooses it, so all of them load the same one.
     let boot = persist.boot_snapshot(&ctx.boot, layout, now);
     let load_dir = &boot.dir;
-    let (loaded, evicted, over_budget) = {
-        let mut store = store_rc.borrow_mut();
-        let shard_of = |key: &[u8]| layout.shard_of(key);
-        let loaded = ironcache_persist::load_shard(
-            &mut store,
-            load_dir,
-            &boot.snapshot,
-            shard_index,
-            now,
-            shard_of,
-        );
-        // MAXMEMORY ENFORCEMENT ON LOAD (durability footgun fix #4): a snapshot LARGER than
-        // `maxmemory` would otherwise load fully and boot the node ALREADY over the ceiling (an OOM
-        // risk the live admission path never gets a chance to prevent, since admission only runs on
-        // WRITES). After the load, if the ceiling is enabled and this shard is over its even-split
-        // per-shard budget, run the SAME `evict_to_fit` path the live admission gate uses so the
-        // loaded keyspace respects `maxmemory` from the first served command. With the ceiling OFF
-        // (`per_shard_budget() == 0`, the default) this is a no-op, so the default boot is
-        // byte-unchanged. The store borrow is held only across this synchronous evict (no `.await`).
-        let budget = ctx.per_shard_budget();
-        let (evicted, over_budget) = if budget > 0 && store.used_memory() > budget {
-            let evicted = store.evict_to_fit(budget, now);
-            // If eviction could not get under budget (e.g. a policy that protects every key), the
-            // node is still over the ceiling -> surface it loudly rather than silently OOM-risking.
-            (evicted, store.used_memory() > budget)
-        } else {
-            (0, false)
-        };
-        (loaded, evicted, over_budget)
-    };
+    let shard_of = |key: &[u8]| layout.shard_of(key);
+    let loaded = ironcache_persist::load_shard(
+        &mut store_rc.borrow_mut(),
+        load_dir,
+        &boot.snapshot,
+        shard_index,
+        now,
+        shard_of,
+    );
     for problem in loaded.problems {
         persist.note_load_problem(boot, shard_index, problem);
     }
@@ -1946,31 +1926,35 @@ fn load_shard_on_boot(
         tracing::info!(
             shard = shard_index,
             loaded = loaded.keys,
-            evicted,
             dir = %load_dir.display(),
             "ironcache: shard loaded keys from snapshot"
         );
     }
-    if evicted > 0 {
-        tracing::warn!(
-            shard = shard_index,
-            evicted,
-            "ironcache: load-on-boot snapshot exceeded maxmemory; evicted to fit the ceiling"
-        );
-    }
-    if over_budget {
-        // Eviction ran but could not bring this shard under its budget (the loaded snapshot is
-        // larger than maxmemory and the policy cannot evict enough): LOUD warning so an operator
-        // sees the node booted over the ceiling rather than discovering an OOM later.
-        tracing::warn!(
-            shard = shard_index,
-            budget_bytes = ctx.per_shard_budget(),
-            used_bytes = store_rc.borrow().used_memory(),
-            "ironcache: load-on-boot left this shard OVER maxmemory (snapshot larger than the \
-             ceiling and the eviction policy could not free enough); the node is over budget"
-        );
-    }
     loaded.keys
+}
+
+/// After the last shard has loaded its part of the snapshot: tell the operator if that is more than `maxmemory` allows.
+///
+/// Each shard gives way as it does at any other time (`make_way_tick`). So a shard may have more than the others as long as
+/// the node is within its limit, and a replica evicts nothing. Those that were ready first may have begun.
+fn note_if_full(ctx: &ServerContext) {
+    let Some(limit) = ctx.memory_limit() else {
+        return;
+    };
+    let counted = ctx.process_memory.counted();
+    let registry = ctx.metrics_registry.as_ref();
+    let evicted = registry.map_or(0, |registry| registry.aggregate().evicted_keys);
+    if evicted == 0 && limit.excess(counted) == 0 {
+        return;
+    }
+    tracing::warn!(
+        used_memory = counted + ctx.process_memory.overhead(),
+        maxmemory = ctx.maxmemory(),
+        maxmemory_policy = ctx.runtime.policy_name(),
+        evicted,
+        "ironcache: the snapshot takes more memory than maxmemory allows. The node evicts what its policy lets it, and \
+         refuses writes if that is not enough"
+    );
 }
 
 /// The coarse poll cadence the periodic-save loop ticks on while the save policy is OFF (or between
@@ -2492,7 +2476,9 @@ type _ShardHandles = (Rc<RefCell<ShardStoreImpl>>, Rc<RefCell<ShardState>>);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{PRIMARY, REPLICA, one_of_two};
+    use crate::test_log::log_of;
+    use crate::test_support::{PRIMARY, REPLICA, context_of, one_of_two};
+    use ironcache_observe::{MetricsRegistry, ShardCounters};
 
     #[test]
     fn build_inboxes_makes_one_queue_per_shard() {
@@ -2527,5 +2513,45 @@ mod tests {
         map.fail_over(PRIMARY, REPLICA, None).unwrap();
         let moved = || Value::error(ErrorReply::moved(15495, "10.0.0.5:7005"));
         assert_eq!(says(), [moved(), moved()]);
+    }
+
+    #[test]
+    fn the_log_says_if_the_snapshot_is_too_much() {
+        let of = |maxmemory| {
+            let config = ironcache_config::Config {
+                maxmemory,
+                ..Default::default()
+            };
+            context_of(config)
+        };
+        let says = |ctx: &ServerContext| log_of(|| note_if_full(ctx)).1;
+
+        let mut ctx = of(1000);
+        ctx.process_memory.count_more(1000);
+        assert_eq!(says(&ctx), "");
+        // Another shard was ready before this one, and has made room.
+        let registry = MetricsRegistry::new(2);
+        ShardCounters::with_cell(registry.shard_cell(1)).on_evicted(3);
+        ctx.metrics_registry = Some(registry);
+        let figures =
+            |used| format!("used_memory={used} maxmemory=1000 maxmemory_policy=\"allkeys-lru\"");
+        let log = says(&ctx);
+        assert!(
+            log.contains(&figures(1000)) && log.contains("evicted=3"),
+            "{log}"
+        );
+        // Nobody has yet.
+        ctx.metrics_registry = None;
+        ctx.process_memory.count_more(1);
+        let log = says(&ctx);
+        assert!(
+            log.contains(&figures(1001)) && log.contains("evicted=0"),
+            "{log}"
+        );
+
+        // Without a limit it is never too much.
+        let ctx = of(0);
+        ctx.process_memory.count_more(1000);
+        assert_eq!(says(&ctx), "");
     }
 }

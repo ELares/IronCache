@@ -1532,19 +1532,19 @@ fn the_memory_limit_follows_the_configuration_and_the_allocator() {
     let limit = c.memory_limit().expect("there is a limit");
     assert_eq!(limit.excess(1000), 0, "used == maxmemory is within it");
     assert_eq!(limit.excess(1001), 1);
-    assert_eq!(c.per_shard_budget(), 1000);
+    assert_eq!(limit.share(), 1000);
 
     // The process needs 300 bytes for other things. They are not there for data.
     c.process_memory.publish(300, 512);
     let limit = c.memory_limit().expect("there is a limit");
     assert_eq!((limit.excess(700), limit.excess(701)), (0, 1));
-    assert_eq!(c.per_shard_budget(), 700);
+    assert_eq!(limit.share(), 700);
 
     // CONFIG SET maxmemory takes effect at once, and 0 switches the limit off.
     c.runtime.set_maxmemory(500);
     assert_eq!(c.memory_limit().expect("a new limit").excess(700), 500);
     c.runtime.set_maxmemory(0);
-    assert_eq!((c.memory_limit(), c.per_shard_budget()), (None, 0));
+    assert_eq!(c.memory_limit(), None);
 }
 
 /// PROD-SAFETY #1/#2: what the shard does not count (buffers, for example) is under the limit too.

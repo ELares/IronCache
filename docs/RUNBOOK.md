@@ -426,13 +426,11 @@ indexed below with the file that emits them. Message text is verbatim.
   start, since `refuse_empty_start_on_version_mismatch` is set. Nothing has changed on disk.
 
 ### Load-on-boot / maxmemory (`crates/ironcache/src/coordinator.rs`)
-- WARN `ironcache: load-on-boot snapshot exceeded maxmemory; evicted to fit the ceiling`
-  (fields `shard`, `evicted`) -- the restored snapshot was larger than `maxmemory`; keys
-  were evicted to fit.
-- WARN `ironcache: load-on-boot left this shard OVER maxmemory (snapshot larger than the
-  ceiling and the eviction policy could not free enough); the node is over budget`
-  (fields `shard`, `budget_bytes`, `used_bytes`) -> raise `maxmemory` or the snapshot will
-  not fully load; writes will hit `-OOM`.
+- WARN `ironcache: the snapshot takes more memory than maxmemory allows. The node evicts what its policy lets it, and refuses
+  writes if that is not enough` (fields `used_memory`, `maxmemory`, `maxmemory_policy`; `evicted`: how many keys had gone by
+  then). `evicted_keys` in `INFO stats` goes on counting until the node is within its limit. -> To keep all of them, set a
+  higher `maxmemory` in the configuration, stop the server with `SHUTDOWN NOSAVE`, and start it again. That works as long as
+  it has not saved since: until then the snapshot still has everything.
 - WARN `ironcache: the snapshot of this node has keys of slots that belong to other nodes. All clients go there, so nobody can
   reach these keys here. This node keeps them` (fields `shard`; `keys`, `slots`: how many; `slot`, `node`: one of the slots,
   and who has it) -> see [Keys that nobody can reach](#keys-that-nobody-can-reach).
@@ -684,8 +682,8 @@ Symptom: clients get `-OOM command not allowed when used memory > 'maxmemory'.`,
    to an `allkeys-*` policy, or raise the ceiling.
 5. If `evicted_keys` climbs fast, the working set does not fit into `maxmemory` -- raise it, add
    nodes, or shed load.
-6. Check the boot log for the `load-on-boot left this shard OVER maxmemory` WARN: a restored
-   snapshot larger than the ceiling starts you over budget.
+6. Right after a start, look into the log for `the snapshot takes more memory than maxmemory allows`. If it is there,
+   keys that you still need may be in the snapshot ([Load-on-boot](#load-on-boot--maxmemory-cratesironcachesrccoordinatorrs)).
 
 ### Hot shard
 IronCache is shard-per-core and shared-nothing; one hot key or an uneven hash lands all
