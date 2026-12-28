@@ -784,9 +784,8 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
 - **Scaling / durability**: `min_replicas_to_write` is the write-side durability
   knob -- raise it toward the number of replicas that every owner has for stronger
   durability (a failover loses less) at the cost of write availability when a replica is
-  down. Slot rebalancing onto newly added nodes is an online-migration operation (`CLUSTER
-  SETSLOT` proposals through the Raft log); changing `replicas` in the chart adds
-  pods + topology entries but the slot map is governed by Raft at runtime.
+  down. New nodes have to be let in, and get slots with `CLUSTER REBALANCE APPLY` (below). More
+  `replicas` in the chart only start the pods for that ([deploy/SCALING.md](deploy/SCALING.md)).
 
 ### Cluster on bare metal (three hosts)
 
@@ -936,16 +935,16 @@ answer that question.
 
 `CLUSTER FORGET <id>`, also on any node, lets one go. As long as it has slots it is
 refused, so move those to other nodes first. (Slots of a replica are its primary's, so a replica
-can go at any time.) If the node is gone for good, and has no replica that could take its place, the
-keys in its slots are lost. Then `CLUSTER DELSLOTSRANGE <first> <last>` takes the slots away from it,
-and `CLUSTER ADDSLOTSRANGE <first> <last>` gives them to the node that gets this command. It is refused,
-too, if most of the nodes that would be left are down, because then nothing could be decided any more. Let
-those go first that are gone for good. If the leader goes, the others elect another one. Stop the node
-afterwards. Send the command only once: all nodes hear of it. `redis-cli --cluster del-node` can't be used, since it sends it to each of them. All of
-this is integration-tested
-(`raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it` in
-`crates/ironcache/tests/raft_cluster.rs`, and with real processes in
-`crates/ironcache/tests/cluster_processes.rs`).
+can go at any time.) It is refused, too, if most of the nodes that would be left are down, because then
+nothing could be decided any more. So let those go first that are gone for good. If the leader goes, the
+others elect another one. Stop the node afterwards. Send the command only once: all nodes hear of it.
+(`redis-cli --cluster del-node` sends it to each of them, so it can't be used.)
+
+If a node with slots is gone for good, and has no replica that could take its place, the keys in its
+slots are lost. Then `CLUSTER DELSLOTSRANGE <first> <last>` takes the slots away from it, and
+`CLUSTER ADDSLOTSRANGE <first> <last>` gives them to the node that gets this command.
+
+All of this is tested with real processes (`crates/ironcache/tests/cluster_processes.rs`).
 
 **If most of the nodes are gone for good**, and not only their disks, the others can't elect a leader any more. Then
 `CLUSTER RECOVER` tells one of them to go on alone. It keeps its keys and what it knows of the nodes and slots, and the
@@ -1010,44 +1009,12 @@ keys are still at this one. It says so in its log: see "Keys that nobody can rea
 
 ---
 
-## 10. What is validated vs what needs a live cluster
+## 10. What is tested, and what is not
 
-**Validated offline (in this repo, against the real artifacts):**
-
-- `cargo build --workspace` is green.
-- TURNKEY formation has an automated integration test (`crates/ironcache/tests/
-  turnkey_cluster.rs`): a fresh 3-node raft cluster booted from the shipped static
-  topology reaches `cluster_state:ok` + all 16384 slots assigned + 3 known nodes
-  with NO manual `CLUSTER MEET` / `ADDSLOTS`, the committed config is stable
-  afterward (no re-bootstrap churn), and a runtime `SETSLOT` is not clobbered. It
-  was also validated by hand with three local processes (fresh boot -> auto-ok,
-  then a leader restart that recovered its committed config WITHOUT re-bootstrapping
-  -- the config epoch stayed put).
-- The docker-compose cluster + single-node TOML configs, the Helm-rendered cluster
-  config, and the raw-manifest embedded config were each fed through the REAL
-  `ironcache check --config ...` and pass -- this exercises the actual layered
-  config loader AND `SlotMap::build` (slot gap/overlap/dup-id/bad-id validation and
-  the announce-id-must-match-a-topology-entry rule).
-- The init-container identity math (`sha256sum | cut -c1-40`) was confirmed to
-  produce EXACTLY the topology ids the chart/manifests embed, for ordinals 0..2.
-- `helm lint` is clean; `helm template` renders for replicas 1/3/5 (even slot
-  split, contiguous, full 0..16383 coverage); `kubectl apply --dry-run=client`
-  accepts both the Helm output and the raw manifests.
-- `docker compose config` parses both compose files; `yamllint` is clean on the
-  compose / k8s / workflow YAML; both workflow YAMLs parse.
-
-**NOT run locally (the Docker daemon was unavailable on the authoring host) --
-verify in CI / a live environment:**
-
-- `docker build` / `docker buildx` of the image and the multi-arch GHCR push. The
-  Dockerfile is syntactically reviewed and reuses the proven packaging-scaffold
-  pattern, but it was not built here. The first `v*` tag exercises it.
-- Actual Raft cluster formation, leader election, replication, failover, and a
-  rolling upgrade under the PDB -- these need a real multi-node Kubernetes cluster
-  with working pod DNS and PVCs. The manifests are dry-run-valid and the config is
-  loader-valid, but live quorum behavior must be confirmed on a cluster.
-- The HTTP probes returning 200/503 against a running pod (the endpoints and paths
-  are taken from the server source; the probe wiring is dry-run-valid).
+A single server is tested a lot, and a cluster with real processes on one machine. Nobody has tried yet, or not since much
+of it was written anew: clusters on several machines, Kubernetes with more than one node, and runs of weeks.
+[docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) has the whole list, and what to know before you rely on
+IronCache.
 
 ---
 

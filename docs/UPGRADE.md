@@ -121,7 +121,7 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    it answers now:
 
    ```sh
-   curl -fsS http://127.0.0.1:9121/readyz && echo   # expect: ready
+   curl -fsS http://127.0.0.1:9121/readyz && echo   # expect: OK
    ```
 
    > PORT MISMATCH TRAP: `ironcache upgrade`'s `--readyz-addr` DEFAULTS to
@@ -881,7 +881,7 @@ After any upgrade, confirm the NEW binary is the one serving:
    /readyz`).
 
    ```sh
-   curl -fsS http://127.0.0.1:9121/readyz && echo    # ready
+   curl -fsS http://127.0.0.1:9121/readyz && echo    # OK
    ```
 
 3. **Health metrics stayed healthy.** The command-latency histogram

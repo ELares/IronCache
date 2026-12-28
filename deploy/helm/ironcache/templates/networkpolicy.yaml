@@ -4,7 +4,7 @@
 {{- $busPort := add $clientPort 10000 -}}
 {{- $replPort := add $clientPort 20000 -}}
 {{- $metricsPort := int .Values.metrics.port -}}
-# NetworkPolicy for the cache pods (P1-3). The KEY control it adds: the inter-node CLUSTER-BUS
+# NetworkPolicy for the cache pods. The KEY control it adds: the inter-node CLUSTER-BUS
 # (client+10000, RAFTMSG) and REPLICATION (client+20000) ports are reachable ONLY from OTHER pods of
 # this same StatefulSet -- so a foreign-namespace pod on the pod network cannot join consensus, forge
 # RAFTMSG, or siphon the replication stream (which were wide open before). The client RESP port and
