@@ -257,9 +257,11 @@ pub use bootstrap::{ShardConfig, ShardId, ShardSet, available_shards};
 pub mod affinity;
 pub use affinity::{AFFINITY_SUPPORTED, current_thread_cpus, pin_thread_to_cpus};
 
-// Here because the lock is a system call, and the crate that needs it has no `unsafe` code.
+// Here because these are system calls, and the crate that needs them has no `unsafe` code.
 #[cfg(unix)]
 pub mod folder_lock;
+#[cfg(unix)]
+pub mod ignored_signal;
 #[cfg(unix)]
 pub mod lock_file;
 

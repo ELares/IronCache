@@ -91,6 +91,8 @@ these three:
 - The live upgrade (`handoff_socket`, SIGUSR1) always gave up with the default settings, refused
   writes for the whole copy, and under systemd the new process was stopped together with the old
   one. Now writes wait for less than a second in the usual case. docs/UPGRADE.md says what it needs.
+- With `systemctl kill -s USR1` a live upgrade often did not work: systemd sends the signal to the
+  new process as well, and that was ended by it.
 - `ironcache upgrade --cluster` could lose confirmed writes when a replica took over, and could not
   do clusters with several primaries. It is written anew, prints every step, and can be stopped and
   run again.

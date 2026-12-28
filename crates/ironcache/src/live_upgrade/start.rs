@@ -14,10 +14,12 @@ use std::process::{Child, Command};
 use std::time::Duration;
 
 use ironcache_runtime::folder_lock::FolderLock;
+use ironcache_runtime::ignored_signal::while_ignoring;
 use ironcache_runtime::tokio_rt::HANDOFF_LISTEN_FD_ENV;
 use ironcache_server::dispatch::ServerContext;
 use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixListener;
+use tokio::signal::unix::SignalKind;
 use tokio::time::timeout;
 
 use super::wire::introduced;
@@ -294,7 +296,10 @@ pub(super) fn launch(
     if let Some(lock) = &lent {
         command.env(DATA_DIR_LOCK_ENV, lock.as_raw_fd().to_string());
     }
-    let new = command.spawn();
+    // `systemctl kill` sends the signal to all processes of a service, and the new one is one of them by then. It would
+    // be ended by it before it can handle it.
+    let trigger = SignalKind::user_defined1().as_raw_value();
+    let new = while_ignoring(trigger, || command.spawn()).and_then(|new| new);
     new.map_err(|e| format!("cannot start {}: {e}", program.path.display()))
 }
 
