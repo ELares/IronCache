@@ -142,6 +142,9 @@ these three:
 - A node that has lost its log, or a part of it, asks the others how much they know before it votes.
   It could help to elect a leader that lacked something that had been decided, and it did not always
   get its log back (ADR-0041).
+- Two nodes that came back after a restart with the address of each other both served the slots of
+  both, and so did a new node with the address of a lost one. What was written there was lost. A node
+  is only known by its id now.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
   exist in the `cluster_topology` crashed every node at each start.
 - `CLUSTER ADDSLOTS` took slots away from other nodes without a word, `CLUSTER SETSLOT` said `OK` to
@@ -325,8 +328,8 @@ these three:
 - **The server does not start** with a `--config` file that is not there, a `data_dir` or a port
   that another server uses, a `proto_max_bulk_len` over 1 GiB, more than 16,777,216 tables
   (`databases` times `slots_per_db`), an `aclfile` with a pattern after `~*` or `&*`, fewer open
-  files allowed than it needs, a damaged log of the cluster, wrong slots in the `cluster_topology`,
-  or a certificate for `cluster_tls` that no other node would accept.
+  files allowed than it needs, a damaged log of the cluster, wrong slots or an address that two nodes
+  have in the `cluster_topology`, or a certificate for `cluster_tls` that no other node would accept.
 - **The port for the other nodes of a raft cluster listens at `bind`**, as in Redis. With the
   default (`127.0.0.1`) the nodes on other machines can't connect; a warning says so.
 - With replicas, as in Redis: `INFO replication` says `role:slave`, `min_replicas_max_lag` is in

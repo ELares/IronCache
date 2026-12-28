@@ -76,7 +76,6 @@ mod moves;
 mod rebalance;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::Duration;
@@ -150,11 +149,30 @@ pub struct NodeEntry {
 }
 
 impl NodeEntry {
-    /// Whether this names a server at all. One without a topology may not know its own host.
-    fn has_address(&self) -> bool {
-        let host = self.host.parse::<IpAddr>();
-        !self.host.is_empty() && !host.is_ok_and(|host| host.is_unspecified())
+    /// Whether both are said to be at the same address. That does not make them one node: one of them may have been
+    /// there before, and the other one is there now.
+    fn is_where(&self, other: &NodeEntry) -> bool {
+        self.host == other.host && self.port == other.port
     }
+
+    /// Whether the id stands for whatever server is at the address ([`made_up_id`]).
+    fn has_made_up_id(&self) -> bool {
+        *self.id == *made_up_id(&self.host, self.port)
+    }
+}
+
+/// The id by which a server is known as long as nobody can ask it for its own: always the same for the same address.
+/// Without Raft, `CLUSTER MEET` gives it to each node. With Raft, version 0.1.0 did so if it could not reach the node.
+#[must_use]
+pub fn made_up_id(host: &str, port: u16) -> String {
+    // FNV-1a.
+    let address = format!("{host}:{port}");
+    let hash = (address.bytes()).fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let mut id = format!("{hash:016x}").repeat(3);
+    id.truncate(40);
+    id
 }
 
 /// What this node is to the others ([`SlotMap::role`]).
@@ -224,12 +242,13 @@ impl NodeTable {
             .ok_or_else(|| SlotMutError::UnknownNode(id.to_owned()))
     }
 
-    /// Whether two entries are the same server. There may be two for one: without Raft, `CLUSTER MEET` makes up an id,
-    /// and with it, version 0.1.0 did so if it could not ask the server for its own.
+    /// Whether two entries are the same server. There may be two for one if one of the ids is made up ([`made_up_id`]).
+    ///
+    /// Two nodes that have told their own ids are never the same. If they come back after a restart with the address of
+    /// each other, or a new node gets that of a lost one, each would take the slots of the other one for its own.
     fn is_same(&self, a: usize, b: usize) -> bool {
         let (one, other) = (&self.nodes[a], &self.nodes[b]);
-        let is_there = one.host == other.host && one.port == other.port;
-        a == b || (is_there && one.has_address())
+        a == b || (one.is_where(other) && (one.has_made_up_id() || other.has_made_up_id()))
     }
 
     /// Everything the table has about the server of the entry `node`.
@@ -424,6 +443,8 @@ pub enum SlotMapError {
     BadId(String),
     /// Two nodes share the same id. Carries the duplicated id.
     DuplicateId(String),
+    /// Two nodes have the same address, so nobody could reach both. Carries the address and both ids.
+    SameAddress(String, String, String),
     /// A slot range was malformed: `start > end`, or `end >= 16384`. Carries `(start, end)`.
     BadRange(u16, u16),
     /// Two nodes claim the same slot. Carries `(slot, first_owner_id, second_owner_id)`.
@@ -443,6 +464,9 @@ impl core::fmt::Display for SlotMapError {
                 write!(f, "node id '{id}' is not 40 lowercase hex characters")
             }
             SlotMapError::DuplicateId(id) => write!(f, "duplicate node id '{id}'"),
+            SlotMapError::SameAddress(address, a, b) => {
+                write!(f, "nodes '{a}' and '{b}' have the same address {address}")
+            }
             SlotMapError::BadRange(start, end) => write!(
                 f,
                 "invalid slot range [{start}, {end}] (start must be <= end and end < {CLUSTER_SLOTS})"
@@ -838,7 +862,7 @@ impl SlotMap {
     /// 40-hex announce id; it must match exactly one node's id.
     ///
     /// Returns the single source of truth, or a precise [`SlotMapError`] on the first problem
-    /// detected (empty / bad id / duplicate id / bad range / overlap / gap / self-not-present).
+    /// detected (empty / bad id / duplicate id / same address / bad range / overlap / gap / self-not-present).
     /// This is the ONE place a static topology is validated; the config crate calls it (with a
     /// throwaway result) for `Config::validate`, and the server calls it for real at boot.
     ///
@@ -865,6 +889,11 @@ impl SlotMap {
             // (2) no duplicate ids.
             if entries.iter().any(|e| e.id == entry.id) {
                 return Err(SlotMapError::DuplicateId(entry.id.into_string()));
+            }
+            if let Some(other) = entries.iter().find(|other| other.is_where(&entry)) {
+                let address = format!("{}:{}", entry.host, entry.port);
+                let (one, other) = (other.id.to_string(), entry.id.into_string());
+                return Err(SlotMapError::SameAddress(address, one, other));
             }
             // (3) each range well-formed, (4) no overlap (a second writer to a slot).
             for [start, end] in ranges {
@@ -1021,6 +1050,9 @@ impl SlotMap {
     /// The `owner[slot]` load happens INSIDE the lock: FORGET renumbers `owner[]` and removes from
     /// `nodes` under the SAME lock, so reading the index here while holding the lock guarantees the
     /// index is consistent with the `nodes` snapshot (no torn index-into-a-shifted-vec).
+    ///
+    /// It is also `None` if another node owns the slot, but the address that this one knows for it is now its own. A
+    /// client that is sent there would only come back.
     #[must_use]
     pub fn moved_target(&self, slot: u16) -> Option<(String, u16)> {
         let table = self.table.lock().expect("slot-map node lock poisoned");
@@ -1028,10 +1060,10 @@ impl SlotMap {
         if idx == UNASSIGNED {
             return None;
         }
-        table
-            .nodes
-            .get(idx as usize)
-            .map(|n| (n.host.to_string(), n.port))
+        let me = self.self_idx.load(Ordering::Acquire) as usize;
+        let owner = table.nodes.get(idx as usize)?;
+        let is_here = owner.is_where(&table.nodes[me]) && !table.is_same(idx as usize, me);
+        (!is_here).then(|| (owner.host.to_string(), owner.port))
     }
 
     /// The current OWNER's node id for `slot` (or `None` if unassigned), resolved through the node
@@ -1330,14 +1362,7 @@ impl SlotMap {
         table.nodes[idx].clone()
     }
 
-    /// Whether `node_id` names THIS node. Self is recognized FIRST by an exact id match, then
-    /// by the advertised `(host, port)` ENDPOINT against `me()` -- the SAME dual-identity recognition
-    /// that ownership and replicas use: the same physical node can appear in the table
-    /// under MORE THAN ONE id (its own `empty_self` announce id AND a host:port-synthesized id that a
-    /// `CLUSTER MEET` has added, see `NodeTable::is_same`), so whatever names the synth
-    /// id must still be recognized as self by endpoint. Returns false when `node_id` is unknown or
-    /// either entry is missing (a non-self / defensive case). It reads ONLY the node table, NEVER the
-    /// hot `mine[]` bitmap, so `owns()` is untouched.
+    /// Whether `node_id` names this node: it is its own id, or the made-up one for its address ([`made_up_id`]).
     #[must_use]
     pub fn is_self(&self, node_id: &str) -> bool {
         let table = self.table.lock().expect("slot-map node lock poisoned");
@@ -2499,6 +2524,19 @@ mod tests {
     }
 
     #[test]
+    fn two_nodes_have_two_addresses() {
+        let build = |a: NodeEntry, b: NodeEntry| {
+            let nodes = vec![(a, vec![[0, 8191]]), (b, vec![[8192, 16383]])];
+            SlotMap::build(nodes, ID0).map(|_| ())
+        };
+        assert_eq!(build(node(ID0, "h", 1), node(ID1, "h", 2)), Ok(()));
+        assert_eq!(build(node(ID0, "h", 1), node(ID1, "i", 1)), Ok(()));
+        let refused = build(node(ID0, "h", 1), node(ID1, "h", 1)).unwrap_err();
+        let expected = format!("nodes '{ID0}' and '{ID1}' have the same address h:1");
+        assert_eq!(refused.to_string(), expected);
+    }
+
+    #[test]
     fn reject_bad_range() {
         assert_eq!(
             SlotMap::build(vec![(node(ID0, "h", 1), vec![[100, 50]])], ID0).unwrap_err(),
@@ -2642,27 +2680,67 @@ mod tests {
         assert_eq!(err.to_string(), format!("Unknown node {ID2}"));
     }
 
-    /// HA-6 Finding 2: `is_self` recognizes THIS node by id, by advertised endpoint (the dual
-    /// announce-id / synth-id identity), and rejects a peer / an unknown id.
     #[test]
-    fn is_self_recognizes_own_id_and_endpoint() {
+    fn a_node_knows_itself_by_its_own_id_and_by_the_made_up_one() {
         let map = SlotMap::empty_self(ID0, "127.0.0.1", 7000);
-        // A second table entry with a DIFFERENT id but THIS node's endpoint (the synth-id case a
-        // peer's MEET adds): is_self must recognize it by host:port even though the id differs.
-        map.meet(node(ID2, "127.0.0.1", 7000));
-        // A genuine peer at a different endpoint.
+        let made_up = [7000, 7001].map(|port| made_up_id("127.0.0.1", port));
+        map.meet(node(&made_up[0], "127.0.0.1", 7000));
+        map.meet(node(&made_up[1], "127.0.0.1", 7001));
         map.meet(node(ID1, "127.0.0.1", 7001));
+        // This one had the address before.
+        map.meet(node(ID2, "127.0.0.1", 7000));
 
-        assert!(map.is_self(ID0), "own announce id is self");
-        assert!(
-            map.is_self(ID2),
-            "a synth id sharing this node's endpoint is self (endpoint compare)"
+        assert!(map.is_self(ID0) && map.is_self(&made_up[0]));
+        for other in [ID1, &made_up[1], ID2, ID3] {
+            assert!(!map.is_self(other), "{other}");
+        }
+    }
+
+    /// The clusters of older versions have such ids in their logs.
+    #[test]
+    fn the_made_up_ids_stay_the_same() {
+        let ids = ["127.0.0.1", "node-1.example"].map(|host| made_up_id(host, 6379));
+        assert_eq!(
+            ids,
+            [
+                "e84a46e0ef2a8f8be84a46e0ef2a8f8be84a46e0",
+                "af24c1f5ce19735caf24c1f5ce19735caf24c1f5"
+            ]
         );
-        assert!(!map.is_self(ID1), "a peer at another endpoint is NOT self");
-        assert!(
-            !map.is_self("ffffffffffffffffffffffffffffffffffffffff"),
-            "an unknown id is NOT self"
-        );
+    }
+
+    /// Two nodes come back with the address of each other, or a new one gets that of a lost one.
+    #[test]
+    fn a_node_at_the_address_of_another_one_does_not_take_its_place() {
+        // As the first node sees it, it now has the address that the second one had when they last met.
+        let before = four_nodes(ID0);
+        before.give_slots(&[5], ID0).unwrap();
+        before.give_slots(&[6], ID1).unwrap();
+        before.give_slots(&[7], ID2).unwrap();
+        before.set_primary(ID3, ID1).unwrap();
+        let map = SlotMap::empty_self(ID0, "h1", 7001);
+        map.restore_committed(&before.serialize_committed());
+
+        assert!(map.owns(5) && !map.owns(6) && !map.owns(7));
+        assert_eq!(map.my_primary(), None);
+        assert_eq!(replicas_of(&map, ID0), [""; 0]);
+        assert_eq!(replicas_of(&map, ID1), [ID3]);
+        // A client that asks for a slot of the other one would be sent in circles. (With one port for each shard, the
+        // others send their clients to the first one, which is this node in the map of them all.)
+        let target = |slot| {
+            map.moved_target(slot)
+                .map(|(host, port)| format!("{host}:{port}"))
+        };
+        assert_eq!(target(6), None);
+        let targets = [5, 7].map(|slot| target(slot).unwrap());
+        assert_eq!(targets, ["h1:7001", "h2:7002"]);
+
+        // The same for a replica: it copies what its primary has, and nothing else.
+        let map = SlotMap::empty_self(ID3, "h2", 7002);
+        map.restore_committed(&before.serialize_committed());
+        assert!(map.copies(6) && !map.copies(7) && !map.owns(7));
+        assert_eq!(replicas_of(&map, ID1), [ID3]);
+        assert_eq!(map.primary_of(ID2), None);
     }
 
     #[test]
@@ -3294,9 +3372,10 @@ mod tests {
         assert!(
             other.patience_of(ID0) == map.patience_of(ID0) && other.my_patience(6).as_secs() == 4
         );
+        let me = map.me();
         let second = NodeEntry {
-            id: "f".repeat(40).into(),
-            ..map.me()
+            id: made_up_id(&me.host, me.port).into(),
+            ..me
         };
         map.meet(second.clone());
         assert_eq!(map.patience_of(&second.id), map.patience_of(ID0));
@@ -3434,40 +3513,38 @@ mod tests {
     /// in the table twice.
     #[test]
     fn a_server_under_two_ids_is_one_server() {
-        const MADE_UP_0: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        const MADE_UP_1: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let (made_up_0, made_up_1) = (&*made_up_id("h0", 7000), &*made_up_id("h1", 7001));
         let map = four_nodes(ID0);
-        map.meet(node(MADE_UP_0, "h0", 7000));
-        map.set_primary(MADE_UP_0, ID1).unwrap();
-        map.meet(node(MADE_UP_1, "h1", 7001));
+        map.meet(node(made_up_0, "h0", 7000));
+        map.set_primary(made_up_0, ID1).unwrap();
+        map.meet(node(made_up_1, "h1", 7001));
         map.give_slots(&[5], ID1).unwrap();
-        map.give_slots(&[6], MADE_UP_1).unwrap();
+        map.give_slots(&[6], made_up_1).unwrap();
 
         // This node is a replica, whichever of its ids the order named, and copies both parts.
         assert_eq!(map.my_primary().unwrap().id.as_ref(), ID1);
-        for primary in [ID1, MADE_UP_1] {
-            assert_eq!(replicas_of(&map, primary), [ID0, MADE_UP_0]);
+        for primary in [ID1, made_up_1] {
+            assert_eq!(replicas_of(&map, primary), [ID0, made_up_0]);
         }
         assert!(map.copies(5) && map.copies(6));
         let refused = |node: &str, primary: &str| map.set_primary(node, primary).unwrap_err();
-        assert_eq!(refused(ID1, MADE_UP_1), SlotMutError::ReplicateSelf);
-        assert_eq!(refused(ID2, MADE_UP_0), SlotMutError::ReplicateReplica);
+        assert_eq!(refused(ID1, made_up_1), SlotMutError::ReplicateSelf);
+        assert_eq!(refused(ID2, made_up_0), SlotMutError::ReplicateReplica);
         assert_eq!(refused(ID1, ID2), SlotMutError::ReplicaNotEmpty);
 
         // Without one of the ids it is still a replica, and the primary still has one.
-        map.set_slot_node(5, MADE_UP_1).unwrap();
+        map.set_slot_node(5, made_up_1).unwrap();
         map.forget(ID1).unwrap();
-        map.forget(MADE_UP_0).unwrap();
-        assert_eq!(map.my_primary().unwrap().id.as_ref(), MADE_UP_1);
+        map.forget(made_up_0).unwrap();
+        assert_eq!(map.my_primary().unwrap().id.as_ref(), made_up_1);
 
-        map.fail_over(MADE_UP_1, ID0, None).unwrap();
+        map.fail_over(made_up_1, ID0, None).unwrap();
         assert!(map.owns(5) && map.owns(6));
-        assert_eq!(map.primary_of(MADE_UP_1).as_deref(), Some(ID0));
+        assert_eq!(map.primary_of(made_up_1).as_deref(), Some(ID0));
     }
 
     #[test]
     fn the_members_are_shown_with_their_primaries_and_slots() {
-        const MADE_UP: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let map = four_nodes(ID0);
         map.give_slots(&[0, 1, 2, 4], ID1).unwrap();
         map.give_slots(&[3], ID0).unwrap();
@@ -3491,9 +3568,10 @@ mod tests {
             ]
         );
         // A primary with two ids: the one with the slots.
-        map.meet(node(MADE_UP, "h1", 7001));
-        map.give_slots(&[0, 1, 2, 4], MADE_UP).unwrap();
-        assert_eq!(shown(&map)[2], format!("{ID2} {MADE_UP} []"));
+        let made_up = made_up_id("h1", 7001);
+        map.meet(node(&made_up, "h1", 7001));
+        map.give_slots(&[0, 1, 2, 4], &made_up).unwrap();
+        assert_eq!(shown(&map)[2], format!("{ID2} {made_up} []"));
     }
 
     // ----- HA-6: online slot migration state (the new parallel migration_state/peer arrays) -----

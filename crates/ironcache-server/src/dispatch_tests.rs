@@ -563,9 +563,8 @@ fn info_and_wait_know_the_replicas() {
     assert_eq!(run(&c, &mut s, wait), Value::Integer(0));
 
     let [me, other] = ["1", "2"].map(|digit| digit.repeat(40));
-    let nodes = [&me, &other].map(|id| {
-        let id = id.as_str().into();
-        let (host, port) = ("10.0.0.5".into(), 7005);
+    let nodes = [(&me, 7004), (&other, 7005)].map(|(id, port)| {
+        let (id, host) = (id.as_str().into(), "10.0.0.5".into());
         ironcache_cluster::NodeEntry { id, host, port }
     });
     let [mine, others] = nodes;
