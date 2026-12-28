@@ -1,40 +1,24 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Bounded subprocess execution for `ironcache upgrade` (MEDIUM review fix #7).
+//! The programs that `ironcache upgrade` needs the help of: `curl`, `tar`, `systemctl`, and the new version of itself, which
+//! has to say its version. None of them may hang for ever, and the upgrade with it.
 //!
-//! Both `<new-binary> --version` (which runs the UNTRUSTED new binary) and `systemctl ...` are
-//! external processes that could HANG; a bare `Command::output()` would wedge the upgrade forever. A
-//! hung child must become a TYPED error, not a hang. [`run_bounded`] spawns the command with piped
-//! stdio, polls [`std::process::Child::try_wait`] until the child exits OR a deadline elapses, and on
-//! timeout KILLs the child and returns [`BoundedError::Timeout`].
-//!
-//! ## Determinism seam
-//!
-//! The deadline is measured through the `ironcache-env` monotonic clock seam (ADR-0003), and the
-//! inter-poll sleep is a `Runtime` timer await driven on a throwaway current-thread runtime, so no
-//! `std::time::Instant`/`SystemTime` is read directly (the invariant lint is satisfied). This is the
-//! short-lived operator CLI, not the server, and `Command` is NOT a `fork` syscall (no-fork
-//! invariant 4 is about the server).
+//! Starting a program is no `fork` of the server (invariant 4): this is a command that an operator runs.
 
-use std::path::Path;
-use std::process::{Command, Output};
+use std::io;
+use std::process::{Child, Command, Output, Stdio};
+use std::thread::sleep;
 use std::time::Duration;
 
-/// The cadence at which a bounded run polls the child for exit. Small enough to return promptly when
-/// the child finishes, large enough not to busy-spin.
+use ironcache_env::{Clock as _, SystemEnv};
+
+/// How often to look whether the program has ended.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// The back-off between ETXTBSY spawn retries (see [`spawn_with_etxtbsy_retry`]). ETXTBSY clears the
-/// instant the writer closes its fd, so a short wait suffices.
-const ETXTBSY_RETRY_BACKOFF: Duration = Duration::from_millis(100);
-
-/// How many times to RETRY a spawn that fails with `ETXTBSY` ("Text file busy") before giving up.
-/// `execve()` returns `ETXTBSY` when the target file still has a writer fd open -- which is exactly
-/// the case for a binary we (or a downstream auto-fetch, #394) JUST wrote/downloaded and are about to
-/// run, when the writer's `close()` races the `exec()`. It is TRANSIENT (it clears as soon as the
-/// writer closes), so a brief retry loop makes the version probe robust for a freshly written binary.
-/// ~10 attempts over ~1s (`ETXTBSY_RETRY_BACKOFF * 10`) is generous; other spawn errors are NOT
-/// retried (they are not transient).
-const ETXTBSY_MAX_RETRIES: u32 = 10;
+/// Linux does not run a file while somebody has it open for writing (`ETXTBSY`). For a file that was written only just now,
+/// that can be another program that was started meanwhile, and has not yet closed what it got from this one. So this is over
+/// soon.
+const BUSY_FOR: Duration = Duration::from_millis(100);
+const BUSY_TRIES: u32 = 10;
 
 /// A bounded-run failure: the child could not be spawned, an IO error occurred reading its output, or
 /// it did not exit within the deadline (and was killed).
@@ -66,172 +50,62 @@ pub enum BoundedError {
     },
 }
 
-/// Run `program` with `args`, capturing stdout/stderr, bounded by `timeout`. Returns the process
-/// [`Output`] (status + captured streams) on a normal exit; a [`BoundedError::Timeout`] (after
-/// killing the child) if it does not exit in time; or a spawn/wait error.
+/// Run this command, and return how it has ended and what it has said. What it can read is empty. After `timeout` it is
+/// killed.
 ///
 /// # Errors
-///
-/// Returns a [`BoundedError`] on spawn failure, timeout, or a wait/IO error.
-pub fn run_bounded(
-    program: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<Output, BoundedError> {
-    // On a thread of its own: the body builds a runtime, which panics inside of another one, and whoever calls this should
-    // not have to know. (One more thread per command does not matter here, and it is no `fork`, invariant 4.)
-    let prog_name = program.display().to_string();
-    std::thread::scope(|scope| {
-        scope
-            .spawn(|| run_bounded_on_this_thread(program, args, timeout, &prog_name))
-            .join()
-            .unwrap_or_else(|_| {
-                // The worker thread panicked (it should not -- the body returns typed errors); surface
-                // it as a Wait error rather than propagating the panic across the scope boundary.
-                Err(BoundedError::Wait {
-                    program: prog_name.clone(),
-                    detail: "the bounded-run worker thread panicked".to_owned(),
-                })
-            })
-    })
-}
-
-/// The runtime-driven body of [`run_bounded`], always invoked on a dedicated thread with NO ambient
-/// tokio runtime, so its `block_on` calls never nest. Builds one throwaway current-thread runtime,
-/// spawns the child (with the ETXTBSY retry), and waits for it under the deadline.
-fn run_bounded_on_this_thread(
-    program: &Path,
-    args: &[&str],
-    timeout: Duration,
-    prog_name: &str,
-) -> Result<Output, BoundedError> {
-    // Build the throwaway current-thread runtime FIRST: it backs both the ETXTBSY spawn-retry back-off
-    // and the exit-poll wait, so both inter-attempt delays go through the Runtime timer seam (not
-    // std::time). Built before the spawn so a spawn that needs to retry already has its timer.
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| BoundedError::Wait {
-            program: prog_name.to_owned(),
-            detail: format!("could not build the wait runtime: {e}"),
-        })?;
-
-    // SPAWN with a bounded ETXTBSY retry: a binary we (or #394's auto-fetch) just wrote can still have
-    // a writer fd open, so execve() races into ETXTBSY ("Text file busy"); it clears the instant the
-    // writer closes. Only ETXTBSY is retried; any other spawn error fails immediately.
-    let mut child = rt.block_on(spawn_with_etxtbsy_retry(program, args, prog_name))?;
-
-    let exited = rt.block_on(wait_with_deadline(&mut child, timeout, prog_name));
-    match exited {
-        Ok(true) => {
-            // The child has exited; collect its output (status + captured streams).
-            child.wait_with_output().map_err(|e| BoundedError::Wait {
-                program: prog_name.to_owned(),
-                detail: e.to_string(),
-            })
+/// If it does not start or takes too long. It is no error here if it ends with one.
+pub fn run_bounded(command: &mut Command, timeout: Duration) -> Result<Output, BoundedError> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    command.stdin(Stdio::null());
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match spawn(command) {
+        Ok(child) => child,
+        Err(e) => {
+            let detail = e.to_string();
+            return Err(BoundedError::Spawn { program, detail });
         }
-        Ok(false) => {
-            // Deadline elapsed: kill + reap so we never leave a zombie / leaked child, then report.
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(BoundedError::Timeout {
-                program: prog_name.to_owned(),
-                timeout,
-            })
-        }
-        Err(detail) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            Err(BoundedError::Wait {
-                program: prog_name.to_owned(),
-                detail,
-            })
-        }
-    }
-}
-
-/// Spawn `program` with piped stdio, RETRYING on `ETXTBSY` ("Text file busy") up to
-/// [`ETXTBSY_MAX_RETRIES`] times with a [`ETXTBSY_RETRY_BACKOFF`] back-off between attempts (via the
-/// Runtime timer seam). `ETXTBSY` is the transient race where a binary still has a writer fd open at
-/// the moment of `execve()` (a just-written / just-downloaded binary whose writer's `close()` has not
-/// yet landed); it clears as soon as the writer closes, so a brief retry loop makes the exec robust.
-/// Any OTHER spawn error fails immediately (it is not transient). On exhausting the budget the LAST
-/// `ETXTBSY` error is returned as a typed [`BoundedError::Spawn`].
-async fn spawn_with_etxtbsy_retry(
-    program: &Path,
-    args: &[&str],
-    prog_name: &str,
-) -> Result<std::process::Child, BoundedError> {
-    use ironcache_runtime::Runtime as _;
-    use std::os::unix::process::CommandExt as _;
-    use std::process::Stdio;
-    let rt = ironcache_runtime::TokioRuntime::new();
-    let mut attempt: u32 = 0;
-    loop {
-        match Command::new(program)
-            .args(args)
-            // Ctrl-C goes to all processes of a group. It is meant for this command, which knows what to do then
-            // (`super::stop`), and not for the `systemctl` that it waits for.
-            .process_group(0)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(child) => return Ok(child),
-            Err(e) if is_etxtbsy(&e) && attempt < ETXTBSY_MAX_RETRIES => {
-                // Transient: the writer fd is still open. Back off (through the timer seam) and retry.
-                attempt += 1;
-                rt.timer(ETXTBSY_RETRY_BACKOFF).await;
+    };
+    let env = SystemEnv::new();
+    let start = env.now();
+    let error = loop {
+        match child.try_wait() {
+            Ok(None) if env.now().saturating_duration_since(start) < timeout => {
+                sleep(POLL_INTERVAL);
             }
-            Err(e) => {
-                return Err(BoundedError::Spawn {
-                    program: prog_name.to_owned(),
+            Ok(None) => break BoundedError::Timeout { program, timeout },
+            Ok(Some(_)) => {
+                return child.wait_with_output().map_err(|e| BoundedError::Wait {
+                    program,
                     detail: e.to_string(),
                 });
             }
+            Err(e) => {
+                let detail = e.to_string();
+                break BoundedError::Wait { program, detail };
+            }
         }
-    }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(error)
 }
 
-/// Whether a spawn IO error is `ETXTBSY` ("Text file busy", `execve` against a file with an open
-/// writer fd). Matches the dedicated `ErrorKind::ExecutableFileBusy` (stable since Rust 1.83) AND the
-/// raw OS number (`libc::ETXTBSY`) as a belt-and-suspenders fallback in case the kind is not mapped on
-/// some target.
-fn is_etxtbsy(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::ExecutableFileBusy || e.raw_os_error() == Some(libc::ETXTBSY)
-}
-
-/// Poll `child.try_wait()` until it reports an exit (`Ok(true)`) or the monotonic `timeout` elapses
-/// (`Ok(false)`). A `try_wait` IO error is `Err(detail)`. Elapsed time uses the env monotonic clock;
-/// the sleep uses the Runtime timer seam.
-async fn wait_with_deadline(
-    child: &mut std::process::Child,
-    timeout: Duration,
-    _prog_name: &str,
-) -> Result<bool, String> {
-    use ironcache_env::{Clock as _, SystemEnv};
-    use ironcache_runtime::Runtime as _;
-    let env = SystemEnv::new();
-    let start = env.now();
-    let rt = ironcache_runtime::TokioRuntime::new();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_status)) => return Ok(true),
-            Ok(None) => {} // still running
-            Err(e) => return Err(e.to_string()),
+/// Start it, see [`BUSY_FOR`].
+fn spawn(command: &mut Command) -> io::Result<Child> {
+    for _ in 0..BUSY_TRIES {
+        match command.spawn() {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy => sleep(BUSY_FOR),
+            done => return done,
         }
-        if env.now().saturating_duration_since(start) >= timeout {
-            return Ok(false);
-        }
-        rt.timer(POLL_INTERVAL).await;
     }
+    command.spawn()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -259,40 +133,35 @@ mod tests {
         let dir = temp_dir("fast");
         let script = dir.join("echo-version");
         write_script(&script, "#!/bin/sh\necho 'ironcache 1.2.3'\nexit 0\n");
-        let out = run_bounded(&script, &["--version"], Duration::from_secs(5)).expect("runs");
+        let mut command = Command::new(&script);
+        let out = run_bounded(command.arg("--version"), Duration::from_secs(5)).expect("runs");
         assert!(out.status.success());
         assert!(String::from_utf8_lossy(&out.stdout).contains("1.2.3"));
     }
 
-    #[cfg(unix)]
     #[test]
     fn hung_command_times_out_and_is_killed() {
-        let dir = temp_dir("hang");
-        let script = dir.join("hang");
-        // Sleep far longer than the deadline; the bounded run must kill it and return Timeout.
-        write_script(&script, "#!/bin/sh\nsleep 30\n");
-        let err = run_bounded(&script, &[], Duration::from_millis(300)).expect_err("times out");
+        let mut command = Command::new("sleep");
+        let err = run_bounded(command.arg("300"), Duration::from_millis(300)).unwrap_err();
         assert!(matches!(err, BoundedError::Timeout { .. }), "{err:?}");
     }
 
-    /// So that Ctrl-C does not reach a `systemctl` that is waiting for the server.
+    /// Ctrl-C goes to all processes of a group. So it ends a download, too.
     #[test]
-    fn a_command_is_in_a_group_of_its_own() {
-        let ask = ["-c", "echo $$ $(ps -o pgid= -p $$)"];
-        let out = run_bounded(Path::new("/bin/sh"), &ask, Duration::from_secs(5)).unwrap();
+    fn a_command_is_in_the_group_of_its_caller() {
+        let mut ask = Command::new("/bin/sh");
+        ask.args(["-c", "ps -o pgid= -p $$; ps -o pgid= -p $PPID"]);
+        let out = run_bounded(&mut ask, Duration::from_secs(5)).unwrap();
         let said = String::from_utf8(out.stdout).unwrap();
-        let (process, group) = said.trim().split_once(' ').unwrap();
-        assert_eq!(process, group);
+        let groups: Vec<&str> = said.split_whitespace().collect();
+        assert_eq!(groups.len(), 2, "{said}");
+        assert_eq!(groups[0], groups[1]);
     }
 
     #[test]
     fn unspawnable_is_a_typed_error() {
-        let err = run_bounded(
-            Path::new("/this/does/not/exist/ironcache"),
-            &["--version"],
-            Duration::from_secs(1),
-        )
-        .expect_err("cannot spawn");
+        let mut command = Command::new("/this/does/not/exist/ironcache");
+        let err = run_bounded(&mut command, Duration::from_secs(1)).expect_err("cannot spawn");
         assert!(matches!(err, BoundedError::Spawn { .. }), "{err:?}");
     }
 
@@ -302,7 +171,8 @@ mod tests {
         let dir = temp_dir("nonzero");
         let script = dir.join("fail");
         write_script(&script, "#!/bin/sh\nexit 7\n");
-        let out = run_bounded(&script, &[], Duration::from_secs(5)).expect("runs (nonzero is Ok)");
+        let mut command = Command::new(&script);
+        let out = run_bounded(&mut command, Duration::from_secs(5)).expect("runs (nonzero is Ok)");
         assert_eq!(
             out.status.code(),
             Some(7),
@@ -310,66 +180,19 @@ mod tests {
         );
     }
 
-    /// `is_etxtbsy` recognizes the ETXTBSY error by BOTH the dedicated `ExecutableFileBusy` kind and
-    /// the raw OS number, and does NOT match an unrelated error.
+    /// See [`BUSY_FOR`].
     #[test]
-    fn is_etxtbsy_detects_text_file_busy() {
-        // The dedicated kind (stable since 1.83).
-        let by_kind = std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy);
-        assert!(is_etxtbsy(&by_kind), "ExecutableFileBusy kind is ETXTBSY");
-        // The raw OS number (the belt-and-suspenders fallback).
-        let by_raw = std::io::Error::from_raw_os_error(libc::ETXTBSY);
-        assert!(
-            is_etxtbsy(&by_raw),
-            "raw os error {} is ETXTBSY",
-            libc::ETXTBSY
-        );
-        // An unrelated error is NOT ETXTBSY (so it is never retried).
-        let other = std::io::Error::from(std::io::ErrorKind::NotFound);
-        assert!(!is_etxtbsy(&other), "NotFound is not ETXTBSY");
-    }
-
-    /// THE ETXTBSY-ROBUSTNESS PROOF (#388 flake fix): a binary EXEC'd immediately after it was
-    /// written + chmod'd must still run. Spawning right after the write is exactly the window where
-    /// `execve()` can race a still-open writer fd into `ETXTBSY`; the bounded retry inside `run_bounded`
-    /// must absorb that. Repeated in a tight loop so a transient ETXTBSY under parallel load is hit and
-    /// recovered (rather than failing the test the way the original probe did at mod.rs:1251).
-    #[cfg(unix)]
-    #[test]
-    fn run_bounded_succeeds_on_a_freshly_written_binary() {
-        let dir = temp_dir("freshexec");
-        for i in 0..25 {
-            let script = dir.join(format!("fresh-{i}"));
-            // Write + chmod, then IMMEDIATELY run (no intervening delay) -- the ETXTBSY window.
-            write_script(&script, "#!/bin/sh\necho 'ironcache 9.9.9'\nexit 0\n");
-            let out = run_bounded(&script, &["--version"], Duration::from_secs(5))
-                .expect("a freshly written binary runs (ETXTBSY retry absorbs the race)");
-            assert!(out.status.success(), "iter {i}: exited cleanly");
-            assert!(
-                String::from_utf8_lossy(&out.stdout).contains("9.9.9"),
-                "iter {i}: version printed"
-            );
-        }
-    }
-
-    /// Its own runtime must not get in the way of another one.
-    #[cfg(unix)]
-    #[test]
-    fn run_bounded_works_from_within_a_tokio_runtime() {
-        let dir = temp_dir("inruntime");
-        let script = dir.join("ver");
-        write_script(&script, "#!/bin/sh\necho 'ironcache 4.5.6'\nexit 0\n");
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let out = rt.block_on(async {
-            // Calling the SYNC run_bounded from inside an async block on this runtime: the old inline
-            // block_on would panic here; the dedicated-thread isolation makes it work.
-            run_bounded(&script, &["--version"], Duration::from_secs(5))
+    fn a_file_that_is_being_written_is_run_a_moment_later() {
+        let script = temp_dir("busy").join("busy");
+        write_script(&script, "#!/bin/sh\necho 'ironcache 9.9.9'\n");
+        let writer = std::fs::File::options().append(true).open(&script).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sleep(BUSY_FOR * 2);
+                drop(writer);
+            });
+            let out = run_bounded(&mut Command::new(&script), Duration::from_secs(5)).unwrap();
+            assert_eq!(out.stdout, b"ironcache 9.9.9\n");
         });
-        let out = out.expect("run_bounded works from within a runtime");
-        assert!(out.status.success());
-        assert!(String::from_utf8_lossy(&out.stdout).contains("4.5.6"));
     }
 }
