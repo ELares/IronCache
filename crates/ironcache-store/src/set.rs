@@ -18,6 +18,7 @@ use crate::rows::Rows;
 use ironcache_storage::{Encoding, EncodingThresholds, ScanCursor, SetValue};
 use std::borrow::Cow;
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 
 #[derive(Debug, Clone)]
 enum Form {
@@ -203,13 +204,12 @@ impl SetValue for SetVal {
         }
     }
 
-    fn members(&self) -> Vec<Vec<u8>> {
-        let mut members = Vec::with_capacity(self.len());
-        let _: Result<(), Infallible> = self.try_each(|member| {
-            members.push(member.to_vec());
-            Ok(())
+    fn each(&self, visit: &mut dyn FnMut(&[u8]) -> ControlFlow<()>) -> ControlFlow<()> {
+        let all = self.try_each(|member| match visit(member) {
+            ControlFlow::Continue(()) => Ok(()),
+            ControlFlow::Break(()) => Err(()),
         });
-        members
+        all.map_or(ControlFlow::Break(()), ControlFlow::Continue)
     }
 
     fn member_at(&self, place: usize) -> Option<Cow<'_, [u8]>> {

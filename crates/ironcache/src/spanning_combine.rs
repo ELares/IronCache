@@ -14,18 +14,27 @@
 //! change on the way. What only reads does not: it sees each shard at one moment, but not all of them at
 //! the same one.
 
+use crate::serve::ShardStoreImpl;
 use crate::shards::{Here, Shards};
 use bytes::Bytes;
 use ironcache_protocol::ErrorReply;
 use ironcache_server::cmd_bitmap::{bitop_compute, parse_bitop, store_bits};
 use ironcache_server::cmd_hll::{count_union, merge_objects, read_hll, store_merged};
-use ironcache_server::cmd_set::{SetOp, parse_sintercard, read_members, set_combine, store_set};
+use ironcache_server::cmd_set::{
+    SetOp, parse_sintercard, read_source, reply_parts, set_of_parts, store_parts, which_are_in,
+};
 use ironcache_server::cmd_string::read_string;
 use ironcache_server::cmd_zset::{
     AggOp, Aggregation, RangeToStore, ScoredMember, count_common, members_reply, parse_zintercard,
     read_agg_source, store_zset,
 };
+use ironcache_server::names::Names;
 use ironcache_server::{Request, Value};
+use ironcache_storage::{EncodingThresholds, SetValue};
+use std::sync::Arc;
+
+/// A shard sends the members of a set without having been asked for them if it is not larger than this.
+const FEW: usize = 512;
 
 pub(crate) async fn combine(
     shards: Shards<'_>,
@@ -34,17 +43,18 @@ pub(crate) async fn combine(
 ) -> Result<Value, ErrorReply> {
     let args = &request.args;
     match cmd_upper {
-        b"SINTER" => combine_sets(shards, SetOp::Inter, &args[1..]).await,
-        b"SUNION" => combine_sets(shards, SetOp::Union, &args[1..]).await,
-        b"SDIFF" => combine_sets(shards, SetOp::Diff, &args[1..]).await,
+        b"SINTER" => reply_sets(shards, SetOp::Inter, &args[1..]).await,
+        b"SUNION" => reply_sets(shards, SetOp::Union, &args[1..]).await,
+        b"SDIFF" => reply_sets(shards, SetOp::Diff, &args[1..]).await,
         b"SINTERCARD" => {
             let (keys, limit) = parse_sintercard(request)?;
-            let members = set_combine(SetOp::Inter, &read_sets(shards, keys).await?);
-            Ok(Value::Integer(members.len().min(limit) as i64))
+            let parts = combine_sets(shards, SetOp::Inter, keys).await?;
+            let count = parts.iter().map(Names::len).sum::<usize>();
+            Ok(Value::Integer(count.min(limit) as i64))
         }
-        b"SINTERSTORE" => combine_and_store_sets(shards, SetOp::Inter, args).await,
-        b"SUNIONSTORE" => combine_and_store_sets(shards, SetOp::Union, args).await,
-        b"SDIFFSTORE" => combine_and_store_sets(shards, SetOp::Diff, args).await,
+        b"SINTERSTORE" => store_sets(shards, SetOp::Inter, args).await,
+        b"SUNIONSTORE" => store_sets(shards, SetOp::Union, args).await,
+        b"SDIFFSTORE" => store_sets(shards, SetOp::Diff, args).await,
         b"ZINTER" => aggregate(shards, AggOp::Inter, request).await,
         b"ZUNION" => aggregate(shards, AggOp::Union, request).await,
         b"ZDIFF" => aggregate(shards, AggOp::Diff, request).await,
@@ -99,28 +109,83 @@ async fn read_sources<T: Send + 'static>(
     sources.await?.into_iter().collect()
 }
 
-async fn read_sets(shards: Shards<'_>, keys: &[Bytes]) -> Result<Vec<Vec<Vec<u8>>>, ErrorReply> {
-    let read = |here: &mut Here<'_>, key: &Bytes| read_members(here.store, here.db, here.now, key);
-    read_sources(shards, keys, read).await
+/// The members that `op` finds in the sets at `keys`. Those of a union come in several parts, one for each
+/// key, and can be there several times.
+///
+/// Small sets come here as a whole. The shard of a large one only says how large it is, and is then asked
+/// for the members that are still in question. So nobody copies a large set to find out which of a few
+/// members it has.
+async fn combine_sets(
+    shards: Shards<'_>,
+    op: SetOp,
+    keys: &[Bytes],
+) -> Result<Vec<Names>, ErrorReply> {
+    let read = |keys, most| {
+        read_sources(shards, keys, move |here, key| {
+            read_source(here.store, here.db, here.now, key, most)
+        })
+    };
+    if op == SetOp::Union {
+        let sets = read(keys, usize::MAX).await?.into_iter();
+        return Ok(sets.filter_map(|set| set.members).collect());
+    }
+    let mut sets = read(keys, FEW).await?;
+
+    // Everything in the result is in this one.
+    let first = match op {
+        SetOp::Inter => (0..sets.len()).min_by_key(|&place| sets[place].count),
+        _ => None,
+    };
+    let first = first.unwrap_or(0);
+    let mut members = if let Some(members) = sets[first].members.take() {
+        members
+    } else {
+        let all = read(&keys[first..=first], usize::MAX).await?.pop();
+        all.and_then(|set| set.members).unwrap_or_default()
+    };
+
+    // The other ones decide which of them stay.
+    let stays = |is_there: bool| is_there == (op == SetOp::Inter);
+    let mut large = Vec::new();
+    for (place, set) in sets.into_iter().enumerate() {
+        if place == first {
+            continue;
+        }
+        if let Some(set) = set.members {
+            let set = set_of_parts::<ShardStoreImpl>(&[set], &EncodingThresholds::defaults());
+            members.retain(|member| stays(set.contains(member)));
+        } else {
+            large.push(keys[place].clone());
+        }
+    }
+    if members.is_empty() || large.is_empty() {
+        return Ok(vec![members]);
+    }
+    let in_question = Arc::new(members);
+    let names = Arc::clone(&in_question);
+    let answers = read_sources(shards, &large, move |here, key| {
+        which_are_in(here.store, here.db, here.now, key, &names)
+    });
+    let answers = answers.await?;
+    let mut members = Arc::unwrap_or_clone(in_question);
+    let mut places = 0..;
+    members.retain(|_| {
+        let place = places.next().unwrap_or_default();
+        answers.iter().all(|is_there| stays(is_there[place]))
+    });
+    Ok(vec![members])
 }
 
-async fn combine_sets(shards: Shards<'_>, op: SetOp, keys: &[Bytes]) -> Result<Value, ErrorReply> {
-    let members = set_combine(op, &read_sets(shards, keys).await?);
-    let members = members
-        .into_iter()
-        .map(|member| Value::bulk(Bytes::from(member)));
-    Ok(Value::Set(members.collect()))
+async fn reply_sets(shards: Shards<'_>, op: SetOp, keys: &[Bytes]) -> Result<Value, ErrorReply> {
+    let parts = combine_sets(shards, op, keys).await?;
+    Ok(reply_parts::<ShardStoreImpl>(op, parts))
 }
 
 /// `args` are those of a command like `SINTERSTORE destination key [key ...]`, with its name.
-async fn combine_and_store_sets(
-    shards: Shards<'_>,
-    op: SetOp,
-    args: &[Bytes],
-) -> Result<Value, ErrorReply> {
-    let members = set_combine(op, &read_sets(shards, &args[2..]).await?);
+async fn store_sets(shards: Shards<'_>, op: SetOp, args: &[Bytes]) -> Result<Value, ErrorReply> {
+    let parts = combine_sets(shards, op, &args[2..]).await?;
     let store = shards.write(&args[1], move |here, key| {
-        store_set(here.store, here.db, here.now, key, op, members)
+        store_parts(here.store, here.db, here.now, key, op, &parts)
     });
     store.await
 }
