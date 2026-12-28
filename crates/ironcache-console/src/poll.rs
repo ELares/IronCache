@@ -101,7 +101,8 @@ pub fn resolve_tls(cfg: &ConsoleConfig) -> Option<NodeTls> {
         return None;
     }
     Some(NodeTls {
-        ca_path: cfg.node_tls_ca.as_ref().map(|p| p.display().to_string()),
+        ca_path: cfg.node_tls_ca.clone(),
+        name: cfg.node_tls_name.clone(),
         insecure_skip_verify: cfg.node_tls_insecure_skip_verify,
     })
 }
@@ -235,16 +236,19 @@ async fn acquire_failover_topology<C: Clock>(
     let mut attempts: Vec<(Topology, &str)> = Vec::new();
     for seed in seeds {
         let snapshot = acquire_node(clock, seed, tls, auth, connect_timeout, op_timeout).await;
+        if let Some(why) = &snapshot.error {
+            tracing::warn!(
+                %seed,
+                %why,
+                "console poll: seed node unreachable; trying the next seed"
+            );
+        }
         let topology = single_node_topology(clock, snapshot);
         let reachable = topology.any_reachable();
         attempts.push((topology, seed.as_str()));
         if reachable {
             break;
         }
-        tracing::warn!(
-            seed = %seed,
-            "console poll: seed node unreachable; trying the next seed"
-        );
     }
     let flags: Vec<bool> = attempts.iter().map(|(t, _)| t.any_reachable()).collect();
     pick_published_seed(&flags)
@@ -361,6 +365,37 @@ mod tests {
         // listener dropped here -> the port has no acceptor.
     }
 
+    /// What is logged ends up in here.
+    #[derive(Clone, Default)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend(text);
+            Ok(text.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_log_says_why_a_seed_is_left_out() {
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _logged = tracing::subscriber::set_default(subscriber);
+        let limit = Duration::from_secs(5);
+        let seeds = [closed_addr().await];
+        acquire_failover_topology(&SystemEnv::new(), &seeds, None, None, limit, limit).await;
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let why = format!("why=connecting to node {}: Connection refused", seeds[0]);
+        assert!(log.contains(&why), "{log}");
+    }
+
     #[tokio::test]
     async fn failover_skips_a_down_first_seed_and_publishes_the_reachable_one() {
         let env = SystemEnv::new();
@@ -451,10 +486,12 @@ mod tests {
         let cfg = ConsoleConfig {
             node_tls: true,
             node_tls_ca: Some(PathBuf::from("/etc/ca.pem")),
+            node_tls_name: Some("node".to_owned()),
             ..Default::default()
         };
         let tls = resolve_tls(&cfg).unwrap();
-        assert_eq!(tls.ca_path.as_deref(), Some("/etc/ca.pem"));
+        assert_eq!(tls.ca_path, Some(PathBuf::from("/etc/ca.pem")));
+        assert_eq!(tls.name.as_deref(), Some("node"));
         // Verification on by default: the insecure flag is NOT inferred.
         assert!(!tls.insecure_skip_verify);
     }

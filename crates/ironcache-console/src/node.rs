@@ -20,34 +20,24 @@
 //!
 //! ## TLS
 //!
-//! When `node_tls` is set the connection is wrapped with the runtime crate's
-//! cluster TLS client ([`ironcache_runtime::tls::build_cluster_client_config`] +
-//! [`ironcache_runtime::tls::connect_tls`]). That dialer presents a FIXED SNI
-//! (`ironcache-cluster`). By DEFAULT it VERIFIES the peer against the configured
-//! CA ([`NodeTls::ca_path`]); verification is only skipped when the operator
-//! EXPLICITLY sets [`NodeTls::insecure_skip_verify`] (config
-//! `node_tls_insecure_skip_verify`), in which case the link is encrypted but
-//! UNAUTHENTICATED (an active MITM could impersonate a node and capture the AUTH
-//! credential) and a loud warning is emitted at dial time. With TLS on and no CA
-//! and no explicit opt-out the dial is REFUSED (enforced both in config
-//! validation and by the runtime builder), so accept-any is NEVER installed
-//! silently. The dialer does NOT yet support an arbitrary per-host SNI or mTLS;
-//! full SNI / mTLS for the console-to-node link is deferred to #369, and the
-//! PLAINTEXT path is the fully-supported v1 path.
+//! With `node_tls` the console connects as any other client of a server does ([`ironcache_runtime::tls::tls_for`]): the
+//! node has to show a certificate for the host in its seed, or for `node_tls_name`, and it has to be in the file
+//! `node_tls_ca`, or signed by an authority that is. `node_tls_insecure_skip_verify` takes any certificate, so
+//! somebody in between could pass for the node, and read the password. Without either, there is no connection.
 //!
 //! ## Determinism (ADR-0003)
 //!
 //! No clock and no RNG: the client is pure I/O plus the runtime timer bound. The
 //! caller stamps freshness through `ironcache-env`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
-use ironcache_runtime::tls::{SecureStream, build_cluster_client_config, connect_tls};
+use ironcache_runtime::tls::{ClientTls, SecureStream, tls_for};
 
 use crate::resp::{self, ParseError, RespValue};
 
@@ -124,18 +114,27 @@ impl std::fmt::Debug for NodeAuth {
     }
 }
 
-/// TLS settings for the node dial. `None` means plaintext (the default).
+/// How to recognize the nodes, if they have TLS. See the module docs.
 #[derive(Debug, Clone)]
 pub struct NodeTls {
-    /// CA bundle (PEM) path to verify the node cert against, if any. With a CA the
-    /// peer is authenticated; supply a CA for a verified link.
-    pub ca_path: Option<String>,
-    /// EXPLICITLY accept any node certificate without verifying it. Default false:
-    /// the dial verifies against [`Self::ca_path`], and with no CA and this false
-    /// the dial is REFUSED. Only when this is true is an accept-any verifier
-    /// installed (encrypted but unauthenticated, MITM-exposed), with a loud
-    /// warning. Never inferred from `ca_path.is_none()`.
+    /// The file with their certificates, or with those of the authorities that have signed them.
+    pub ca_path: Option<PathBuf>,
+    /// The name that their certificates are for, if that is not the host in the address of each.
+    pub name: Option<String>,
+    /// Without such a file: take any certificate.
     pub insecure_skip_verify: bool,
+}
+
+impl NodeTls {
+    fn for_node(&self, addr: &str) -> Result<ClientTls, NodeError> {
+        let (ca, name) = (self.ca_path.as_deref(), self.name.as_deref());
+        let tls = tls_for(addr, ca, name, self.insecure_skip_verify)
+            .map_err(|e| NodeError::Tls(e.to_string()))?;
+        // It is never a connection without TLS.
+        tls.ok_or_else(|| {
+            NodeError::Tls("there is no node_tls_ca to check its certificate with".to_owned())
+        })
+    }
 }
 
 /// The transport under the client: plaintext TCP or a TLS-wrapped stream.
@@ -632,40 +631,17 @@ pub fn read_password_file(path: &Path) -> std::io::Result<Zeroizing<Vec<u8>>> {
 /// Dial `addr`, set `TCP_NODELAY`, and wrap TLS if configured. Not itself bounded
 /// (the caller wraps it in the connect timeout).
 async fn dial(addr: &str, tls: Option<&NodeTls>) -> Result<Transport, NodeError> {
-    let tcp = TcpStream::connect(addr)
-        .await
-        .map_err(|source| NodeError::Connect {
-            addr: addr.to_owned(),
-            source,
-        })?;
+    let tls = tls.map(|tls| tls.for_node(addr)).transpose()?;
+    let failed = |source| NodeError::Connect {
+        addr: addr.to_owned(),
+        source,
+    };
+    let tcp = TcpStream::connect(addr).await.map_err(failed)?;
     tcp.set_nodelay(true)?;
     match tls {
         None => Ok(Transport::Plain(tcp)),
         Some(tls) => {
-            if tls.insecure_skip_verify {
-                tracing::warn!(
-                    addr,
-                    "node TLS peer verification DISABLED (node_tls_insecure_skip_verify): the link \
-                     to this node is encrypted but the certificate is NOT verified, so an active \
-                     MITM could impersonate the node and capture the AUTH credential. Supply \
-                     node_tls_ca instead."
-                );
-            }
-            // Pass the EXPLICIT opt-out flag, never `ca_path.is_none()`: with no CA
-            // and the flag false the runtime builder REFUSES to build an
-            // accept-any dialer, so verification is required by default.
-            let connector =
-                build_cluster_client_config(tls.ca_path.as_deref(), tls.insecure_skip_verify)
-                    .map_err(|e| NodeError::Tls(e.to_string()))?;
-            // connect_tls applies its OWN handshake timeout internally and is
-            // additionally inside the caller's connect-timeout bound.
-            let secure =
-                connect_tls(&connector, tcp)
-                    .await
-                    .map_err(|source| NodeError::Connect {
-                        addr: addr.to_owned(),
-                        source,
-                    })?;
+            let secure = tls.connect(tcp).await.map_err(failed)?;
             Ok(Transport::Tls(Box::new(secure)))
         }
     }
@@ -692,6 +668,7 @@ fn encode_command(args: &[&[u8]]) -> Vec<u8> {
 mod tests {
     // `super::*` already brings `AsyncReadExt`/`AsyncWriteExt` (imported `as _`).
     use super::*;
+    use ironcache_runtime::tls::build_acceptor;
 
     #[test]
     fn encodes_a_command_as_resp_bulk_array() {
@@ -986,6 +963,61 @@ mod tests {
         .unwrap();
         client.ping().await.unwrap();
         server.abort();
+    }
+
+    /// The nodes of a cluster may each have a certificate for their own host, or all of them one for the same name.
+    #[tokio::test]
+    async fn a_node_with_tls_is_recognized_by_its_name() {
+        let certs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ironcache-runtime/tests/tls");
+        let of_host = (certs.join("cert.pem"), certs.join("key.pem"));
+        let shared = certs.join("cluster/node.pem");
+        for (certificate, key, is_for_host) in
+            [(&of_host.0, &of_host.1, true), (&shared, &shared, false)]
+        {
+            let paths = (certificate.to_str().unwrap(), key.to_str().unwrap());
+            let acceptor = build_acceptor(paths.0, paths.1).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let node = tokio::spawn(async move {
+                loop {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    // Whoever does not like the certificate goes away.
+                    if let Ok(mut client) = acceptor.accept(tcp).await {
+                        client.read_exact(&mut [0; 14]).await.unwrap();
+                        client.write_all(b"+PONG\r\n").await.unwrap();
+                        client.shutdown().await.unwrap();
+                    }
+                }
+            });
+            let addr = &addr;
+            let ping = async |ca_path: Option<&PathBuf>, name: Option<&str>, takes_any| {
+                let tls = NodeTls {
+                    ca_path: ca_path.cloned(),
+                    name: name.map(str::to_owned),
+                    insecure_skip_verify: takes_any,
+                };
+                let limit = Duration::from_secs(5);
+                let client = NodeClient::connect(addr, Some(&tls), None, limit, limit);
+                let answer = async { client.await?.ping().await };
+                answer.await.map_err(|e| e.to_string())
+            };
+            let by_host = ping(Some(certificate), None, false).await;
+            let by_name = ping(Some(certificate), Some("ironcache-cluster"), false).await;
+            let (right, wrong) = if is_for_host {
+                (by_host, by_name)
+            } else {
+                (by_name, by_host)
+            };
+            right.unwrap();
+            let refused = wrong.unwrap_err();
+            assert!(refused.contains("not valid for name"), "{refused}");
+
+            // Nothing is known about this one, unless somebody says that it does not matter.
+            let refused = ping(None, None, false).await.unwrap_err();
+            assert!(refused.contains("no node_tls_ca"), "{refused}");
+            ping(None, None, true).await.unwrap();
+            node.abort();
+        }
     }
 
     /// A stub server that rejects AUTH with a RESP error: the client must map it

@@ -4,7 +4,7 @@
 
 mod common;
 
-use ironcache::client::{AskError, Connection, Server, tls_for, within};
+use ironcache::client::{AskError, Connection, Server, within};
 use ironcache::upgrade::health::LoopbackProbe;
 use ironcache::upgrade::pause::LoopbackPauser;
 use ironcache::upgrade::save::{LoopbackSaver, SaveError, SaveOutcome, SaveTarget, Saver};
@@ -15,6 +15,7 @@ use ironcache::upgrade::verify::{Verifier, VerifyError, probe_binary_version};
 use ironcache::upgrade::{
     Confirm, UpgradeArgs, UpgradeDeps, UpgradeError, UpgradeOutcome, run_with,
 };
+use ironcache_runtime::tls_for;
 use std::cell::{Cell, RefCell};
 use std::fs::{File, Permissions};
 use std::os::unix::fs::PermissionsExt as _;

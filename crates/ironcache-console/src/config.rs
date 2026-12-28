@@ -70,8 +70,10 @@ pub struct ConsoleConfigOverlay {
     pub node_password_file: Option<PathBuf>,
     /// Connect to nodes over TLS (#355). The engine supports server-auth TLS.
     pub node_tls: Option<bool>,
-    /// CA bundle (PEM) to verify node TLS certificates.
+    /// CA bundle (PEM) to verify node TLS certificates. Those of the nodes themselves can be in it, too.
     pub node_tls_ca: Option<PathBuf>,
+    /// The name that the certificates of the nodes are for, if that is not the host in each seed.
+    pub node_tls_name: Option<String>,
     /// Accept ANY node TLS certificate without verifying it against a CA. Default
     /// FALSE: with `node_tls` on and no CA the dial is REJECTED, so the operator
     /// must opt in EXPLICITLY to run encrypted-but-unverified (which is exposed to
@@ -143,6 +145,7 @@ impl ConsoleConfigOverlay {
             node_password_file: text("IRONCACHE_CONSOLE_NODE_PASSWORD_FILE").map(PathBuf::from),
             node_tls: switch("IRONCACHE_CONSOLE_NODE_TLS")?,
             node_tls_ca: text("IRONCACHE_CONSOLE_NODE_TLS_CA").map(PathBuf::from),
+            node_tls_name: text("IRONCACHE_CONSOLE_NODE_TLS_NAME"),
             node_tls_insecure_skip_verify: switch(
                 "IRONCACHE_CONSOLE_NODE_TLS_INSECURE_SKIP_VERIFY",
             )?,
@@ -172,6 +175,7 @@ pub struct ConsoleConfig {
     pub node_password_file: Option<PathBuf>,
     pub node_tls: bool,
     pub node_tls_ca: Option<PathBuf>,
+    pub node_tls_name: Option<String>,
     pub node_tls_insecure_skip_verify: bool,
     pub poll_interval_secs: u64,
     pub connect_timeout_secs: u64,
@@ -195,6 +199,7 @@ impl Default for ConsoleConfig {
             node_password_file: None,
             node_tls: false,
             node_tls_ca: None,
+            node_tls_name: None,
             node_tls_insecure_skip_verify: false,
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
@@ -239,6 +244,9 @@ impl ConsoleConfig {
             }
             if let Some(v) = &o.node_tls_ca {
                 cfg.node_tls_ca = Some(v.clone());
+            }
+            if let Some(v) = &o.node_tls_name {
+                cfg.node_tls_name = Some(v.clone());
             }
             if let Some(v) = o.node_tls_insecure_skip_verify {
                 cfg.node_tls_insecure_skip_verify = v;
@@ -349,8 +357,10 @@ impl ConsoleConfig {
                  link is encrypted but exposed to an active MITM. Supply node_tls_ca instead."
             );
         }
-        if self.node_tls_ca.is_some() && !self.node_tls {
-            tracing::warn!("node_tls_ca is set but node_tls is false; the CA bundle is unused");
+        if (self.node_tls_ca.is_some() || self.node_tls_name.is_some()) && !self.node_tls {
+            tracing::warn!(
+                "node_tls_ca or node_tls_name is set, but without node_tls it is unused"
+            );
         }
         if self.node_user.is_some() && self.node_password_file.is_none() {
             tracing::warn!(
@@ -417,6 +427,7 @@ impl ConsoleConfig {
              node_password_file = {}\n\
              node_tls           = {}\n\
              node_tls_ca        = {}\n\
+             node_tls_name      = {}\n\
              node_tls_insecure_skip_verify = {}\n\
              poll_interval_secs = {}\n\
              connect_timeout_secs = {}\n\
@@ -432,6 +443,7 @@ impl ConsoleConfig {
             optp(&self.node_password_file),
             self.node_tls,
             optp(&self.node_tls_ca),
+            opt(&self.node_tls_name),
             self.node_tls_insecure_skip_verify,
             self.poll_interval_secs,
             self.connect_timeout_secs,
@@ -529,6 +541,7 @@ mod tests {
             node_password_file = "/run/secrets/console_pw"
             node_tls = true
             node_tls_ca = "/etc/ssl/ca.pem"
+            node_tls_name = "cache"
             poll_interval_secs = 5
             connect_timeout_secs = 3
             op_timeout_secs = 7
@@ -540,6 +553,8 @@ mod tests {
         assert_eq!(cfg.prometheus_url.as_deref(), Some("http://prom:9090"));
         assert_eq!(cfg.node_user.as_deref(), Some("console_monitor"));
         assert!(cfg.node_tls);
+        assert_eq!(cfg.node_tls_ca, Some(PathBuf::from("/etc/ssl/ca.pem")));
+        assert_eq!(cfg.node_tls_name.as_deref(), Some("cache"));
         assert_eq!(cfg.poll_interval_secs, 5);
         assert_eq!(cfg.connect_timeout_secs, 3);
         assert_eq!(cfg.op_timeout_secs, 7);
@@ -582,6 +597,7 @@ mod tests {
                     "IRONCACHE_CONSOLE_HTTP_ADDR" => "0.0.0.0:9180",
                     "IRONCACHE_CONSOLE_SEEDS" => "ironcache:6379",
                     "IRONCACHE_CONSOLE_OP_TIMEOUT_SECS" => " ",
+                    "IRONCACHE_CONSOLE_NODE_TLS_NAME" => "cache",
                     _ => "",
                 }
                 .to_owned(),
@@ -603,6 +619,7 @@ mod tests {
         cfg.validate().unwrap();
         assert_eq!(cfg.prometheus_url, None);
         assert_eq!(cfg.node_password_file, None);
+        assert_eq!(cfg.node_tls_name.as_deref(), Some("cache"));
         assert_eq!(cfg.op_timeout_secs, DEFAULT_OP_TIMEOUT_SECS);
         // ... and what is blank in it does not hide what the file says.
         let cfg = ConsoleConfig::resolve(&[file, env]);
