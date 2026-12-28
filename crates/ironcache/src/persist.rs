@@ -76,8 +76,9 @@ use ironcache_repl::status::Point;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{Layout, Request, Value};
+use ironcache_storage::UnixMillis;
 
-use crate::boot_snapshot::BootSnapshot;
+use crate::boot_snapshot::{BootSnapshot, LEFT_BY_OLDER_BUILDS, left_for_this_start};
 use crate::coordinator::{self, Inbox};
 use crate::replication;
 
@@ -104,24 +105,14 @@ const SHUTDOWN_SAVE_POLL: std::time::Duration = std::time::Duration::from_millis
 #[derive(Debug)]
 pub struct PersistState {
     /// The data directory: the snapshot location (`<dir>/dump.manifest` and the files it names).
-    /// This is the DURABLE snapshot target (SAVE/BGSAVE/periodic + the crash-recovery source); the
-    /// upgrade handoff (#390) NEVER touches it when it stages on tmpfs, so a crash mid-upgrade always
-    /// recovers from the last durable snapshot here.
     pub dir: PathBuf,
     /// What the saves know about [`Self::dir`]. Only for a save that holds the latch.
     snapshots: Arc<Mutex<SnapshotDir>>,
-    /// The resolved tmpfs BASE for the upgrade HANDOFF snapshot (#390), or `None` when tmpfs staging
-    /// is unavailable (non-Linux, no `/dev/shm`, or a configured base that is not a tmpfs mount).
-    /// The handoff staging dir is `ironcache::handoff::handoff_staging_dir(base)`; `None` makes the
-    /// handoff save + boot load use the durable `data_dir`. Resolved ONCE at boot from
-    /// `config.upgrade_handoff_dir`.
-    pub handoff_base: Option<PathBuf>,
     /// The snapshot that this start loads, as soon as one is chosen ([`Self::boot_snapshot`]).
     boot: OnceLock<BootSnapshot>,
     /// Countdown of shards that have NOT yet finished load-on-boot, initialized to the shard count.
     /// Each shard decrements it after its load ([`Self::note_shard_loaded`]); the shard that drives
-    /// it to zero removes [`BootSnapshot::delete_after_load`]. This makes tmpfs cleanup safe under the
-    /// shared-nothing per-shard load (a slower shard is never raced into an empty keyspace).
+    /// it to zero removes [`BootSnapshot::delete_after_load`], which no other shard needs any more then.
     pub shards_pending_load: AtomicUsize,
     /// The LIVE node-level persistence stats (last-save time + dirty counter), shared by `Arc` with
     /// `ServerContext` (the INFO `# Persistence` path) and the `/metrics` gauges so all three read
@@ -136,17 +127,13 @@ pub struct PersistState {
     /// would-be concurrent save observes `true` and does nothing: SAVE and BGSAVE reply with an error,
     /// and the periodic save has its next turn. Node-level cold state.
     pub saving: std::sync::atomic::AtomicBool,
-    /// Force the NEXT durable save to be a BASE, not a delta (#676). Set TRUE at boot -- the shards
+    /// Force the NEXT save to be a BASE, not a delta (#676). Set TRUE at boot -- the shards
     /// do not note what changes until the FIRST save, so writes between boot/load and
-    /// that first save are UNTRACKED and MUST be captured by a full base -- and set TRUE again after
-    /// any EPHEMERAL handoff save (which takes what the shards have noted without advancing the durable
-    /// base, so a subsequent delta's "since" point would otherwise skip these writes). Cleared
-    /// once a durable BASE save re-establishes the base as the "since" point. Irrelevant (never
-    /// read) when `snapshot_deltas` is off. Relaxed; node-level cold state.
+    /// that first save are UNTRACKED and MUST be captured by a full base -- and set TRUE again by
+    /// every save, because it takes what the shards have noted: if it fails, a delta after it would
+    /// skip these writes. Cleared once a save is committed. Irrelevant (never read) when
+    /// `snapshot_deltas` is off. Relaxed; node-level cold state.
     pub needs_base: std::sync::atomic::AtomicBool,
-    /// Whether this process has staged a handoff snapshot on tmpfs that no durable save has replaced
-    /// yet ([`Self::remove_staged_handoff`]).
-    pub handoff_staged: std::sync::atomic::AtomicBool,
     /// How the save before the end of the process is going.
     pub final_save: crate::final_save::FinalSave,
 }
@@ -157,12 +144,7 @@ impl PersistState {
     #[must_use]
     pub fn from_config(config: &Config) -> Option<Arc<PersistState>> {
         let dir = config.data_dir.clone()?;
-        // Resolve the tmpfs handoff base (#390): the configured `upgrade_handoff_dir`, or the
-        // built-in `/dev/shm` on Linux, but ONLY when it is a real RAM-backed tmpfs mount. `None`
-        // (non-Linux / no tmpfs / a disk dir) self-binds every handoff to the durable `data_dir`.
-        let handoff_base = crate::handoff::usable_tmpfs_base(config.upgrade_handoff_dir.as_deref());
         let state = PersistState {
-            handoff_base,
             shards_pending_load: AtomicUsize::new(config.shards.max(1)),
             final_save: crate::final_save::FinalSave::new(config),
             ..PersistState::in_dir(dir)
@@ -175,7 +157,6 @@ impl PersistState {
     pub(crate) fn in_dir(dir: PathBuf) -> PersistState {
         PersistState {
             snapshots: Arc::new(Mutex::new(SnapshotDir::open(&dir))),
-            handoff_base: None,
             boot: OnceLock::new(),
             dir,
             shards_pending_load: AtomicUsize::new(1),
@@ -184,7 +165,6 @@ impl PersistState {
             // A base is OWED at boot: the shards note what changes only from the first save on, so
             // that one must be a full base to capture the writes before it (#676).
             needs_base: std::sync::atomic::AtomicBool::new(true),
-            handoff_staged: std::sync::atomic::AtomicBool::new(false),
             final_save: crate::final_save::FinalSave::default(),
         }
     }
@@ -194,12 +174,9 @@ impl PersistState {
     /// not done before the shards start, because it can take a while, and `/livez` has to answer meanwhile.
     ///
     /// If the server must not start with this snapshot, the process ends here.
-    pub fn boot_snapshot(&self, config: &Config, layout: Layout) -> &BootSnapshot {
+    pub fn boot_snapshot(&self, config: &Config, layout: Layout, now: UnixMillis) -> &BootSnapshot {
         self.boot.get_or_init(|| {
-            let staging = self
-                .handoff_base
-                .as_deref()
-                .map(crate::handoff::handoff_staging_dir);
+            let staging = left_for_this_start(Path::new(LEFT_BY_OLDER_BUILDS), now);
             let mut snapshots = lock(&self.snapshots);
             let boot = BootSnapshot::choose(config, layout, &mut snapshots, staging);
             let boot = boot.unwrap_or_else(|refusal| {
@@ -268,9 +245,7 @@ impl PersistState {
         if self.stats.last_save_unix_secs() != 0 {
             return;
         }
-        // Read the manifest of the snapshot THIS boot actually loaded: the tmpfs handoff when the node
-        // booted from it (#390), else the durable `data_dir`. So `LASTSAVE` reflects the loaded
-        // snapshot's save time regardless of which source won the boot.
+        // The manifest of the snapshot that this start has loaded, wherever it is.
         let dir = self.boot.get().map_or(&self.dir, |boot| &boot.dir);
         if let Some(manifest) = ironcache_persist::read_manifest(dir) {
             self.stats.set_last_save_unix_secs(manifest.save_unix_secs);
@@ -330,21 +305,21 @@ impl PersistState {
         self.stats.set_last_bgsave_ok(true);
     }
 
-    /// Whether the next durable save must be a full BASE (see [`Self::needs_base`]). Relaxed read.
+    /// Whether the next save must be a full BASE (see [`Self::needs_base`]). Relaxed read.
     #[must_use]
     pub fn needs_base(&self) -> bool {
         self.needs_base.load(Ordering::Relaxed)
     }
 
-    /// Clear the base-owed flag: a durable BASE save committed, so it is now the "since" point
-    /// and subsequent durable saves MAY be deltas (#676). Relaxed.
+    /// Clear the base-owed flag: a save is committed, so it is now the "since" point
+    /// and the next ones MAY be deltas (#676). Relaxed.
     pub fn clear_needs_base(&self) {
         self.needs_base.store(false, Ordering::Relaxed);
     }
 
-    /// Force the next durable save to be a full BASE (#676): called after an ephemeral handoff save
-    /// that took what the shards had noted without advancing the durable base, so no write is
-    /// skipped by a delta whose "since" point moved past it. Relaxed.
+    /// Force the next save to be a full BASE (#676): called when a save has taken what the shards had
+    /// noted, and until it is committed. So no write is skipped by a delta whose "since" point moved
+    /// past it. Relaxed.
     pub fn force_needs_base(&self) {
         self.needs_base.store(true, Ordering::Relaxed);
     }
@@ -360,37 +335,6 @@ impl PersistState {
             "ironcache: A SAVE HAS FAILED. The snapshot before it is still there; what was written since \
              then is only in memory"
         );
-    }
-
-    /// Record a committed EPHEMERAL upgrade-handoff save on tmpfs (#390): stamp `LASTSAVE` (so the
-    /// upgrade's SAVE-first confirmation sees it ADVANCE), but DO NOT reset the
-    /// durable dirty counter or the `rdb_last_bgsave_status`. The tmpfs handoff is ephemeral and does
-    /// NOT touch the durable `data_dir`, so "changes since the last DURABLE save" and the durable-save
-    /// health signal must stay honest: if the upgrade ABORTS and the process keeps running, the
-    /// periodic policy still knows a durable save is owed. (The data_dir FALLBACK path uses
-    /// [`Self::record_committed`] instead, since that write IS durable.)
-    pub fn record_handoff_committed(&self, save_unix_secs: u64) {
-        self.stats.set_last_save_unix_secs(save_unix_secs);
-    }
-
-    /// Remove the handoff snapshot that this process has staged, if there is one: a durable save has
-    /// just replaced it. It would only take up memory, and the next boot would take it for the newer
-    /// one if both are from the same second. A staging dir that we have not written stays, because
-    /// it has the same name for every server on the host.
-    fn remove_staged_handoff(&self) {
-        let Some(base) = self.handoff_base.as_deref() else {
-            return;
-        };
-        if self.handoff_staged.swap(false, Ordering::Relaxed) {
-            let dir = crate::handoff::handoff_staging_dir(base);
-            if let Err(e) = crate::handoff::remove_staging_dir(&dir) {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    error = %e,
-                    "ironcache: could not remove the handoff snapshot that the last save has replaced"
-                );
-            }
-        }
     }
 
     /// A shard could not load a part of the snapshot `boot`. If the check has not found that, log it, and
@@ -412,29 +356,22 @@ impl PersistState {
         }
     }
 
-    /// Note that ONE shard has finished its load-on-boot; the shard that drives the countdown to
-    /// zero cleans up the ephemeral tmpfs handoff (#390). Cleanup runs EXACTLY ONCE, AFTER the last
-    /// shard has read the snapshot -- a per-shard load reads EVERY manifest file, so removing the
-    /// staging dir mid-load would race a slower shard into an empty keyspace. Without a handoff there is
-    /// nothing to delete.
+    /// One more shard has its part of the snapshot. After the last one, nobody needs what an older build has
+    /// left for this start any more.
     pub fn note_shard_loaded(&self) {
         // fetch_sub returns the PRE-decrement value; `== 1` means this call took it to 0 (last shard).
-        if self.shards_pending_load.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let boot = self.boot.get();
-            if let Some(dir) = boot.and_then(|boot| boot.delete_after_load.as_deref()) {
-                match crate::handoff::remove_staging_dir(dir) {
-                    Ok(()) => tracing::info!(
-                        dir = %dir.display(),
-                        "ironcache upgrade: cleaned up the tmpfs handoff snapshot after load-on-boot"
-                    ),
-                    Err(e) => tracing::warn!(
-                        dir = %dir.display(),
-                        error = %e,
-                        "ironcache upgrade: could not remove the tmpfs handoff snapshot; it is \
-                         ephemeral (a reboot clears it and the next handoff save truncates it)"
-                    ),
-                }
-            }
+        let is_last = self.shards_pending_load.fetch_sub(1, Ordering::AcqRel) == 1;
+        let boot = self.boot.get().filter(|_| is_last);
+        let Some(folder) = boot.and_then(|boot| boot.delete_after_load.as_deref()) else {
+            return;
+        };
+        if let Err(error) = std::fs::remove_dir_all(folder) {
+            tracing::warn!(
+                folder = %folder.display(),
+                %error,
+                "ironcache: the snapshot that an older version has left here is loaded, but it cannot be \
+                 deleted; it takes up memory"
+            );
         }
     }
 }
@@ -617,31 +554,6 @@ pub async fn do_save_all(
     outcome
 }
 
-/// The inner cross-shard SAVE attempt against the DURABLE `data_dir`: the actual fan-out + manifest
-/// commit (records the COMMITTED save on success). [`do_save_all`] wraps it to record a FAILED save
-/// on any `Err` (#549). A thin wrapper over the dir-generic [`save_all_to_dir`].
-async fn save_all_attempt(
-    persist: &Arc<PersistState>,
-    inbox: &Inbox,
-    ctx: &ServerContext,
-    home: ShardId,
-    db: u32,
-    save_unix_secs: u64,
-) -> Result<(), String> {
-    let snapshots = &persist.snapshots;
-    save_all_to_dir(
-        persist,
-        inbox,
-        ctx,
-        home,
-        db,
-        save_unix_secs,
-        snapshots,
-        true,
-    )
-    .await
-}
-
 /// Assemble the committed manifest contents for the decided [`ironcache_persist::SaveMode`] (#676):
 /// the base-generation `save_id`, the final base entries, and the final delta chain. PURE (no I/O),
 /// so the base/delta bookkeeping + the fail-loud chain-integrity guard are unit-testable.
@@ -724,39 +636,24 @@ async fn with_snapshots<T: Send + 'static>(
     }
 }
 
-/// The dir-generic cross-shard SAVE: fan an `__ICSAVE` out to EVERY shard (each saves its OWN
-/// partition to a new file), collect the manifest entries, and COMMIT by writing
-/// `dump.manifest` LAST (atomic + fsync'd). `snapshots` is the DURABLE `data_dir` for a normal
-/// SAVE/BGSAVE/periodic save and the TMPFS staging dir for the #390 upgrade handoff -- the write
-/// mechanics (per-shard atomic file, manifest-last commit, CRC fail-closed) are IDENTICAL on both, so
-/// the tmpfs handoff inherits the same torn/foreign safety as the durable path.
-///
-/// `durable` selects the post-commit accounting: `true` records a full committed DURABLE save
-/// ([`PersistState::record_committed`] -- stamps `LASTSAVE`, updates the dirty counter, marks
-/// bgsave-ok); `false` records an EPHEMERAL handoff ([`PersistState::record_handoff_committed`] --
-/// stamps `LASTSAVE` for the upgrade confirmation but leaves the durable dirty/health accounting
-/// untouched, since the tmpfs write is not durable).
-///
-/// SERIALIZED: the caller must hold the save latch. No `RefCell` borrow is held across any await.
-#[allow(clippy::too_many_arguments)]
-async fn save_all_to_dir(
+/// [`do_save_all`], but without recording that it has failed: fan an `__ICSAVE` out to EVERY shard (each
+/// saves its OWN partition to a new file), collect the manifest entries, and COMMIT by writing
+/// `dump.manifest` LAST (atomic + fsync'd). A committed save is recorded ([`PersistState::record_committed`]).
+async fn save_all_attempt(
     persist: &Arc<PersistState>,
     inbox: &Inbox,
     ctx: &ServerContext,
     home: ShardId,
     db: u32,
     save_unix_secs: u64,
-    snapshots: &Arc<Mutex<SnapshotDir>>,
-    durable: bool,
 ) -> Result<(), String> {
+    let snapshots = &persist.snapshots;
     // #676: decide whether THIS whole-snapshot save is a BASE or a DELTA, purely from the PRIOR
-    // committed manifest. Deltas apply ONLY to DURABLE saves (an ephemeral handoff is always a
-    // self-contained base -- simpler + faster for the receiver to reload), ONLY when `snapshot_deltas`
-    // is configured, and NEVER when a base is owed (`needs_base`: post-boot/handoff).
-    // `decide_snapshot_mode` additionally forces a base on the first save (no prior) and on compaction
-    // (the chain reached the cap). And a shard can find out that a delta is not enough
-    // (`SaveReply::NeedsBase`).
-    let mut deltas = durable && ctx.boot.snapshot_deltas && !persist.needs_base();
+    // committed manifest. Deltas are written ONLY when `snapshot_deltas` is configured, and NEVER when a
+    // base is owed (`needs_base`: after a start or a failed save). `decide_snapshot_mode` additionally
+    // forces a base on the first save (no prior) and on compaction (the chain reached the cap). And a
+    // shard can find out that a delta is not enough (`SaveReply::NeedsBase`).
+    let mut deltas = ctx.boot.snapshot_deltas && !persist.needs_base();
     // As long as a replica has only a part of what its primary has, the snapshot from before is worth more. The number
     // comes first, so that a copy that begins at this moment is noticed in any case.
     let begun = replication::copies_begun(ctx);
@@ -773,9 +670,7 @@ async fn save_all_to_dir(
         let stats = Arc::clone(&persist.stats);
         let plan = with_snapshots(ctx, snapshots, move |snapshots| {
             let plan = snapshots.begin(deltas);
-            if durable {
-                stats.set_snapshots_set_aside(snapshots.set_aside().len() as u64);
-            }
+            stats.set_snapshots_set_aside(snapshots.set_aside().len() as u64);
             plan
         })
         .await
@@ -824,16 +719,11 @@ async fn save_all_to_dir(
             Ok(())
         })
         .await;
-    } else if durable {
+    } else {
         persist.record_committed(save_unix_secs, writes);
-        // A committed DURABLE save (base OR delta) durably persists everything up to the drain, so it
+        // A committed save (base OR delta) durably persists everything up to the drain, so it
         // becomes the valid "since" point -> clear the base-owed flag (deltas may resume).
         persist.clear_needs_base();
-        persist.remove_staged_handoff();
-    } else {
-        // A handoff commits only to tmpfs (the durable base is NOT advanced), so `needs_base` stays
-        // forced (set after the fan-out): the next durable save re-bases.
-        persist.record_handoff_committed(save_unix_secs);
     }
     saved.map(|_| ())
 }
@@ -867,11 +757,11 @@ async fn save_shards(
 
     // The epoch cut in EVERY shard's `__ICSAVE` TOOK what the shard has noted about changed keys
     // (unconditionally when `snapshot_deltas` is on), advancing the delta "since" point PAST these writes.
-    // A base is now OWED until THIS save DURABLY commits: if it fails, tears mid-fan-out, or is only an
-    // ephemeral handoff, they live in NO durable snapshot, so the next durable save MUST re-base to
-    // recapture them (else a later delta silently drops them and a warm-start resurrects stale state).
-    // Set the flag FAIL-SAFE here (the shards have forgotten them already); ONLY a committed durable save
-    // clears it. This covers every error return, a failed/aborted handoff, and a partial fan-out failure.
+    // A base is now OWED until THIS save commits: if it fails or tears mid-fan-out, they live in NO
+    // snapshot, so the next save MUST re-base to recapture them (else a later delta silently drops them
+    // and a warm-start resurrects stale state). Set the flag FAIL-SAFE here (the shards have forgotten
+    // them already); ONLY a committed save clears it. This covers every error return and a partial
+    // fan-out failure.
     if ctx.boot.snapshot_deltas {
         persist.force_needs_base();
     }
@@ -896,96 +786,6 @@ async fn save_shards(
         }
     }
     Ok((!needs_base).then_some((base_entries, delta_entries)))
-}
-
-/// PERFORM the `ironcache upgrade` HANDOFF save (#390): stage the snapshot on tmpfs (`/dev/shm`,
-/// RAM-backed) to shrink the reload window by removing the disk I/O legs, guarded against OOM. Falls
-/// back to the durable `data_dir` when tmpfs staging is unavailable or the RAM/tmpfs-headroom guard
-/// declines. The durable `data_dir` snapshot is UNTOUCHED on the tmpfs path (the crash-recovery
-/// source stays intact); the new process's load-on-boot prefers this handoff when present + fresh.
-///
-/// SERIALIZED like [`do_save_all`]: the caller must hold the save latch. Records a FAILED save on any
-/// `Err` (#549). Returns `Ok(())` on a committed handoff (tmpfs OR the data_dir fallback).
-pub async fn do_handoff_save_all(
-    persist: &Arc<PersistState>,
-    inbox: &Inbox,
-    ctx: &ServerContext,
-    home: ShardId,
-    db: u32,
-    save_unix_secs: u64,
-) -> Result<(), String> {
-    match persist.resolve_handoff_target(ctx) {
-        crate::handoff::HandoffTarget::Tmpfs(dir) => {
-            tracing::info!(
-                dir = %dir.display(),
-                "ironcache upgrade: staging the handoff snapshot on tmpfs (RAM-backed, no disk I/O; \
-                 the durable data_dir snapshot is left untouched)"
-            );
-            // Truncate any stale staging dir left by a crashed prior handoff so this handoff starts
-            // from a clean tmpfs dir (a leftover file the new manifest does not reference is ignored
-            // on load, but clearing it keeps /dev/shm tidy and bounds the RAM footprint).
-            let _ = crate::handoff::remove_staging_dir(&dir);
-            persist.handoff_staged.store(true, Ordering::Relaxed);
-            let staging = Arc::new(Mutex::new(SnapshotDir::open(dir)));
-            let outcome = save_all_to_dir(
-                persist,
-                inbox,
-                ctx,
-                home,
-                db,
-                save_unix_secs,
-                &staging,
-                false,
-            )
-            .await;
-            if let Err(error) = &outcome {
-                persist.record_save_failed(error);
-            }
-            outcome
-        }
-        crate::handoff::HandoffTarget::DataDir => {
-            tracing::info!(
-                dir = %persist.dir.display(),
-                "ironcache upgrade: staging the handoff snapshot on the durable data_dir (tmpfs \
-                 unavailable, non-Linux, or the RAM-headroom guard declined tmpfs)"
-            );
-            // The durable fallback IS a normal committed data_dir save.
-            do_save_all(persist, inbox, ctx, home, db, save_unix_secs).await
-        }
-    }
-}
-
-impl PersistState {
-    /// Choose the upgrade-handoff SAVE target (#390): tmpfs when the RAM-headroom guard admits it,
-    /// else the durable `data_dir`. The size estimate is a CONSERVATIVE upper bound on the on-tmpfs
-    /// snapshot -- the live allocator memory (`>=` the logical dataset), falling back to `maxmemory`;
-    /// an unknown size (both zero) never gambles on tmpfs. The available budget is `MemAvailable`
-    /// (which already EXCLUDES the resident live dataset), so `snapshot + headroom <= MemAvailable`
-    /// bounds the incremental tmpfs cost against OOM. (A too-small tmpfs mount that would ENOSPC on
-    /// write is not pre-checked here -- it degrades cleanly: the tmpfs save errors and the upgrade
-    /// CLI falls back to a plain durable `SAVE`.)
-    fn resolve_handoff_target(&self, ctx: &ServerContext) -> crate::handoff::HandoffTarget {
-        use crate::handoff;
-        let Some(base) = self.handoff_base.as_deref() else {
-            return handoff::HandoffTarget::DataDir;
-        };
-        // A FRESH synchronous live-allocator read (jemalloc epoch + stats.allocated), NOT the
-        // periodically-published gauge -- so the estimate is valid even on a just-booted node before
-        // the first expiry tick. The whole-process allocation is `>=` the logical dataset (a
-        // conservative overestimate for the OOM guard); `maxmemory` is a secondary ceiling.
-        let live_mem = ironcache_store::process_memory().0;
-        let estimate = live_mem.max(ctx.maxmemory());
-        if estimate == 0 {
-            // No size signal at all -> do not gamble on tmpfs (the safe data_dir path).
-            return handoff::HandoffTarget::DataDir;
-        }
-        handoff::handoff_target(
-            estimate,
-            handoff::available_ram_bytes(),
-            handoff::headroom_for(estimate),
-            base,
-        )
-    }
 }
 
 /// WAIT (BOUNDED) to acquire the save latch on an EXIT path (#139, H1: never exit OVER an in-flight
@@ -1243,26 +1043,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A durable save removes the handoff snapshot that it replaces, but only if this process has
-    /// staged it: the dir may belong to another server on the host.
     #[test]
-    fn only_our_own_staged_handoff_is_removed() {
-        let base = std::env::temp_dir().join(format!("ic-staged-test-{}", std::process::id()));
-        let staging = crate::handoff::handoff_staging_dir(&base);
-        std::fs::create_dir_all(&staging).expect("temp dir");
-        let mut p = latch_state();
-        Arc::get_mut(&mut p).unwrap().handoff_base = Some(base.clone());
-
-        p.remove_staged_handoff();
-        assert!(staging.exists(), "not ours");
-        p.handoff_staged.store(true, Ordering::Relaxed);
-        p.remove_staged_handoff();
-        assert!(!staging.exists(), "ours");
-
-        std::fs::create_dir_all(&staging).expect("temp dir");
-        p.remove_staged_handoff();
-        assert!(staging.exists(), "another one has come since");
-        let _ = std::fs::remove_dir_all(&base);
+    fn what_an_older_build_has_left_goes_when_all_shards_have_it() {
+        let left = std::env::temp_dir().join(format!("ic-left-{}", std::process::id()));
+        std::fs::create_dir_all(left.join("inside")).unwrap();
+        let mut state = latch_state();
+        Arc::get_mut(&mut state).unwrap().shards_pending_load = AtomicUsize::new(2);
+        let boot = BootSnapshot {
+            delete_after_load: Some(left.clone()),
+            ..BootSnapshot::default()
+        };
+        assert!(state.boot.set(boot).is_ok());
+        state.note_shard_loaded();
+        assert!(state.is_loading() && left.exists());
+        state.note_shard_loaded();
+        assert!(!state.is_loading() && !left.exists());
     }
 
     #[test]

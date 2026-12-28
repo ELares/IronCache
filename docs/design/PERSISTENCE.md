@@ -174,8 +174,8 @@ are gone. A start loads the last full save, and then the small ones that were bu
   more work.
 - **The list is limited** to an eighth of the memory that the data takes, but at least 1 MB and at most 64 MB for
   each shard, which is enough for about a million names. If it gets longer, the next save is a full one.
-- **The other full saves** are the first one after a start, the one after a save that has failed or was only for a
-  handoff, and every ninth one.
+- **The other full saves** are the first one after a start, the one after a save that has failed, and every ninth
+  one.
 
 ### Every save has its own files (ADR-0035)
 

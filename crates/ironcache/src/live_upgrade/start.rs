@@ -90,7 +90,7 @@ pub(super) fn check<'a>(
     let memory = &ctx.process_memory;
     let used = memory.used_memory().max(memory.counted());
     let resident = memory.used_memory_rss().max(used);
-    let free = crate::handoff::available_ram_bytes();
+    let free = available_memory();
     let limit = ironcache_config::cgroup_memory_limit_bytes();
     match memory_obstacle(used, resident, free, limit) {
         Some(why) => Err(why),
@@ -168,6 +168,16 @@ fn ends_or_starts_again(pid: u32, name: &str) -> bool {
     ];
     const ANYWHERE: [&str; 4] = ["supervisord", "runsv", "supervise", "s6-supervise"];
     (pid == 1 && FIRST_OF_A_CONTAINER.contains(&name)) || ANYWHERE.contains(&name)
+}
+
+/// How many bytes programs can still get on this machine, if Linux says that (`/proc/meminfo`).
+fn available_memory() -> Option<u64> {
+    let says = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut lines = says.lines();
+    // "MemAvailable:   12345678 kB"
+    let available = lines.find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let kilobytes: u64 = available.split_whitespace().next()?.parse().ok()?;
+    kilobytes.checked_mul(1024)
 }
 
 /// Whether there is not enough memory for the data in two processes. This one has `used` bytes, and with everything
@@ -501,6 +511,7 @@ mod tests {
         assert!(is_possible(Some(1_000), Some(1_000)));
         assert!(!is_possible(Some(1_000), Some(200)));
         assert!(!is_possible(Some(100), Some(1_000)));
+        assert_eq!(available_memory().is_some(), cfg!(target_os = "linux"));
         let why = memory_obstacle(100 << 20, 0, Some(70 << 20), None).unwrap();
         assert!(why.contains("about 189 MB, and there are 70 MB"), "{why}");
     }

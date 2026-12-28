@@ -82,6 +82,16 @@ impl FolderLock {
     }
 }
 
+/// Whether there is a folder at `path`, not only a link to one, and it belongs to the user of this process, so that
+/// nobody else can have made it.
+#[must_use]
+pub fn is_our_folder(path: &Path) -> bool {
+    // SAFETY: it has no conditions, and always succeeds.
+    let our_user = unsafe { libc::geteuid() };
+    path.symlink_metadata()
+        .is_ok_and(|found| found.is_dir() && found.uid() == our_user)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +119,22 @@ mod tests {
     fn end(mut program: Child) {
         program.kill().unwrap();
         program.wait().unwrap();
+    }
+
+    #[test]
+    fn what_others_can_have_made_is_not_our_folder() {
+        let dir = folder("ours");
+        assert!(is_our_folder(&dir));
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let file = dir.join("file");
+        File::create(&file).unwrap();
+        assert!(!is_our_folder(&link) && !is_our_folder(&file));
+        assert!(!is_our_folder(&dir.join("nothing")));
+        // This one belongs to the administrator, who may run this test.
+        let is_admin = file.metadata().unwrap().uid() == 0;
+        assert_eq!(is_our_folder(Path::new("/")), is_admin);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
