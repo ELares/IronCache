@@ -56,7 +56,8 @@ one has a connection to shard `n` of the new one, over the unix socket.
 5. **Rounds.** Each shard sends what is on its list and begins a new one. This is done again as long as it gets
    faster, at most 10 times. So how much changes meanwhile does not matter, only how much changes during the last
    round. If a whole database has changed (`SWAPDB`), or if the list has become too long, a round also sends the
-   tables of that database again.
+   tables of that database again. The clients have their turn after every 64 KB. If that takes long because there
+   are so many of them, the shard sends more after it, for up to a third of the time that they had.
 6. **Last round.** No connections are taken from now on; they wait in the queue of the system. Each shard lets what
    has begun come to its end, refuses writes, and sends the rest. The new process writes that to files, too.
 7. **Take over.** The new process makes its files the snapshot, answers, and waits for the end of the

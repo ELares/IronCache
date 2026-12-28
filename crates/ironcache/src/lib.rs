@@ -60,6 +60,8 @@ pub mod serve;
 mod session;
 /// How a command gets at keys that are on several shards.
 mod shards;
+/// How a shard shares its time between its clients and the copies that it works on.
+mod share;
 mod spanning_combine;
 mod spanning_move;
 mod spanning_sort;

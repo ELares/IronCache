@@ -2,7 +2,9 @@
 //! For tests of what passes on the data of a shard: a thread that is one, clients that do anything with its data, and
 //! what there is in the end.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +18,7 @@ use ironcache_storage::{Keyspace as _, UnixMillis};
 use ironcache_store::{Entry, KvObj};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::{JoinHandle, LocalSet, spawn_local};
+use tokio::task::{JoinHandle, JoinSet, LocalSet, spawn_local, yield_now};
 use tokio::time::{sleep, timeout};
 
 use crate::coordinator::{Inbox, run_transaction, this_shards_store};
@@ -35,6 +37,24 @@ pub(crate) fn on_a_shard<F: Future<Output = ()>>(
         LocalSet::new().block_on(&runtime, test(ctx));
     };
     std::thread::spawn(shard).join().unwrap();
+}
+
+/// A hundred clients that always have something to do, and how many turns they have had. A turn of them all takes at least
+/// 20 ms. This goes on until the second one is dropped.
+pub(crate) fn busy_clients() -> (Rc<Cell<usize>>, JoinSet<()>) {
+    let turns = Rc::new(Cell::new(0));
+    let mut clients = JoinSet::new();
+    for n in 0..100 {
+        let turns = Rc::clone(&turns);
+        clients.spawn_local(async move {
+            loop {
+                std::thread::sleep(Duration::from_micros(200));
+                turns.set(turns.get() + usize::from(n == 0));
+                yield_now().await;
+            }
+        });
+    }
+    (turns, clients)
 }
 
 /// Nothing that a test waits for takes so long.

@@ -15,14 +15,14 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::UnixMillis;
 use ironcache_store::{BeginsWith, FollowerId, FrozenSlot, News};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::yield_now;
 
 use super::wire::{self, Question};
 use crate::coordinator::this_shards_store;
 use crate::locks::{self, Access, LockSet};
 use crate::serve::set_shard_loading;
+use crate::share::Share;
 
-/// What has changed is sent in pieces of about this size.
+/// What has changed is sent in pieces of about this size, or as large as there is time for ([`Share`]).
 const PIECE: usize = 64 * 1024;
 
 /// So many of them can wait for the thread of the connection, or so many tables.
@@ -121,7 +121,7 @@ impl Task {
 
     /// Send everything that the new process does not have yet. The clients of this shard are served in between.
     async fn send_news(&self, ctx: &ServerContext, follower: FollowerId) -> Result<(), String> {
-        let store = this_shards_store(ctx);
+        let (store, share) = (this_shards_store(ctx), Share::new());
         let mut piece = Vec::new();
         loop {
             let news = store.borrow_mut().take_news(follower);
@@ -142,7 +142,7 @@ impl Task {
                 // As for a snapshot: what is in it stays the same, whatever the clients do.
                 self.do_later(Job::Send(take(&mut piece))).await;
                 self.do_later(Job::Table(table, now)).await;
-                yield_now().await;
+                share.rest().await;
             }
             for (db, key) in changed.iter() {
                 let written = match store.borrow().peek(db, key) {
@@ -150,9 +150,9 @@ impl Task {
                     _ => wire::gone(&mut piece, db, key),
                 };
                 written.map_err(|e| cannot_send(&e))?;
-                if piece.len() >= PIECE {
+                if piece.len() >= PIECE && !share.goes_on(piece.len()) {
                     self.do_later(Job::Send(take(&mut piece))).await;
-                    yield_now().await;
+                    share.rest().await;
                 }
             }
             if is_last {
@@ -314,7 +314,9 @@ mod tests {
     use crate::live_upgrade::wire::{Answer, Message, Reader};
     use crate::persist::PersistState;
     use crate::serve::fresh_shard_store;
-    use crate::test_shard::{self, COMMANDS, Clients, Contents, contents, differences, run};
+    use crate::test_shard::{
+        self, COMMANDS, Clients, Contents, busy_clients, contents, differences, run,
+    };
     use crate::test_support::context_of;
     use ironcache_config::Config;
     use ironcache_persist::{check_snapshot, load_shard};
@@ -322,7 +324,7 @@ mod tests {
     use std::path::PathBuf;
     use std::thread::JoinHandle;
     use tokio::sync::mpsc::error::TryRecvError;
-    use tokio::task::spawn_local;
+    use tokio::task::{spawn_local, yield_now};
 
     /// Run `test` on the only shard of a server with two databases.
     fn on_a_shard<F: Future<Output = ()>>(test: impl FnOnce(ServerContext) -> F + Send + 'static) {
@@ -512,6 +514,28 @@ mod tests {
             assert_eq!(theirs.len(), 95_001);
             let differences = differences(&contents(&store.borrow()), &theirs);
             assert!(differences.is_empty(), "{} keys", differences.len());
+        });
+    }
+
+    #[test]
+    fn a_shard_whose_clients_are_busy_sends_more_at_once() {
+        on_a_shard(|ctx| async move {
+            let mut transfer = Transfer::begin(&ctx, takes_all(ctx.clone()));
+            assert_eq!(transfer.report(|| ()).await, Some(Ok(())));
+            let value = "x".repeat(PIECE);
+            for n in 0..100 {
+                assert_eq!(run(&ctx, 0, &format!("SET {n} {value}")), Some(true));
+            }
+            let (turns, clients) = busy_clients();
+            transfer.next(Phase::Round);
+            assert_eq!(transfer.report(|| ()).await, Some(Ok(())));
+            drop(clients);
+            assert!(turns.get() < 30, "each value is a piece: {turns:?}");
+            for phase in [Phase::LastRound, Phase::Commit] {
+                transfer.next(phase);
+                assert_eq!(transfer.report(|| ()).await, Some(Ok(())));
+            }
+            assert_eq!(transfer.new.join().unwrap().unwrap().len(), 100);
         });
     }
 
