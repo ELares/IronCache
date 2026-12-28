@@ -119,6 +119,8 @@ cleanup() {
   for pid in "${PIDS[@]:-}"; do
     if [ -n "${pid}" ]; then kill "${pid}" 2>/dev/null || true; fi
   done
+  # A server saves its data when it stops, so there are new files until it is gone.
+  wait
   rm -rf "${WORK}"
 }
 trap cleanup EXIT
