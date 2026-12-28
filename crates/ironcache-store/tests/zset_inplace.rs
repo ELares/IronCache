@@ -159,10 +159,11 @@ fn accounting_matches_from_scratch_recompute_across_transition() {
 
     // Drive enough operations to cross the 128-entry listpack->skiplist transition and
     // back (one-way: it stays skiplist), with a mix of ZADD/ZINCRBY/ZREM/ZPOPMIN.
+    let mut largest = 0;
     for step in 0..4000u64 {
         let op = rng.next() % 4;
         // Member key space wide enough to both grow past 128 and churn.
-        let mid = rng.next() % 200;
+        let mid = rng.next() % 1000;
         let member = format!("m{mid:04}");
         let mb = member.as_bytes();
         match op {
@@ -188,6 +189,7 @@ fn accounting_matches_from_scratch_recompute_across_transition() {
                 }
             }
         }
+        largest = largest.max(model.len());
         // Every few steps assert the accounting equals the from-scratch recompute.
         if step % 7 == 0 {
             assert_eq!(
@@ -200,6 +202,7 @@ fn accounting_matches_from_scratch_recompute_across_transition() {
     }
     // Final exact check.
     assert_eq!(store.used_memory(), store.recounted_memory());
+    assert!(largest > 2 * DEFAULT_ZSET_MAX_LISTPACK_ENTRIES, "{largest}");
 
     // Drain everything via ZPOPMIN; the key must end deleted (empty-deletes-key) and the
     // accounting back to zero.

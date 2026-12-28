@@ -145,39 +145,16 @@ impl ValueRepr {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// ListVal: the PR-5 list value (COLLECTIONS.md, LIST_LARGE.md, OBJECT_ENCODING_
-// MAPPING.md #40). A pragmatic v1 backed by a `VecDeque<Box<[u8]>>` of elements in
-// head-to-tail order, tracking the running element-byte total so accounting and the
-// encoding transition are O(1) reads.
+// ListVal: a list (LIST_LARGE.md). Whatever its size, it is a ring buffer of its elements, and each of
+// them has an allocation of its own. So both ends and any place are reached at once, and what looks for
+// an element goes through the list.
 //
-// ## Representation and the cascade-free contract
-//
-// The exact Redis listpack BYTE format is DEFERRED: OBJECT ENCODING reports the NAME
-// by the ACTIVE repr (#40, OBJECT_ENCODING_MAPPING.md), not the byte layout, so a
-// contiguous element deque satisfies the wire contract. The cascade-free property
-// COLLECTIONS.md mandates ("an insert performs at most one tail memmove and no
-// predecessor rewrite") is satisfied because a `VecDeque` insert shifts the shorter
-// side ONCE with no per-element rewrite. The chunked-listpack quicklist (a
-// `VecDeque` of contiguous packed chunks) is the documented #8/#135/#136 follow-up;
-// it slots in behind this same `ListValue` API without touching the waist or the
-// command layer.
-//
-// ## The listpack -> quicklist transition (#40)
-//
-// The reported encoding is a PURE FUNCTION of the active state: a list is `listpack`
-// while its total element bytes are at or below the `list-max-listpack-size` byte
-// budget, and reports `quicklist` once it exceeds that budget. There is NO
-// element-count cap for lists (Redis's default `-2` negative fill sizes by BYTES with
-// the count left unlimited, so e.g. a 129-element list of small values stays
-// `listpack`). Reconfiguring the budget changes WHEN a value converts, never the name
-// reported for a value that has not converted.
+// `OBJECT ENCODING` (#40) says `quicklist` once a list takes more than `list-max-listpack-size` allows
+// (8 KB by default, however many elements that are), and `listpack` before that. These are only names.
+// Here the lengths of the elements count. In Redis its listpack does, which is a few bytes more for each.
 // ---------------------------------------------------------------------------
 
-/// A LIST value (PR-5). Elements are stored in head-to-tail order in a `VecDeque`,
-/// with a running element-byte total for O(1) accounting and an O(1) encoding
-/// transition check. The transition threshold is the config default byte budget
-/// (`list-max-listpack-size`, default 8 KB); there is NO element-count cap for lists.
-/// A runtime-settable budget is a follow-up.
+/// A list. It knows what its elements take together, so nobody has to go through it for that.
 #[derive(Debug, Clone, Default)]
 pub struct ListVal {
     /// The elements in head (front) to tail (back) order.
@@ -187,14 +164,9 @@ pub struct ListVal {
     total_bytes: usize,
     /// What the allocations of the elements cost together, kept in lockstep as well.
     boxes: usize,
-    /// The one-way `quicklist` ENCODING RATCHET (#40, runtime `list-max-listpack-size`): latched
-    /// `true` once an edit crosses the LIVE `list-max-listpack-size` budget (byte tier and/or the
-    /// positive element-count cap), and NEVER reset (Redis's quicklist does not demote, and this
-    /// matches the one-way ratchet of the hash/set/zset types). Before this change the encoding was
-    /// recomputed byte-purely against the COMPILED 8 KB default on every read; the ratchet is what
-    /// makes a runtime `CONFIG SET list-max-listpack-size` affect FUTURE inserts only -- an existing
-    /// list keeps the encoding it had (its flag does not move until the next edit re-evaluates the
-    /// live budget). `force_quicklist` sets it for faithful reconstruction.
+    /// Whether this list says that it is a `quicklist`. It does from the edit on with which it becomes larger than
+    /// `list-max-listpack-size` allows at that time, until one that leaves no more than half of that (as in Redis since
+    /// 7.2). A `CONFIG SET` alone changes nothing about the lists that are there.
     quicklisted: bool,
 }
 
@@ -232,11 +204,7 @@ impl ListVal {
         array_bytes::<Box<[u8]>>(self.elems.capacity()) + boxes
     }
 
-    /// The encoding this list reports (#40): `quicklist` once the one-way [`Self::quicklisted`]
-    /// ratchet has latched, else `listpack`. The ratchet latches in a mutation when the edit crosses
-    /// the LIVE `list-max-listpack-size` budget, so the reported encoding is stable for an existing
-    /// list across a `CONFIG SET` (it only moves on the NEXT edit), matching Redis (existing keys
-    /// keep their encoding) and the hash/set/zset one-way ratchet.
+    /// The encoding this list reports (#40).
     #[must_use]
     pub fn encoding(&self) -> Encoding {
         if self.quicklisted {
@@ -246,12 +214,8 @@ impl ListVal {
         }
     }
 
-    /// Re-evaluate the one-way `quicklist` ratchet against the LIVE `list-max-listpack-size` after a
-    /// mutation: latch [`Self::quicklisted`] if the current `(total_bytes, len)` exceeds EITHER the
-    /// resolved byte budget OR (for the positive element-count form) the entry cap. Once latched it
-    /// never resets. At the default `-2` (8 KB byte budget, no count cap) this is the same single
-    /// byte compare it was before, now reading the live resolved budget.
-    fn maybe_ratchet_quicklist(&mut self, thresholds: &EncodingThresholds) {
+    /// To be called after an edit that adds something: is this list a `quicklist` now?
+    fn has_grown(&mut self, thresholds: &EncodingThresholds) {
         if self.quicklisted {
             return;
         }
@@ -261,11 +225,23 @@ impl ListVal {
         }
     }
 
-    /// Force the one-way `quicklist` form regardless of the current size (the faithful-reconstruction
-    /// seam, HA-7b): a wire/persist codec that rebuilds a list under the UNLIMITED thresholds (so no
-    /// transition fires during the rebuild) calls this when the recorded encoding was `quicklist`, so
-    /// the rebuilt object reproduces the source's encoding. `OBJECT ENCODING` is a pure function of
-    /// this flag. No effect on contents.
+    /// To be called after an edit that removes something: is this list a `listpack` again? And once three quarters of
+    /// its room are not used any more, it only keeps twice of what is used. So a queue that was long for a while does
+    /// not take the memory for that for ever.
+    fn has_shrunk(&mut self, thresholds: &EncodingThresholds) {
+        if self.quicklisted {
+            let (byte_budget, entry_cap) = thresholds.list_budget();
+            self.quicklisted =
+                self.total_bytes > byte_budget / 2 || self.elems.len() > entry_cap / 2;
+        }
+        let used = self.elems.len();
+        if self.elems.capacity() > 8 && used <= self.elems.capacity() / 4 {
+            self.elems.shrink_to(2 * used);
+        }
+    }
+
+    /// Make this list a `quicklist` whatever its size is, because it was one where the record comes from out of
+    /// which it is put together.
     pub fn force_quicklist(&mut self) {
         self.quicklisted = true;
     }
@@ -317,24 +293,26 @@ impl ListValue for ListVal {
     fn push_front(&mut self, elem: &[u8], thresholds: &EncodingThresholds) {
         self.count_in(elem.len());
         self.elems.push_front(elem.to_vec().into_boxed_slice());
-        self.maybe_ratchet_quicklist(thresholds);
+        self.has_grown(thresholds);
     }
 
     fn push_back(&mut self, elem: &[u8], thresholds: &EncodingThresholds) {
         self.count_in(elem.len());
         self.elems.push_back(elem.to_vec().into_boxed_slice());
-        self.maybe_ratchet_quicklist(thresholds);
+        self.has_grown(thresholds);
     }
 
-    fn pop_front(&mut self) -> Option<Vec<u8>> {
+    fn pop_front(&mut self, thresholds: &EncodingThresholds) -> Option<Vec<u8>> {
         let e = self.elems.pop_front()?;
         self.count_out(e.len());
+        self.has_shrunk(thresholds);
         Some(e.into_vec())
     }
 
-    fn pop_back(&mut self) -> Option<Vec<u8>> {
+    fn pop_back(&mut self, thresholds: &EncodingThresholds) -> Option<Vec<u8>> {
         let e = self.elems.pop_back()?;
         self.count_out(e.len());
+        self.has_shrunk(thresholds);
         Some(e.into_vec())
     }
 
@@ -355,8 +333,8 @@ impl ListValue for ListVal {
         let old = std::mem::replace(&mut self.elems[i], elem.to_vec().into_boxed_slice());
         self.count_out(old.len());
         self.count_in(elem.len());
-        // An overwrite that grew the bytes can cross the budget.
-        self.maybe_ratchet_quicklist(thresholds);
+        self.has_grown(thresholds);
+        self.has_shrunk(thresholds);
         true
     }
 
@@ -371,7 +349,7 @@ impl ListValue for ListVal {
         // predecessor rewrite), satisfying the cascade-free contract.
         self.elems.insert(at, elem.to_vec().into_boxed_slice());
         self.count_in(elem.len());
-        self.maybe_ratchet_quicklist(thresholds);
+        self.has_grown(thresholds);
         Some(self.elems.len())
     }
 
@@ -384,47 +362,57 @@ impl ListValue for ListVal {
         let at = self.elems.iter().position(|e| e.as_ref() == pivot)?;
         self.elems.insert(at + 1, elem.to_vec().into_boxed_slice());
         self.count_in(elem.len());
-        self.maybe_ratchet_quicklist(thresholds);
+        self.has_grown(thresholds);
         Some(self.elems.len())
     }
 
-    fn remove_matching(&mut self, count: i64, elem: &[u8]) -> usize {
-        let mut removed = 0usize;
-        if count >= 0 {
-            // count == 0 -> remove all; count > 0 -> at most `count`, head to tail.
-            let cap = if count == 0 {
-                usize::MAX
-            } else {
-                count as usize
-            };
-            let mut i = 0;
-            while i < self.elems.len() && removed < cap {
-                if self.elems[i].as_ref() == elem {
-                    let e = self.elems.remove(i).expect("index in range");
-                    self.count_out(e.len());
-                    removed += 1;
-                    // Do not advance `i`: the next element shifted into this slot.
-                } else {
-                    i += 1;
+    fn remove_matching(
+        &mut self,
+        count: i64,
+        elem: &[u8],
+        thresholds: &EncodingThresholds,
+    ) -> usize {
+        let most = match count.unsigned_abs() as usize {
+            0 => usize::MAX,
+            most => most,
+        };
+        // The elements that stay close up to the end at which the search begins. What goes gathers behind them.
+        let gone = if count >= 0 {
+            let (mut kept, mut seen) = (0, 0);
+            while seen < self.elems.len() && seen - kept < most {
+                if *self.elems[seen] != *elem {
+                    if kept < seen {
+                        self.elems.swap(kept, seen);
+                    }
+                    kept += 1;
                 }
+                seen += 1;
             }
+            kept..seen
         } else {
-            // count < 0 -> at most |count|, tail to head.
-            let cap = count.unsigned_abs() as usize;
-            let mut i = self.elems.len();
-            while i > 0 && removed < cap {
-                i -= 1;
-                if self.elems[i].as_ref() == elem {
-                    let e = self.elems.remove(i).expect("index in range");
-                    self.count_out(e.len());
-                    removed += 1;
+            let (mut kept, mut seen) = (self.elems.len(), self.elems.len());
+            while seen > 0 && kept - seen < most {
+                seen -= 1;
+                if *self.elems[seen] != *elem {
+                    kept -= 1;
+                    if seen < kept {
+                        self.elems.swap(seen, kept);
+                    }
                 }
             }
+            seen..kept
+        };
+        let removed = gone.len();
+        self.elems.drain(gone);
+        self.total_bytes -= removed * elem.len();
+        self.boxes -= removed * allocated_size(elem.len());
+        if removed > 0 {
+            self.has_shrunk(thresholds);
         }
         removed
     }
 
-    fn trim(&mut self, start: i64, stop: i64) {
+    fn trim(&mut self, start: i64, stop: i64, thresholds: &EncodingThresholds) {
         let keep = self.resolve_range(start, stop);
         if keep.is_empty() {
             self.elems.clear();
@@ -444,6 +432,7 @@ impl ListValue for ListVal {
                 self.count_out(e.len());
             }
         }
+        self.has_shrunk(thresholds);
     }
 
     fn range(&self, start: i64, stop: i64) -> Vec<Vec<u8>> {
@@ -2239,12 +2228,12 @@ mod tests {
         assert_eq!(l.len(), 3);
         assert_eq!(l.get(0), Some(b"z".to_vec()));
         assert_eq!(l.get(-1), Some(b"b".to_vec()));
-        assert_eq!(l.pop_front(), Some(b"z".to_vec()));
-        assert_eq!(l.pop_back(), Some(b"b".to_vec()));
+        assert_eq!(l.pop_front(TH), Some(b"z".to_vec()));
+        assert_eq!(l.pop_back(TH), Some(b"b".to_vec()));
         assert_eq!(l.len(), 1);
-        assert_eq!(l.pop_front(), Some(b"a".to_vec()));
+        assert_eq!(l.pop_front(TH), Some(b"a".to_vec()));
         assert!(l.is_empty());
-        assert_eq!(l.pop_front(), None);
+        assert_eq!(l.pop_front(TH), None);
     }
 
     #[test]
@@ -2283,13 +2272,13 @@ mod tests {
             ]
         );
         // remove_matching count<0 (tail->head): remove the LAST 'a' -> index 5 gone.
-        assert_eq!(l.remove_matching(-1, b"a"), 1);
+        assert_eq!(l.remove_matching(-1, b"a", TH), 1);
         assert_eq!(l.get(0), Some(b"a".to_vec())); // head 'a' survives
         // trim to [1, 2].
-        l.trim(1, 2);
+        l.trim(1, 2, TH);
         assert_eq!(l.range(0, -1), vec![b"X".to_vec(), b"b".to_vec()]);
         // trim to empty.
-        l.trim(5, 10);
+        l.trim(5, 10, TH);
         assert!(l.is_empty());
     }
 
@@ -2322,11 +2311,12 @@ mod tests {
         let big = vec![b'q'; DEFAULT_LIST_MAX_LISTPACK_SIZE_BYTES + 1];
         l.push_back(&big, TH);
         assert_eq!(l.encoding(), Encoding::QuickList);
-        // The transition is ONE-WAY (#40 runtime-threshold ratchet, matching Redis's quicklist
-        // and the hash/set/zset types): popping the big element back off does NOT demote -- the
-        // list STAYS `quicklist` (the ratchet latched on the push that crossed the budget).
-        assert_eq!(l.pop_back(), Some(big));
-        assert_eq!(l.encoding(), Encoding::QuickList);
+        // With no more than half of the budget it is a listpack again.
+        let half = DEFAULT_LIST_MAX_LISTPACK_SIZE_BYTES / 2;
+        assert!(l.set(1, &big[..half], TH));
+        assert_eq!(l.encoding(), Encoding::QuickList, "one byte more");
+        assert!(l.set(1, &big[1..half], TH));
+        assert_eq!(l.encoding(), Encoding::ListPack);
 
         // There is NO element-count cap for lists (Redis -2 negative fill: count
         // unlimited). MANY small elements that stay UNDER the byte budget remain
@@ -2360,6 +2350,101 @@ mod tests {
         );
     }
 
+    /// A list of these elements. In the ring behind it they go across its end if `turned` is not 0.
+    fn list_of(elems: &[&[u8]], turned: usize) -> ListVal {
+        let mut list = ListVal::new();
+        for elem in elems.iter().chain(&elems[..turned]) {
+            list.push_back(elem, TH);
+        }
+        for elem in elems[..turned].iter().rev() {
+            list.pop_back(TH);
+            list.pop_front(TH);
+            list.push_front(elem, TH);
+        }
+        list
+    }
+
+    #[test]
+    fn what_lrem_leaves_is_what_a_simple_list_leaves() {
+        let mut state = 7u64;
+        let mut below = |n: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % n
+        };
+        let names: [&[u8]; 4] = [
+            b"a",
+            b"bb",
+            b"",
+            b"a much longer one, and so with a box of another size",
+        ];
+        let mut whole = 0;
+        for _ in 0..20_000 {
+            let mut left: Vec<&[u8]> = (0..below(24)).map(|_| names[below(4) as usize]).collect();
+            let mut list = list_of(&left, below(left.len() as u64 + 1) as usize);
+            assert_eq!(list.range(0, -1), left);
+            let (elem, count) = (names[below(4) as usize], below(9) as i64 - 4);
+            let mut most = if count == 0 { 24 } else { count.unsigned_abs() };
+            let mut stays = |other: &&[u8]| {
+                let goes = *other == elem && most > 0;
+                most -= u64::from(goes);
+                !goes
+            };
+            let before = left.len();
+            if count < 0 {
+                left.reverse();
+                left.retain(&mut stays);
+                left.reverse();
+            } else {
+                left.retain(&mut stays);
+            }
+            assert_eq!(list.remove_matching(count, elem, TH), before - left.len());
+            assert_eq!(list.range(0, -1), left, "LREM {count} {elem:?}");
+            assert_eq!(list.boxes, list.count_boxes());
+            assert_eq!(list.total_bytes, left.iter().map(|elem| elem.len()).sum());
+            whole += usize::from(left.is_empty() && before > 0);
+        }
+        assert!(whole > 100, "sometimes nothing is left: {whole}");
+    }
+
+    /// If each match moved the elements behind it, this would take many minutes.
+    #[test]
+    fn lrem_moves_each_element_of_a_large_list_once() {
+        for count in [0, i64::MIN] {
+            let mut list = ListVal::new();
+            for _ in 0..2_000_000 {
+                list.push_back(b"x", TH);
+                list.push_back(b"y", TH);
+            }
+            assert_eq!(list.remove_matching(count, b"x", TH), 2_000_000);
+            assert_eq!(list.len(), 2_000_000);
+            assert_eq!(list.get(0), Some(b"y".to_vec()));
+        }
+    }
+
+    #[test]
+    fn a_list_that_has_become_short_gives_its_room_back() {
+        let ways: [fn(&mut ListVal); 4] = [
+            |list| while list.len() > 9 && list.pop_front(TH).is_some() {},
+            |list| while list.len() > 9 && list.pop_back(TH).is_some() {},
+            |list| assert_eq!(list.remove_matching(0, b"x", TH), 9_991),
+            |list| list.trim(0, 8, TH),
+        ];
+        for way in ways {
+            let mut list = ListVal::new();
+            for i in 0..10_000 {
+                list.push_back(if i % 1_112 == 0 { b"y" } else { b"x" }, TH);
+            }
+            let room = list.elems.capacity();
+            assert!(room >= 10_000);
+            way(&mut list);
+            assert_eq!(list.len(), 9);
+            assert!(list.elems.capacity() <= 36, "{}", list.elems.capacity());
+            assert_eq!(list.encoding(), Encoding::ListPack);
+        }
+    }
+
     #[test]
     fn listval_element_bytes_tracks_edits() {
         let mut l = ListVal::new();
@@ -2368,9 +2453,9 @@ mod tests {
         assert_eq!(l.total_bytes, 5);
         l.set(0, b"DEFG", TH); // de(2) -> DEFG(4): +2
         assert_eq!(l.total_bytes, 7);
-        l.pop_back(); // -3
+        l.pop_back(TH); // -3
         assert_eq!(l.total_bytes, 4);
-        l.remove_matching(0, b"DEFG"); // -4
+        l.remove_matching(0, b"DEFG", TH); // -4
         assert_eq!(l.total_bytes, 0);
         assert!(l.is_empty());
     }

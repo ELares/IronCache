@@ -617,9 +617,10 @@ mod tests {
             (zset(3), Encoding::ListPack),
             (zset(200), Encoding::SkipList),
         ];
-        // They keep their form when they shrink.
+        // They keep their form when they shrink, a list as long as it takes more than half of what a listpack may.
         let mut small = list(vec![vec![b'z'; 16 * 1024]; 2]);
-        small.as_list_mut().unwrap().trim(0, 0);
+        let thresholds = EncodingThresholds::defaults();
+        small.as_list_mut().unwrap().trim(0, 0, &thresholds);
         samples.push((small, Encoding::QuickList));
         let mut small = hash(600);
         for name in &names(600)[2..] {

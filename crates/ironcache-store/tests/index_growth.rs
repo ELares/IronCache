@@ -67,13 +67,13 @@ fn single_slot_heavy_growth_keeps_every_key_readable() {
 
 #[test]
 fn scan_spans_forced_single_slot_growth_and_returns_every_initial_key() {
-    // The split-mid-SCAN analog of keyspace.rs's forced-resize test: start a scan over a
-    // small set, then insert enough keys mid-flight to force heavy index growth in the
+    // The split-mid-SCAN analog of keyspace.rs's forced-resize test: start a scan over some
+    // keys, then insert enough keys mid-flight to force heavy index growth in the
     // ONE table the scan is walking. Every key present throughout must be returned at
     // least once: the cursor names a place in the order of the hashes, so physical record
     // movement (dash splits / hashbrown rehash) must not skip.
     let mut s = single_slot_store();
-    let initial: Vec<Vec<u8>> = (0..16).map(|i| format!("s:{i}").into_bytes()).collect();
+    let initial: Vec<Vec<u8>> = (0..600).map(|i| format!("s:{i}").into_bytes()).collect();
     for k in &initial {
         set(&mut s, k);
     }
@@ -86,8 +86,10 @@ fn scan_spans_forced_single_slot_growth_and_returns_every_initial_key() {
             seen.insert(k.to_vec());
         }
         if !grown {
-            // 2900 inserts into the one table mid-scan: many splits + doublings.
-            for i in 100..3000 {
+            // A step takes a whole segment, so with too few keys the first one would be the last.
+            assert!(!next.is_start());
+            // 5400 inserts into the one table mid-scan: many splits + doublings.
+            for i in 600..6000 {
                 set(&mut s, format!("s:{i}").as_bytes());
             }
             grown = true;

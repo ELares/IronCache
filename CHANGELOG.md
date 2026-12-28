@@ -250,6 +250,11 @@ these three:
   copied).
 - An `HSET` with 100,000 new fields took 41 seconds, and now takes well under one. `SADD` and `ZADD`
   were like that, too.
+- `LREM` moved the rest of the list for each element that it removed. Every second one of 100,000 took
+  240 ms, and now takes one.
+- A list that had become short kept the memory from the time when it was long (2 MB for 10 elements that
+  are left of 100,000), and said that it was a `quicklist`. Now it gives the memory back, and is a
+  `listpack` again, as in Redis.
 - Large sets, hashes and sorted sets take 40 to 55 % less memory, and no longer stop their shard for
   25 to 40 ms when their table grows (ADR-0048).
 - Every step of a `SCAN` sorted all keys of the shard, and `KEYS`, `CLUSTER COUNTKEYSINSLOT` and

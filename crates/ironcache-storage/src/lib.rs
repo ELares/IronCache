@@ -700,11 +700,12 @@ pub trait ListValue {
     /// for the `thresholds` contract.
     fn push_back(&mut self, elem: &[u8], thresholds: &EncodingThresholds);
 
-    /// Remove and return the head element (LPOP), or `None` if the list is empty.
-    fn pop_front(&mut self) -> Option<Vec<u8>>;
+    /// Remove and return the head element (LPOP), or `None` if the list is empty. A `quicklist` that has become short is a
+    /// `listpack` again, and `thresholds` say what is short. The same goes for everything below that removes elements.
+    fn pop_front(&mut self, thresholds: &EncodingThresholds) -> Option<Vec<u8>>;
 
     /// Remove and return the tail element (RPOP), or `None` if the list is empty.
-    fn pop_back(&mut self) -> Option<Vec<u8>>;
+    fn pop_back(&mut self, thresholds: &EncodingThresholds) -> Option<Vec<u8>>;
 
     /// The element count (LLEN).
     fn len(&self) -> usize;
@@ -722,8 +723,8 @@ pub trait ListValue {
 
     /// Overwrite the element at signed Redis `index` with `elem` (LSET). Returns
     /// `true` on success, `false` if the index is out of range (the command layer
-    /// maps `false` to the index-out-of-range error). `thresholds`: see [`Self::push_front`]
-    /// (an overwrite that grows the element bytes can cross the listpack budget).
+    /// maps `false` to the index-out-of-range error). `thresholds`: the list can become longer
+    /// ([`Self::push_front`]) or shorter ([`Self::pop_front`]) by it.
     fn set(&mut self, index: i64, elem: &[u8], thresholds: &EncodingThresholds) -> bool;
 
     /// Insert `elem` immediately BEFORE the first element equal to `pivot` (LINSERT
@@ -748,14 +749,19 @@ pub trait ListValue {
 
     /// Remove up to `count` elements equal to `elem` (LREM). `count > 0` removes
     /// from head to tail, `count < 0` from tail to head, `count == 0` removes all
-    /// matches. Returns the number removed.
-    fn remove_matching(&mut self, count: i64, elem: &[u8]) -> usize;
+    /// matches. Returns the number removed. However many that are, each of the others is moved at most once.
+    fn remove_matching(
+        &mut self,
+        count: i64,
+        elem: &[u8],
+        thresholds: &EncodingThresholds,
+    ) -> usize;
 
     /// Trim the list to the inclusive signed range `[start, stop]` (LTRIM). Indices
     /// are normalized Redis-identically (negative from the tail, clamped to bounds);
     /// an empty resulting range removes every element (the store then deletes the
     /// key).
-    fn trim(&mut self, start: i64, stop: i64);
+    fn trim(&mut self, start: i64, stop: i64, thresholds: &EncodingThresholds);
 
     /// The elements in the inclusive signed range `[start, stop]` (LRANGE), in head
     /// -to-tail order. Out-of-range / inverted ranges yield an empty vector.

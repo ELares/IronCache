@@ -129,8 +129,9 @@ fn an_edit_in_place_is_told_once() {
             let RmwEntry::OccupiedMut(mut entry) = entry else {
                 panic!("the list is there")
             };
+            let th = entry.thresholds();
             let list = entry.as_list_mut().expect("it is a list");
-            assert!(list.pop_front().is_some());
+            assert!(list.pop_front(&th).is_some());
             RmwStep {
                 action: RmwAction::Mutated,
                 expire: ExpireWrite::Unchanged,

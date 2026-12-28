@@ -76,8 +76,10 @@ are the three types. `rows.rs` is a list or a table of members, for sets and has
     `set-max-listpack-entries` members or one that is longer than
     `set-max-listpack-value`. Then it is a `hashtable` [redis-set-encodings-thresholds].
   - A sorted set is a `listpack` or a `skiplist` [redis-zset-max-listpack-entries-128].
-- Which of them it is only changes in this direction, also if members are removed. The
-  thresholds count when a member is added, or a field gets another value.
+- An `intset`, a `hashtable` and a `skiplist` never become what they were before, also if
+  members are removed. (A `listpackex` without deadlines is a `listpack` again. In Redis it
+  stays a `listpackex`.) The thresholds count when a member is added, or a field gets
+  another value.
 - What it says of itself and what it is are two things. A `hashtable` or a `skiplist`
   with up to 32 members is still a list, because going through 32 of them takes no
   longer than finding one in a table. It gets its table with the 33rd, and gives it up
@@ -109,8 +111,8 @@ are the three types. `rows.rs` is a list or a table of members, for sets and has
   type and for the table (`set.rs`, `fields.rs`, `zset.rs`, `members.rs`).
 - What a collection says it costs is what the allocator has handed out, to the byte
   (`tests/memory_count.rs`).
-- `OBJECT ENCODING` is that of a real Redis at every threshold (`tests/differential.rs`,
-  #97/#98).
+- `OBJECT ENCODING` is that of a real Redis on both sides of every threshold
+  (`tests/differential.rs`, #97/#98).
 
 ## References
 

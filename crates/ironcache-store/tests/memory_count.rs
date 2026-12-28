@@ -397,14 +397,14 @@ fn edit(
                 match rng.below(10) {
                     0..=2 => list.push_front(&elem, &th),
                     3..=4 => list.push_back(&elem, &th),
-                    5 => drop(list.pop_front()),
-                    6 => drop(list.pop_back()),
+                    5 => drop(list.pop_front(&th)),
+                    6 => drop(list.pop_back(&th)),
                     7 => drop(list.set(at, &elem, &th)),
-                    8 => drop(list.remove_matching(at.signum(), &elem)),
+                    8 => drop(list.remove_matching(at.signum(), &elem, &th)),
                     _ => match rng.below(3) {
                         0 => drop(list.insert_before(&rng.element(), &elem, &th)),
                         1 => drop(list.insert_after(&rng.element(), &elem, &th)),
-                        _ => list.trim(rng.below(3) as i64, -1 - rng.below(3) as i64),
+                        _ => list.trim(rng.below(3) as i64, -1 - rng.below(3) as i64, &th),
                     },
                 }
             }
@@ -581,7 +581,7 @@ fn a_large_collection_is_counted_exactly() {
                     for i in 0..n {
                         list.push_back(text(i).as_bytes(), th);
                     }
-                    list.trim(if thin { n as i64 / 2 } else { 0 }, -1);
+                    list.trim(if thin { n as i64 / 2 } else { 0 }, -1, th);
                 },
             );
             assert_eq!(real, used, "a list of {n}, thinned out: {thin}");

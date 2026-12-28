@@ -46,8 +46,10 @@ it does not decide the representation.
 
 - A value converts at the moment when something is added that goes over a
   threshold (ADR-0018), and hashes, sets and sorted sets never convert back.
-  So another threshold never changes the name of a value that is there, and two
-  keys with the same members can report different names, as in Redis (ADR-0009).
+  A list does when something is removed and what is left is no more than half of
+  what is allowed (LIST_LARGE.md). So another threshold alone never changes the
+  name of a value that is there, and two keys with the same members can report
+  different names, as in Redis (ADR-0009).
 - A hash, set or sorted set remembers that it has converted. What it is made of
   is another question: a `hashtable` or `skiplist` with a few members is a list
   of them, as a `listpack` is (COLLECTIONS.md).
@@ -57,11 +59,10 @@ it does not decide the representation.
 - DEBUG OBJECT emits a line with `encoding:<name>` from the same function above,
   so OBJECT ENCODING and DEBUG OBJECT always agree on the name. Fields IronCache
   can compute honestly are synthesized: `serializedlength` from the value's
-  encoded byte size, and for `quicklist` keys `ql_nodes` (the live chunk count)
-  and `ql_avg_node` (elements per chunk), both derived from IronCache's chunking
-  (#135) rather than a Redis node count [redis-quicklist-node-32-bytes]. Fields
-  that name a Redis-internal IronCache does not have are omitted rather than
-  emitted as fabricated zeros, so no test asserts on an invented internal.
+  encoded byte size. Fields that name a Redis-internal IronCache does not have
+  are omitted rather than emitted as fabricated zeros, so no test asserts on an
+  invented internal. `ql_nodes` and `ql_avg_node` of a `quicklist` are among
+  them: there are no nodes (LIST_LARGE.md).
 
 ### assert_encoding wiring and rejected alternatives
 
@@ -77,8 +78,8 @@ it does not decide the representation.
 
 - The exact embstr-vs-raw byte boundary (the inline-value threshold shared with
   #111), and whether any string ever reports `raw` below it.
-- Which DEBUG OBJECT fields beyond serializedlength/ql_nodes/ql_avg_node are
-  load-bearing for the target suites, surfaced as #95 enumerates them.
+- Which DEBUG OBJECT fields beyond serializedlength are load-bearing for the
+  target suites, surfaced as #95 enumerates them.
 - Whether a native-name introspection command is worth adding for debugging
   (separate verb, never OBJECT ENCODING).
 
@@ -90,8 +91,6 @@ it does not decide the representation.
   name does not change when only thresholds are reconfigured (property test).
 - assert_encoding passes against IronCache across the size ladder and at every
   conversion boundary [valkey-assert-encoding-vocab] (#95/#97/#98).
-- A `quicklist` key returns a plausible ql_nodes derived from IronCache chunking
-  [redis-quicklist-node-32-bytes] (#135).
 
 ## References
 

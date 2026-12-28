@@ -80,8 +80,9 @@ fn lpop(store: &mut ShardStore, key: &[u8]) -> Option<Vec<u8>> {
             reply: None,
         },
         RmwEntry::OccupiedMut(mut o) => {
+            let th = o.thresholds();
             let list = o.as_list_mut().expect("list");
-            let popped = list.pop_front();
+            let popped = list.pop_front(&th);
             let action = if list.is_empty() {
                 RmwAction::Delete
             } else {
@@ -107,8 +108,9 @@ fn lrem(store: &mut ShardStore, key: &[u8], count: i64, elem: &[u8]) -> usize {
             reply: 0,
         },
         RmwEntry::OccupiedMut(mut o) => {
+            let th = o.thresholds();
             let list = o.as_list_mut().expect("list");
-            let n = list.remove_matching(count, &e);
+            let n = list.remove_matching(count, &e, &th);
             let action = if list.is_empty() {
                 RmwAction::Delete
             } else {
@@ -163,13 +165,14 @@ fn encoding_of(store: &mut ShardStore, key: &[u8]) -> String {
 fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
     // A seeded LCG (deterministic; no std::time / no rand crate, ADR-0003) drives a
     // mix of LPUSH/RPUSH/LPOP/LREM/LSET on a SINGLE key, and we assert used_memory
-    // equals a from-scratch recount of the store after every op, INCLUDING
-    // across the listpack->quicklist transition (the elements grow past the 8 KB
-    // budget). The store measures the delta itself (it does not trust the handler),
+    // equals a from-scratch recount of the store after every op, also while the list
+    // becomes a quicklist (its elements take more than 8 KB together) and a listpack
+    // again. The store measures the delta itself (it does not trust the handler),
     // so this pins the measure-before/after-delta + re-account mechanism.
     let key = b"L";
     let mut store = ShardStore::new(1);
     let mut model: Vec<Vec<u8>> = Vec::new();
+    let mut was_a = [0; 2];
 
     let mut state: u64 = 0x1234_5678_9abc_def0;
     let mut next = || {
@@ -186,13 +189,13 @@ fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
         match op {
             0 => {
                 // LPUSH a variable-length element (so total bytes cross 8 KB).
-                let len = (next() % 200) as usize;
+                let len = (next() % 800) as usize;
                 let elem = vec![b'a' + (next() % 26) as u8; len];
                 lpush(&mut store, key, &elem);
                 model.insert(0, elem);
             }
             1 => {
-                let len = (next() % 200) as usize;
+                let len = (next() % 800) as usize;
                 let elem = vec![b'a' + (next() % 26) as u8; len];
                 rpush(&mut store, key, &elem);
                 model.push(elem);
@@ -255,7 +258,9 @@ fn mutated_tracks_used_memory_exactly_across_a_random_sequence() {
             !model.is_empty(),
             "key presence tracks non-empty model"
         );
+        was_a[usize::from(encoding_of(&mut store, key) == "quicklist")] += 1;
     }
+    assert!(was_a.iter().all(|&times| times > 500), "{was_a:?}");
 }
 
 #[test]
@@ -459,32 +464,20 @@ fn seeded_list_workload_replays_identically() {
     assert_eq!(a.2, b.2, "list contents replay identically");
 }
 
+/// As in Redis since 7.2 (`listTypeTryConvertQuicklist`).
 #[test]
-fn list_quicklist_transition_is_one_way_and_does_not_demote() {
-    // Build a list that crosses the BYTE budget (-> quicklist), then shrink it well below the
-    // budget and confirm it STAYS quicklist. The #40 runtime-`list-max-listpack-size` ratchet is
-    // ONE-WAY (it latches on the edit that crosses the budget and never resets), matching Redis's
-    // quicklist (which does not demote) and the hash/set/zset encoding ratchets. The budget is read
-    // LIVE at each growing edit, so a `CONFIG SET list-max-listpack-size` affects FUTURE inserts.
+fn a_quicklist_is_a_listpack_again_when_it_takes_half_of_the_budget() {
     let key = b"t";
     let mut store = ShardStore::new(1);
     let chunk = vec![b'y'; 100];
-    // Enough 100-byte chunks to cross 8 KB (with a margin).
-    let budget_chunks = DEFAULT_LIST_MAX_LISTPACK_SIZE_BYTES / chunk.len();
-    let pushes = budget_chunks + 5;
-    for _ in 0..pushes {
+    let fits = DEFAULT_LIST_MAX_LISTPACK_SIZE_BYTES / chunk.len();
+    for _ in 0..=fits {
+        assert_ne!(encoding_of(&mut store, key), "quicklist");
         rpush(&mut store, key, &chunk);
     }
-    assert_eq!(encoding_of(&mut store, key), "quicklist");
-
-    // Pop chunks until well under the byte budget (~half the budget worth remaining).
-    let pops = pushes - budget_chunks / 2;
-    for _ in 0..pops {
+    for _ in fits / 2..=fits {
+        assert_eq!(encoding_of(&mut store, key), "quicklist");
         lpop(&mut store, key);
     }
-    assert_eq!(
-        encoding_of(&mut store, key),
-        "quicklist",
-        "the quicklist ratchet is one-way: shrinking below the budget does NOT demote (Redis parity)"
-    );
+    assert_eq!(encoding_of(&mut store, key), "listpack");
 }
