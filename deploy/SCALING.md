@@ -12,9 +12,9 @@ yanks a Raft voter**. This document is the runbook for doing it correctly.
 
 The single most important rule:
 
-> **Never change the replica count of a running cluster with `kubectl scale`,
-> HPA, or a bare `helm upgrade --set replicas=N`. Horizontal membership changes
-> are a deliberate, multi-step, operator-supervised procedure -- not a knob.**
+> **Never change the replica count of a running cluster with `kubectl scale` or an
+> HPA. `helm upgrade` with more `replicas` is only the first step of growing, and with
+> fewer the last one of shrinking. The steps in between need somebody who watches them.**
 
 The strongest recommendation in this document: **size the cluster correctly at
 install time**, and when you outgrow it prefer standing up a new, correctly-sized
@@ -131,7 +131,7 @@ If you must grow in place and accept the manual steps and risks:
 5. **Reconcile the rendered topology** (section 5) so a future re-provision does
    not fall back to the old layout.
 
-**Gaps to be aware of (all pending the planned operator):** (a) a new pod takes no part
+**Gaps to be aware of:** (a) a new pod takes no part
 until somebody lets it in; (b) it gets no slots until somebody sends `REBALANCE APPLY`; (c) all
 of this is tested with real processes, but not on Kubernetes, so exercise it in staging.
 
@@ -231,11 +231,11 @@ slots is another matter: the chart does not set up replicas, so that is gone.
 2. **If you did reshard, reconcile the source.** Re-render the topology so its
    slot ranges match live `CLUSTER SLOTS`, and commit that to your values / GitOps
    source before any re-provision.
-3. **Adopt an operator (planned).** The durable fix is a controller that owns the
+3. **An operator.** The durable fix is a controller that owns the
    slot map, reconciles desired vs. live membership, and drives
    MEET / REBALANCE / SETSLOT / FORGET
-   automatically -- so `replicas` becomes a safe declarative intent again. This is
-   the P2 operator track in `deploy/K8S_READINESS_PLAN.md`.
+   automatically -- so `replicas` becomes a safe declarative intent again. Nobody has
+   written one yet ([KUBERNETES.md](KUBERNETES.md#what-the-chart-cant-do)).
 
 ---
 
@@ -274,6 +274,5 @@ Online scale-out and scale-in are **manual, operator-supervised** procedures
 today: the Raft primitives (MEET / REBALANCE APPLY / MIGRATESLOTS / FORGET) work, and are
 tested one after the other, but not on Kubernetes, and nobody but you sends them. When in
 doubt, prefer standing up a correctly-sized new cluster
-and migrating clients. See `deploy/K8S_READINESS_PLAN.md` for the broader
-operational picture and the planned operator that will make declarative scaling
-safe.
+and migrating clients. [KUBERNETES.md](KUBERNETES.md) says what the chart does by itself and what
+it can't do.

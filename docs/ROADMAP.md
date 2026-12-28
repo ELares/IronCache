@@ -8,12 +8,18 @@ reflects it via the **Implementation Readiness** milestone (the critical-path
 gate), the `wave:0..3` labels (sequence), and the `critical-path` label (the
 thin first slice). The tracking issue is the EPIC-linked companion to this doc.
 
-**Status:** the thin vertical slice and Waves 1 to 3 below are now implemented
-(the engine and all core data types, transactions, pub/sub, persistence, security,
-and the opt-in Raft cluster), along with later tooling (a separate monitoring
-console and a verified data-safe `ironcache upgrade`). This document is retained
+**Status:** the thin vertical slice, Wave 1, and what Waves 2 and 3 say about data
+types, transactions, pub/sub, persistence, security and clusters are implemented, along
+with later tooling (a separate monitoring console and a verified data-safe
+`ironcache upgrade`). **Not built**, although it is listed below: compression
+(#52 to #56), defragmentation (#43), the durable log (#63), the warm restart from
+mapped memory (#62), values on an SSD (#64 to #67), encryption of the files (#143), the
+admission filter for eviction (#49), failure detection by gossip (#74), replication by
+Raft (#78), active-active (#79), the AI advisor (#87 to #93, #126, #153, #154), geo commands (#133),
+and the tests with Jepsen (#99) and over days (#161). This document is retained
 as the planning and sequencing record; see the top-level
-[README](../README.md) for the current feature set.
+[README](../README.md) for the current feature set, and
+[PRODUCTION_READINESS.md](PRODUCTION_READINESS.md) for what is tested.
 
 ## The thin vertical slice (first running binary)
 

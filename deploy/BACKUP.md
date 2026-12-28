@@ -311,5 +311,4 @@ kept in a folder in the `data_dir`. Stop the server with `SHUTDOWN NOSAVE`, dele
   code. See `deploy/helm/ironcache/values.yaml` and `docs/UPGRADE.md`.
 
 Related: `deploy/SCALING.md` (resize safety), `docs/UPGRADE.md` (rolling upgrades),
-`deploy/K8S_READINESS_PLAN.md` (the broader operational picture and the planned
-operator).
+`deploy/KUBERNETES.md` (what the chart does, and why).
