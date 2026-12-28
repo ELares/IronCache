@@ -19,8 +19,9 @@ reports via `COMMAND COUNT`; the registry is `CLIENT_COMMAND_NAMES` in
 `crates/ironcache-server/src/command_spec.rs`) across all the core
 data types, transactions, pub/sub with keyspace notifications, blocking commands,
 on-disk persistence, and an opt-in Raft-governed multi-node cluster with replication,
-automatic failover, and online slot migration. It is exercised by 2,600+ in-tree
-tests, a differential harness that proves byte-for-byte RESP parity against
+automatic failover, and online slot migration. It does not have Lua scripts, streams, geo
+commands or modules ([the whole list](docs/COMMAND_COVERAGE.md#what-is-missing)). It is
+exercised by 3,200+ in-tree tests, a harness that compares its replies with those of a real
 `redis-server`, and a real client-driver matrix (redis-py, go-redis, ioredis) in both
 single-node and cluster mode.
 
@@ -35,7 +36,7 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 
 ### Wire protocol and data types
 
-- **RESP2 and RESP3**, negotiated by `HELLO`, with the verbatim Redis error catalog.
+- **RESP2 and RESP3**, negotiated by `HELLO`, with the error texts of Redis.
 - **Strings and numerics**: GET/SET (with the full option set), GETSET, GETDEL,
   GETEX, SETEX/PSETEX/SETNX, APPEND, STRLEN, GETRANGE/SETRANGE/SUBSTR,
   INCR/DECR/INCRBY/DECRBY/INCRBYFLOAT, MGET/MSET/MSETNX.
@@ -44,7 +45,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 - **Lists**: LPUSH/RPUSH(/X), LPOP/RPOP, LRANGE, LINDEX, LSET, LINSERT, LREM, LTRIM,
   LPOS, LMOVE/RPOPLPUSH, LMPOP.
 - **Hashes**: HSET/HMSET/HSETNX, HGET/HMGET/HGETALL/HKEYS/HVALS, HDEL, HLEN, HEXISTS,
-  HSTRLEN, HINCRBY/HINCRBYFLOAT, HRANDFIELD, HSCAN.
+  HSTRLEN, HINCRBY/HINCRBYFLOAT, HRANDFIELD, HSCAN, HGETEX, HSETEX, HGETDEL, and a TTL for
+  each field (HEXPIRE and its relatives).
 - **Sets**: SADD/SREM, SMEMBERS, SISMEMBER/SMISMEMBER, SCARD, SPOP, SRANDMEMBER,
   SMOVE, SINTER/SUNION/SDIFF (and the STORE + CARD variants), SSCAN.
 - **Sorted sets**: ZADD, ZREM, ZSCORE/ZMSCORE, ZRANK/ZREVRANK, ZINCRBY, ZCARD,
@@ -54,7 +56,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 - **Bitmaps**: SETBIT/GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD/BITFIELD_RO.
 - **HyperLogLog**: PFADD, PFCOUNT, PFMERGE (Redis-compatible dense representation).
 - **Generic keyspace**: DEL/UNLINK, EXISTS, TYPE, KEYS, SCAN, DBSIZE, RANDOMKEY,
-  RENAME/RENAMENX, COPY, MOVE, SWAPDB, TOUCH, FLUSHDB/FLUSHALL, OBJECT, SORT/SORT_RO.
+  RENAME/RENAMENX, COPY, MOVE, SWAPDB, TOUCH, FLUSHDB/FLUSHALL, OBJECT, SORT/SORT_RO,
+  DUMP/RESTORE (in the format of Redis).
 
 ### Transactions, pub/sub, and blocking
 
@@ -68,12 +71,15 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   is set.
 - **Blocking commands**: BLPOP/BRPOP, BLMOVE/BRPOPLPUSH, BLMPOP, BZPOPMIN/BZPOPMAX,
   BZMPOP, and WAIT, on any keys of a node.
+- **Client-side caching**: CLIENT TRACKING with all modes of Redis 7.4. Clients hear of every
+  change of what they have read, whoever makes it.
 
 ### Architecture
 
-- **Thread-per-core, shared-nothing**: each shard is owned by one pinned core and
-  mutated by it alone, so there are no hot-path locks. Rust ownership makes the "one
-  core owns one shard" rule a compile-time guarantee.
+- **Thread-per-core, shared-nothing**: there is one shard for each core, with a thread of its
+  own. Only this thread touches the data of the shard, so there are no hot-path locks. Rust
+  ownership makes that rule a compile-time guarantee. The operating system decides on which
+  core a thread runs; `taskset` can pin the whole server.
 - **One acceptor** that gives the connections to the shards in turn, with a cross-shard
   coordinator for multi-key, whole-keyspace, and pub/sub commands.
 - **A swappable Runtime seam**: the data path is written against a `Runtime` trait,
@@ -87,6 +93,9 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   [Benchmarks](#benchmarks)), at throughput parity. The SwissTable arm stays built
   and CI-gated behind the `hashbrown-index` build feature, so the flip is
   reversible.
+- **Large collections do not stop a shard**: a sorted set knows the rank of its members, sets
+  and hashes grow in small steps, and a command that asks for a part of a collection only
+  looks at that part (ADR-0047, ADR-0048).
 - **Eviction**: a `maxmemory` ceiling with a configurable policy (default
   `allkeys-lru`).
 
@@ -133,23 +142,22 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   leader and relays the commit).
 - **Split-brain fence**: slot ownership moves only through the committed Raft log, and
   every change bumps a monotonic config epoch, so there is never a committed state
-  with two owners of a slot. The failure-prone paths are proven in a deterministic
-  simulation over thousands of seeded partition/crash/heal timelines, exercised over
-  real TCP loopback, and validated end to end on a live multi-process AWS cluster.
+  with two owners of a slot. The paths that fail most easily are tested in a deterministic
+  simulation over thousands of seeded partition/crash/heal timelines, and with clusters of
+  real server processes that are killed, stopped and cut off.
 
-The default single-node and static-topology paths are **byte-unchanged** when
-clustering is off; a node run without `cluster_mode = "raft"` pays zero new hot-path
-cost. See [Clustering and high availability](docs/design/) and `DEPLOY.md` for the
-full contract.
+Without `cluster_mode = "raft"` none of this runs. `DEPLOY.md` and the
+[design records](docs/design/) have the details.
 
 ### Security
 
 - **AUTH / requirepass**, stored as a SHA-256 digest **at rest** (never plaintext)
   and compared in constant time.
-- **Full ACL**: per-user enable/disable, password rules, command and category rules
-  (`+@read`, `-@dangerous`, ...), key patterns, and channel patterns, via
+- **ACL**: per-user enable/disable, password rules, command and category rules
+  (`+@read`, `-@dangerous`, `+config|get`, ...), key patterns, and channel patterns, via
   `ACL SETUSER/GETUSER/DELUSER/LIST/USERS/CAT/WHOAMI/GENPASS/LOAD/SAVE`, with an
-  optional `aclfile`. ACL passwords are SHA-256 at rest.
+  optional `aclfile`. Passwords are SHA-256 at rest. Selectors, and patterns for reading or
+  writing only (`%R~`, `%W~`), are not there.
 - **TLS** on three planes: the public client port (`tls`), the **cluster bus**, and
   the **replication** link (`cluster_tls`, with peer-cert verification against a CA).
   rustls + `ring` (pure Rust, compiled in by default, no OpenSSL). Cert generation,
@@ -180,8 +188,8 @@ full contract.
 ### Seamless upgrades
 
 - **`ironcache upgrade`**: a verified, data-safe, self-rolling-back binary self-update
-  that swaps a running node to a new version. It verifies the new artifact (SHA-256
-  against `SHA256SUMS`, behind a pluggable verifier seam for signature anchors), takes
+  that swaps a running node to a new version. It verifies the new artifact (the signature
+  of `SHA256SUMS`, and the checksum of the archive in there), takes
   an fsync'd snapshot first, swaps the binary atomically while keeping exactly one
   rollback slot (the live path is never absent, even if the process is killed
   mid-swap), restarts the node, and health-gates the result: `/readyz`, a real
@@ -201,8 +209,10 @@ full contract.
   process and hands everything over to it while it goes on serving its clients. They have
   to connect again once, and writes are refused for some milliseconds. The operator runbook
   is [`docs/UPGRADE.md`](docs/UPGRADE.md).
-- Validated end to end on a live AWS node: an upgrade under continuous concurrent
-  writes preserved every acknowledged write, the full keyspace, and the ACL users.
+- **How it is tested**: the command with a real server that has TLS and users of its own, also
+  with signals in the middle of it; the live upgrade under a real systemd, with the unit that we
+  ship. An earlier version of the command was also run on a live AWS node, under continuous
+  writes.
 
 ### Deployment
 
@@ -238,9 +248,9 @@ commands it implements. Compatibility is tiered and explicit: a command is eithe
 supported with Redis-identical semantics, or it is documented as unsupported. We do
 not bend the wire protocol or a command's observable behavior to win a benchmark.
 
-- **Differential-tested**: a harness drives identical command streams at IronCache and
-  a real `redis-server` and asserts byte-for-byte RESP equality, so a divergence
-  surfaces as a reviewable failure (see
+- **Differential-tested**: a harness sends the same commands to IronCache and to a real
+  `redis-server` 7.4 and compares the replies byte for byte, except where Redis itself leaves
+  something open, like the order of the members of a set (see
   [docs/design/DIFFERENTIAL_TESTING.md](docs/design/DIFFERENTIAL_TESTING.md)).
 - **Real client drivers validated** in both single-node and cluster mode (54 checks,
   all passing): **redis-py 6.4.0**, **go-redis v9.7.0**, and **ioredis 5.11.1**. The
@@ -259,7 +269,8 @@ matters, send them in a `MULTI`.
   and ioredis are in [docs/CLIENT_LIBRARIES.md](docs/CLIENT_LIBRARIES.md).
 - **Command coverage**: the supported commands by category are in
   [docs/COMMAND_COVERAGE.md](docs/COMMAND_COVERAGE.md) (the command registry is the source of
-  truth; a live server reports its set via `COMMAND LIST` / `COMMAND COUNT`).
+  truth; a live server reports its set via `COMMAND LIST` / `COMMAND COUNT`), and so are those
+  [that are missing](docs/COMMAND_COVERAGE.md#what-is-missing).
 
 ---
 
@@ -382,7 +393,7 @@ pinned toolchain installs itself, MSRV 1.85, edition 2024).
 
 ```sh
 cargo build --workspace
-cargo test --workspace          # 2,600+ tests
+cargo test --workspace          # 3,200+ tests
 
 # boot the server on every core (sharded, thread-per-core) and talk to it with any
 # Redis client
@@ -481,16 +492,19 @@ In raft mode the cluster-bus port is `port + 10000` and the replication port is
 
 ## Benchmarks
 
-IronCache is built to be measured, not asserted. The headline is a **fair,
-pinned head-to-head against Dragonfly v1.39.0** (the other thread-per-core
-engine), with a reproducible artifact behind every number
-([docs/bench/DRAGONFLY_REBENCH.md](docs/bench/DRAGONFLY_REBENCH.md)). Supporting
-results follow: a **pipelined pinned-core depth sweep**, the **index-memory
-measurement** behind the Dash default, and an earlier **small-node (2-vCPU)
-worst-case** run. Baselines track the LATEST release of each engine, never a
-distro-packaged older one (the version-pinned matrix is
-[docs/bench/COMPETITORS.md](docs/bench/COMPETITORS.md)); Redis is compared at
-**8.x**, not 7.x. Where a competitor wins a row, this section says so.
+IronCache is built to be measured, not asserted. The headline is a **fair, pinned
+head-to-head against Dragonfly v1.39.0** (the other thread-per-core engine), with a
+reproducible artifact behind every number
+([docs/bench/DRAGONFLY_REBENCH.md](docs/bench/DRAGONFLY_REBENCH.md)). Supporting results
+follow: a **pipelined pinned-core depth sweep**, the **memory of collections next to
+Redis**, the **index-memory measurement** behind the Dash default, and an earlier
+**small-node (2-vCPU) worst-case** run. Baselines track the LATEST release of each engine,
+never a distro-packaged older one (the version-pinned matrix is
+[docs/bench/COMPETITORS.md](docs/bench/COMPETITORS.md)). Where a competitor wins a row, this
+section says so.
+
+**All of the throughput figures are from July 2026, with the versions of that time.** Much
+of the server has changed since, and nobody has repeated them on the same machines yet.
 
 ### Versus Dragonfly, fair and pinned (dated 2026-07-15)
 
@@ -506,7 +520,7 @@ of two runs, 128B values.
 
 **Cluster-aware (both engines owner-routed).** This is how a real cluster client
 routes (go-redis, lettuce, `redis-cli -c`): each key goes straight to its owning
-endpoint. IronCache runs `cluster_mode = shard-owners` (#517, one listener per
+endpoint. IronCache runs `cluster_mode = "shard-owners"` (#517, one listener per
 shard); Dragonfly runs `--cluster_mode=emulated`. Both driven by
 `memtier --cluster-mode`.
 
@@ -530,10 +544,12 @@ which is where the lead lives.
 
 **Single-endpoint (both engines native, one port).** The client sends random
 keys to one port; IronCache then pays a cross-shard hop that a cluster-aware
-client avoids. This is IronCache's WORST routing, shown for honesty. The shipped
-tokio binary cliffs at deep pipeline (the hop machinery); the io_uring build
-(from-source, not in the published binaries) stays competitive and wins 256B GET
-outright.
+client avoids. This is IronCache's WORST routing, shown for honesty. In this run the
+tokio binary falls off at deep pipelines, because every hop was a message of its own; the
+io_uring build stays competitive and wins 256B GET outright. Two days later the hops of a
+pipeline were put together (#674), which doubled the throughput of the tokio binary there
+([below](#pipeline-depth-on-8-pinned-cores-dated-2026-07-13-and-2026-07-17)). The comparison
+with Dragonfly was not repeated after that.
 
 | pipeline | IC-tokio (shipped) | IC-io_uring | Dragonfly v1.39.0 |
 | ---: | ---: | ---: | ---: |
@@ -562,58 +578,68 @@ about 4%, where its CompactObj inlines these short keys and lands the value in a
 exact allocator bin. That window is an object-encoding difference, not a table
 one (the index slot cost is about 12 to 14 B/key either way, measured
 resize-free), so it is bounded and honest: predictable-flat versus lower-but-swingy.
+(Measured again in December 2026 on an Apple M-series Mac, `used_memory` grows by 174 to
+177 bytes for each of these keys, from 550k to 2M of them, and by 232 to 236 in Redis 7.4.9.)
 
 **How to read this (honestly).** On the realistic pipelined, cluster-aware
 config IronCache leads Dragonfly on GET at every pipelined depth and on SET at all
 but one cell (the 128B pipeline-64 SET is a within-noise tie), on the shipped
 binary, with a reproducible artifact behind every number. Baseline p99.9 latency
-**ties** Dragonfly (measured identical at a matched load). Two rows honestly go the other
-way: **pipeline 1** (no pipelining) throughput, where Dragonfly's leaner
-per-command path wins about 30%, and -- historically -- the **during-snapshot
-tail**. That tail is now CLOSED: it was a cross-shard-hop head-of-line block in the
-drain loop, not a memory-bandwidth floor, and PR #742 took the during-save p99.9
-from 794ms to **30ms** on c7g (Dragonfly 19ms, Valkey 510ms, Redis 719ms at the same
-config), i.e. from worst-in-class into Dragonfly's class. See
-`docs/bench/TAIL_LATENCY.md`. Memory is a wash decided by keycount: IronCache flat-and-predictable,
-Dragonfly lower in a narrow short-key window and much higher in others. Versus
-**Redis 8**, IronCache's thread-per-core write path parallelizes SET across all
-shards where Redis serializes every write on its single main thread (regardless of
-io-threads); a committed per-core SET A/B against Redis 8 is future work, so no
-throughput multiple is claimed here. IronCache's decisive, reproducible edges are
-pipelined cluster-aware throughput, memory, and determinism.
+**ties** Dragonfly (measured identical at a matched load). At **pipeline 1** (no pipelining)
+Dragonfly's leaner per-command path wins about 30%. During a snapshot, the p99.9 on c7g is
+**30ms** since PR #742 (794ms before; Dragonfly 19ms, Valkey 510ms, Redis 719ms at the same
+config), see `docs/bench/TAIL_LATENCY.md`. Memory is a wash decided by keycount: IronCache
+flat-and-predictable, Dragonfly lower in a narrow short-key window and much higher in others.
+There is no fair comparison of the throughput with Redis 8 yet, so no multiple is claimed here.
 
-### Pipelined pinned-core depth sweep (dated 2026-07-13)
+### Pipeline depth on 8 pinned cores (dated 2026-07-13 and 2026-07-17)
 
-**Setup.** The first non-virtualized, PIPELINED throughput sweep: a 16-core
-Graviton3 (c7g.4xlarge), the server pinned to 8 cores (8 shards, thread-per-core)
-and the load generator to the disjoint 8 over loopback, 128 connections, 90% GET,
-128-byte values, a 1M keyspace (zipf 0.99), sweeping the pipeline depth. Reproduced
-twice. "Single-endpoint" is one 8-shard process behind one port (the client's random
-keys hop to the owning shard); "zero-hop" is a cluster-aware load generator routing
-each key to its owning endpoint, the way real Redis Cluster client libraries route.
+**Setup.** A 16-core Graviton3 (c7g.4xlarge), the server pinned to 8 cores (8 shards) and the
+load generator to the other 8 over loopback, 128 connections, 90% GET, 128-byte values, 1M
+keys (zipf 0.99). "One endpoint" is one process with 8 shards behind one port, "cluster-aware"
+a load generator that sends each key to the port of its shard, as the client libraries for
+Redis Cluster do. Requests per second:
 
-| Pipeline depth | Single-endpoint (cross-shard hops) | Zero-hop (cluster-aware) |
-| ---: | ---: | ---: |
-| 1 | 256k | 291k |
-| 8 | 1.84M | 1.61M |
-| 16 | 1.44M | 2.98M |
-| 32 | 1.07M | **5.59M** |
+| Pipeline depth | One endpoint, before #674 | One endpoint, since #674 | Cluster-aware |
+| ---: | ---: | ---: | ---: |
+| 1 | 256k | 260k | 291k |
+| 8 | 1.84M | 1.90M | 1.61M |
+| 16 | 1.44M | 2.81M | 2.98M |
+| 32 | 1.07M | 2.47M | **5.59M** |
 
-**How to read this (honestly).** Zero-hop scales MONOTONICALLY to **5.59M qps on 8
-cores** (~700k qps/core) at depth 32, 5.2x the single-endpoint figure at the same
-depth. Single-endpoint peaks at depth 8 and then CLIFFS; profiling shows that cliff
-is the intrinsic cross-shard hop machinery (coordinator drain loops, per-hop channel
-wakes), NOT an engine ceiling, and a cluster-aware client sidesteps all of it. That
-makes the deep-pipeline cliff a CLIENT-ROUTING artifact; server-side hop batching was
-analyzed and deliberately NOT pursued (it would trade the eager-hop overlap for
-uncertain savings). The same sweep also overturned an earlier io_uring reading: the
-io_uring datapath is materially faster once the load generator pipelines
-(**+187% at depth 32** in the committed re-bench,
-[docs/bench/IOURING_DATAPATH_BENCH.md](docs/bench/IOURING_DATAPATH_BENCH.md); this
-earlier depth sweep read ~+189% before a reproducible log existed, and the ~2-point
-delta is run noise). The prior "~6% slower than tokio" was a non-pipelined-loadgen
-artifact. Lesson kept: a throughput verdict is meaningless without a pipelined load
-generator. The full record is in [docs/bench/OPTIMIZATION_LOG.md](docs/bench/OPTIMIZATION_LOG.md).
+With one endpoint, seven of eight keys belong to another shard than the one that has the
+connection, and the command has to go there and the reply back. Before #674 each command was
+a message of its own, and more than eight at a time made it slower. Now those of a pipeline
+that go to the same shard travel together. A cluster-aware client needs no such messages,
+and at depth 32 that is still worth more than a factor of two. `--runtime io_uring_raw` is
+faster than tokio at depth 32 (+34%) and slower at depths of 1 to 16 (-8 to -12%). The
+records are in [docs/bench/COALESCING_REBENCH.md](docs/bench/COALESCING_REBENCH.md) and
+[docs/bench/OPTIMIZATION_LOG.md](docs/bench/OPTIMIZATION_LOG.md).
+
+### Collections, next to Redis 7.4.9 (dated 2026-12-27)
+
+Bytes for each member of one large collection, with names of 10 bytes, by how much
+`used_memory` grows (100,000 to 2 million members; it depends on how full the tables are):
+
+| | IronCache | Redis 7.4.9 |
+| --- | ---: | ---: |
+| set | 34 to 36 | 30 to 45 |
+| hash, values of 10 bytes | **58 to 60** | 72 to 87 |
+| sorted set | **60 to 62** | 110 to 124 |
+
+And for each key with a small collection, where Redis packs everything into one string of
+bytes and IronCache does not yet:
+
+| Members | 1 | 5 | 20 | 100 |
+| --- | ---: | ---: | ---: | ---: |
+| hash: IronCache | 174 | 403 | 1,277 | 5,585 |
+| hash: Redis | **107** | **207** | **596** | **2,649** |
+| sorted set: IronCache | 158 | 403 | 1,277 | 4,561 |
+| sorted set: Redis | **107** | **159** | **404** | **1,625** |
+
+So a cache of many small hashes needs about twice the memory that it needs in Redis. As for
+time: with a million members, `ZRANK`, `SINTER` with a small set, a step of `HSCAN`, and
+`RENAME` take 0.1 to 0.2 ms, about as long as in Redis.
 
 ### Index memory: flat bytes/key (dated 2026-07-15)
 
@@ -624,11 +650,10 @@ power-of-two doubling boundaries (112.5 to 115.8 B/key at the trough keycounts);
 the Dash index stays FLAT (108.3 to 110.2 B/key): parity at hashbrown's best
 points, **3.5 to 4.8% of TOTAL bytes better at the trough keycounts, never worse**.
 Throughput is PARITY across five independent paired rounds (-2.2 / +0.6 / -3.0 /
-+0.2 / -0.2%), full-table iteration (the eviction/snapshot/flush walks) is 2.2x
-faster, and the accepted cost is a latent ~5% CPU-cycles premium (wider fingerprint
-scan, absorbed by higher IPC) that no realistic bottleneck profile surfaces as qps.
-The hashbrown arm stays CI-gated behind `hashbrown-index`, so the arms remain
-comparable and the flip reversible.
++0.2 / -0.2%), and full-table iteration (the eviction/snapshot/flush walks) is 2.2x
+faster. The comparison of the fingerprints, which cost about 5% more cycles then, takes a
+tenth of the instructions since December 2026 (#860). The hashbrown arm stays CI-gated behind
+`hashbrown-index`, so the arms remain comparable and the flip reversible.
 
 ### Small-node (2-vCPU) worst case
 
@@ -638,7 +663,7 @@ single-threaded Redis stays most competitive. It predated the Redis 8 baseline (
 used Redis 7.4.1) and, unlike every number above, its raw `memtier` logs were never
 committed to `docs/bench/`, so those standings are NOT reproducible and are not
 published here. The pinned, artifact-backed head-to-head above (real core count,
-Redis 8, both engines owner-routed) is the authoritative comparison; on only two
+both engines owner-routed) is the authoritative comparison; on only two
 cores the multi-threaded engines have no headroom to stretch, which is exactly why
 that worst case is not the standing IronCache should be measured on.
 
