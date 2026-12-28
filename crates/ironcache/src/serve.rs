@@ -609,7 +609,7 @@ pub fn run_server_observed(
                 let id: Box<str> = if i == 0 {
                     cluster_node_id.into()
                 } else {
-                    ironcache_server::cmd_cluster::synth_node_id(&host, port).into_boxed_str()
+                    ironcache_cluster::made_up_id(&host, port).into_boxed_str()
                 };
                 (
                     ironcache_cluster::NodeEntry {

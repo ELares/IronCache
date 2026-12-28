@@ -394,7 +394,7 @@ fn cluster_meet(ctx: &ServerContext, host: &[u8], port: &[u8], bus_port: Option<
         Ok(m) => m,
         Err(v) => return v,
     };
-    let id = synth_node_id(&host, port);
+    let id = ironcache_cluster::made_up_id(&host, port);
     map.meet(NodeEntry {
         id: id.into_boxed_str(),
         host: host.into_boxed_str(),
@@ -559,32 +559,6 @@ pub fn parse_slot_moves(words: &[Bytes]) -> Result<Vec<(Vec<u16>, String)>, Erro
         words = rest;
     }
     Ok(moves)
-}
-
-/// Synthesize a deterministic 40-lowercase-hex placeholder node id from a MEET endpoint, so the
-/// MEET'd node is addressable by `SETSLOT` / `FORGET` before gossip learns its real id (slice 3b).
-/// DOCUMENTED DIVERGENCE: real Redis learns the peer's actual id over the cluster bus; with no bus
-/// in slice 3 we derive a stable id from `host:port` (FNV-1a over the endpoint, hex-padded to 40).
-///
-/// Also used by the #517 shard-owner projection (serve.rs boot) to give synthetic per-shard nodes
-/// (shard 1..N at `base+i`) stable, distinct ids consistent with a future `CLUSTER MEET`.
-pub fn synth_node_id(host: &str, port: u16) -> String {
-    // FNV-1a 64-bit over "host:port" (deterministic, no rand/time, ADR-0003), rendered as hex and
-    // repeated to fill the 40-hex node-id width.
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let endpoint = format!("{host}:{port}");
-    for b in endpoint.bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let hex16 = format!("{h:016x}");
-    // 16 hex chars per hash; concatenate three copies and truncate to exactly 40.
-    let mut id = String::with_capacity(40);
-    while id.len() < 40 {
-        id.push_str(&hex16);
-    }
-    id.truncate(40);
-    id
 }
 
 /// `CLUSTER MYID` -> the 40-hex node id (a bulk string).

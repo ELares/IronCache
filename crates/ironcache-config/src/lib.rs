@@ -3926,6 +3926,27 @@ mod tests {
     }
 
     #[test]
+    fn a_topology_with_two_nodes_at_one_address_is_refused() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        for cluster_mode in [ClusterMode::Static, ClusterMode::Raft] {
+            let mut config = Config {
+                cluster_mode,
+                ..topology_config(
+                    true,
+                    Some(&a),
+                    &[(&a, &[[0, 8191]]), (&b, &[[8192, 16383]])],
+                )
+            };
+            config.validate().unwrap();
+            let nodes = &mut config.cluster_topology.as_mut().unwrap().nodes;
+            nodes[1].host = nodes[0].host.clone();
+            let why = config.validate().unwrap_err().to_string();
+            let expected = format!("nodes '{a}' and '{b}' have the same address 10.0.0.0:6379");
+            assert!(why.contains(&expected), "{why}");
+        }
+    }
+
+    #[test]
     fn raft_mode_topology_accepts_empty_slot_ranges_but_enforces_identity() {
         // In RAFT mode the operator may give the slots to the nodes at runtime, so EMPTY slot
         // ranges validate (the static-completeness rule does NOT apply).
