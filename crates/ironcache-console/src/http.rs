@@ -2086,8 +2086,9 @@ mod tests {
         );
     }
 
-    /// A stub RESP node that answers a scripted sequence of replies (one per
-    /// command it reads), so the management dispatch can be exercised end to end.
+    /// A stub RESP node that answers a scripted sequence of replies (one each time it
+    /// reads something, which may be several commands), so the management dispatch can
+    /// be exercised end to end.
     async fn spawn_stub_node(replies: Vec<&'static [u8]>) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
@@ -2156,10 +2157,8 @@ mod tests {
         let addr = spawn_stub_node(vec![
             // SCAN 0 MATCH * COUNT 100 -> ["0", ["user:1"]]
             b"*2\r\n$1\r\n0\r\n*1\r\n$6\r\nuser:1\r\n",
-            // TYPE user:1 -> +string
-            b"+string\r\n",
-            // TTL user:1 -> :-1
-            b":-1\r\n",
+            // TYPE user:1 -> +string and TTL user:1 -> :-1, which are asked at once
+            b"+string\r\n:-1\r\n",
         ])
         .await;
         let state = state_with_node(AuthPolicy::resolve(Some("read-tok"), None, true), &addr);
@@ -2176,6 +2175,32 @@ mod tests {
         assert_eq!(v["keys"][0]["key"], "user:1");
         assert_eq!(v["keys"][0]["type"], "string");
         assert_eq!(v["keys"][0]["ttl"], -1);
+    }
+
+    /// If the node says that a set goes on, the inspector says so too, however few
+    /// members came.
+    #[tokio::test]
+    async fn a_step_of_a_scan_can_have_few_members() {
+        let steps: [(&[u8], bool); 2] = [
+            (b"*2\r\n$1\r\n5\r\n*1\r\n$1\r\na\r\n", true),
+            (b"*2\r\n$1\r\n0\r\n*1\r\n$1\r\na\r\n", false),
+        ];
+        for (step, goes_on) in steps {
+            let addr = spawn_stub_node(vec![b"+set\r\n", b":-1\r\n", step]).await;
+            let state = state_with_node(AuthPolicy::resolve(Some("read-tok"), None, true), &addr);
+            let resp = state.respond_async_with_body(
+                "GET",
+                "/api/keys/some",
+                Some("Bearer read-tok"),
+                b"",
+            );
+            let resp = String::from_utf8(resp.await).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+            let (_h, body) = resp.split_once("\r\n\r\n").unwrap();
+            let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(v["value"]["items"], serde_json::json!(["a"]));
+            assert_eq!(v["truncated"], goes_on);
+        }
     }
 
     /// DELETE /api/keys/{k} requires admin: a read token is 403; the admin token

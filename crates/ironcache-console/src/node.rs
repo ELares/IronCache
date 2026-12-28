@@ -322,6 +322,33 @@ impl NodeClient {
             .map_err(|_| NodeError::Timeout(limit))?
     }
 
+    /// Send several commands at once and read their replies, all of it in the time
+    /// for one command: that takes one round trip in total. A reply may be an error
+    /// ([`RespValue::Error`]), which says nothing about the others.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`Self::command`], but for the error replies.
+    pub async fn commands(
+        &mut self,
+        commands: &[impl AsRef<[&[u8]]>],
+    ) -> Result<Vec<RespValue>, NodeError> {
+        let limit = self.op_timeout;
+        let requests = commands.iter().map(|words| encode_command(words.as_ref()));
+        let requests = requests.collect::<Vec<_>>().concat();
+        let replies = async {
+            self.transport.write_all(&requests).await?;
+            let mut replies = Vec::with_capacity(commands.len());
+            for _ in commands {
+                replies.push(self.read_reply().await?);
+            }
+            Ok(replies)
+        };
+        tokio::time::timeout(limit, replies)
+            .await
+            .map_err(|_| NodeError::Timeout(limit))?
+    }
+
     /// The unbounded body of [`Self::command`]; the caller wraps it in the op
     /// timeout. Encodes the request, writes it, then reads one reply.
     async fn command_inner(&mut self, args: &[&[u8]]) -> Result<RespValue, NodeError> {
