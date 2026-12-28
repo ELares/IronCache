@@ -4,15 +4,19 @@
 
 IronCache persists to a PersistentVolume, but **a PVC is not a backup**. A deleted
 namespace, a corrupted volume, a fat-fingered `kubectl delete pvc`, or -- on
-single-node k3s with the local-path provisioner -- a lost node, all destroy the
+k3s with the local-path provisioner -- a lost node, all destroy the
 data with the volume. This document is the backup/restore/DR runbook.
 
-> **On single-node / edge k3s with `local-path`, an off-node backup is
-> MANDATORY, not optional.** local-path is hostPath-backed on ONE node: there is
-> no CSI snapshot support and (with one replica) no peer to re-replicate from, so
-> PVC or node loss = **total data loss**. Multi-node raft clusters survive a
-> single node loss via re-replication, but still need backups for logical errors,
-> correlated failures, and full-cluster loss.
+> **A cluster of several nodes does not replace a backup.** Each node has its own
+> part of the keys, and nobody else has a copy of it, unless you have set up replicas
+> ([DEPLOY.md](../DEPLOY.md), "Replicas"); the chart sets up none. What all nodes know
+> through Raft is only who belongs to the cluster, and who has which slots. So if the
+> volume of a node is lost, its keys are gone. With replicas you still need backups,
+> for logical errors, and in case that several nodes are lost together.
+>
+> **On k3s with `local-path`, an off-node backup is MANDATORY, not optional.**
+> local-path is hostPath-backed on ONE node, and there is no CSI snapshot support, so
+> PVC or node loss means that everything on it is lost.
 
 The chart deliberately ships **no always-on backup CronJob**: getting data off a
 ReadWriteOnce volume to object storage is environment-specific (your storage
@@ -35,7 +39,7 @@ copy of that directory. It contains:
 | `dump-shard-<n>-<id>.icss` | Per-shard base snapshot (one file per shard) | Binary "ICSS" format, CRC-32 per file. `<id>` is a new one in every save |
 | `dump-shard-<n>-<id>-delta-<k>.icsd` | Incremental delta snapshots | Only when `snapshot_deltas` is enabled |
 | `ironcache-raft-<port>.log` | The durable raft log (cluster mode) | `<port>` = the raft BUS port (clientPort+10000). Carries committed cluster MEMBERSHIP + slot-ownership config, NOT key writes |
-| `ironcache-raft-<port>.log.snap` | The raft log's snapshot sidecar | Co-located with the log under `data_dir`. Says what the log no longer has: the slots and the cluster members up to there. Restore-relevant: a node does not start with a log whose snapshot is missing |
+| `ironcache-raft-<port>.log.snap` | The raft log's snapshot sidecar | Co-located with the log under `data_dir`. Says what the log no longer has: the slots and the cluster members up to there. The two belong together: a node does not start with a log whose snapshot is missing |
 
 What makes this safe to copy:
 
@@ -58,9 +62,8 @@ Two properties to respect:
   snapshot is the durable keyspace (as of the last save). The raft log + its
   `.log.snap` sidecar hold the committed cluster membership and slot
   ownership -- **not** post-snapshot key writes (SET/DEL are not journaled to the
-  raft log). So a restored cluster node needs BOTH: the snapshot to reload its
-  data, and the raft state to rejoin with the correct topology. Back up the **whole
-  `data_dir`**, not just the `.icss` files.
+  raft log). Back up the **whole `data_dir`**, not just the `.icss` files: if all nodes
+  are lost, the raft files of one of them say which node had which slots (section 6).
 - **Not a global point-in-time.** Shards dump at slightly different instants (no
   cross-shard lock -- a deliberate cache tradeoff). Each shard is
   self-consistent; the set is "fuzzy" across shards. Fine for a cache; do not
@@ -77,14 +80,13 @@ Two properties to respect:
   every 15 min if >= `saveMinChanges` writes happened), so a naive daily copy of
   the periodic snapshot has an RPO up to 15 min *plus* the backup interval. Tighten
   it by issuing an explicit `SAVE` (or `BGSAVE`) immediately before each copy,
-  and/or shortening `saveIntervalSecs`. (Surviving a *node* loss with less data
-  loss is a separate, availability concern -- synchronous replication to a peer via
-  `cluster.minReplicasToWrite` -- not a backup-RPO lever.)
+  and/or shortening `saveIntervalSecs`. (Losing less when a *node* is lost is
+  what replicas are for, not backups.)
 - **RTO (how long to come back).** On restore the node reloads the snapshot on
   boot; time scales with dataset size and storage throughput. Size the
   `startupProbe` budget (`failureThreshold * periodSeconds`, default 10 min) to
-  your worst-case reload so a restoring node is not CrashLooped mid-load. For a
-  cluster, add re-replication time for a node rejoining behind its peers.
+  your worst-case reload so a restoring node is not CrashLooped mid-load. A replica
+  copies everything from its primary after that.
 
 ---
 
@@ -233,33 +235,36 @@ IronCache snapshot manifest version.
    before the pod boots, or scale the workload down first. A load-on-boot reads
    whatever is in `data_dir` at startup, and a server that stops saves its own
    data there, over yours.
-2. **Place the artifact.** Put the files of ONE backup back under `data_dir`
-   (`/var/lib/ironcache`): `dump.manifest`, its `dump-shard-*.icss` (+ any
-   `*.icsd`), and -- for a cluster node -- the raft state
-   `ironcache-raft-<port>.log` **and its `.log.snap` sidecar**. In a backup that was
-   made with 0.1.0 there may also be a `.log.cfg`, which says who the members of
-   the cluster are; it belongs to the `.log.snap` beside it. From a CSI
-   `VolumeSnapshot`, restore by creating the PVC `dataSource` from the snapshot
-   instead.
-3. **Keep the port consistent (cluster).** The raft log filename embeds the raft
-   port (`ironcache-raft-<port>.log`). Restore onto a node configured with the same
-   port, or the log will not be found and the node starts from the snapshot only
-   (losing post-snapshot writes).
-4. **Boot and watch the load.** Start the pod; it auto-loads the snapshot on
-   startup. The `startupProbe` suspends liveness/readiness until the reload
-   finishes, so size its budget to the dataset (section 2). Confirm with
-   `DBSIZE` / `CLUSTER INFO`.
-5. **Let the cluster reconcile.** For a single restored node in a healthy cluster,
-   raft re-replication catches it up to current state. A node that is a replica copies
+2. **Place the data.** Put the files of ONE backup of this node back under `data_dir`
+   (`/var/lib/ironcache`): `dump.manifest` and its `dump-shard-*.icss` (+ any
+   `*.icsd`). From a CSI `VolumeSnapshot`, restore by creating the PVC `dataSource`
+   from the snapshot instead.
+3. **The raft files of a cluster** (`ironcache-raft-<port>.log` **and its `.log.snap`
+   sidecar**) are only needed if ALL nodes have lost theirs:
+   - **If other nodes of the cluster still have theirs, leave them out**, and delete those that came
+     along with a volume snapshot. The node asks the others when it starts, and they
+     tell it who belongs to the cluster and who has which slots now. An old log does not have what
+     this node has confirmed since then, and the cluster relies on that.
+   - **If all are lost**, put the raft files of ONE node back, those of the newest backup,
+     and start all nodes. The others ask that one. The name of the log contains the port
+     (client port + 10000), so the node needs the same one as before. In a backup that
+     was made with 0.1.0 there may also be a `.log.cfg`, which says who the members of the cluster
+     are; it belongs to the `.log.snap` beside it. Without any raft files, the nodes begin
+     a new cluster with the slots of the topology. If slots have moved since it was written,
+     keys end up where nobody looks for them ("Keys that nobody can reach" in
+     [docs/RUNBOOK.md](../docs/RUNBOOK.md#keys-that-nobody-can-reach)).
+4. **Boot and watch the load.** Start the pod, with the same `cluster_announce_id` as before;
+   it auto-loads the snapshot on startup. The number of shards may be another one. The
+   `startupProbe` suspends liveness/readiness until the reload finishes, so size its budget
+   to the dataset (section 2). Confirm with `DBSIZE` / `CLUSTER INFO`.
+5. **Replicas.** A node that is a replica copies
    everything from its primary, whatever was restored. A primary asks its replicas for
    newer data before it serves, and gives its place to one that has some. So to go BACK
    to an older state, stop the replicas of this node first, and then the node itself.
    Their copies are only in their memory. When you start all of them again, the node
-   serves what you have restored, and the replicas copy that. For a **full-cluster**
-   restore (all nodes lost), restore each node's own `data_dir` from its backup;
-   shard-count changes are handled by re-sharding on load, but keep the topology /
-   announce-id assignment consistent so each node reloads its own shards.
-6. **Verify, then resume traffic.**
+   serves what you have restored, and the replicas copy that.
+6. **Verify, then resume traffic.** What was written after the backup is missing, if there was no
+   replica that has it.
 
 ### Version caveat (#530): do not restore a newer snapshot onto an older binary
 

@@ -47,8 +47,9 @@ cluster:
 # --- Persistence (durable snapshot + Raft log under data_dir) -----------------
 # NOTE: a PVC is NOT a backup. For backup/restore/DR (VolumeSnapshot/Velero, the
 # app-level snapshot-file export for local-path, and the restore runbook) see
-# deploy/BACKUP.md -- an off-node backup is MANDATORY on single-node k3s local-path
-# (PVC loss = total data loss; no peer to re-replicate from).
+# deploy/BACKUP.md. With more than one node, too: each one has keys of its own, and nobody
+# else has a copy of them. An off-node backup is MANDATORY with the local-path of k3s,
+# where the data is gone if the machine is.
 persistence:
   # data_dir is the SINGLE enable switch for durable persistence AND the durable
   # Raft log. Strongly recommended for any cluster (the Raft log must survive a

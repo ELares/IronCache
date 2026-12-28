@@ -266,6 +266,10 @@ these three:
 - `docker-compose.console.yml` started a second cache instead of joining the one that runs. Whoever
   used it has a project `ironcache-console` to remove (`docker compose -p ironcache-console down`,
   with `-v` if its data can go, too).
+- **The backup guide said that a cluster of several nodes survives the loss of one of them.** It does
+  not without replicas, and the chart sets up none: the keys of that node are gone. The steps for bringing
+  a node back were wrong, too. An old Raft log must not go back into a cluster that is still there.
+  See [deploy/BACKUP.md](deploy/BACKUP.md).
 - The Helm chart's alert for a node that is down could not fire. The ServiceMonitor names its job
   `ironcache` now (before: the name of the Service), which concerns rules and dashboards of your
   own.

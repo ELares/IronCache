@@ -20,9 +20,10 @@ the overlay pins it explicitly. Two caveats that matter:
 
 1. **No cross-node reattach.** A pod rescheduled to a different node **cannot**
    reattach its PVC -- the snapshot + raft log are stranded on the old node. Keep the
-   chart's **soft** anti-affinity (the default) so a pod stays schedulable. On k3s,
-   durable recovery relies on Raft re-replication (multi-node) or backups
-   (single-node), **not** PVC reattach.
+   chart's **soft** anti-affinity (the default) so a pod stays schedulable. If the old
+   node is gone for good, so are the keys of that pod, also in a cluster of several nodes:
+   each has its own part of them, and the chart sets up no replicas. Only a backup
+   ([BACKUP.md](BACKUP.md)) brings them back.
 2. **No volume expansion.** local-path cannot grow a PVC -- you can only recreate it.
    Size `persistence.size` with headroom up front. For real durable/expandable
    storage, point `storageClassName` at Longhorn or an external CSI driver.
@@ -33,16 +34,17 @@ The intended single-node config is `replicas: 1` + `cluster.enabled: false`
 (standalone). The chart renders no PDB below 3 replicas and stamps no cluster
 identity. Do **not**:
 
-- run a 1-node "cluster" (`cluster.enabled: true`, `replicas: 1`) -- it triples memory
-  for zero fault tolerance; or
-- run `replicas: 2` -- two nodes have no quorum majority.
+- run a 1-node "cluster" (`cluster.enabled: true`, `replicas: 1`) -- it has everything that a
+  cluster needs to agree, and nobody to agree with; or
+- run `replicas: 2` -- if one of them is down, the other one has no majority.
 
-For real HA on k3s, use **>= 3 nodes** with `cluster.enabled: true` **and** a
-non-local-path StorageClass (Longhorn/CSI) so PVCs survive a node loss. See
-`deploy/SCALING.md` and `docs/UPGRADE.md`.
+For a cluster on k3s, use **>= 3 nodes** with `cluster.enabled: true` **and** a
+non-local-path StorageClass (Longhorn/CSI) so PVCs survive a node loss. While a node is down,
+its part of the keys can't be reached, unless it has a replica ([DEPLOY.md](../DEPLOY.md), "Replicas").
+See also `deploy/SCALING.md` and `docs/UPGRADE.md`.
 
 On a single node, the save when the server stops + adequate `terminationGracePeriodSeconds`
-is the only thing between a drain and data loss (no peer to re-replicate from) -- size that
+is the only thing between a drain and data loss -- size that
 and `shutdown_save_timeout_secs` to your dataset (see `values.yaml`), and keep a save policy
 (`saveIntervalSecs > 0`, the default) for crashes.
 
@@ -91,7 +93,7 @@ Cilium, or the kube-router policy controller.
 
 ## Backup is mandatory here
 
-On single-node local-path, PVC or node loss = **total data loss** -- there is no peer to
-re-replicate from. Set up an off-node backup before storing anything you care about. See
+With local-path, PVC or node loss means that the data on it is gone, also in a cluster of several
+nodes. Set up an off-node backup before storing anything you care about. See
 **`deploy/BACKUP.md`** (the app-level file-copy method is the local-path path; CSI
 VolumeSnapshot is unavailable on local-path).

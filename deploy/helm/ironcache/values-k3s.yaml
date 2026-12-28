@@ -9,9 +9,9 @@
 # CPU-quota-aware shard sizing, multi-arch amd64+arm64 distroless images,
 # CRD-gated ServiceMonitor); this overlay just sets the edge-appropriate defaults.
 
-# Single STANDALONE node. Do NOT run a 1-node "cluster" (triples memory, zero fault
-# tolerance) and do NOT run replicas: 2 (no quorum majority). For a real HA k3s
-# cluster use >= 3 nodes with cluster.enabled: true and a non-local-path StorageClass.
+# Single STANDALONE node. Do NOT run a 1-node "cluster" (it has nobody to agree with) and
+# do NOT run replicas: 2 (if one is down, the other one has no majority). For a cluster on k3s
+# use >= 3 nodes with cluster.enabled: true and a non-local-path StorageClass.
 replicas: 1
 cluster:
   enabled: false
@@ -28,7 +28,7 @@ persistence:
   # later on local-path, so size with headroom.
   size: 5Gi
   # The save when the server stops + adequate grace is the ONLY thing between a drain and data
-  # loss on a single node (no peer to re-replicate from). The periodic save is for crashes.
+  # loss on a single node. The periodic save is for crashes.
   saveIntervalSecs: 900
   saveMinChanges: 1
 
@@ -68,6 +68,6 @@ metrics:
 #   optionally ghcr.io/elares/ironcache-console. Import with `k3s ctr images import`
 #   or drop tarballs in /var/lib/rancher/k3s/agent/images/.
 #
-# NOTE (backup is MANDATORY here): local-path PVC/node loss = TOTAL data loss (no peer
-# to re-replicate from). Set up an off-node backup before you store anything you care
-# about -- see deploy/BACKUP.md.
+# NOTE (backup is MANDATORY here): if the PVC or the node is lost, all of the data is.
+# Set up an off-node backup before you store anything you care about -- see
+# deploy/BACKUP.md.
