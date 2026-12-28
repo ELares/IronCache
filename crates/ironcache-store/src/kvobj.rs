@@ -631,10 +631,8 @@ impl KvObj {
             // field's TTL so a brand-new key is created already carrying field expirations.
             NewValueOwned::HashEx(pairs, ttls) => {
                 let mut hash = HashVal::from_pairs(&pairs, thresholds);
-                for (f, deadline) in &ttls {
-                    if hash.contains(f) {
-                        hash.set_field_ttl(f, *deadline);
-                    }
+                for (field, deadline) in &ttls {
+                    hash.set_field_ttl(field, *deadline);
                 }
                 KvObj::from_hash(key, hash, expire_at)
             }
@@ -1439,10 +1437,8 @@ impl Entry {
             // TTL so a brand-new key is created already carrying field expirations.
             NewValueOwned::HashEx(pairs, ttls) => {
                 let mut hash = HashVal::from_pairs(&pairs, thresholds);
-                for (f, deadline) in &ttls {
-                    if hash.contains(f) {
-                        hash.set_field_ttl(f, *deadline);
-                    }
+                for (field, deadline) in &ttls {
+                    hash.set_field_ttl(field, *deadline);
                 }
                 Entry::coll(key, CollVal::Hash(hash), expire_at)
             }

@@ -93,9 +93,7 @@ impl HashView<'_> {
         let Some(now) = self.leave_out else {
             return hash.len();
         };
-        let deadlines = hash.field_ttl_pairs();
-        let over = deadlines.iter().filter(|(_, at)| *at <= now).count();
-        hash.len().saturating_sub(over)
+        hash.len() - hash.count_expired(now)
     }
 
     /// All fields with their values, in the order of [`HashValue::pairs`].

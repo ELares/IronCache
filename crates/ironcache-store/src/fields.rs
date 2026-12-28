@@ -9,26 +9,28 @@
 //! as a `listpack` is. Only with more it is a table ([`Rows`]). So a small hash with one long value does
 //! not take more memory than one without.
 
-use crate::hash::HashMap;
 use crate::name::Name;
 use crate::rows::Rows;
+use crate::zset::ZSetVal;
 use ironcache_storage::{
-    Encoding, EncodingThresholds, HashValue, ScanCursor, UnixMillis, allocated_size,
+    Encoding, EncodingThresholds, HashValue, LATEST_FIELD_DEADLINE, ScanCursor, ScoreBound,
+    UnixMillis, ZSetValue, allocated_size,
 };
 use std::convert::Infallible;
 
 /// A value is kept as a name is: a short one has no allocation of its own.
 type Value = Name;
 
-/// The deadlines of the fields that have one.
+/// The deadlines of the fields that have one. There is at least one, and all of these fields are in the hash.
+///
+/// They are the scores in a sorted set. So the first one is always known, and the fields whose time is up are
+/// found without a look at the others. A score has every whole number up to 2^53 exactly, which is more than
+/// [`LATEST_FIELD_DEADLINE`].
 #[derive(Debug, Clone)]
 struct Deadlines {
-    of: HashMap<Box<[u8]>, UnixMillis>,
-    /// No deadline is earlier than this. Every command on the hash asks for expired fields first,
-    /// and until this moment has come there are none, however many deadlines there are. It can be
-    /// too early (the field it belonged to may be gone or have a later deadline by now), and is
-    /// put right when the deadlines are looked through.
-    earliest: UnixMillis,
+    of: ZSetVal,
+    /// The first of them. Every command on the hash asks whether it is over.
+    first: UnixMillis,
 }
 
 /// See the module documentation.
@@ -39,8 +41,8 @@ pub struct HashVal {
     is_large: bool,
     /// `None` while no field has a deadline.
     deadlines: Option<Box<Deadlines>>,
-    /// What those names and values cost together that have an allocation of their own, and the names in
-    /// `deadlines`.
+    /// What those names and values cost together that have an allocation of their own. The names in
+    /// `deadlines` are counted there.
     boxes: usize,
 }
 
@@ -74,22 +76,23 @@ impl HashVal {
 
     /// What it costs besides the value itself. This takes the same time for a hash of any size.
     pub(crate) fn bytes(&self) -> usize {
-        let deadlines = self.deadlines.as_ref().map_or(0, |deadlines| {
-            allocated_size(size_of::<Deadlines>()) + allocated_size(deadlines.of.allocation_size())
-        });
-        self.rows.bytes() + deadlines + self.boxes
+        self.cost(self.boxes, ZSetVal::bytes)
     }
 
     /// The same, but with all names and values counted again.
     pub(crate) fn recounted_bytes(&self) -> usize {
         let fields = self.rows.iter();
-        let fields: usize = fields
+        let boxes = fields
             .map(|(field, value)| field.cost() + value.cost())
             .sum();
-        let names = self
-            .deadlines()
-            .map(|(field, _)| allocated_size(field.len()));
-        self.bytes() - self.boxes + fields + names.sum::<usize>()
+        self.cost(boxes, ZSetVal::recounted_bytes)
+    }
+
+    fn cost(&self, boxes: usize, cost_of: fn(&ZSetVal) -> usize) -> usize {
+        let deadlines = self.deadlines.as_ref().map_or(0, |deadlines| {
+            allocated_size(size_of::<Deadlines>()) + cost_of(&deadlines.of)
+        });
+        self.rows.bytes() + deadlines + boxes
     }
 
     /// The encoding that `OBJECT ENCODING` shows.
@@ -117,10 +120,41 @@ impl HashVal {
             .try_for_each(|(field, value)| f(field, value))
     }
 
-    /// The fields that have a deadline, in no particular order.
-    pub fn deadlines(&self) -> impl Iterator<Item = (&[u8], UnixMillis)> {
-        let deadlines = self.deadlines.iter().flat_map(|deadlines| &deadlines.of);
-        deadlines.map(|(field, deadline)| (&**field, *deadline))
+    /// How many fields have a deadline.
+    #[must_use]
+    pub fn count_deadlines(&self) -> usize {
+        let deadlines = self.deadlines.as_ref();
+        deadlines.map_or(0, |deadlines| deadlines.of.len())
+    }
+
+    /// Call `f` with every field that has a deadline, until it fails. The first deadline comes first, and
+    /// fields with the same one are in the order of their names.
+    pub fn try_each_deadline<E>(
+        &self,
+        mut f: impl FnMut(&[u8], UnixMillis) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.deadlines.iter().try_for_each(|deadlines| {
+            let each = |field: &[u8], deadline| f(field, UnixMillis(deadline as u64));
+            deadlines.of.try_each(each)
+        })
+    }
+
+    /// The deadlines are other ones than before. If none is left, their set goes, too.
+    fn note_first(&mut self) {
+        self.deadlines = self.deadlines.take().and_then(|mut deadlines| {
+            deadlines.first = UnixMillis(deadlines.of.lowest()? as u64);
+            Some(deadlines)
+        });
+    }
+
+    /// Take a field out that has no deadline, or none any more.
+    fn take_out(&mut self, field: &[u8]) -> bool {
+        let Some((name, value)) = self.rows.remove(field) else {
+            return false;
+        };
+        self.boxes -= name.cost() + value.cost();
+        self.rows.fit(self.is_large);
+        true
     }
 
     /// Give a field this value, and add it if it is not there yet. If it is, and `replaces` is false,
@@ -174,13 +208,8 @@ impl HashValue for HashVal {
     }
 
     fn del(&mut self, field: &[u8]) -> bool {
-        let Some((name, value)) = self.rows.remove(field) else {
-            return false;
-        };
-        self.boxes -= name.cost() + value.cost();
-        self.rows.fit(self.is_large);
         self.persist_field(field);
-        true
+        self.take_out(field)
     }
 
     fn contains(&self, field: &[u8]) -> bool {
@@ -219,71 +248,65 @@ impl HashValue for HashVal {
     }
 
     fn field_ttl(&self, field: &[u8]) -> Option<UnixMillis> {
-        self.deadlines.as_ref()?.of.get(field).copied()
+        let deadline = self.deadlines.as_ref()?.of.score(field)?;
+        Some(UnixMillis(deadline as u64))
     }
 
     fn set_field_ttl(&mut self, field: &[u8], deadline: UnixMillis) {
-        let deadlines = self.deadlines.get_or_insert_with(|| {
-            Box::new(Deadlines {
-                of: HashMap::default(),
-                earliest: deadline,
-            })
-        });
-        deadlines.earliest = deadlines.earliest.min(deadline);
-        if deadlines.of.insert(field.into(), deadline).is_none() {
-            self.boxes += allocated_size(field.len());
+        if !self.contains(field) {
+            return;
         }
+        let deadline = deadline.min(LATEST_FIELD_DEADLINE);
+        let deadlines = self.deadlines.get_or_insert_with(|| {
+            let mut of = ZSetVal::new();
+            // With more than a few it is a table, whatever the limits of a small sorted set are.
+            of.force_large_encoding();
+            let first = deadline;
+            Box::new(Deadlines { of, first })
+        });
+        let thresholds = &EncodingThresholds::unlimited();
+        deadlines.of.put(field, deadline.0 as f64, thresholds);
+        self.note_first();
     }
 
     fn persist_field(&mut self, field: &[u8]) -> bool {
-        let Some(deadlines) = &mut self.deadlines else {
-            return false;
-        };
-        let had_one = deadlines.of.remove(field).is_some();
+        let deadlines = self.deadlines.as_mut();
+        let had_one = deadlines.is_some_and(|deadlines| deadlines.of.remove(field));
         if had_one {
-            self.boxes -= allocated_size(field.len());
-        }
-        if deadlines.of.is_empty() {
-            self.deadlines = None;
+            self.note_first();
         }
         had_one
     }
 
     fn may_have_expired(&self, now: UnixMillis) -> bool {
         let deadlines = self.deadlines.as_ref();
-        deadlines.is_some_and(|deadlines| deadlines.earliest <= now)
+        deadlines.is_some_and(|deadlines| deadlines.first <= now)
+    }
+
+    fn count_expired(&self, now: UnixMillis) -> usize {
+        let deadlines = self.deadlines.as_ref();
+        deadlines
+            .filter(|_| self.may_have_expired(now))
+            .map_or(0, |deadlines| {
+                let bound = |at| ScoreBound::inclusive(at);
+                deadlines.of.count_by_score(bound(0.0), bound(now.0 as f64))
+            })
     }
 
     fn has_field_ttls(&self) -> bool {
         self.deadlines.is_some()
     }
 
-    fn field_ttl_pairs(&self) -> Vec<(Vec<u8>, UnixMillis)> {
-        let pairs = self
-            .deadlines()
-            .map(|(field, deadline)| (field.to_vec(), deadline));
-        let mut pairs: Vec<_> = pairs.collect();
-        // The same hash always gives the same.
-        pairs.sort_unstable();
-        pairs
-    }
-
     fn reap_expired_fields(&mut self, now: UnixMillis) -> Vec<Vec<u8>> {
-        let deadlines = self.deadlines.as_mut();
-        let Some(deadlines) = deadlines.filter(|deadlines| deadlines.earliest <= now) else {
+        let count = self.count_expired(now);
+        let Some(deadlines) = self.deadlines.as_mut().filter(|_| count > 0) else {
             return Vec::new();
         };
-        let mut expired: Vec<Vec<u8>> = Vec::new();
-        deadlines.earliest = UnixMillis(u64::MAX);
-        for (field, &deadline) in &deadlines.of {
-            if deadline <= now {
-                expired.push(field.to_vec());
-            } else {
-                deadlines.earliest = deadlines.earliest.min(deadline);
-            }
-        }
+        let expired = deadlines.of.pop_min(count).into_iter();
+        let expired: Vec<_> = expired.map(|(field, _)| field).collect();
+        self.note_first();
         for field in &expired {
-            self.del(field);
+            self.take_out(field);
         }
         expired
     }
@@ -312,6 +335,16 @@ mod tests {
         hash.copy(pair).join(" ")
     }
 
+    /// All deadlines, in the order that [`HashVal::try_each_deadline`] promises.
+    fn deadlines_of(hash: &HashVal) -> Vec<(UnixMillis, Vec<u8>)> {
+        let mut all = Vec::new();
+        let _: Result<(), Infallible> = hash.try_each_deadline(|field, deadline| {
+            all.push((deadline, field.to_vec()));
+            Ok(())
+        });
+        all
+    }
+
     /// What a hash has to be: a list of its fields, with the value and the deadline of each.
     #[derive(Default)]
     struct Simple {
@@ -334,9 +367,9 @@ mod tests {
                 || field.len().max(value.len()) > t.hash_max_listpack_value;
         }
 
-        fn deadlines(&self) -> Vec<(Vec<u8>, UnixMillis)> {
+        fn deadlines(&self) -> Vec<(UnixMillis, Vec<u8>)> {
             let fields = self.fields.iter();
-            let all = fields.filter_map(|(field, _, deadline)| Some((field.clone(), (*deadline)?)));
+            let all = fields.filter_map(|(field, _, deadline)| Some(((*deadline)?, field.clone())));
             let mut all: Vec<_> = all.collect();
             all.sort_unstable();
             all
@@ -411,10 +444,12 @@ mod tests {
         }
         if below(3) == 0 {
             let now = UnixMillis(step as u64);
+            let count = hash.count_expired(now);
             let mut expired = hash.reap_expired_fields(now);
+            assert_eq!(expired.len(), count);
             expired.sort_unstable();
             assert_eq!(expired, simple.expire(now));
-            assert!(!hash.may_have_expired(now));
+            assert!(!hash.may_have_expired(now) && hash.count_expired(now) == 0);
         }
     }
 
@@ -425,11 +460,19 @@ mod tests {
         assert_eq!(hash.bytes(), hash.recounted_bytes());
         let deadlines = simple.deadlines();
         assert_eq!(hash.has_field_ttls(), !deadlines.is_empty());
-        // It says so if a field's time is up.
-        for (_, deadline) in &deadlines {
-            assert!(hash.may_have_expired(*deadline));
+        assert_eq!(hash.count_deadlines(), deadlines.len());
+        assert_eq!(deadlines_of(hash), deadlines);
+        // It knows whether the time of any field is up, and of how many.
+        let first = deadlines.first().map(|(deadline, _)| *deadline);
+        let last = deadlines.last().map(|(deadline, _)| *deadline);
+        for near in [first, last].into_iter().flatten() {
+            for now in near.0.saturating_sub(1)..=near.0 + 1 {
+                let over = deadlines.iter().filter(|(at, _)| at.0 <= now).count();
+                let now = UnixMillis(now);
+                assert_eq!(hash.count_expired(now), over);
+                assert_eq!(hash.may_have_expired(now), over > 0);
+            }
         }
-        assert_eq!(hash.field_ttl_pairs(), deadlines);
         let encoding = match deadlines.len() {
             _ if is_large => Encoding::HashTable,
             0 => Encoding::ListPack,
@@ -516,7 +559,7 @@ mod tests {
                     if simple.is_large {
                         copy.force_large_encoding();
                     }
-                    for (field, deadline) in hash.field_ttl_pairs() {
+                    for (deadline, field) in deadlines_of(&hash) {
                         copy.set_field_ttl(&field, deadline);
                     }
                     hash = copy;
@@ -603,9 +646,41 @@ mod tests {
             (None, Encoding::ListPack)
         );
 
-        // A field that is removed takes its deadline with it.
+        // A field that is removed takes its deadline with it, and one that is not there gets none.
         hash.set_field_ttl(b"a", UnixMillis(200));
         assert!(hash.del(b"a") && !hash.has_field_ttls());
+        hash.set_field_ttl(b"a", UnixMillis(200));
+        assert_eq!(
+            (hash.has_field_ttls(), hash.count_expired(UnixMillis(200))),
+            (false, 0)
+        );
+
+        // An older version may have written a deadline that is too late.
+        hash.set_field_ttl(b"c", UnixMillis(i64::MAX as u64));
+        assert_eq!(hash.field_ttl(b"c"), Some(LATEST_FIELD_DEADLINE));
+    }
+
+    /// If each deadline that is over meant a look at all others, this would take many minutes.
+    #[test]
+    fn a_field_whose_time_is_up_is_found_without_a_look_at_the_others() {
+        const FIELDS: u64 = 1_000_000;
+        let mut hash = HashVal::new();
+        for number in 0..FIELDS {
+            let field = number.to_string();
+            hash.set(field.as_bytes(), b"", T);
+            // They do not come in the order of their deadlines.
+            hash.set_field_ttl(field.as_bytes(), UnixMillis(number * 7_919 % FIELDS));
+        }
+        for now in 0..FIELDS / 5 {
+            assert_eq!(hash.reap_expired_fields(UnixMillis(now)).len(), 1);
+        }
+        assert_eq!(hash.len() as u64, FIELDS / 5 * 4);
+        // The memory for them goes, too.
+        let with_deadlines = hash.bytes();
+        for number in 0..FIELDS {
+            hash.persist_field(number.to_string().as_bytes());
+        }
+        assert!(!hash.has_field_ttls() && hash.bytes() < with_deadlines / 3 * 2);
     }
 
     #[test]

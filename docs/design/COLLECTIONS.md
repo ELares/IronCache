@@ -88,9 +88,16 @@ are the three types. `rows.rs` is a list or a table of members, for sets and has
 
 ### Deadlines of fields
 
-- The fields of a hash that have a deadline are in a table of their own, with the name
-  and the deadline. A hash without deadlines has no such table.
-- The hash remembers the earliest one. Until then no command has to look at the others.
+- The fields of a hash that have a deadline are in a sorted set, with the deadline as the
+  score. A hash without deadlines has no such set. A name of up to 22 bytes with its
+  deadline takes 32 bytes in there, and about 56 if there are very many.
+- So the hash always knows its first deadline, and until then no command has to look at
+  any of them. After it, the next command removes the fields whose time is up. It finds
+  them without a look at the others.
+- On a replica they stay until the primary has removed them. A command there leaves them
+  out, and knows how many they are without counting them.
+- A field has no deadline after the year 10889, as in Redis, so a score has each of them
+  exactly.
 
 ### Memory
 
@@ -100,8 +107,9 @@ are the three types. `rows.rs` is a list or a table of members, for sets and has
 
 ## Open questions
 
-- Whether the deadlines of fields should be in an array in the order of the places. That
-  would be 8 bytes for each field, without a second copy of the name.
+- Whether the deadlines of fields should be in an array in the order of the places, with
+  only the tree of a sorted set over it. That would take about 25 bytes for each of them
+  instead of 56, without a second copy of the name.
 - Whether very small collections should be a string of bytes after all. That would save
   about half of the memory that a hash with a few short fields takes.
 

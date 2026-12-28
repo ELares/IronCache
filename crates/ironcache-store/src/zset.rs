@@ -181,6 +181,14 @@ impl ZSetVal {
         }
     }
 
+    /// The lowest score there is.
+    pub(crate) fn lowest(&self) -> Option<f64> {
+        match &self.form {
+            Form::List(list) => Some(list.first()?.1),
+            Form::Ranked(ranked) => Some(ranked.range(0..1).next()?.1),
+        }
+    }
+
     /// Call `f` with every member and its score, in order, until it fails. Nothing is copied.
     pub fn try_each<E>(&self, mut f: impl FnMut(&[u8], f64) -> Result<(), E>) -> Result<(), E> {
         match &self.form {
