@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The unit that we ship (`packaging/ironcache.service`), with a real systemd: does the server get along with everything
-//! that the unit forbids?
+//! The units that we ship (`packaging/ironcache.{service,socket}`), with a real systemd: does the server get along with
+//! everything that they forbid, and do they do what the documents say?
 //!
 //! This installs a service, for which it needs the rights of the administrator. So it only runs on a machine that is
 //! there for nothing else. Those of GitHub are, and they say so in the environment.
@@ -15,7 +15,8 @@ use std::process::{Command, Output};
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
-const UNIT: &str = include_str!("../../../packaging/ironcache.service");
+const SERVICE: &str = include_str!("../../../packaging/ironcache.service");
+const SOCKET: &str = include_str!("../../../packaging/ironcache.socket");
 
 /// Run a command as the administrator.
 fn sudo(words: &[&str]) -> Output {
@@ -36,6 +37,16 @@ fn sudo_well(words: &[&str]) -> String {
     said
 }
 
+/// Whether this machine is there for nothing else.
+fn may_install() -> bool {
+    let is_throw_away = std::env::var_os("GITHUB_ACTIONS").is_some();
+    if !is_throw_away || !Path::new("/run/systemd/system").exists() {
+        eprintln!("skipped: this is not one of GitHub's machines with systemd");
+        return false;
+    }
+    true
+}
+
 /// A service that is installed the way DEPLOY.md says, but with names and ports that nobody else has. It goes away with
 /// this.
 struct Service {
@@ -44,32 +55,14 @@ struct Service {
 }
 
 impl Service {
-    /// With a data dir, with live upgrades, and with a CPU for the thread that saves.
+    /// With a data dir, with live upgrades, and with a CPU for the thread that saves. All of that is in a file of its
+    /// own beside the unit, as the documents say.
     fn install() -> Self {
         let service = Service {
             name: format!("ironcache-test-{}", std::process::id()),
             port: free_port(),
         };
         let name = &service.name;
-        let more = format!(
-            "Environment=IRONCACHE_DATA_DIR=/var/lib/ironcache\n\
-             Environment=IRONCACHE_PERSIST_CPU=0\n\
-             Environment=IRONCACHE_PORT={}\n\n[Install]\n",
-            service.port
-        );
-        let metrics = format!("--metrics-addr 127.0.0.1:{}", free_port());
-        let mut unit = UNIT.to_owned();
-        for (from, to) in [
-            ("\n# StateDirectory=", "\nStateDirectory="),
-            ("\n# ReadWritePaths=", "\nReadWritePaths="),
-            ("\n# Environment=", "\nEnvironment="),
-            (" --metrics-addr 127.0.0.1:9121\n", &format!(" {metrics}\n")),
-            ("\n[Install]\n", &more),
-            ("ironcache", name),
-        ] {
-            assert!(unit.contains(from), "{from:?} is not in the unit");
-            unit = unit.replace(from, to);
-        }
         let program = format!("/usr/local/bin/{name}");
         sudo_well(&[
             "install",
@@ -77,15 +70,43 @@ impl Service {
             env!("CARGO_BIN_EXE_ironcache"),
             &program,
         ]);
-        service.write("", &unit);
+        let metrics = format!("--metrics-addr 127.0.0.1:{}\n", free_port());
+        let own = format!(
+            "[Service]\n\
+             StateDirectory={name}\n\
+             ReadWritePaths=/var/lib/{name}\n\
+             Environment=IRONCACHE_DATA_DIR=/var/lib/{name}\n\
+             Environment=IRONCACHE_HANDOFF_SOCKET=/run/{name}/upgrade.sock\n\
+             Environment=IRONCACHE_PERSIST_CPU=0\n\
+             Environment=IRONCACHE_PORT={}\n",
+            service.port
+        );
+        service.write(
+            ".service",
+            &service.renamed(SERVICE, "--metrics-addr 127.0.0.1:9121\n", &metrics),
+        );
+        service.write(".service.d/override.conf", &own);
         service
     }
 
-    /// Write the unit, or an addition to it (`.d/...`), for systemd.
+    /// Also let systemd listen on the port.
+    fn install_socket(&self) {
+        let address = format!("ListenStream=127.0.0.1:{}\n", self.port);
+        let unit = self.renamed(SOCKET, "ListenStream=127.0.0.1:6379\n", &address);
+        self.write(".socket", &unit);
+    }
+
+    /// One of the units that we ship, with another name and another address.
+    fn renamed(&self, unit: &str, from: &str, to: &str) -> String {
+        assert!(unit.contains(from), "{from:?} is not in the unit");
+        unit.replace(from, to).replace("ironcache", &self.name)
+    }
+
+    /// Write a unit, or an addition to it (`.service.d/...`), for systemd.
     fn write(&self, part: &str, text: &str) {
         let file = std::env::temp_dir().join(&self.name);
         std::fs::write(&file, text).unwrap();
-        let unit = format!("/run/systemd/system/{}.service{part}", self.name);
+        let unit = format!("/run/systemd/system/{}{part}", self.name);
         sudo_well(&["install", "-D", "-m0644", file.to_str().unwrap(), &unit]);
         std::fs::remove_file(file).unwrap();
         sudo_well(&["systemctl", "daemon-reload"]);
@@ -126,27 +147,29 @@ impl Drop for Service {
             let log = sudo(&["journalctl", "--no-pager", "-u", name]);
             eprintln!("{}", String::from_utf8_lossy(&log.stdout));
         }
+        sudo(&["systemctl", "stop", &format!("{name}.socket")]);
         sudo(&["systemctl", "stop", name]);
         sudo(&["systemctl", "clean", "--what=all", name]);
         sudo(&["systemctl", "reset-failed", name]);
-        let unit = format!("/run/systemd/system/{name}.service");
-        let program = format!("/usr/local/bin/{name}");
-        sudo(&["rm", "-rf", &unit, &format!("{unit}.d"), &program]);
+        for part in [".socket", ".service", ".service.d"] {
+            sudo(&["rm", "-rf", &format!("/run/systemd/system/{name}{part}")]);
+        }
+        sudo(&["rm", "-f", &format!("/usr/local/bin/{name}")]);
         sudo(&["systemctl", "daemon-reload"]);
     }
 }
 
 #[test]
 fn the_server_gets_along_with_the_unit_that_we_ship() {
-    let is_throw_away = std::env::var_os("GITHUB_ACTIONS").is_some();
-    if !is_throw_away || !Path::new("/run/systemd/system").exists() {
-        eprintln!("skipped: this is not one of GitHub's machines with systemd");
+    if !may_install() {
         return;
     }
     run(async {
         let service = Service::install();
         service.systemctl("start");
         let mut client = Client::connect(service.port).await;
+        // Long enough for the save of a server that is stopped (docs/UPGRADE.md, check 8).
+        assert_eq!(service.property("TimeoutStopUSec"), "1min 30s");
         let first = service.property("MainPID");
         client.ask_well("SET key 1").await;
         client.ask_well("SAVE").await;
@@ -165,12 +188,65 @@ fn the_server_gets_along_with_the_unit_that_we_ship() {
         assert!(second != first && second != "0", "{first}, then {second}");
 
         // The server saves when it is stopped. Then it raises the limit of open files itself, if it has to.
-        service.write(".d/files.conf", "[Service]\nLimitNOFILE=1024:65535\n");
+        service.write(
+            ".service.d/files.conf",
+            "[Service]\nLimitNOFILE=1024:65535\n",
+        );
         service.systemctl("restart");
         let mut client = Client::connect(service.port).await;
         assert_eq!(client.ask("GET key").await, "$2");
         service.says("raised the open-file soft limit").await;
         assert_eq!(service.property("Result"), "success");
         assert_eq!(service.property("NRestarts"), "0", "it has not ended");
+    });
+}
+
+/// If systemd listens on the port, the next client starts a server that was stopped. So the documents say to stop the
+/// socket as well.
+#[test]
+fn a_stopped_server_stays_so_only_without_its_socket() {
+    if !may_install() {
+        return;
+    }
+    run(async {
+        let service = Service::install();
+        service.install_socket();
+        let both = [format!("{}.socket", service.name), service.name.clone()];
+        // The service starts the socket, too, although nobody has enabled it.
+        service.systemctl("start");
+        service.says("ADOPTED 1 systemd socket-activation").await;
+        let mut client = Client::connect(service.port).await;
+        client.ask_well("SET key 1").await;
+
+        service.systemctl("stop");
+        assert_eq!(service.property("ActiveState"), "inactive");
+        assert!(client.is_closed().await);
+        let mut client = Client::connect(service.port).await;
+        assert_eq!(client.ask("GET key").await, "$1");
+        assert_eq!(service.property("ActiveState"), "active");
+
+        client.send(["SHUTDOWN"]).await;
+        assert!(client.is_closed().await);
+        // One that is about to end may still take a connection, and closes it without an answer.
+        let (mut client, value) = loop {
+            let mut client = Client::connect(service.port).await;
+            if let Some(value) = client.ask_if_open("GET key").await {
+                break (client, value);
+            }
+        };
+        assert_eq!(value, "$1");
+
+        sudo_well(&["systemctl", "stop", &both[0], &both[1]]);
+        assert!(client.is_closed().await);
+        let is_open = Client::connect_if_open(service.port).await.is_some();
+        assert!(!is_open, "somebody still listens");
+        assert_eq!(service.property("ActiveState"), "inactive");
+
+        // It starts together with its socket again.
+        service.systemctl("start");
+        let mut client = Client::connect(service.port).await;
+        assert_eq!(client.ask("GET key").await, "$1");
+        let socket = sudo_well(&["systemctl", "is-active", &both[0]]);
+        assert_eq!(socket.trim(), "active");
     });
 }

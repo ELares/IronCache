@@ -183,7 +183,7 @@ curl localhost:9121/readyz
 # Image 0.1.0 needs this once, or it can't save. Docker gives a new volume to root, not to the server's user.
 docker run --rm -v ironcache-data:/data alpine:3 chown 65532:65532 /data
 
-docker run -d --name ironcache --stop-timeout 60 \
+docker run -d --name ironcache --restart unless-stopped --stop-timeout 60 \
   -p 6379:6379 -p 9121:9121 \
   -v ironcache-data:/var/lib/ironcache \
   -e IRONCACHE_DATA_DIR=/var/lib/ironcache \
@@ -226,18 +226,20 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ironcache.socket ironcache.service
 ```
 
-**Persistence needs a three-line unit edit.** The shipped unit is the in-memory
+**Persistence needs three lines for the unit.** The shipped unit is the in-memory
 default with `ProtectSystem=strict` (the whole filesystem is read-only to the
 service), so setting `data_dir` alone gets you a node that cannot write its
-snapshot. In `[Service]`, uncomment the two prepared lines and add the env var:
+snapshot. Put them into a file beside the unit, which `systemctl edit ironcache`
+opens, so that you can replace the unit with that of a newer version:
 
 ```ini
+[Service]
 StateDirectory=ironcache
 ReadWritePaths=/var/lib/ironcache
 Environment=IRONCACHE_DATA_DIR=/var/lib/ironcache
 ```
 
-then `systemctl daemon-reload && systemctl restart ironcache`. Also set a save
+then `systemctl restart ironcache`, and `redis-cli SAVE` has to say `OK`. Also set a save
 cadence (`IRONCACHE_SAVE_INTERVAL_SECS` / `IRONCACHE_SAVE_MIN_CHANGES`, or the TOML
 keys) -- the built-in periodic-save default is OFF (section 8).
 
@@ -268,9 +270,10 @@ curl 127.0.0.1:9121/readyz        # 200 once every shard finished load-on-boot
 journalctl -u ironcache -n 20     # boot banner, fd budget, socket-activation path
 ```
 
-Later upgrades are then one command: `ironcache upgrade --to latest` (rolling) or
-`ironcache upgrade --to v0.1.0` (formal tags KEEP the leading `v` here); see
-[`docs/UPGRADE.md`](docs/UPGRADE.md).
+Later upgrades to a formal release are then one command, `ironcache upgrade --to v1.2.3`
+(the tags KEEP the leading `v` here). The rolling builds have no signature yet, so the
+command refuses them, and they are put in place by hand. See
+[`docs/UPGRADE.md`](docs/UPGRADE.md), also for what to look at before.
 
 ### systemd socket activation (restart without a connection-refused window)
 
@@ -310,8 +313,11 @@ Notes:
   to expose beyond loopback edit that line (e.g. `ListenStream=6379`), not `--bind`.
 - Deepen the backlog that absorbs the restart with `Backlog=` in the socket unit;
   systemd caps it at `net.core.somaxconn`, so raise that sysctl to match.
-- Not enabling `ironcache.socket` is fully supported: the service then self-binds
-  exactly as before (byte-unchanged), so socket activation is strictly opt-in.
+- Without `ironcache.socket` the service opens the port itself, at `--bind`. Then do not
+  install that file. It is not enough not to enable it, because the service starts it
+  (`Wants=`).
+- To stop the server, stop both: `systemctl stop ironcache.socket ironcache.service`.
+  If only the service is stopped, the next client starts it again.
 - The boot logs state which path was taken: `socket-activation: ADOPTED ...` when it
   adopted the passed fd, or `... FELL BACK to self-binding ...` (with the reason)
   otherwise, so a mis-set unit is diagnosable from `journalctl -u ironcache`.

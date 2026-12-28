@@ -8,22 +8,25 @@
 # Verify the sandbox with:
 #   systemd-analyze security ironcache.service
 #
-# This is the in-memory default. For a persisted-data deployment, uncomment
-# StateDirectory + ReadWritePaths so the data dir is writable under the
-# otherwise read-only root filesystem.
+# This is the in-memory default. A server with a data_dir also needs StateDirectory= and
+# ReadWritePaths= (at the end of this file), or it can't write there: everything else is
+# read-only. Better than changing them here is `systemctl edit ironcache`: that makes a file
+# of your own, and this one can be replaced with that of a newer version.
 
 [Unit]
 Description=IronCache server
 Documentation=https://github.com/ELares/IronCache
 After=network-online.target
 Wants=network-online.target
-# Socket activation (#389): when ironcache.socket is enabled, systemd creates the
+# Socket activation (#389): when ironcache.socket is installed, systemd creates the
 # listening socket FIRST and passes its fd to this service, which ADOPTS it instead
 # of self-binding -- so the listen queue survives an upgrade restart with no
 # connection-refused window. HARMLESS when the socket unit is absent: systemd
 # ignores a Wants/After of a non-installed unit, and the server self-binds exactly
 # as before. Wants (not Requires) keeps this fail-open: if the socket unit failed,
 # the service still starts and self-binds rather than being blocked.
+# To stop the server, stop both: `systemctl stop ironcache.socket ironcache.service`.
+# If only the service is stopped, the next client starts it again.
 Wants=ironcache.socket
 After=ironcache.socket
 
@@ -39,7 +42,7 @@ RestartSec=2s
 # For a live upgrade (docs/UPGRADE.md): after a SIGUSR1 the server starts a new process, which takes over from
 # it, and tells systemd that this is the main process now. Without NotifyAccess= systemd would not listen to
 # that, and stop the new one together with the old one. The folder is for the socket between the two. A
-# server only does this if it knows where that is, so also uncomment the last line if you want it.
+# server only does this if it knows where that is, so it also needs the last line, in a file of your own.
 NotifyAccess=main
 RuntimeDirectory=ironcache
 # Environment=IRONCACHE_HANDOFF_SOCKET=/run/ironcache/upgrade.sock
@@ -109,8 +112,9 @@ SystemCallFilter=~@privileged @resources
 SystemCallFilter=sched_setaffinity
 UMask=0077
 
-# --- Persisted-data deployments only: uncomment to grant a writable state dir
-#     under the strict read-only root.
+# --- Only for a server with a data_dir: a folder that it may write to. In a file of your
+#     own (`systemctl edit ironcache`), together with
+#     Environment=IRONCACHE_DATA_DIR=/var/lib/ironcache
 # StateDirectory=ironcache
 # ReadWritePaths=/var/lib/ironcache
 

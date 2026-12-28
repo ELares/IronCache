@@ -14,8 +14,8 @@
 #   install to /etc/systemd/system/ironcache.socket
 #   systemctl daemon-reload && systemctl enable --now ironcache.socket
 # Then `ironcache.service` receives the socket fd via the sd_listen_fds protocol
-# (LISTEN_FDS / LISTEN_PID) and adopts it instead of self-binding. If the socket
-# unit is NOT enabled, the service self-binds exactly as before (unchanged).
+# (LISTEN_FDS / LISTEN_PID) and adopts it instead of self-binding. If this file is
+# not installed, the service opens the port itself.
 
 [Unit]
 Description=IronCache RESP socket (socket activation)

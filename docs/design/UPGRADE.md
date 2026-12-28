@@ -13,11 +13,13 @@ IronCache has: an in-flight working set is at stake, and a corrupt or
 incompatible binary that survives the swap takes the node down until a human
 intervenes. `ironcache upgrade` (the clap subcommand, ADR-0020) upgrades the
 single static binary (#81) in place with a verified, automatically reversible
-swap, so a bad build can never strand a node. The mechanism (1) verifies the new
+swap, so a bad build does not strand a node whose configuration the old one can still
+read. The mechanism (1) verifies the new
 artifact's detached signature before touching disk, (2) swaps atomically while
 keeping the prior binary recoverable in exactly one slot, (3) probes the new
 process for liveness, version, and readiness, and (4) rolls back on its own if
-the probe fails, all without writing to the state directory.
+the probe fails. It does not write to the state directory itself; only the servers do,
+when they save.
 
 In scope: the on-node upgrade mechanism and its rollback contract. Out of scope:
 the release pipeline, how artifacts and signatures are produced and published
@@ -186,7 +188,8 @@ command does not use it yet.
   binary with no operator action, and the node keeps serving.
 - No code path updates a live server implicitly; upgrade is operator-initiated
   via the `upgrade` verb (#82, ADR-0020).
-- Everything that was confirmed before the restart is there after it.
+- Everything that was confirmed before the restart is there after it, if `maxmemory` has room for it. (Releases
+  before 2026.1224 counted less than the data takes, so with them that has to be looked at first: `docs/UPGRADE.md`.)
 
 ## References
 

@@ -151,14 +151,55 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
 
    Some 20 commands have moved between `@fast` and `@slow`: `SET` is slow now, and `MGET` fast.
 
-   There are rules for more subcommands as well, like `+acl|list` and `+latency|latest`. Write
-   none of them into the `aclfile` before you are sure that you will not go back, because an
-   older version does not start with a rule that it does not know.
+   There are rules for more subcommands as well, like `+acl|list` and `+latency|latest`. An older
+   version does not know them (see check 6).
 
    And two mistakes in an `aclfile` now stop the start, as they do in Redis. A `~pattern` after
    `~*` (or a `&pattern` after `&*`) does not narrow anything: put `resetkeys` (`resetchannels`)
    in between, or leave out what you did not mean. And a `<password` or `!hash` has to be one that
    the user has. `ACL SETUSER` said `OK` to both before, and does not any more.
+
+6. **You can still go back.** An older version does not start if its configuration file has a
+   setting that it does not know, or its `aclfile` a rule. `ironcache upgrade` puts the old version
+   back if the new one does not run as it should, and then no server would run at all. So as long as
+   you may want to go back, write nothing new into these two files. New settings can go into the
+   environment of the server: `systemctl edit ironcache`, and then for example
+
+   ```ini
+   [Service]
+   Environment=IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS=120
+   ```
+
+   A version that does not know such a variable only says so in its log.
+
+7. **`maxmemory` is large enough.** It counts what the data really takes now. 0.1.0 and the rolling
+   builds before 2026.1224 only counted the bytes of the keys and values. So a server of theirs that is at
+   its `maxmemory` takes more than that: a tenth more with values of 100 KB, a third more with
+   values of 256 bytes, and two to three times as much with values of 16 bytes or with hashes. At the
+   first start with this version, everything above the limit is evicted, or writes are refused if the
+   policy is `noeviction`. Ask the old server:
+
+   ```sh
+   redis-cli INFO memory | grep -E '^(used_memory|maxmemory):'
+   ```
+
+   If `used_memory` is greater than `maxmemory`, first set `maxmemory` in the configuration to a tenth
+   more than `used_memory`. The server takes that much already.
+
+   In a container without a `maxmemory` the limit is 70 % of the container's memory. 0.1.0 had no limit
+   there. So give the container more memory if `used_memory` is above that.
+
+8. **The unit or the Compose file is that of the new version.** `ironcache upgrade` only replaces the
+   program, and a new tag only the image. But with a `data_dir` this version saves whenever it is stopped,
+   and may take 45 seconds for that. If it is killed before it is done, everything since the last
+   snapshot is lost. The older files do not say how long it may take:
+
+   - systemd: `systemctl show --property=TimeoutStopUSec ironcache` has to say `1min 30s`, or more. Install
+     the unit of the new version, and then `systemctl daemon-reload`. If you have changed the old one, first put
+     your changes into a file of your own, as in [One-time setup](#one-time-setup-persisted-socket-activated).
+   - Compose: the service needs `stop_grace_period: 60s`, as in the files in `deploy/compose/`.
+   - `docker run`: `--stop-timeout 60`.
+   - Kubernetes: `terminationGracePeriodSeconds: 75`. The chart has that.
 
 ---
 
@@ -199,23 +240,32 @@ shows. Naming the fd future-proofs a second `[Socket]` (e.g. a replication liste
 ### One-time setup (persisted, socket-activated)
 
 ```sh
-# Enable durable snapshots so the restart reloads the working set (edit the config):
-#   data_dir = "/var/lib/ironcache"          # (or IRONCACHE_DATA_DIR)
-#   save_interval_secs = 900                  # also save regularly, in case of a crash
-#   save_min_changes   = 1
-# then install both units and enable the socket FIRST:
+# Install both units.
 install -m0644 packaging/ironcache.socket  /etc/systemd/system/ironcache.socket
 install -m0644 packaging/ironcache.service /etc/systemd/system/ironcache.service
+# What is your own goes into a file beside the unit, so that you can replace the unit with that of a newer version.
+mkdir -p /etc/systemd/system/ironcache.service.d
+cat > /etc/systemd/system/ironcache.service.d/override.conf <<'END'
+[Service]
+# A folder for the snapshots. Without the first two lines the server may not write there.
+StateDirectory=ironcache
+ReadWritePaths=/var/lib/ironcache
+Environment=IRONCACHE_DATA_DIR=/var/lib/ironcache
+# Also save every 15 minutes if anything has changed, in case of a crash.
+Environment=IRONCACHE_SAVE_INTERVAL_SECS=900
+Environment=IRONCACHE_SAVE_MIN_CHANGES=1
+END
 systemctl daemon-reload
 systemctl enable --now ironcache.socket
 systemctl enable --now ironcache.service
+redis-cli SAVE        # has to say OK
 ```
 
-`save_interval_secs` / `save_min_changes` are config keys
-(`crates/ironcache-config/src/lib.rs`; TOML or `IRONCACHE_SAVE_INTERVAL_SECS` /
-`IRONCACHE_SAVE_MIN_CHANGES`). With a `data_dir`, `SHUTDOWN` and the upgrade restart save in
-any case; that may take up to `shutdown_save_timeout_secs` (default 45). Without a `data_dir`
-the restart comes back cold.
+The last three are also settings of the configuration file (`data_dir`, `save_interval_secs` and
+`save_min_changes`, `crates/ironcache-config/src/lib.rs`). With a `data_dir`, `SHUTDOWN` and the upgrade
+restart save in any case; that may take up to `shutdown_save_timeout_secs` (default 45). Without a
+`data_dir` the restart comes back cold. If the server can't write to the folder, it runs all the same, but
+nothing is saved: then its log says `ironcache: the data_dir cannot be written to`, and `SAVE` is an error.
 
 ### The upgrade
 
@@ -305,9 +355,8 @@ and `./ironcache check --config ...`), put it in the place of the old one, and s
 
 > TAG SHAPE: `--to` takes the git TAG, and a FORMAL release tag includes the leading `v`
 > (`--to v1.2.3`, NOT `--to 1.2.3`) even though `ironcache --version` prints the bare
-> `1.2.3`; a rolling build is tagged by its calendar version (e.g. `--to 2026.0701.1`),
-> and `--to latest` follows the `releases/latest` redirect to the newest rolling build
-> (the `--to` doc on `UpgradeArgs` in `crates/ironcache/src/cli.rs`).
+> `1.2.3`. A rolling build is tagged by its calendar version (e.g. `2026.0701.1`), and `latest` is
+> the newest of them. As long as they have no signature, `--to` refuses both.
 
 ### From an older release, or by hand
 
@@ -342,8 +391,13 @@ redis-cli CLIENT PAUSE 60000 WRITE    # writes wait for up to 60 s; the SAVE and
 redis-cli SAVE                        # has to say OK (repeat it if another save is in progress), and
                                       # LASTSAVE has to advance
 redis-cli CONFIG SET save ""          # the old server must not save again
-systemctl stop ironcache              # then replace the binary and start it
+systemctl stop ironcache.socket ironcache.service
+                                      # then replace the binary, and start it: systemctl start ironcache
 ```
+
+Stop the socket, too. Otherwise systemd goes on listening on the port, and the next client starts the old
+server again, before the new binary is in its place. (`systemctl start ironcache` starts both.) With Compose
+it is `docker compose stop`: whatever ends in another way, `SHUTDOWN` too, is started again at once.
 
 The `SAVE` of 0.1.0 is slow with many keys, and writes wait meanwhile. On a laptop it took
 5 seconds for 250,000 keys in 4 shards, 20 for 500,000 and 82 for a million. Time one on your
@@ -422,8 +476,8 @@ A unit of your own needs `NotifyAccess=main` and `RuntimeDirectory=ironcache`.
 
 To go back, put the old binary in its place again and send the signal once more.
 
-`ironcache upgrade` cannot do this: it always restarts the server. If the configuration that it reads has a
-`handoff_socket`, it says so and does nothing.
+`ironcache upgrade` cannot do this: it always restarts the server. If there is a `handoff_socket` in the configuration
+file, it says so and does nothing. It does not see what is in the unit.
 
 **If it does not work**, the old process goes on as if nothing had happened, and says why:
 
@@ -489,7 +543,8 @@ with both:
 
 So a cluster that has a secret or replicas is not upgraded node by node:
 
-1. Stop the replicas first, so that none of them takes over in the next step.
+1. Stop the replicas first, so that none of them takes over in the next step. With systemd that is
+   `systemctl stop ironcache.socket ironcache.service`: without the first one, the next client starts them again.
 2. On every node that owns slots, take the steps [by hand](#from-an-older-release-or-by-hand), up
    to the stop.
 3. When all nodes have stopped, copy the `data_dir` of each of them, in case you want to go back:
@@ -913,10 +968,13 @@ After any upgrade, confirm the NEW binary is the one serving:
 restart there has to be another process than before (`process_id` and `run_id` in `INFO`), which says
 in `ironcache_version` that it is the new version, and `/readyz` has to say 200. Then it has to stay
 like that for 5 seconds. If any of this does not come true, the command puts the retained `.old`
-binary back, restarts the unit, and looks at it in the same way, with no operator action, so a bad
-build never strands the node (`docs/design/UPGRADE.md` "Auto-rollback on any miss"; `--no-rollback`
-opts OUT). The state directory is never written during a rollback; the working set comes back
-through the normal load path.
+binary back, restarts the unit, and looks at it in the same way, with no operator action
+(`docs/design/UPGRADE.md` "Auto-rollback on any miss"; `--no-rollback` opts OUT). The command itself
+writes nothing to the state directory. But if the new version runs, it saves when it is stopped, as at
+every stop. So the old one also gets what clients have written in the meantime.
+
+The old version has to start with the configuration as it is now ([check 6](#pre-flight-checks-run-before-every-upgrade)).
+If it does not, the command says so, and no server runs.
 
 The time in which the server loads its data (`/readyz` says `not ready: load-on-boot incomplete`) does
 not count, up to ten times the `--save-timeout`: it depends on the data, and going back takes as long
@@ -942,6 +1000,14 @@ ironcache upgrade --binary /path/to/OLD-ironcache --sha256sums /path/to/SHA256SU
 or restore the `ironcache.old` slot beside the target and `systemctl restart ironcache`.
 For a persisted node, the working set reloads from the last committed snapshot.
 
+**From this version to one before 2026.1224:** copy the `data_dir` first, when the server is stopped.
+
+- They can load the snapshot of a single server, and of a node without replicas.
+- They cannot load that of a primary with replicas. They start without any data then, say that they are
+  ready, and their next save replaces the snapshot. A cluster has to go back
+  [as a whole](#from-an-older-release-all-nodes-at-once), with the copies from before the upgrade.
+- They do not start with settings that they do not know ([check 6](#pre-flight-checks-run-before-every-upgrade)).
+
 ### Downgrade / snapshot-version mismatch (#530)
 
 A downgrade (or a rollback to a binary older than the one that wrote the on-disk dump) can
@@ -960,7 +1026,9 @@ version of IronCache has written it: this version reads formats up to 2, and it 
   EMPTY keyspace. It first puts the newer snapshot into a folder of its own,
   `snapshot-set-aside-<id>` in the data dir, so no save can overwrite it. To get the data back, go
   BACK UP to the newer binary, with the files from the folder in the data dir again
-  (`docs/RUNBOOK.md`, "Damaged snapshot").
+  (`docs/RUNBOOK.md`, "Damaged snapshot"). **A version before 2026.1224 does not put it aside**: its next
+  save overwrites it, also the one when it is stopped. So copy the `data_dir` before you go back, or set the
+  key below. They know it, too.
 - **Fail-closed (`refuse_empty_start_on_version_mismatch = true`):** the node REFUSES to
   boot instead of starting empty, with
   `refusing to boot: nothing of the snapshot in <data_dir> can be loaded (...)`. Nothing has changed
