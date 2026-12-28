@@ -71,16 +71,21 @@ impl Client {
     }
 
     fn used_memory(&mut self) -> u64 {
+        self.info("used_memory:")
+    }
+
+    /// The figure in the line of INFO that begins like this.
+    fn info(&mut self, name: &str) -> u64 {
         let mut command = Vec::new();
-        add(&mut command, &[b"INFO", b"memory"]);
+        add(&mut command, &[b"INFO"]);
         self.0.get_mut().write_all(&command).unwrap();
         let mut line = String::new();
         self.0.read_line(&mut line).unwrap();
         let mut reply = vec![0; line[1..].trim_end().parse::<usize>().unwrap() + 2];
         self.0.read_exact(&mut reply).unwrap();
         let reply = String::from_utf8(reply).unwrap();
-        let used = reply.lines().find_map(|l| l.strip_prefix("used_memory:"));
-        used.unwrap().parse().unwrap()
+        let figure = reply.lines().find_map(|line| line.strip_prefix(name));
+        figure.unwrap().parse().unwrap()
     }
 }
 
@@ -221,7 +226,8 @@ fn a_node_without_traffic_shrinks_to_a_lower_limit() {
 }
 
 /// What a save or a start needs for itself is memory in use, too. If it were as much as the data, the node
-/// would evict keys to make room for it.
+/// would evict keys to make room for it. And one shard has far more than the others here, which is all right as
+/// long as the node is within its limit.
 #[test]
 fn neither_a_save_nor_a_start_evicts_anything() {
     // About 24 MB in a node that may use 32 MB.
@@ -229,20 +235,27 @@ fn neither_a_save_nor_a_start_evicts_anything() {
     let dir = std::env::temp_dir().join(format!("ic-memory-limit-{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
     std::fs::create_dir_all(&dir).unwrap();
-    let start = || {
+    let start = |maxmemory| {
         let port = free_port();
         let config = Config {
             port,
             shards: SHARDS,
-            maxmemory: 2 * LIMIT,
+            maxmemory,
             data_dir: Some(dir.clone()),
             ..Config::default()
         };
         (run_server(&config).unwrap(), connect(port))
     };
 
-    let (server, mut clients) = start();
-    fill(&mut clients, KEYS, 1, add_value_of_10_kb);
+    let (server, mut clients) = start(2 * LIMIT);
+    fill(&mut clients, KEYS, 1, |batch, i| {
+        // Two of three keys are in the same slot.
+        let key = match i % 3 {
+            0 => format!("l{i:06}"),
+            _ => format!("{{shop}}:{i:06}"),
+        };
+        add(batch, &[b"SET", key.as_bytes(), &[b'v'; 10_000]]);
+    });
     assert_eq!(clients[0].keys(), KEYS, "after the writes");
     for _ in 0..10 {
         clients[0].run(1, b"*1\r\n$4\r\nSAVE\r\n");
@@ -253,10 +266,27 @@ fn neither_a_save_nor_a_start_evicts_anything() {
     drop(clients);
     server.shutdown_and_join().unwrap();
 
-    let (server, mut clients) = start();
+    let (server, mut clients) = start(2 * LIMIT);
     assert_eq!(clients[0].keys(), KEYS, "after the start");
     std::thread::sleep(Duration::from_millis(250));
     assert_eq!(clients[0].keys(), KEYS, "a while after the start");
+    assert_eq!(clients[0].info("evicted_keys:"), 0);
+    drop(clients);
+    server.shutdown_and_join().unwrap();
+
+    // With a lower limit it is too much. What goes is counted.
+    let (server, mut clients) = start(LIMIT);
+    std::thread::sleep(Duration::from_millis(500));
+    let (used, evicted) = (
+        clients[0].used_memory(),
+        clients[0].info("evicted_keys:") as usize,
+    );
+    assert!(
+        (LIMIT * 85 / 100..=LIMIT + LIMIT / 10).contains(&used),
+        "{used} bytes used, the limit is {LIMIT}"
+    );
+    assert!(evicted > 0);
+    assert_eq!(clients[0].keys() + evicted, KEYS);
     drop(clients);
     server.shutdown_and_join().unwrap();
     std::fs::remove_dir_all(&dir).ok();

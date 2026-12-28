@@ -234,14 +234,6 @@ impl ServerContext {
         MemoryLimit::new(self.maxmemory(), overhead, self.shards as u64)
     }
 
-    /// What one shard can hold when all hold the same ([`MemoryLimit::share`]), or 0 when there is
-    /// no limit. A shard brings itself down to this after it has loaded a snapshot. Once it serves
-    /// clients, it may hold more as long as the node is within its limit.
-    #[must_use]
-    pub fn per_shard_budget(&self) -> u64 {
-        self.memory_limit().map_or(0, |limit| limit.share())
-    }
-
     /// HOW the cluster's slot map is governed (HA-4c): the boot `cluster_mode`. The DEFAULT is
     /// [`ClusterMode::Static`] (the byte-unchanged pre-HA-4c path). Only [`ClusterMode::Raft`]
     /// routes a CLUSTER mutator through the control plane (and only then is [`Self::raft`] set).
