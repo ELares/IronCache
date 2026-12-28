@@ -1692,6 +1692,16 @@ pub trait Store {
     /// is no key with an empty set.
     fn put_set(&mut self, db: u32, key: &[u8], set: Self::Set, now: UnixMillis);
 
+    /// The same with a sorted set. `members` has them with their scores, in the order of a sorted set,
+    /// none of them twice, and at least one.
+    fn put_zset<'m>(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        members: impl Iterator<Item = (&'m [u8], f64)>,
+        now: UnixMillis,
+    );
+
     /// The limits that a collection put together for this store goes by.
     fn encoding_thresholds(&self) -> EncodingThresholds;
 

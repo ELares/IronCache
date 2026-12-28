@@ -78,6 +78,7 @@ use hashbrown::HashMap;
 use hashbrown::hash_map::Entry as WatchMapEntry;
 use kvobj::CollVal;
 use set::SetVal;
+use zset::ZSetVal;
 
 // THE INDEX BACKEND SEAM (#285). The per-slot INDEX table is the ONLY thing that these
 // cfg'd imports swap: large collections have a `DashIndex`, and the WATCH map above is
@@ -106,7 +107,7 @@ use ironcache_storage::{
     AccountingHook, ActiveExpiry, CountingAccounting, DataType, EncodingThresholds, EvictionHook,
     ExpireWrite, Keyspace, MAX_TABLES, MoveMode, MoveOutcome, NewValue, NullEviction,
     OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, SetValue, Store, UnixMillis,
-    ValueRef, WatchEntry, allocated_size,
+    ValueRef, WatchEntry, ZSetValue, allocated_size,
 };
 use std::hash::BuildHasher;
 use std::ops::ControlFlow;
@@ -886,6 +887,17 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             .is_some_and(|t| t.find(h, |e| e.key() == key).is_some())
     }
 
+    /// Put a collection that has just been put together at its key, whatever is there now.
+    fn put_collection(&mut self, db: u32, key: &[u8], object: KvObj, now: UnixMillis) {
+        let db_idx = self.db_index(db);
+        // If there is something whose time is up, it goes for that reason, and not because it is
+        // overwritten.
+        if self.expire_if_due(db, db_idx, key, now) {
+            self.touch(db_idx, key);
+        }
+        self.put_object(db, db_idx, key, Entry::from_kvobj(object));
+    }
+
     /// Insert or replace `key`'s object, adjusting the accounting hook for
     /// the byte delta. Returns whether a live entry existed before (overwrite vs
     /// create). Caller guarantees any due expiry already ran.
@@ -1291,14 +1303,19 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
 
     fn put_set(&mut self, db: u32, key: &[u8], set: SetVal, now: UnixMillis) {
         debug_assert!(!set.is_empty(), "nothing would remove this key");
-        let db_idx = self.db_index(db);
-        // If there is something whose time is up, it goes for that reason, and not because it is
-        // overwritten.
-        if self.expire_if_due(db, db_idx, key, now) {
-            self.touch(db_idx, key);
-        }
-        let entry = Entry::from_kvobj(KvObj::from_set(key, set, None));
-        self.put_object(db, db_idx, key, entry);
+        self.put_collection(db, key, KvObj::from_set(key, set, None), now);
+    }
+
+    fn put_zset<'m>(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        members: impl Iterator<Item = (&'m [u8], f64)>,
+        now: UnixMillis,
+    ) {
+        let set = ZSetVal::in_order(members, &self.encoding_thresholds);
+        debug_assert!(!set.is_empty(), "nothing would remove this key");
+        self.put_collection(db, key, KvObj::from_zset(key, set, None), now);
     }
 
     fn encoding_thresholds(&self) -> EncodingThresholds {

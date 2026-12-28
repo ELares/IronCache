@@ -34,6 +34,7 @@ pub mod cmd_sort;
 pub mod cmd_string;
 pub mod cmd_util;
 pub mod cmd_zset;
+pub mod cmd_zset_combine;
 pub mod command_spec;
 pub mod command_stats;
 pub mod conn;

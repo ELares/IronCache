@@ -44,18 +44,20 @@
 //!
 //! ## Commands with several keys
 //!
+//! The union, the intersection and the difference are in [`crate::cmd_zset_combine`].
+//!
 //! The handlers here are for keys that are all on one shard. When they are not, the coordinator
 //! (COORDINATOR.md) has each shard read or write its own keys with the parts the handlers are made of:
-//! [`read_agg_source`], [`Aggregation`], [`RangeToStore`], [`store_zset`].
+//! [`RangeToStore`], [`store_zset`].
 //!
 //! [`ZSetValue`]: ironcache_storage::ZSetValue
 //! [`OccupiedEntryMut::as_zset_mut`]: ironcache_storage::OccupiedEntryMut::as_zset_mut
 
 use crate::cmd_keyspace::remove_key;
-use crate::cmd_set::parse_limit;
 use crate::cmd_util::{
     ascii_upper, look_at, parse_i64, parse_lex_bound, parse_score, parse_score_bound, pick_random,
 };
+use crate::names::Scored;
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -64,7 +66,6 @@ use ironcache_storage::{
     ExpireWrite, IncrOutcome, LexBound, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor,
     ScoreBound, Store, UnixMillis, ValueRef, ZAddFlags, ZSetValue,
 };
-use std::collections::BTreeMap;
 
 /// A no-write rmw step that returns `reply` (value untouched, TTL untouched). The shared
 /// abort/short-circuit path for the zset handlers (WRONGTYPE, read replies).
@@ -1254,34 +1255,27 @@ pub fn cmd_zrangestore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &
         Ok(pairs) => pairs,
         Err(error) => return Value::error(error),
     };
-    store_zset(store, db, now, &req.args[1], "zrangestore", pairs)
+    store_zset(store, db, now, &req.args[1], "zrangestore", &pairs)
 }
 
-/// Store the result of a `ZRANGESTORE` or an aggregation at `dest`, whatever is there now, and reply how
-/// many members it has. Without any, nothing is there afterwards. `command` is the name of the command,
-/// which is the one of the event too.
+/// Store what a command has found at `dest`, whatever is there now, and reply how many members it has.
+/// They are in the order of a sorted set. Without any, nothing is there afterwards. `command` is the name
+/// of the command, which is the one of the event too.
 pub fn store_zset<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     dest: &[u8],
     command: &'static str,
-    pairs: Vec<ScoredMember>,
+    members: &Scored,
 ) -> Value {
-    let card = pairs.len() as i64;
-    if pairs.is_empty() {
+    if members.is_empty() {
         remove_key(store, db, now, dest);
     } else {
-        store.rmw_mut(db, dest, now, move |_entry| {
-            record(EventClass::Zset, command, dest, db);
-            RmwStep {
-                action: RmwAction::Insert(NewValueOwned::zset(pairs)),
-                expire: ExpireWrite::Clear,
-                reply: (),
-            }
-        });
+        store.put_zset(db, dest, members.iter(), now);
+        record(EventClass::Zset, command, dest, db);
     }
-    Value::Integer(card)
+    Value::Integer(members.len() as i64)
 }
 
 /// The range of a `ZRANGESTORE`.
@@ -1359,24 +1353,24 @@ impl RangeToStore {
         Ok(RangeToStore { kind, rev, limit })
     }
 
-    /// Read this range of the sorted set at `key` as `(member, score)` pairs. A key that does not exist
-    /// is empty, anything but a sorted set is an error.
+    /// Read this range of the sorted set at `key`, in the order of a sorted set also with REV. A key that
+    /// does not exist is empty, anything but a sorted set is an error.
     pub fn read<S: Store>(
         &self,
         store: &mut S,
         db: u32,
         now: UnixMillis,
         key: &[u8],
-    ) -> Result<Vec<ScoredMember>, ErrorReply> {
+    ) -> Result<Scored, ErrorReply> {
         let &RangeToStore {
             ref kind,
             rev,
             limit,
         } = self;
         let Some(zset) = look_at(store, db, now, key, ValueRef::as_zset)? else {
-            return Ok(Vec::new());
+            return Ok(Scored::default());
         };
-        Ok(match kind {
+        let mut members = match kind {
             RangeKind::Rank(s, e) => zset.range_by_rank(*s, *e, rev),
             RangeKind::Score(min, max) => zset.range_by_score(*min, *max, rev, limit),
             // This one comes without the scores, so look them up.
@@ -1388,379 +1382,12 @@ impl RangeToStore {
                     (m, s)
                 })
                 .collect(),
-        })
-    }
-}
-
-// ===========================================================================
-// Aggregations: ZUNION / ZINTER / ZDIFF (+ *STORE) + ZINTERCARD.
-// ===========================================================================
-
-/// A `(member, score)` pair: a zset member with its score. The unit the zset handlers and the
-/// shared [`zset_combine`] pass around (members + scores, in result order).
-pub type ScoredMember = (Vec<u8>, f64);
-
-/// One aggregation source for [`zset_combine`]: its already-gathered `(member, score)` pairs
-/// plus its WEIGHTS factor (applied inside the combine). The cross-shard coordinator builds
-/// these from its cross-shard gathers; the single-shard handler from its local store reads.
-pub type WeightedSource = (Vec<ScoredMember>, f64);
-
-/// The aggregate function for combining scores of a member present in multiple source
-/// zsets (the AGGREGATE option; default SUM). PUBLIC so the cross-shard coordinator (which
-/// gathers each source's `(member, score)` pairs itself, then combines via the SHARED
-/// [`zset_combine`]) names the same aggregate the single-shard handlers do; re-exported from
-/// the crate root.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Aggregate {
-    /// AGGREGATE SUM (the default): combined score is the sum (NaN coerced to 0).
-    Sum,
-    /// AGGREGATE MIN: combined score is the minimum.
-    Min,
-    /// AGGREGATE MAX: combined score is the maximum.
-    Max,
-}
-
-/// The aggregation operation requested. PUBLIC so the cross-shard coordinator names the same
-/// operation the single-shard handlers do (it gathers each source's pairs, then combines via
-/// the SHARED [`zset_combine`]); re-exported from the crate root.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AggOp {
-    /// ZUNION / ZUNIONSTORE: accumulate every member of every source.
-    Union,
-    /// ZINTER / ZINTERSTORE / ZINTERCARD: keep members present in all sources.
-    Inter,
-    /// ZDIFF / ZDIFFSTORE: the first source minus all the rest (scores from the first).
-    Diff,
-}
-
-impl AggOp {
-    /// The command that stores the result.
-    #[must_use]
-    pub fn store_command(self) -> &'static str {
-        match self {
-            AggOp::Union => "zunionstore",
-            AggOp::Inter => "zinterstore",
-            AggOp::Diff => "zdiffstore",
-        }
-    }
-}
-
-/// Read the source at `key` of an aggregation as `(member, score)` pairs. A set counts as a sorted set
-/// in which every member has the score 1.0, like in Redis. A key that does not exist is empty, anything
-/// else is an error.
-///
-/// When the sources are on several shards, each of them reads its own with this too.
-pub fn read_agg_source<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    key: &[u8],
-) -> Result<Vec<ScoredMember>, ErrorReply> {
-    let Some(value) = store.read(db, key, now) else {
-        return Ok(Vec::new());
-    };
-    if let Some(zset) = value.as_zset() {
-        return Ok(zset.members_with_scores());
-    }
-    let set = value.as_set().ok_or_else(ErrorReply::wrong_type)?;
-    Ok(set.members().into_iter().map(|m| (m, 1.0)).collect())
-}
-
-/// Combine two scores under the aggregate function. SUM coerces a NaN result to 0, matching
-/// Redis (`zunionInterAggregate`: `if (isnan(*target)) *target = 0;` after each SUM step);
-/// `+inf + -inf` is the case that produces NaN. MIN/MAX never produce a NaN from finite or
-/// infinite inputs (a NaN input cannot occur: scores enter finite/infinite only).
-fn combine(agg: Aggregate, a: f64, b: f64) -> f64 {
-    match agg {
-        Aggregate::Sum => {
-            let r = a + b;
-            if r.is_nan() { 0.0 } else { r }
-        }
-        Aggregate::Min => a.min(b),
-        Aggregate::Max => a.max(b),
-    }
-}
-
-/// A parsed `ZUNION`, `ZINTER` or `ZDIFF`, or the `STORE` form of one.
-pub struct Aggregation {
-    op: AggOp,
-    /// The keys of the sources.
-    pub keys: Vec<Bytes>,
-    /// One for each source.
-    weights: Vec<f64>,
-    aggregate: Aggregate,
-    /// Whether the client wants to have the scores too.
-    pub with_scores: bool,
-}
-
-impl Aggregation {
-    /// Parse `numkeys key [key ...] [WEIGHTS w ...] [AGGREGATE SUM|MIN|MAX] [WITHSCORES]`, which follows
-    /// the name of the command, or in a `STORE` form the destination. ZDIFF takes no WEIGHTS and no
-    /// AGGREGATE, and the `STORE` forms no WITHSCORES.
-    pub fn parse(req: &Request, op: AggOp, stores: bool) -> Result<Self, ErrorReply> {
-        let (keys, mut options) = split_keys(req, if stores { 2 } else { 1 })?;
-        let mut parsed = Aggregation {
-            op,
-            keys: keys.to_vec(),
-            weights: vec![1.0; keys.len()],
-            aggregate: Aggregate::Sum,
-            with_scores: false,
         };
-        while let [option, rest @ ..] = options {
-            options = match ascii_upper(option).as_slice() {
-                b"WEIGHTS" if op != AggOp::Diff => {
-                    // One for each key.
-                    let (weights, rest) = rest
-                        .split_at_checked(keys.len())
-                        .ok_or_else(ErrorReply::syntax_error)?;
-                    for (weight, arg) in parsed.weights.iter_mut().zip(weights) {
-                        *weight = parse_score(arg).ok_or_else(ErrorReply::weight_not_a_float)?;
-                    }
-                    rest
-                }
-                b"AGGREGATE" if op != AggOp::Diff => {
-                    let (function, rest) =
-                        rest.split_first().ok_or_else(ErrorReply::syntax_error)?;
-                    parsed.aggregate = match ascii_upper(function).as_slice() {
-                        b"SUM" => Aggregate::Sum,
-                        b"MIN" => Aggregate::Min,
-                        b"MAX" => Aggregate::Max,
-                        _ => return Err(ErrorReply::syntax_error()),
-                    };
-                    rest
-                }
-                b"WITHSCORES" if !stores => {
-                    parsed.with_scores = true;
-                    rest
-                }
-                // WITHSCORES in a *STORE context (or any unrecognized token) is a syntax error.
-                _ => return Err(ErrorReply::syntax_error()),
-            };
+        if rev {
+            members.reverse();
         }
-        Ok(parsed)
+        Ok(members.into_iter().collect())
     }
-
-    /// Put the result together from what [`read_agg_source`] found at each of the `keys`.
-    #[must_use]
-    pub fn combine(&self, sources: Vec<Vec<ScoredMember>>) -> Vec<ScoredMember> {
-        let weighted: Vec<WeightedSource> = sources
-            .into_iter()
-            .zip(self.weights.iter().copied())
-            .collect();
-        zset_combine(self.op, self.aggregate, &weighted)
-    }
-}
-
-/// The PURE zset-aggregation combiner: given each source's already-gathered
-/// `(members+scores, weight)` IN ORIGINAL KEY ORDER (`sources[i].0` is key `i`'s pairs,
-/// `sources[i].1` is key `i`'s WEIGHTS multiplier; a missing/empty source key is an EMPTY
-/// pair list), return the combined result in deterministic `(score, member)` order. This is
-/// the ONE SOURCE OF TRUTH for ZUNION/ZINTER/ZDIFF semantics: BOTH the single-shard handlers
-/// AND the cross-shard coordinator, which have the sources read with [`read_agg_source`], call
-/// this ([`Aggregation::combine`]), so the two CANNOT drift (COORDINATOR.md #107).
-///
-/// The semantics:
-/// - Each source's score is multiplied by its WEIGHTS factor; a NaN product (e.g. `0 * inf`)
-///   is coerced to `0.0`, matching Redis (`zunionInterAggregate`: `if (isnan(score)) score
-///   = 0;` after the WEIGHTS multiply).
-/// - **Union**: accumulate every member of every source, combining duplicate scores with
-///   the AGGREGATE function ([`combine`]).
-/// - **Inter**: keep a member of the FIRST source only if present in EVERY other source,
-///   combining its scores left-to-right with AGGREGATE.
-/// - **Diff**: members of the FIRST source not present in any other (scores from the first).
-/// - SUM coerces a NaN result to 0 ([`combine`]); MIN/MAX never produce a NaN.
-/// - The result is sorted by `(score, member)`, as a sorted set is: 0 and -0 are the same score.
-///
-/// An empty `sources` yields the empty result for every op (the single-shard callers
-/// validate arity before gathering, so this is the defensive floor).
-#[must_use]
-pub fn zset_combine(
-    op: AggOp,
-    aggregate: Aggregate,
-    sources: &[WeightedSource],
-) -> Vec<ScoredMember> {
-    // Apply each source's WEIGHTS factor up front (weight multiplies the score; a NaN product
-    // is coerced to 0), collapsing duplicate members WITHIN a source via the same insert (the
-    // store yields each member once, so this also serves the defensive floor).
-    let weighted: Vec<BTreeMap<Vec<u8>, f64>> = sources
-        .iter()
-        .map(|(members, w)| {
-            let mut m: BTreeMap<Vec<u8>, f64> = BTreeMap::new();
-            for (member, score) in members {
-                // weight * score; weight*inf etc. follow IEEE. Redis coerces a NaN product to
-                // 0 (`zunionInterAggregate`: `if (isnan(score)) score = 0;` after the WEIGHTS
-                // multiply); `0 * inf` is the case that produces NaN.
-                let p = score * w;
-                m.insert(member.clone(), if p.is_nan() { 0.0 } else { p });
-            }
-            m
-        })
-        .collect();
-    let mut acc: BTreeMap<Vec<u8>, f64> = BTreeMap::new();
-    match op {
-        AggOp::Union => {
-            for src in &weighted {
-                for (member, score) in src {
-                    acc.entry(member.clone())
-                        .and_modify(|s| *s = combine(aggregate, *s, *score))
-                        .or_insert(*score);
-                }
-            }
-        }
-        AggOp::Inter => {
-            if let Some((first, rest)) = weighted.split_first() {
-                'members: for (member, score) in first {
-                    let mut combined = *score;
-                    for src in rest {
-                        let Some(other) = src.get(member) else {
-                            continue 'members;
-                        };
-                        combined = combine(aggregate, combined, *other);
-                    }
-                    acc.insert(member.clone(), combined);
-                }
-            }
-        }
-        AggOp::Diff => {
-            // ZDIFF: members of the FIRST set not present in any other (scores from first).
-            if let Some((first, rest)) = weighted.split_first() {
-                for (member, score) in first {
-                    if !rest.iter().any(|s| s.contains_key(member)) {
-                        acc.insert(member.clone(), *score);
-                    }
-                }
-            }
-        }
-    }
-    // They are in the order of their names, and stay so where the score is the same. (-0 + 0 is 0.)
-    let mut out: Vec<(Vec<u8>, f64)> = acc.into_iter().collect();
-    out.sort_by(|a, b| (a.1 + 0.0).total_cmp(&(b.1 + 0.0)));
-    out
-}
-
-/// Read the sources at `keys`, which are all on this shard. The first one that is wrong is the error.
-fn read_agg_sources<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    keys: &[Bytes],
-) -> Result<Vec<Vec<ScoredMember>>, ErrorReply> {
-    keys.iter()
-        .map(|key| read_agg_source(store, db, now, key))
-        .collect()
-}
-
-/// Shared body for the non-STORE ZUNION/ZINTER/ZDIFF: reply with the result members (or
-/// WITHSCORES pairs). WRONGTYPE if any source is a non-zset/non-set.
-fn agg_read_generic<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-    op: AggOp,
-) -> Value {
-    let args = match Aggregation::parse(req, op, false) {
-        Ok(args) => args,
-        Err(error) => return Value::error(error),
-    };
-    match read_agg_sources(store, db, now, &args.keys) {
-        Ok(sources) => members_reply(args.combine(sources), args.with_scores),
-        Err(error) => Value::error(error),
-    }
-}
-
-/// Shared body for ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE: store the result at dest, reply the
-/// cardinality. An empty result DELETES dest; dest is overwritten otherwise. WRONGTYPE if
-/// any source is a non-zset/non-set (checked before the dest write).
-fn agg_store_generic<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-    op: AggOp,
-) -> Value {
-    let pairs = Aggregation::parse(req, op, true).and_then(|args| {
-        let sources = read_agg_sources(store, db, now, &args.keys)?;
-        Ok(args.combine(sources))
-    });
-    match pairs {
-        Ok(pairs) => store_zset(store, db, now, &req.args[1], op.store_command(), pairs),
-        Err(error) => Value::error(error),
-    }
-}
-
-/// `ZUNION numkeys key [key ...] [WEIGHTS w ...] [AGGREGATE ...] [WITHSCORES]`.
-pub fn cmd_zunion<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    agg_read_generic(store, db, now, req, AggOp::Union)
-}
-
-/// `ZINTER numkeys key [key ...] [WEIGHTS w ...] [AGGREGATE ...] [WITHSCORES]`.
-pub fn cmd_zinter<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    agg_read_generic(store, db, now, req, AggOp::Inter)
-}
-
-/// `ZDIFF numkeys key [key ...] [WITHSCORES]`.
-pub fn cmd_zdiff<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    agg_read_generic(store, db, now, req, AggOp::Diff)
-}
-
-/// `ZUNIONSTORE dest numkeys key [key ...] [WEIGHTS ...] [AGGREGATE ...]`.
-pub fn cmd_zunionstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    agg_store_generic(store, db, now, req, AggOp::Union)
-}
-
-/// `ZINTERSTORE dest numkeys key [key ...] [WEIGHTS ...] [AGGREGATE ...]`.
-pub fn cmd_zinterstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    agg_store_generic(store, db, now, req, AggOp::Inter)
-}
-
-/// `ZDIFFSTORE dest numkeys key [key ...]`.
-pub fn cmd_zdiffstore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    agg_store_generic(store, db, now, req, AggOp::Diff)
-}
-
-/// `ZINTERCARD numkeys key [key ...] [LIMIT n]` -> the cardinality of the intersection,
-/// capped at `limit` (0 = no limit). WRONGTYPE if any source is a non-zset/non-set.
-pub fn cmd_zintercard<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    let (keys, limit) = match parse_zintercard(req) {
-        Ok(parsed) => parsed,
-        Err(error) => return Value::error(error),
-    };
-    match read_agg_sources(store, db, now, keys) {
-        Ok(sources) => Value::Integer(count_common(sources).min(limit) as i64),
-        Err(error) => Value::error(error),
-    }
-}
-
-/// Parse `numkeys key [key ...] [LIMIT limit]`, the arguments of ZINTERCARD: the keys, and the number at
-/// which to stop counting.
-pub fn parse_zintercard(req: &Request) -> Result<(&[Bytes], usize), ErrorReply> {
-    let (keys, options) = split_keys(req, 1)?;
-    Ok((keys, parse_limit(options)?))
-}
-
-/// The keys that follow a `numkeys`, which is argument number `at` of `req`, and what comes after them.
-fn split_keys(req: &Request, at: usize) -> Result<(&[Bytes], &[Bytes]), ErrorReply> {
-    let name = || String::from_utf8_lossy(req.command()).to_lowercase();
-    // At least one key.
-    if req.args.len() < at + 2 {
-        return Err(ErrorReply::wrong_arity(&name()));
-    }
-    let numkeys = parse_i64(&req.args[at]).ok_or_else(ErrorReply::not_an_integer)?;
-    if numkeys < 1 {
-        return Err(ErrorReply::no_input_keys(&name()));
-    }
-    usize::try_from(numkeys)
-        .ok()
-        .and_then(|numkeys| req.args[at + 1..].split_at_checked(numkeys))
-        .ok_or_else(ErrorReply::syntax_error)
-}
-
-/// How many members all of `sources` have in common.
-#[must_use]
-pub fn count_common(sources: Vec<Vec<ScoredMember>>) -> usize {
-    let weighted: Vec<WeightedSource> = sources.into_iter().map(|pairs| (pairs, 1.0)).collect();
-    zset_combine(AggOp::Inter, Aggregate::Sum, &weighted).len()
 }
 
 #[cfg(test)]
@@ -2464,239 +2091,42 @@ mod tests {
         }
     }
 
-    // ---- Aggregations: ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE + WEIGHTS + AGGREGATE. ----
-
+    /// REV says which members a range has. They are stored in the order of a sorted set all the same.
     #[test]
-    fn the_members_of_a_set_count_as_one() {
+    fn zrangestore_with_rev_stores_a_sorted_set() {
         let mut s = test_store();
-        zadd(&mut s, &[b"ZADD", b"z", b"5", b"a"]);
-        let members_of_a_set = req(&[b"SADD", b"set", b"a", b"b"]);
-        crate::cmd_set::cmd_sadd(&mut s, 0, NOW, &members_of_a_set);
-        let both = req(&[b"ZUNION", b"2", b"z", b"set", b"WITHSCORES"]);
-        assert_eq!(
-            pairs(&cmd_zunion(&mut s, 0, NOW, &both)),
-            vec![("b".to_owned(), 1.0), ("a".to_owned(), 6.0)]
-        );
-    }
-
-    #[test]
-    fn zunionstore_weights_aggregate_and_empty_deletes() {
-        let mut s = test_store();
-        zadd(&mut s, &[b"ZADD", b"a", b"1", b"x", b"2", b"y"]);
-        zadd(&mut s, &[b"ZADD", b"b", b"10", b"y", b"20", b"z"]);
-        // SUM (default): x=1, y=2+10=12, z=20.
-        assert_eq!(
-            int(&cmd_zunionstore(
+        for number in 0..300 {
+            // The names are in the other order.
+            let (score, name) = (number.to_string(), format!("m{}", 999 - number));
+            zadd(
                 &mut s,
-                0,
-                NOW,
-                &req(&[b"ZUNIONSTORE", b"dest", b"2", b"a", b"b"])
-            )),
-            3
-        );
-        assert_eq!(
-            bulk_str(&cmd_zscore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZSCORE", b"dest", b"y"])
-            )),
-            Some("12".to_owned())
-        );
-        // WEIGHTS 2 3: x=2, y=4+30=34, z=60.
-        cmd_zunionstore(
-            &mut s,
-            0,
-            NOW,
-            &req(&[
-                b"ZUNIONSTORE",
-                b"dest",
-                b"2",
-                b"a",
-                b"b",
-                b"WEIGHTS",
-                b"2",
-                b"3",
-            ]),
-        );
-        assert_eq!(
-            bulk_str(&cmd_zscore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZSCORE", b"dest", b"y"])
-            )),
-            Some("34".to_owned())
-        );
-        // AGGREGATE MAX: y = max(2, 10) = 10.
-        cmd_zunionstore(
-            &mut s,
-            0,
-            NOW,
-            &req(&[
-                b"ZUNIONSTORE",
-                b"dest",
-                b"2",
-                b"a",
-                b"b",
-                b"AGGREGATE",
-                b"MAX",
-            ]),
-        );
-        assert_eq!(
-            bulk_str(&cmd_zscore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZSCORE", b"dest", b"y"])
-            )),
-            Some("10".to_owned())
-        );
-    }
-
-    #[test]
-    fn zinterstore_zdiffstore_and_intercard() {
-        let mut s = test_store();
-        zadd(&mut s, &[b"ZADD", b"a", b"1", b"x", b"2", b"y", b"3", b"z"]);
-        zadd(
-            &mut s,
-            &[b"ZADD", b"b", b"10", b"y", b"20", b"z", b"30", b"w"],
-        );
-        // INTER: y, z.
-        assert_eq!(
-            int(&cmd_zinterstore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZINTERSTORE", b"i", b"2", b"a", b"b"])
-            )),
-            2
-        );
-        assert_eq!(
-            members(&cmd_zrange(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZRANGE", b"i", b"0", b"-1"])
-            )),
-            vec!["y", "z"]
-        );
-        // DIFF a - b: x only.
-        assert_eq!(
-            int(&cmd_zdiffstore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZDIFFSTORE", b"d", b"2", b"a", b"b"])
-            )),
-            1
-        );
-        assert_eq!(
-            members(&cmd_zrange(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZRANGE", b"d", b"0", b"-1"])
-            )),
-            vec!["x"]
-        );
-        // ZINTERCARD.
-        assert_eq!(
-            int(&cmd_zintercard(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZINTERCARD", b"2", b"a", b"b"])
-            )),
-            2
-        );
-        assert_eq!(
-            int(&cmd_zintercard(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZINTERCARD", b"2", b"a", b"b", b"LIMIT", b"1"])
-            )),
-            1
-        );
-        // Empty intersection deletes the dest.
-        zadd(&mut s, &[b"ZADD", b"only", b"1", b"q"]);
-        zadd(&mut s, &[b"ZADD", b"pre", b"9", b"keep"]);
-        assert_eq!(
-            int(&cmd_zinterstore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZINTERSTORE", b"pre", b"2", b"a", b"only"])
-            )),
-            0
-        );
-        assert!(
-            !s.contains(0, b"pre", NOW),
-            "empty inter result deletes dest"
-        );
-    }
-
-    #[test]
-    fn a_combined_set_is_in_the_order_of_a_sorted_set() {
-        let one = |pairs: &[(&str, f64)]| {
-            let pairs = pairs
-                .iter()
-                .map(|(name, score)| (name.as_bytes().to_vec(), *score));
-            (pairs.collect::<Vec<_>>(), 1.0)
-        };
-        // 0 and -0 are the same score, so the names decide.
-        let sources = [
-            one(&[("d", -0.0), ("a", 0.0), ("e", f64::INFINITY), ("b", 1.0)]),
-            one(&[("c", -0.0), ("f", f64::NEG_INFINITY), ("b", -0.5)]),
-        ];
-        let names = |op| {
-            let combined = zset_combine(op, Aggregate::Sum, &sources);
-            let names = combined
-                .iter()
-                .map(|(name, _)| String::from_utf8_lossy(name).to_string());
-            names.collect::<String>()
-        };
-        assert_eq!(names(AggOp::Union), "facdbe");
-        assert_eq!(names(AggOp::Diff), "ade");
-        assert_eq!(names(AggOp::Inter), "b");
-    }
-
-    #[test]
-    fn zunion_zdiff_withscores_reply() {
-        let mut s = test_store();
-        zadd(&mut s, &[b"ZADD", b"a", b"1", b"x", b"2", b"y"]);
-        zadd(&mut s, &[b"ZADD", b"b", b"10", b"y"]);
-        // ZUNION WITHSCORES -> a Value::Pairs ordered by (score, member): x=1, y=12.
-        assert_eq!(
-            pairs(&cmd_zunion(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZUNION", b"2", b"a", b"b", b"WITHSCORES"])
-            )),
-            vec![("x".to_owned(), 1.0), ("y".to_owned(), 12.0)]
-        );
-        // ZDIFF a - b -> x.
-        assert_eq!(
-            members(&cmd_zdiff(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZDIFF", b"2", b"a", b"b"])
-            )),
-            vec!["x"]
-        );
-        // Bad weight.
-        assert_eq!(
-            err_line(&cmd_zunion(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZUNION", b"2", b"a", b"b", b"WEIGHTS", b"nan", b"1"])
-            )),
-            "-ERR weight value is not a float"
-        );
+                &[b"ZADD", b"src", score.as_bytes(), name.as_bytes()],
+            );
+        }
+        for (range, scores) in [
+            (&[&b"0"[..], b"-1", b"REV"][..], 0..300),
+            (&[b"10", b"209", b"REV"], 90..290),
+            (
+                &[b"250", b"-inf", b"BYSCORE", b"REV", b"LIMIT", b"1", b"150"],
+                100..250,
+            ),
+        ] {
+            let command = [&[&b"ZRANGESTORE"[..], b"dst", b"src"][..], range].concat();
+            let count = int(&cmd_zrangestore(&mut s, 0, NOW, &req(&command)));
+            assert_eq!(count as usize, scores.len());
+            let expected: Vec<_> = scores
+                .map(|n| (format!("m{}", 999 - n), f64::from(n)))
+                .collect();
+            let all = req(&[b"ZRANGE", b"dst", b"0", b"-1", b"WITHSCORES"]);
+            assert_eq!(pairs(&cmd_zrange(&mut s, 0, NOW, &all)), expected);
+            // Each of them can be found and has its rank.
+            for (rank, (name, score)) in expected.iter().enumerate() {
+                let ask = |command: &[u8]| req(&[command, b"dst", name.as_bytes()]);
+                let found = cmd_zscore(&mut s, 0, NOW, &ask(b"ZSCORE"));
+                assert_eq!(bulk_str(&found), Some(score.to_string()));
+                assert_eq!(int(&cmd_zrank(&mut s, 0, NOW, &ask(b"ZRANK"))), rank as i64);
+            }
+        }
     }
 
     // ---- ZSCAN reuse + small-collection one-shot + determinism. ----
@@ -2999,53 +2429,6 @@ mod tests {
 
     // ---- Aggregate NaN -> 0 coercion (SUM of +inf/-inf; WEIGHTS 0 * inf). ----
 
-    #[test]
-    #[allow(clippy::float_cmp)] // exact 0.0 coercion result; the value IS the assert.
-    fn zunionstore_sum_inf_minus_inf_coerces_nan_to_zero() {
-        let mut s = test_store();
-        zadd(&mut s, &[b"ZADD", b"a", b"inf", b"m"]);
-        zadd(&mut s, &[b"ZADD", b"b", b"-inf", b"m"]);
-        // ZUNIONSTORE dest 2 a b AGGREGATE SUM -> m's score is 0 (NaN coerced), not NaN.
-        assert_eq!(
-            int(&cmd_zunionstore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[
-                    b"ZUNIONSTORE",
-                    b"dest",
-                    b"2",
-                    b"a",
-                    b"b",
-                    b"AGGREGATE",
-                    b"SUM"
-                ])
-            )),
-            1
-        );
-        let score = cmd_zscore(&mut s, 0, NOW, &req(&[b"ZSCORE", b"dest", b"m"]));
-        assert!(matches!(score, Value::Double(d) if d == 0.0 && !d.is_nan()));
-    }
-
-    #[test]
-    #[allow(clippy::float_cmp)] // exact 0.0 coercion result; the value IS the assert.
-    fn zunionstore_weight_zero_times_inf_coerces_nan_to_zero() {
-        let mut s = test_store();
-        zadd(&mut s, &[b"ZADD", b"a", b"inf", b"m"]);
-        // WEIGHTS 0 against an inf score: 0 * inf = NaN -> coerced to 0.
-        assert_eq!(
-            int(&cmd_zunionstore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZUNIONSTORE", b"dest", b"1", b"a", b"WEIGHTS", b"0"])
-            )),
-            1
-        );
-        let score = cmd_zscore(&mut s, 0, NOW, &req(&[b"ZSCORE", b"dest", b"m"]));
-        assert!(matches!(score, Value::Double(d) if d == 0.0 && !d.is_nan()));
-    }
-
     // ---- ZADD create-path duplicate-member GT/LT gates like the in-place path. ----
 
     #[test]
@@ -3080,35 +2463,7 @@ mod tests {
         }
     }
 
-    // ---- *STORE rejects WITHSCORES; ZRANGE BYLEX+WITHSCORES; ZRANGESTORE LIMIT. ----
-
-    #[test]
-    fn store_aggregations_reject_withscores() {
-        let mut s = test_store();
-        zadd(&mut s, &[b"ZADD", b"a", b"1", b"x"]);
-        for cmd in [
-            &[b"ZUNIONSTORE".as_slice(), b"d", b"1", b"a", b"WITHSCORES"][..],
-            &[b"ZINTERSTORE".as_slice(), b"d", b"1", b"a", b"WITHSCORES"][..],
-            &[b"ZDIFFSTORE".as_slice(), b"d", b"1", b"a", b"WITHSCORES"][..],
-        ] {
-            let v = match cmd[0] {
-                b"ZUNIONSTORE" => cmd_zunionstore(&mut s, 0, NOW, &req(cmd)),
-                b"ZINTERSTORE" => cmd_zinterstore(&mut s, 0, NOW, &req(cmd)),
-                _ => cmd_zdiffstore(&mut s, 0, NOW, &req(cmd)),
-            };
-            assert_eq!(err_line(&v), "-ERR syntax error");
-        }
-        // The READ forms STILL accept WITHSCORES (sanity: not over-rejected).
-        assert!(matches!(
-            cmd_zunion(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"ZUNION", b"1", b"a", b"WITHSCORES"])
-            ),
-            Value::Pairs(_)
-        ));
-    }
+    // ---- ZRANGE BYLEX+WITHSCORES; ZRANGESTORE LIMIT. ----
 
     #[test]
     fn zrange_bylex_withscores_is_specific_syntax_error() {

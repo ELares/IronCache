@@ -107,6 +107,25 @@ impl ZSetVal {
         set
     }
 
+    /// A set with these members, which are in order, and none of them there twice.
+    pub(crate) fn in_order<'m>(
+        members: impl Iterator<Item = (&'m [u8], f64)>,
+        t: &EncodingThresholds,
+    ) -> Self {
+        let mut set = ZSetVal::new();
+        for (member, score) in members {
+            match &mut set.form {
+                Form::List(list) => {
+                    make_room(list);
+                    list.push((Name::new(member), score));
+                }
+                Form::Ranked(ranked) => ranked.push(Name::new(member), score),
+            }
+            set.note_new(member, t);
+        }
+        set
+    }
+
     /// What it costs besides the value itself. This takes the same time for a set of any size.
     pub(crate) fn bytes(&self) -> usize {
         self.names
@@ -148,7 +167,7 @@ impl ZSetVal {
             Form::List(list) if self.is_large && list.len() > FEW => {
                 let mut ranked = Ranked::new();
                 for (name, score) in list.drain(..) {
-                    ranked.add(name, score);
+                    ranked.push(name, score);
                 }
                 self.form = Form::Ranked(Box::new(ranked));
             }
@@ -208,12 +227,17 @@ impl ZSetVal {
             Form::Ranked(ranked) => ranked.change(member, change),
         };
         if is_new {
-            self.names += name::cost(member);
-            self.is_large |= self.len() > t.zset_max_listpack_entries
-                || member.len() > t.zset_max_listpack_value;
-            self.fit();
+            self.note_new(member, t);
         }
         is_new
+    }
+
+    /// This member has just been added.
+    fn note_new(&mut self, member: &[u8], t: &EncodingThresholds) {
+        self.names += name::cost(member);
+        self.is_large |=
+            self.len() > t.zset_max_listpack_entries || member.len() > t.zset_max_listpack_value;
+        self.fit();
     }
 
     /// How many members have a score below this one, or up to this one (`too`).
@@ -878,7 +902,12 @@ mod tests {
                 }
                 if dice.is_one_in(400) {
                     // The members and the encoding are all there is to it.
-                    let mut copy = ZSetVal::from_pairs(&simple.0, t);
+                    let in_order = simple.0.iter().map(|(name, score)| (&name[..], *score));
+                    let mut copy = if step % 2 == 0 {
+                        ZSetVal::from_pairs(&simple.0, t)
+                    } else {
+                        ZSetVal::in_order(in_order, t)
+                    };
                     if is_large {
                         copy.force_large_encoding();
                     }

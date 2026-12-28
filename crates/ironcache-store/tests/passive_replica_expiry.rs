@@ -2,6 +2,7 @@
 //! A store that is the copy of another one does not show a key whose time is up, but the key stays until the other
 //! store has removed it. So a read on a replica changes nothing, and `expired_keys` counts each key once.
 
+use bytes::Bytes;
 use ironcache_storage::{ActiveExpiry, ExpireWrite, NewValue, Store, UnixMillis};
 use ironcache_store::ShardStore;
 
@@ -26,6 +27,13 @@ fn passive_replica_read_reports_due_key_absent_without_removing_it() {
         s.read(0, b"k", UnixMillis(100)).is_none(),
         "a due key reads as absent on a passive replica"
     );
+    // So it does for a command that reads several keys.
+    let keys = [Bytes::from_static(b"none"), Bytes::from_static(b"k")];
+    for (now, is_there) in [(10, true), (100, false)] {
+        let found = s.read_all(0, &keys, UnixMillis(now));
+        let found: Vec<bool> = found.iter().map(Option::is_some).collect();
+        assert_eq!(found, [false, is_there], "at {now}");
+    }
     // ...but it is NOT physically removed: no lazy-expiry reclamation is counted.
     assert_eq!(
         s.take_lazy_expired(),

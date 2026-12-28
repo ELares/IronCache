@@ -21,19 +21,21 @@ use ironcache_protocol::ErrorReply;
 use ironcache_server::cmd_bitmap::{bitop_compute, parse_bitop, store_bits};
 use ironcache_server::cmd_hll::{count_union, merge_objects, read_hll, store_merged};
 use ironcache_server::cmd_set::{
-    SetOp, parse_sintercard, read_source, reply_parts, set_of_parts, store_parts, which_are_in,
+    SetOp, parse_limit, parse_sintercard, read_source, reply_parts, set_of_parts, store_parts,
+    which_are_in,
 };
 use ironcache_server::cmd_string::read_string;
-use ironcache_server::cmd_zset::{
-    AggOp, Aggregation, RangeToStore, ScoredMember, count_common, members_reply, parse_zintercard,
-    read_agg_source, store_zset,
+use ironcache_server::cmd_zset::{RangeToStore, store_zset};
+use ironcache_server::cmd_zset_combine::{
+    AggOp, Aggregation, Part, count_common, read_part, read_those, split_keys,
 };
-use ironcache_server::names::Names;
+use ironcache_server::names::{Names, Scored};
 use ironcache_server::{Request, Value};
 use ironcache_storage::{EncodingThresholds, SetValue};
 use std::sync::Arc;
 
-/// A shard sends the members of a set without having been asked for them if it is not larger than this.
+/// A shard sends the members of a set or a sorted set without having been asked for them if it is not
+/// larger than this.
 const FEW: usize = 512;
 
 pub(crate) async fn combine(
@@ -59,9 +61,10 @@ pub(crate) async fn combine(
         b"ZUNION" => aggregate(shards, AggOp::Union, request).await,
         b"ZDIFF" => aggregate(shards, AggOp::Diff, request).await,
         b"ZINTERCARD" => {
-            let (keys, limit) = parse_zintercard(request)?;
-            let common = count_common(read_agg_sources(shards, keys).await?);
-            Ok(Value::Integer(common.min(limit) as i64))
+            let (keys, options) = split_keys(request, 1)?;
+            let parts = read_parts(shards, AggOp::Inter, keys).await?;
+            let sources: Vec<_> = parts.iter().map(Part::as_source).collect();
+            Ok(count_common(&sources, parse_limit(options)?))
         }
         b"ZINTERSTORE" => aggregate_and_store(shards, AggOp::Inter, request).await,
         b"ZUNIONSTORE" => aggregate_and_store(shards, AggOp::Union, request).await,
@@ -72,7 +75,7 @@ pub(crate) async fn combine(
                 range.read(here.store, here.db, here.now, key)
             });
             let pairs = pairs.await??;
-            store_pairs(shards, &args[1], "zrangestore", pairs).await
+            store_sorted(shards, &args[1], "zrangestore", pairs).await
         }
         b"BITOP" => {
             let op = parse_bitop(request)?;
@@ -190,19 +193,62 @@ async fn store_sets(shards: Shards<'_>, op: SetOp, args: &[Bytes]) -> Result<Val
     store.await
 }
 
-async fn read_agg_sources(
+/// What matters of the sources at `keys`, for the same reasons as in [`combine_sets`]: small ones and all
+/// sources of a union are here as a whole, and of a large one those members that can be in the result.
+async fn read_parts(
     shards: Shards<'_>,
+    op: AggOp,
     keys: &[Bytes],
-) -> Result<Vec<Vec<ScoredMember>>, ErrorReply> {
-    let read =
-        |here: &mut Here<'_>, key: &Bytes| read_agg_source(here.store, here.db, here.now, key);
-    read_sources(shards, keys, read).await
+) -> Result<Vec<Part>, ErrorReply> {
+    let read = |keys, most| {
+        read_sources(shards, keys, move |here, key| {
+            read_part(here.store, here.db, here.now, key, most)
+        })
+    };
+    if op == AggOp::Union {
+        return read(keys, usize::MAX).await;
+    }
+    let mut parts = read(keys, FEW).await?;
+
+    // Everything in the result is in this one.
+    let first = match op {
+        AggOp::Inter => (0..parts.len()).min_by_key(|&place| parts[place].count),
+        _ => None,
+    };
+    let first = first.unwrap_or(0);
+    let members = match parts[first].members.take() {
+        Some(members) => Some(members),
+        None => read(&keys[first..=first], usize::MAX)
+            .await?
+            .pop()
+            .and_then(|part| part.members),
+    };
+    let members = members.unwrap_or_default();
+
+    // The shards of the large ones say which of its members these have.
+    let is_large = |place: &usize| *place != first && parts[*place].members.is_none();
+    let large: Vec<usize> = (0..parts.len()).filter(is_large).collect();
+    let its_members = Arc::new(members);
+    if !large.is_empty() && !its_members.is_empty() {
+        let keys: Vec<Bytes> = large.iter().map(|&place| keys[place].clone()).collect();
+        let asked = Arc::clone(&its_members);
+        let those = read_sources(shards, &keys, move |here, key| {
+            read_those(here.store, here.db, here.now, key, asked.names())
+        });
+        for (place, part) in large.into_iter().zip(those.await?) {
+            parts[place] = part;
+        }
+    }
+    parts[first].members = Some(Arc::unwrap_or_clone(its_members));
+    Ok(parts)
 }
 
 async fn aggregate(shards: Shards<'_>, op: AggOp, request: &Request) -> Result<Value, ErrorReply> {
-    let args = Aggregation::parse(request, op, false)?;
-    let pairs = args.combine(read_agg_sources(shards, &args.keys).await?);
-    Ok(members_reply(pairs, args.with_scores))
+    let (keys, options) = split_keys(request, 1)?;
+    let parts = read_parts(shards, op, keys).await?;
+    let how = Aggregation::parse(op, keys.len(), options, false)?;
+    let sources: Vec<_> = parts.iter().map(Part::as_source).collect();
+    Ok(how.combine(&sources).into_reply(how.with_scores))
 }
 
 async fn aggregate_and_store(
@@ -210,19 +256,22 @@ async fn aggregate_and_store(
     op: AggOp,
     request: &Request,
 ) -> Result<Value, ErrorReply> {
-    let args = Aggregation::parse(request, op, true)?;
-    let pairs = args.combine(read_agg_sources(shards, &args.keys).await?);
-    store_pairs(shards, &request.args[1], op.store_command(), pairs).await
+    let (keys, options) = split_keys(request, 2)?;
+    let parts = read_parts(shards, op, keys).await?;
+    let how = Aggregation::parse(op, keys.len(), options, true)?;
+    let sources: Vec<_> = parts.iter().map(Part::as_source).collect();
+    let result = how.combine(&sources);
+    store_sorted(shards, &request.args[1], op.store_command(), result).await
 }
 
-async fn store_pairs(
+async fn store_sorted(
     shards: Shards<'_>,
     destination: &Bytes,
     command: &'static str,
-    pairs: Vec<ScoredMember>,
+    members: Scored,
 ) -> Result<Value, ErrorReply> {
     let store = shards.write(destination, move |here, key| {
-        store_zset(here.store, here.db, here.now, key, command, pairs)
+        store_zset(here.store, here.db, here.now, key, command, &members)
     });
     store.await
 }
