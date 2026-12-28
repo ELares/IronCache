@@ -1,5 +1,11 @@
 # Design: One-allocation per-key object layout
 
+> **Status: built for strings.** Header, deadline, key and value are one allocation, however long
+> the value is, and the table holds a pointer to it (`Entry` in
+> `crates/ironcache-store/src/kvobj.rs`). A list, hash, set or sorted set has an object of 96 bytes,
+> and its members have memory of their own ([COLLECTIONS.md](COLLECTIONS.md)). Nothing uses the
+> version for snapshots.
+
 Issue: #111 (split from #35). Decisions: ADR-0005 (per-shard map), ADR-0006
 (allocator/accounting), ADR-0032 (usage counter). Related: #35 (index), #112
 (scalar encodings), #51 (TTL), #60 (snapshot version).

@@ -1,5 +1,10 @@
 # Design: Cluster bootstrap and node lifecycle (seed/MEET join, learner-to-voter-to-slot-owner)
 
+> **Status: built without gossip.** `CLUSTER MEET` makes a node a member that has no vote yet, it
+> gets one when it has caught up, and slots only when somebody moves some to it. How that works is
+> in [CONTROL_PLANE.md](CONTROL_PLANE.md), and what to type in [DEPLOY.md](../../DEPLOY.md). Where
+> this text says SWIM, think of the leader of the nodes that decide together.
+
 Issue: #149. Decisions: ADR-0026 (async primary/replica default, replica
 guardrails). Related: #73 (CONTROL_PLANE: Raft slot map and config epoch), #74
 (MEMBERSHIP: SWIM plus Lifeguard), #69 (single-node-first staged path), #75

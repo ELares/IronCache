@@ -1,5 +1,8 @@
 # Design: At-rest encryption of snapshots, warm-restart state, and tiered-store SSD files
 
+> **Status: not built.** This is a design from before the server existed. The files in the
+> `data_dir` are not encrypted. If they have to be, put them on an encrypted disk.
+
 Issue: #143. Decisions: ADR-0014 (ephemeral default, opt-in persistence, so at-rest
 encryption is an opt-in over an already-opt-in feature), ADR-0017 (Simple gate: musl
 static, kernel-only, no sidecar, so key handling and AEAD live inside the process),

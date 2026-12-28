@@ -1,5 +1,8 @@
 # Design: Jepsen + Elle consistency test plan for clustering and replication
 
+> **Status: not done.** This is a plan from before the server existed. How clusters are tested today
+> is in [PRODUCTION_READINESS.md](../PRODUCTION_READINESS.md).
+
 Issue: #99. Decisions: ADR-0026 (async default plus WAIT; strong consistency is
 opt-in, never a tax on every write), ADR-0003 (determinism / Env seam). Related:
 #73/CONTROL_PLANE.md (the Raft control plane this gates), #68 (clustering

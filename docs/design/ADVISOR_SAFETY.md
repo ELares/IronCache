@@ -1,5 +1,8 @@
 # Design: Advisor safety guardrails (bounds, hysteresis, rollback, kill-switch)
 
+> **Status: not built.** This is a design from before the server existed. Nothing tunes the server
+> by itself: a setting only changes when somebody changes it.
+
 Issue: #91. Decisions: ADR-0013 (advisor off/shadow default posture), ADR-0032
 (eviction by a clock hand). Related: #126 (advisor mechanism, ADVISOR.md), #85
 (config sources, CONFIG.md), #48 (EvictionPolicy trait, EVICTION.md), #154

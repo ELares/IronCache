@@ -6,6 +6,23 @@ Issue: #285. Decisions: ADR-0002 (shared-nothing thread-per-core), ADR-0003
 hashbrown index), EVICTION.md (the freq-in-object pooled evictor), #284 (io_uring
 datapath), #28.
 
+## What is built
+
+The key tables of the server are a simpler form of what is designed below: `DashIndex` in
+`crates/ironcache-dashtable/src/index.rs`.
+
+- A segment is one array of 64 records with a one-byte fingerprint each. It has no buckets and no stash: a search
+  compares all 64 fingerprints at once, and looks only at the records whose fingerprint fits.
+- The first bits of a hash choose the segment by way of the directory. A full segment is split in two, and only the
+  part of the directory that belongs to it changes. Two halves that have become small are merged again.
+- The segments are in one array that grows by an eighth at a time, so there is never a moment in which everything is
+  moved.
+- Nothing is evicted here (EVICTION.md). Each database of a shard has 256 of these tables, because a write during a
+  save copies the table that it changes (PERSISTENCE.md).
+
+What follows is the design that led there. The table with buckets and a stash exists as well (`Dashtable`), but
+only in this crate, where the two are compared.
+
 ## Goal and scope
 
 IronCache competes on bytes-per-key and throughput-per-core. After the Redis and

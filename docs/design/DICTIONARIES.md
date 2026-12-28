@@ -1,5 +1,8 @@
 # Design: ZDICT per-prefix dictionary training, versioning, and tagging
 
+> **Status: not built.** This is a design from before the server existed. Values are kept as they
+> come.
+
 Issue: #55. Decisions: ADR-0015 (zstd-low codec, dictionaries are a zstd
 strength), ADR-0021 (C-bound zstd crate supplies the ZDICT binding). Related:
 #52 (framing and the dict-id field), #57 (PROVISIONAL defaults), #92 (off-path

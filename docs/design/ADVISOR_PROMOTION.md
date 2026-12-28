@@ -1,5 +1,8 @@
 # Design: Advisor evaluation and promotion gate
 
+> **Status: not built.** This is a design from before the server existed. Nothing tunes the server
+> by itself: a setting only changes when somebody changes it.
+
 Issue: #154. Decisions: ADR-0013 (advisor default posture is shadow/off).
 Related: ADVISOR_SAFETY.md (#91, live rollback, distinct from this pre-promotion
 gate), ADVISOR.md (#126, the controller whose candidates are gated),

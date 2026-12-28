@@ -1,5 +1,9 @@
 # Design: Shared-nothing core runtime and the async/io stack
 
+> **Status: built with tokio.** There is one thread with a tokio runtime of its own for each shard.
+> The system chooses the core that it runs on. io_uring can be switched on for the network
+> ([IOURING_DATAPATH.md](IOURING_DATAPATH.md)), and is not used for files.
+
 Issue: #25. Decisions: ADR-0002 (shared-nothing thread-per-core), ADR-0003
 (determinism / Env seam). Related: #27 (runtime abstraction), #28 (io_uring fast
 path), #34 (storage API), #29 (cross-shard coordinator).

@@ -1,5 +1,8 @@
 # Design: Tiered RAM->SSD value store (extstore-inspired, durable)
 
+> **Status: not built.** This is a design from before the server existed. All keys and values are in
+> memory.
+
 Issue: #66. Decisions: ADR-0023 (cold-tier engine family: reject RocksDB/LSM,
 adopt a hybrid log), ADR-0014 (ephemeral default, durability opt-in). Related:
 #58 (persistence umbrella and recovery contract, PERSISTENCE.md), #64 (HybridLog

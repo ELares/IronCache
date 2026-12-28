@@ -1,5 +1,10 @@
 # Design: Packaging, cross-build matrix, install paths, and per-release attestation
 
+> **Status: partly built.** Each release has archives for Linux with a `SHA256SUMS` and an
+> SBOM, and there are the images and the unit for systemd. `packaging/install.sh` and the Homebrew
+> formula are drafts that nobody can use yet. What is published where is in
+> [RELEASING.md](../../RELEASING.md).
+
 Issue: #84. Decisions: ADR-0020 (minisign signing + cargo-auditable SBOM),
 ADR-0017 (Simple gate: static musl, kernel-only runtime, install-to-first-GET).
 Related: #121 (cross-build matrix), #122 (install paths + hardened unit), #123

@@ -96,13 +96,8 @@ knowing the engine internals:
   expiry is checked on Read/RMW and active expiry runs in the background.
 - **accounting hook** (#118/ADR-0034): it is told about every change of what the
   shard's data costs the allocator, for honest maxmemory (invariant 3).
-- **snapshot hook** (#60): the forkless versioned snapshot observes writes via the
-  store-internal write funnel (the OnWrite pre-image hook). This hook attaches at
-  the store's internal `put_object`/`remove_object`/`rmw` funnel, which is NOT part
-  of the frozen `Store` trait, so it lands WITH the Wave-3 snapshot feature without
-  reopening the waist. The PR-2a store carries only the eviction and accounting
-  hooks on the trait surface; expiration is folded into the per-entry deadline
-  (not a separate hook), and the snapshot OnWrite hook is deferred to its feature.
+- **no snapshot hook** (#60): a snapshot needs none. It shares the tables of the shard, and a write to a shared
+  table copies that table first (PERSISTENCE.md).
 
 ### Layering contract
 
@@ -133,12 +128,7 @@ may assume a single backend.
 - The eviction and accounting hooks fire through the four primitives, and
   expiration is enforced through the per-entry deadline on every read path; the store
   itself starts a timer for each deadline, for the keys that nobody reads
-  (EXPIRATION.md). These are verified by the conformance
-  and property suites (#95/#98). The snapshot OnWrite pre-image hook attaches at the
-  store-internal write funnel (`put_object`/`remove_object`/`rmw`), NOT the frozen
-  `Store` trait, and lands with the Wave-3 snapshot feature (#60) without reopening
-  the waist, so spec and code agree: the PR-2a trait surface carries eviction +
-  accounting only.
+  (EXPIRATION.md).
 
 ## References
 

@@ -22,7 +22,8 @@ The clap subcommands (ADR-0020) are `server`, `cli`, `bench`, `check`, `config`,
 and `upgrade`. `server` is the daemon; `cli` asks a server whether it answers
 (`PING`), for health checks, also under the name `redis-cli` (an interactive client
 is not built yet); `bench` is the benchmark harness (#8), which is not built yet
-(the command ends with an error); `check` validates a data directory; `config`
+(the command ends with an error); `check` validates the configuration, the certificates and the
+users; `config`
 reads/edits the config file; `upgrade` self-updates with verified rollback (#83).
 This collapses Redis's six separate binaries [redis-separate-binaries-symlinks]
 into one, following Dragonfly's single self-contained binary
@@ -47,8 +48,8 @@ proxy process.
 
 ### Self-update
 
-`ironcache upgrade` fetches the new artifact, verifies its minisign signature and
-SBOM (ADR-0020), atomically swaps the binary, and rolls back if the new version
+`ironcache upgrade` fetches the new artifact, verifies its minisign signature
+(ADR-0020), atomically swaps the binary, and rolls back if the new version
 fails to come up (the full rollback contract is #83, the packaging/distribution
 is #84).
 

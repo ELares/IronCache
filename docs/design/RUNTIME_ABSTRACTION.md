@@ -1,5 +1,9 @@
 # Design: Runtime/IO abstraction keeping monoio/glommio/tokio swappable
 
+> **Status: built for tokio and io_uring** (`crates/ironcache-runtime`), not for monoio or glommio.
+> One build can have all of them, and the setting `runtime` chooses. The code that serves a
+> connection is the same for all (`Connection` in `crates/ironcache/src/connection.rs`).
+
 Issue: #27. Decisions: ADR-0002 (shared-nothing thread-per-core), ADR-0003
 (determinism / Env seam). Related: #25 (core runtime, RUNTIME.md), #26 (runtime
 bake-off), #28 (io_uring fast path), #29 (cross-shard coordinator), #34 (storage

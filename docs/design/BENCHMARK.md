@@ -1,5 +1,8 @@
 # Design: Reproducible benchmark and memory-model harness
 
+> **Status: partly built.** The scripts are in `scripts/bench`, the programs in
+> `crates/ironcache-bench`, and the results in [docs/bench](../bench).
+
 Issue: #8. Sub-task: #96 (Valkey baseline, head-to-head half). Decisions: ADR-0006
 (jemalloc accounting), ADR-0016 (headline efficiency metrics: per-core throughput,
 memory-at-fixed-hit-ratio). Related: ADR-0003 (runtime determinism, reused here for

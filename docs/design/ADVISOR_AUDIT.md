@@ -1,5 +1,8 @@
 # Design: Advisor decision and audit trail
 
+> **Status: not built.** This is a design from before the server existed. Nothing tunes the server
+> by itself: a setting only changes when somebody changes it.
+
 Issue: #153. Decisions: ADR-0013 (advisor default posture is shadow/off).
 Related: ADVISOR_SAFETY.md (#91, the safety mechanism this records),
 ADVISOR.md (#126, the controller that emits events), ADVISOR_PROMOTION.md

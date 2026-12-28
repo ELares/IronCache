@@ -1,5 +1,8 @@
 # Design: Full ACL engine and aclfile persistence
 
+> **Status: built**, but without selectors and without key patterns for reading or writing only
+> (`%R~`, `%W~`).
+
 Issue: #106 (spun out of #22). Decisions: ADR-0009 (compat tiering, ACL is a
 compatibility surface), ADR-0002 (shared-nothing, per-connection identity off the
 data path). Related: #104/AUTH.md (the M1 default-user this extends), #22 (parent
@@ -9,9 +12,7 @@ security umbrella), #142 (threat model), #85/CONFIG.md (aclfile path and reload)
 
 This specifies the full Redis-compatible ACL engine as an additive superset of the
 M1 default-user (AUTH.md): named users, command and key and channel permissions,
-selectors, and `aclfile` persistence. The build is deferred past M1 (the M1 slice
-ships only the degenerate single default-user); the shape is fixed now so the later
-implementation is additive, not a rewrite of the auth path. Scope: the ACL command
+selectors, and `aclfile` persistence. Scope: the ACL command
 surface, the permission model, and aclfile load/save. The handshake and credential
 storage are AUTH.md (#104); the transport is TLS (#105, separate spec).
 
@@ -105,22 +106,14 @@ storage are AUTH.md (#104); the transport is TLS (#105, separate spec).
   the file is mounted into a container by itself), it is written over.
 - Names and patterns must not contain blanks, which separate the words in the file.
 
-### Compatibility tier and deferral
+### Compatibility tier
 
 - ACL is a compatibility surface (ADR-0009): behavioral equivalence on the command
   shapes and error tokens, verified against the pinned Valkey oracle
-  [valkey-resp-identical] [valkey-license-bsd3] (TESTING.md). The engine build is
-  deferred past M1; this spec is the contract the deferred task implements so it
-  extends, rather than rewrites, the AUTH default-user path.
+  [valkey-resp-identical] [valkey-license-bsd3] (TESTING.md).
 
 ## Open questions
 
-- Whether `%R`/`%W` key-permission enforcement ships with the first ACL build or
-  follows the coarse `~pattern` form (Redis added `%R%W` in 7.0; both are in the
-  pinned shape).
-- The aclfile-vs-CONFIG precedence when both define users (Redis forbids mixing;
-  match that), and whether the aclfile path is a hot-reloadable parameter or
-  reload-only via `ACL LOAD`, both settled with the CONFIG layering (#85).
 - ACL attempt/error rate limiting, shared with the AUTH open question (#104) and
   informed by the threat model (#142).
 

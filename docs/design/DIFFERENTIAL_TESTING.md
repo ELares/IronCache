@@ -1,5 +1,9 @@
 # Design: Differential testing against pinned Valkey and Redis
 
+> **Status: built, against Redis 7.4.9** (`crates/ironcache/tests/differential.rs`). A list of
+> commands is sent to both, with one and with four shards. There is no fuzzer for commands and no
+> crate `reference-model`.
+
 Issue: #97. Decisions: ADR-0009 (behavioral-equivalence tiering, leading-token
 error bar), ADR-0019 (RESP3 matched per command), ADR-0003 (determinism / Env
 seam). Related: #95 (correctness stack, parent), #96 (Valkey oracle + head-to-head

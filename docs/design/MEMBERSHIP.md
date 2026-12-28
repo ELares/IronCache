@@ -1,5 +1,10 @@
 # Design: SWIM + Lifeguard data-plane membership
 
+> **Status: not built.** This is a design from before the server existed. There is no gossip. The
+> leader of the nodes that decide together hears from every node several times a second, and a
+> replica notices by itself that its primary says nothing any more
+> ([CONTROL_PLANE.md](CONTROL_PLANE.md), [REPLICATION.md](REPLICATION.md)).
+
 Issue: #74. Decisions: ADR-0025 (cluster partition map this health joins against),
 ADR-0012 (scale-out targets the protocol must hold flat past), ADR-0002
 (shared-nothing; membership state is per-node, off the data hot path), ADR-0011

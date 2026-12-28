@@ -1,5 +1,9 @@
 # Design: Segment + atomic-manifest durable log with corruption recovery
 
+> **Status: not built.** This is a design from before the server existed. There are only snapshots
+> ([PERSISTENCE.md](PERSISTENCE.md)). The log of the cluster (Raft) is something else: it says who
+> has which slot, not what is in it.
+
 Issue: #63. Decisions: ADR-0014 (ephemeral default, opt-in durability), ADR-0023
 (on-disk state is the append-only hybrid log this log persists). Related: #58
 (persistence umbrella and durability tiers, PERSISTENCE.md), #64 (HybridLog

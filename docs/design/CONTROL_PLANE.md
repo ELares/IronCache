@@ -3,7 +3,7 @@
 Issue: #73. Decisions: ADR-0025 (cluster partition map and slot ownership),
 ADR-0011 (single-node-first, slot-ready layout), ADR-0012 (scale-out targets),
 ADR-0002 (shared-nothing; per-shard slots are the migration and execution unit).
-Related: #74/MEMBERSHIP.md (the SWIM signal this commits over), #70 (client
+Related: #70 (client
 cluster contract), #75 (slot migration), #68 (clustering umbrella).
 
 ## Goal and scope
@@ -228,36 +228,30 @@ mechanics (#75).
   an actionable message: start a fresh cluster (remove the log + sidecars) or
   migrate the persisted state.
 
-### The SWIM-proposes / Raft-commits handshake (with #74)
+### Who notices that a node is gone
 
-- The data-plane membership layer (#74) is a fast but unauthoritative suspicion
-  source. A SWIM suspicion or confirmation is a *hint*: the Raft leader treats it
-  as a proposal input, never as a commit. Only a committed Raft entry changes the
-  authoritative roster or a slot owner. This is the contract MEMBERSHIP.md
-  specifies from the membership side; here it means the leader is the sole writer
-  and a healthy node cannot be evicted by gossip alone, only by a quorum commit.
-- The committed map is therefore monotonic under transient suspicion: a node that
-  SWIM marks suspect is demoted in the client-facing projection only after the
-  leader commits the demotion, so CLUSTER SLOTS never regresses on a flap.
+- There is no gossip, and no second protocol for this. (MEMBERSHIP.md describes one that was never built.) The
+  leader sends every node a message several times a second, and tells the others which ones have not answered for a
+  while. So every node knows how long another one has been silent, also if the leader fails (`contact.rs` in
+  `ironcache-raft-net`).
+- Silence changes nothing by itself. Who has which slots only changes with an entry of the log. For a failover a
+  replica proposes one, and the leader only agrees when the old primary has certainly stopped (ADR-0039,
+  REPLICATION.md). So what `CLUSTER SLOTS` says never goes back and forth because a message was late.
 
 ### Correctness bar
 
-- The acceptance target is the Jepsen/Elle suite covering all 21 Redis-Raft
-  failure classes (split-brain, lost updates, stale/aborted reads, total data
-  loss on failover or membership change) [jepsen-redis-raft-21-issues]. Keeping
-  user data out of the log shrinks the surface, but the config plane must still
-  clear every class under partitions, pauses, clock skew, and membership churn.
+- Jepsen found 21 kinds of failures in Redis-Raft: split-brain, lost updates, stale/aborted reads, total data
+  loss on failover or membership change [jepsen-redis-raft-21-issues]. Keeping user data out of the log shrinks the
+  surface, but the config plane must still be free of every one of them. The simulation in `ironcache-sim` and
+  `ironcache-raft-net` looks for them, with partitions, pauses, crashes, lost logs, and nodes that come and go.
+  Jepsen itself has not been run (JEPSEN_PLAN.md).
 
 ## Open questions
 
 - Fixed 3 voters or 5: higher fault tolerance versus commit latency under the
   ADR-0012 failover budget.
-- Learner delivery: Raft learners on the same transport, or an out-of-band poll
-  of committed map deltas to keep voter fan-out small.
 - The node-count or commit-latency threshold that forces sharded/hierarchical
   multi-Raft instead of one group.
-- Whether the cluster-bus port stays at base+10000 for compatibility once the
-  gossip slot bitmap is gone [redis-cluster-bus-port].
 
 ## Acceptance and test hooks
 
@@ -267,10 +261,7 @@ mechanics (#75).
 - No gossip-propagated slot bitmap exists; internal node count is not bitmap-capped.
 - Failover and promotion run in-binary with no Sentinel process
   [redis-sentinel-quorum-vs-majority]; promotion respects the lag gate.
-- CLUSTER SLOTS/SHARDS render from the committed map and never regress under a
-  transient SWIM suspicion (joint hook with #74).
-- The Jepsen/Elle suite passes all 21 Redis-Raft failure classes
-  [jepsen-redis-raft-21-issues] (#99).
+- CLUSTER SLOTS/SHARDS render from the committed map, whoever is silent for a moment.
 
 ## References
 

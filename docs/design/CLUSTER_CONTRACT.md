@@ -3,7 +3,7 @@
 Issue: #70. Decisions: ADR-0025 (internal partition count decoupled from the
 16384 compatibility slots, #72/#71), ADR-0011 (single-node-first, slot-ready
 layout), ADR-0012 (scale-out targets). Related: #71 (internal shard map), #11
-(snapshot mechanics), #147 (replica-read routing, PR-20), #68 (clustering parent).
+(snapshot mechanics), #147 (replica-read routing), #68 (clustering parent).
 
 ## Goal and scope
 
@@ -16,8 +16,8 @@ topology projection, and sharded Pub/Sub slot routing. It renders the partition
 model committed in ADR-0025: the internal shard/migration unit (#71/#72) is owned
 there and may be finer than 16384; this layer translates it up to the fixed
 client view. Out of scope: the internal shard map (#71), snapshot/migration
-mechanics (#11), membership and consensus (#73/#74, PR-19), and replica-read
-routing, which is split to #147 (PR-20).
+mechanics (#11), membership and consensus (#73), and replica-read
+routing (#147).
 
 ## Design
 
@@ -65,9 +65,8 @@ routing, which is split to #147 (PR-20).
   stored as a second source of truth. The translation layer coalesces contiguous
   internal partitions (ADR-0025) into the 16384-slot ranges the client expects, so
   the projection always renders the full 16384-slot space regardless of internal
-  granularity. Topology is projected over SWIM membership (#74), whose per-member
-  load and detection time are independent of cluster size [swim-scalability],
-  rather than running a second Redis-style gossip bus that would duplicate state.
+  granularity. The nodes, the slots and who copies whom are what the log of the cluster says
+  (CONTROL_PLANE.md). There is no gossip as in Redis.
   Replica role/health fields in CLUSTER SHARDS depend on the replication model,
   which serves replica reads via asynchronous replication
   [redis-cluster-async-replication]; the read-routing half is specified in #147.
@@ -80,75 +79,40 @@ routing, which is split to #147 (PR-20).
   broadcasting cluster-wide [sharded-pubsub-7.0], reusing the server-push channel;
   channel-to-shard and key-to-shard routing therefore agree by construction.
 
-## Open questions
+## With and without a cluster
 
-- Whether IronCache emits ASK during purely internal resharding, or only on
-  externally visible slot moves (internal moves may stay invisible to clients).
-- How SWIM member states map onto the Redis CLUSTER SHARDS `health` values
-  (online/loading/failed), shared with the membership design (#74).
-- Whether the legacy CLUSTER NODES text format is required for older clients, or
-  CLUSTER SLOTS / SHARDS suffices; default is SLOTS/SHARDS-only unless a target
-  client forces NODES.
+- With `cluster_enabled = false`, which is the default, every `CLUSTER` subcommand is refused with
+  `-ERR This instance has cluster support disabled`, as in Redis. Only a subcommand that does not exist, or has the
+  wrong number of words, is refused before that.
+- A node without a topology has no slots, as in Redis. A key whose slot belongs to no node is refused with
+  `-CLUSTERDOWN Hash slot not served`. In raft mode a node that has just started gives the same answer until it
+  has heard which slots it has (CONTROL_PLANE.md).
+- With Raft (`cluster_mode = "raft"`) the nodes decide together about every change, so a change at one node holds for
+  all. Without it (`static`), `MEET`, `ADDSLOTS`, `DELSLOTS`, `SETSLOT`, `FLUSHSLOTS`, `FORGET`, `BUMPEPOCH` and
+  `SET-CONFIG-EPOCH` only change what the asked node believes, and has to be told to each of them. What needs an
+  agreement (`REPLICATE`, `FAILOVER`, `RECOVER`, `MIGRATESLOTS`, `CANCELSLOTMIGRATIONS`, `REBALANCE APPLY`) is refused
+  there with `-ERR CLUSTER <SUBCOMMAND> needs a cluster whose nodes decide together (cluster_mode = "raft")`.
 
-## Slice-1 scope and the single-node divergence
+What is different from Redis:
 
-Slice 1 ships the client-visible `CLUSTER` command surface and the CRC16/XMODEM
-slot projection, gated on `cluster-enabled` exactly like Redis's `clusterCommand`:
+- `CLUSTER FLUSHSLOTS` also works if there are still keys. In Redis that is an error.
+- `CLUSTER RESET` does not exist (`-ERR CLUSTER RESET is not supported`).
+- With Raft there is no `ASK` (above), and `CLUSTER SHARDS` leaves out nodes without slots.
 
-- With `cluster-enabled no` (the slice-1 default) a real Redis rejects EVERY
-  `CLUSTER` subcommand at the top of `clusterCommand` with
-  `-ERR This instance has cluster support disabled` (the
-  `server.cluster_enabled == 0` gate). There is NO per-subcommand carve-out: even
-  KEYSLOT / INFO / SLOTS are rejected. IronCache matches this byte-for-byte. Only a
-  subcommand that does not exist, or has the wrong number of words, is refused before that.
-- With `cluster-enabled yes` IronCache behaves as a SINGLE-NODE cluster that
-  AUTO-OWNS all 16384 slots: CLUSTER INFO reports `cluster_enabled:1`,
-  `cluster_slots_assigned:16384`, `cluster_size:1`; CLUSTER SLOTS / SHARDS / NODES
-  render one `0-16383` range owned by self. In slice 1 the topology-mutation
-  subcommands returned `-ERR <SUBCOMMAND> is not supported on a single-node
-  cluster`. UPDATED in slice 3 (runtime self-formation): the slot / membership /
-  epoch mutators (MEET / ADDSLOTS / ADDSLOTSRANGE / DELSLOTS / DELSLOTSRANGE /
-  SETSLOT NODE / FLUSHSLOTS / FORGET / BUMPEPOCH / SET-CONFIG-EPOCH) are now
-  IMPLEMENTED and mutate this node's local view. CLUSTER FLUSHSLOTS is a DOCUMENTED
-  DIVERGENCE: Redis errors `DB must be empty to perform CLUSTER FLUSHSLOTS.` when
-  the keyspace is non-empty, but IronCache has no per-slot / per-DB key-count index
-  yet, so it always returns `+OK` (the emptiness gate lands with that index in a
-  later slice). UPDATED: with Raft (`cluster_mode = "raft"`) all of these are decided by the
-  nodes together. Without it, whatever they would have to agree on (REPLICATE / FAILOVER /
-  RECOVER / MIGRATESLOTS / CANCELSLOTMIGRATIONS / REBALANCE APPLY) is refused with
-  `-ERR CLUSTER <SUBCOMMAND> needs a cluster whose nodes decide together (cluster_mode = "raft")`.
-  RESET does not exist (`-ERR CLUSTER RESET is not supported`).
-
-This single-node auto-slots behavior was the ONE deliberate divergence from Redis:
-a fresh real-Redis cluster-enabled node owns NO slots until `CLUSTER ADDSLOTS`,
-whereas an enabled IronCache node owned all 16384 immediately. That is over since
-nodes can form a cluster at runtime: without a topology a node has no slots either.
-UPDATED: a key whose slot belongs to no node is refused with `-CLUSTERDOWN Hash slot
-not served`, as in Redis. Before, whichever node was asked took it, and nobody else
-knew of it. In raft mode a node that has just started gives the same answer until it
-has heard which slots it has (CONTROL_PLANE.md). Multi-node slot assignment,
-`CLUSTER ADDSLOTS`, MOVED/ASK redirection, and CROSSSLOT enforcement arrive in
-slice 2; everything else in this slice matches Redis. CLUSTER COUNTKEYSINSLOT and
-GETKEYSINSLOT are bounds-validated but return a documented placeholder (0 / empty)
-because an accurate per-slot count needs the cross-shard slot index built in slice
-2. CLUSTER INFO and CLUSTER NODES are RESP3 verbatim (`txt`) strings, matching
-Redis's `addReplyVerbatim`.
+`CLUSTER INFO` and `CLUSTER NODES` are verbatim strings (`txt`) in RESP3, as in Redis.
 
 ## Acceptance and test hooks
 
 - CRC16/XMODEM slot assignment matches a reference Redis Cluster bit-for-bit
   across a key corpus, including hash-tagged and empty-/missing-brace keys.
-- With `cluster-enabled no`, every CLUSTER subcommand (including KEYSLOT/INFO/
-  SLOTS) returns `-ERR This instance has cluster support disabled`; with
-  `cluster-enabled yes`, the introspection subcommands reply with the single-node
-  (all-16384-slots) projection and the topology-mutation subcommands return the
-  single-node "not supported" error. This is the one documented divergence (above).
-- Unmodified redis-cli, go-redis, lettuce, and ioredis route reads and writes with
+- With `cluster_enabled = false`, every CLUSTER subcommand (including KEYSLOT/INFO/
+  SLOTS) returns `-ERR This instance has cluster support disabled`.
+- Unmodified redis-py, go-redis and ioredis route reads and writes with
   no errors against a running IronCache.
 - A cross-slot multi-key command returns CROSSSLOT; a hash-tag-co-located one
-  succeeds, matching the oracle (TESTING.md).
+  succeeds, as in Redis.
 - MOVED and ASK responses drive correct client map refresh and one-shot ASKING
-  retry, verified differentially against a reference cluster.
+  retry.
 - CLUSTER SLOTS / CLUSTER SHARDS always render exactly 16384 slots regardless of
   the internal partition granularity (ADR-0025).
 - SPUBLISH to a channel reaches an SSUBSCRIBE on the channel's owning shard only.
@@ -156,9 +120,9 @@ Redis's `addReplyVerbatim`.
 ## References
 
 - ADR-0025, ADR-0011, ADR-0012; issues #70, #71, #72, #11, #147, #73, #74, #68;
-  specs TESTING.md, PROTOCOL.md, ERRORS.md.
+  specs CONTROL_PLANE.md, PROTOCOL.md, ERRORS.md.
 - Claims: [redis-cluster-16384-slots], [redis-cluster-crc16-xmodem],
   [redis-cluster-hash-slots-16384], [redis-cluster-hash-tags],
   [redis-cluster-hash-tag-rule], [redis-cluster-moved-ask],
   [redis-cluster-why-16384], [redis-cluster-async-replication],
-  [swim-scalability], [sharded-pubsub-7.0].
+  [sharded-pubsub-7.0].

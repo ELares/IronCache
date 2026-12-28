@@ -50,8 +50,8 @@ Each limit is a config knob (#85) with a safe default and a defined failure mode
   the default, or many large ones that come from other shards together.
   Exceeding it CLOSES the connection with the oversized buffer dropped unsent. `0`
   disables it. Runtime-settable via `CONFIG SET output-buffer-limit`.
-- **RESP3 aggregate nesting depth cap:** bounds recursion/stack on nested
-  aggregates so a deeply nested frame cannot blow the parser.
+- **No nesting:** a request is one array of strings, in RESP3 as well. Anything else in it is
+  an error, so there is nothing that could be nested too deeply.
 - **Line length cap:** 64 KiB, as in Redis, for a bare inline line and for the
   lines that announce an array or a string.
 - **Parser work:** a syntactically valid but pathological frame cannot burn
@@ -62,17 +62,13 @@ Each limit is a config knob (#85) with a safe default and a defined failure mode
 - **Turns:** a connection that has sent very many commands lets the others on its
   shard go on after 1 ms, before it runs the next one (PROTOCOL.md).
 
-Every rejection increments a `rejected_oversize_frame` (and per-reason) metric
-(#152) and emits a catalog protocol error (#18) before disconnecting where the
-protocol still permits a reply, or disconnects immediately where it does not.
+A client that breaks a rule of the protocol gets an error from the catalog (#18), and then the
+connection is closed. If it has sent or not read too much, it is closed without one. There is no
+metric for that.
 
-## Open questions
-
-- Default numeric value for the nesting depth (set against measured client
-  behavior so no legitimate client trips it; tuned in #85). The
-  query-buffer and output-buffer caps (#528/#529) default to a high 1 GiB ceiling
-  so a legitimate large request / reply / deep pipeline is unaffected while a
-  pathological accumulation is bounded.
+The query-buffer and output-buffer caps (#528/#529) default to a high 1 GiB ceiling so a
+legitimate large request / reply / deep pipeline is unaffected while a pathological
+accumulation is bounded.
 
 ## Acceptance and test hooks
 
@@ -83,12 +79,9 @@ protocol still permits a reply, or disconnects immediately where it does not.
   multibulk-count-overflow, bulk-length-overflow, and inline-length rejection
   branches are reachable; dribbled incomplete frames return `Incomplete` without
   panic. It runs BOUNDED per PR (`-max_total_time=60`) in the `fuzz` job of
-  rust.yml, Linux, seeded from `fuzz/corpus/decode/`. Deep RESP3 aggregate nesting
-  is not on the request-decode path (requests are a flat multibulk of bulk strings);
-  the nesting-depth cap in "Open questions" awaits the reply/streamed-type surface.
-- A test asserts each limit triggers its protocol-error/disconnect contract and
-  bumps the metric, and that no legitimate mainstream-client request trips a
-  default limit.
+  rust.yml, Linux, seeded from `fuzz/corpus/decode/`.
+- A test asserts each limit triggers its protocol-error/disconnect contract, and that no
+  legitimate mainstream-client request trips a default limit.
 - The query-buffer cap (#528) is verified over a real socket to CLOSE a connection
   that dribbles a never-completing multibulk once its inbound buffer crosses the
   cap, and the output-buffer cap (#529) is verified to cut a single pipelined batch

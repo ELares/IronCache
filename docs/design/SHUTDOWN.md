@@ -18,12 +18,10 @@ stop far more often than it crashes, so the planned-stop path is the one operato
 actually exercise. This spec owns that path: the `SHUTDOWN [NOSAVE|SAVE] [NOW]` command,
 SIGTERM and SIGINT as graceful-stop signals, the replica that gets the place of a primary
 before it stops, in-flight command completion plus
-connection drain plus write refusal during drain, an optional save-on-exit that
-composes with the durability tiers rather than inventing a new one, and the exit-code plus grace-timeout
-contract an orchestrator needs to stop the process cleanly instead of SIGKILLing
-it. It does not re-decide the durability stance (ADR-0014 owns that) or the
-warm-restart mechanism and its SIGUSR1/RESP trigger boundary (#62 owns that); it
-composes them into one stop sequence. Out of scope: crash recovery (#58), the idle
+connection drain plus write refusal during drain, an optional save on exit, and the exit-code
+plus grace-timeout contract an orchestrator needs to stop the process cleanly instead of
+SIGKILLing it. It does not re-decide the durability stance (ADR-0014 owns that). Out of
+scope: crash recovery (#58), the idle
 /dead-peer reaping of connections that are not being deliberately drained (#140),
 and the binary swap choreography of self-upgrade (#83).
 
@@ -117,27 +115,13 @@ The save needs all shards, so none of them leaves before it is over. Shard 0 mak
 and tells the others. They cannot tell by themselves that they are no longer needed:
 shard 0 may still be busy with a slow command when they have nothing left to do.
 
-### Optional save-on-exit composed with the durability tiers
+### The save on exit
 
-- Save-on-exit is not a new persistence mechanism; it is a final invocation of the
-  durability path ADR-0014 and PERSISTENCE.md already define. When the resolved
-  save decision is "save," the stop sequence drives the same forkless versioned
-  snapshot writer PERSISTENCE.md specifies (constant extra memory, no `fork()`),
-  through the same shared io_uring write path, and waits for `durable_offset` to
-  cover the snapshot before it reports success. There is no fork-and-COW exit save.
-- If durability is configured at a tier (interval or strict, PERSISTENCE.md), exit
-  additionally flushes any appended-but-not-yet-durable bytes so the on-exit
-  `durable_offset` reflects everything acknowledged. A persistence error on the
-  exit save is fail-closed in the same sense PERSISTENCE.md uses: the stop reports
-  failure (non-zero exit, below) rather than exiting 0 over an unwritten snapshot,
-  so an orchestrator does not record a clean stop that lost data.
-- Warm-restart (#62) is the orthogonal planned-restart optimization: its mmap
-  state file plus `.meta` is written on graceful shutdown and is what makes the
-  next boot warm. This spec invokes that write as part of the exit sequence but
-  does not re-decide its trigger; #62 owns the SIGUSR1 trigger and its deliberate
-  rejection of a RESP admin trigger, and that boundary is referenced here, not
-  reopened. Save-on-exit (a durable snapshot) and warm-restart (a fast-reattach
-  heap image) can both run on the same stop and are not the same artifact.
+- Save-on-exit is not a new persistence mechanism. When the resolved save decision is "save", the stop
+  sequence writes the same snapshot as a `SAVE` (PERSISTENCE.md), without a `fork()`, and waits until
+  the files are on the disk before it reports success.
+- If that fails, the stop reports it with a non-zero exit code (below) rather than exiting 0 over an
+  unwritten snapshot, so an orchestrator does not record a clean stop that lost data.
 
 ### Raft node-id scheme: fresh-cluster-only across the in-place upgrade
 
@@ -186,19 +170,12 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
 
 ### Shutdown observability
 
-- The stop sequence emits its phase (stop-admitting, refuse-writes, draining,
-  saving, exiting) and the resolved save decision through the
-  OBSERVABILITY.md (#86) registry, and the final exit reason is logged, so an
-  operator can see why a stop took the time it did and whether it completed cleanly
-  or hit the grace deadline.
+- The log says what happens (that a replica gets the place, that the server saves, and how it has ended), and
+  `/readyz` says `draining` from the signal on. There is no metric for the phases.
 
 ## Open questions
 
-- Whether a slow drain gets an exit code of its own.
-- `SHUTDOWN FORCE` and `SHUTDOWN ABORT`, and the reply edge of the command, deferred to the admin command
-  surface (#150).
-- Coordinating the stop sequence with the #83 binary swap so a self-upgrade reuses
-  this drain rather than a parallel one.
+- `SHUTDOWN FORCE` and `SHUTDOWN ABORT` (#150).
 
 ## Acceptance and test hooks
 
@@ -214,10 +191,6 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
   error while reads still succeed, every write that was acknowledged is there after
   the restart, in-flight commands complete, and a client that is blocked in a BLPOP
   is disconnected at once rather than parked past the grace window.
-- A configured exit save drives the forkless snapshot path (no fork+COW), advances
-  `durable_offset` to cover it, and an injected fsync failure makes the stop
-  fail-closed (non-zero exit, no clean exit over unwritten data), per
-  PERSISTENCE.md.
 - Exit code is 0 iff any save is durable; a save that fails, hits
   `shutdown_save_timeout_secs` or is cut off by a second signal exits non-zero.
 - The default of that limit is below what the shipped Pod spec (with preStop), the
@@ -226,7 +199,6 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
   slots and everything that was confirmed before the old primary has ended. A replica that stands still does not get
   them. If all nodes are stopped at the same time, no primary waits, and nothing is lost either. `SHUTDOWN NOW` leaves the
   slots where they are.
-- The stop sequence emits phase and exit-reason telemetry through the #86 registry.
 
 ## References
 

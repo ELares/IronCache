@@ -1,5 +1,9 @@
 # Design: Property-based and model-based tests for every data type
 
+> **Status: built for the parser only** (`crates/ironcache-protocol/tests/proptest_codec.rs`).
+> Collections and the key table are tested with random operations, too, against simple models beside
+> the code. There is no crate `reference-model`.
+
 Issue: #98. Decisions: ADR-0018 (fixed Redis-compatible encoding-conversion
 thresholds), ADR-0009 (behavioral-equivalence tiering), ADR-0003 (determinism /
 Env seam). Related: #95 (correctness stack, parent), #97 (differential oracle,

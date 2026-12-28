@@ -1,5 +1,9 @@
 # Design: Online active defragmentation (native sparse-slab reclaimer)
 
+> **Status: not built.** This is a design from before the server existed. What the allocator holds
+> but does not use stays with the process. `MEMORY STATS` and the `mem_fragmentation_ratio` in
+> `INFO` say how much that is.
+
 Issue: #43. Decisions: ADR-0006 (jemalloc + accounting), ADR-0007 (memory
 ceiling, cache mode). Related: #41 (allocator decision), #42 (allocator
 benchmark numbers), #45 (memory ceiling), #35 (per-shard index), #111

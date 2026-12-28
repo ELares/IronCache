@@ -1,5 +1,8 @@
 # Design: io_uring snapshot/tiering write path with SQPOLL off-default and fallback
 
+> **Status: not built.** This is a design from before the server existed. Snapshots are written to
+> ordinary files, by threads of their own ([PERSISTENCE.md](PERSISTENCE.md)).
+
 Issue: #67. Decisions: ADR-0002 (shared-nothing thread-per-core), ADR-0003
 (determinism / Env seam). Related: #28 (io_uring net datapath, IOURING_DATAPATH.md),
 #27 (runtime abstraction seam, RUNTIME_ABSTRACTION.md), #58 (forkless snapshot),

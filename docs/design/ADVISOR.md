@@ -1,5 +1,8 @@
 # Design: Per-shard background advisor (expert selection + bounded knob autotuning)
 
+> **Status: not built.** This is a design from before the server existed. Nothing tunes the server
+> by itself: a setting only changes when somebody changes it.
+
 Issue: #126. Decisions: ADR-0013 (advisor off/shadow default posture), ADR-0032
 (eviction by a clock hand). Related: #91 (safety guardrails, ADVISOR_SAFETY.md),
 #48 (EvictionPolicy trait, EVICTION.md), #49 (W-TinyLFU filter, WTINYLFU.md), #85
