@@ -65,11 +65,6 @@ pub(crate) async fn handle_persist_command(
             encode_into(out, &Value::error(error), conn.proto);
         }
         b"SAVE" => {
-            // `SAVE` -> the normal DURABLE data_dir save (Redis parity). `SAVE HANDOFF` -> the #390
-            // upgrade-handoff save, staged on tmpfs when the RAM-headroom guard admits it (else the
-            // durable data_dir). Older versions of `ironcache upgrade` issue it to shrink the reload
-            // window; the present one needs a snapshot that is durable. No other word gets here.
-            let handoff = request.args.len() > 1;
             // The save timestamp from the home shard's Env clock (ADR-0003), in unix seconds.
             let now_secs = shard_env().borrow().now_unix_millis() / 1_000;
             // The RAII guard releases the latch on completion AND on a panic unwinding the save (H3).
@@ -78,13 +73,8 @@ pub(crate) async fn handle_persist_command(
                 encode_into(out, &Value::error(error), conn.proto);
                 return;
             };
-            let result = if handoff {
-                crate::persist::do_handoff_save_all(persist, inbox, ctx, home, conn.db, now_secs)
-                    .await
-            } else {
-                crate::persist::do_save_all(persist, inbox, ctx, home, conn.db, now_secs).await
-            };
-            match result {
+            let saved = crate::persist::do_save_all(persist, inbox, ctx, home, conn.db, now_secs);
+            match saved.await {
                 Ok(()) => encode_into(out, &Value::ok(), conn.proto),
                 Err(msg) => encode_into(
                     out,

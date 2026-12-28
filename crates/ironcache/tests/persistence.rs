@@ -811,8 +811,8 @@ async fn without_a_data_dir_a_save_is_an_error() {
     let mut c = connect_retry(port).await;
     set(&mut c, "k", "v").await;
     let refused = b"-ERR nothing was saved: this server has no data_dir, so persistence is off\r\n";
-    for save in [&["SAVE"][..], &["BGSAVE"], &["SAVE", "HANDOFF"]] {
-        assert_eq!(cmd(&mut c, save).await, refused, "{save:?}");
+    for save in ["SAVE", "BGSAVE"] {
+        assert_eq!(cmd1(&mut c, save).await, refused, "{save}");
     }
     assert_eq!(cmd1(&mut c, "LASTSAVE").await, b":0\r\n");
     // The data is still served (in-memory).
@@ -1485,6 +1485,32 @@ async fn a_flush_or_a_swap_is_in_the_next_snapshot() {
         server.shutdown_and_join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
+}
+
+/// A save takes the list of what has changed since the one before. If it fails, nobody has that list any more, so the
+/// next one writes everything.
+#[tokio::test(flavor = "current_thread")]
+async fn what_a_failed_save_had_to_save_is_in_the_next_one() {
+    let dir = temp_data_dir("delta-failed");
+    let port = free_port();
+    let server = run_persist_server_with_deltas_for_test(port, 3, dir.clone());
+    let mut c = connect_retry(port).await;
+    // Each save comes after one more key. Whether it works, and how many files with changes there are after it.
+    let saves = [(true, 0), (true, 3), (false, 3), (true, 0), (true, 3)];
+    for (i, (works, files)) in saves.into_iter().enumerate() {
+        set(&mut c, &format!("k{i}"), "v").await;
+        let in_the_way = dir.join("dump.manifest.tmp");
+        if !works {
+            std::fs::create_dir_all(in_the_way.join("x")).unwrap();
+        }
+        let reply = cmd1(&mut c, "SAVE").await;
+        assert_eq!(reply == b"+OK\r\n", works, "save {i}: {reply:?}");
+        assert_eq!(count_delta_files(&dir), files, "save {i}");
+        std::fs::remove_dir_all(&in_the_way).ok();
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    assert_loads(dir, 2, 5, "v").await;
 }
 
 /// Count the committed delta files (`dump-shard-<n>-<base>-delta-<epoch>.icsd`) present in `dir`.

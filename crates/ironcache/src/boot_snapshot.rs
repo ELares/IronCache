@@ -13,7 +13,38 @@ use std::path::{Path, PathBuf};
 
 use ironcache_config::Config;
 use ironcache_persist::{Checked, Problem, SnapshotDir};
+use ironcache_runtime::folder_lock::is_our_folder;
 use ironcache_server::Layout;
+use ironcache_storage::UnixMillis;
+
+/// Where the builds from 2026.0709.4 to 2026.0921.1 leave the data for the next server when their own `ironcache
+/// upgrade` replaces them. This version only reads it. The name is the same for all servers on a machine, so one could
+/// load the data of another.
+pub(crate) const LEFT_BY_OLDER_BUILDS: &str = "/dev/shm/ironcache-handoff";
+
+/// How many seconds such an upgrade takes at most, from that snapshot to the start of the next server.
+const LONGEST_UPGRADE: u64 = 600;
+
+/// `folder`, if there is a snapshot in it that the server before this one has just left for this start.
+pub(crate) fn left_for_this_start(folder: &Path, now: UnixMillis) -> Option<PathBuf> {
+    folder.symlink_metadata().ok()?;
+    // Everybody can put something there, so nobody looks into it before that is clear.
+    let why = if is_our_folder(folder) {
+        let saved_at = ironcache_persist::read_manifest(folder)?.save_unix_secs;
+        if saved_at.abs_diff(now.0 / 1000) <= LONGEST_UPGRADE {
+            return Some(folder.to_path_buf());
+        }
+        "it is too old to be sure that it is that of this server"
+    } else {
+        "it is not a folder of the user of this server"
+    };
+    tracing::warn!(
+        folder = %folder.display(),
+        "ironcache: an older version has left a snapshot here for an upgrade. It is not loaded: {why}. It takes up \
+         memory, so delete it if nobody needs it"
+    );
+    None
+}
 
 /// The snapshot that a start loads.
 #[derive(Debug, Default)]
@@ -22,17 +53,16 @@ pub struct BootSnapshot {
     pub dir: PathBuf,
     /// What is in there.
     pub snapshot: Checked,
-    /// The staging dir of an upgrade, which is not needed any more after the start.
+    /// What an older build has left for this start ([`left_for_this_start`]), if it is not needed any more after that.
     pub delete_after_load: Option<PathBuf>,
     /// What cannot be loaded, here or in the snapshot that was not chosen.
     pub problems: Vec<Problem>,
 }
 
 impl BootSnapshot {
-    /// Choose between the snapshot in the data dir and the one in `staging`, where the server before this one
-    /// may have left it for an upgrade (`SAVE HANDOFF`, #390). The newer one wins, unless it is damaged and
-    /// the other one is whole or has more keys. What is damaged is set aside. The keys go to the shards where
-    /// `layout` has them.
+    /// Choose between the snapshot in the data dir and the one in `staging`, if there is one
+    /// ([`left_for_this_start`]). The newer one wins, unless it is damaged and the other one is whole or has
+    /// more keys. What is damaged is set aside. The keys go to the shards where `layout` has them.
     ///
     /// # Errors
     ///
@@ -112,8 +142,7 @@ fn is_newer(staging: &Path, data_dir: &Path) -> bool {
     }
 }
 
-/// Keep a damaged handoff in the data dir. The staging dir is in memory, and the next upgrade of any server
-/// on this host deletes it. Returns whether it is safe.
+/// Keep a damaged handoff in the data dir, for the staging dir is in memory. Returns whether it is safe.
 fn keep_damaged_handoff(staging: &Path, data_dir: &Path, problems: &[Problem]) -> bool {
     match ironcache_persist::set_aside(staging, data_dir, problems) {
         Ok(folder) => {
@@ -127,8 +156,7 @@ fn keep_damaged_handoff(staging: &Path, data_dir: &Path, problems: &[Problem]) -
             tracing::error!(
                 %error,
                 staging = %staging.display(),
-                "ironcache: cannot keep the damaged handoff snapshot in the data dir; it stays where it is \
-                 until the next upgrade"
+                "ironcache: cannot keep the damaged handoff snapshot in the data dir; it stays where it is"
             );
             false
         }
@@ -251,6 +279,25 @@ mod tests {
             let has_key = matches!(is_there, Some(Whole(_) | Damaged(_)));
             assert_eq!(loaded.keys, u64::from(has_key), "{case}");
         }
+    }
+
+    #[test]
+    fn a_handoff_is_only_for_the_start_right_after_it() {
+        let (_, staging) = dirs("for-us");
+        let is_for = |second: u64| {
+            let now = UnixMillis(second * 1000);
+            left_for_this_start(&staging, now).is_some()
+        };
+        assert!(!is_for(1000), "there is nothing in it");
+        write(&staging, Whole(1000));
+        let seconds = [399, 400, 1000, 1600, 1601];
+        assert_eq!(seconds.map(is_for), [false, true, true, true, false]);
+        // Somebody else may have put this one there.
+        let link = staging.with_file_name("link");
+        std::os::unix::fs::symlink(&staging, &link).unwrap();
+        assert_eq!(left_for_this_start(&link, UnixMillis(1_000_000)), None);
+        let nothing = staging.with_file_name("nothing");
+        assert_eq!(left_for_this_start(&nothing, UnixMillis(1_000_000)), None);
     }
 
     #[test]

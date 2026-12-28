@@ -16,10 +16,6 @@
 //! ([`Saver::stop_saves`]), and put it back if the upgrade is called off and the server goes on
 //! ([`Saver::resume_saves`]). Newer servers save at the end in any case, and see it through.
 //!
-//! This is also why our save is a plain `SAVE` and not `SAVE HANDOFF`: that one may put the snapshot
-//! into RAM (`/dev/shm`) only. It would be the only copy, a power cut would take it, and so does
-//! systemd when it stops a service with `DynamicUser=`.
-//!
 //! ## Honest behavior with no persistence
 //!
 //! If the server has NO `data_dir` there is no snapshot to make current, so the restart WOULD lose
@@ -222,7 +218,7 @@ async fn save_exchange(server: &Server) -> Result<SaveOutcome, SaveError> {
     }
 }
 
-/// `SAVE` (blocking, fsync'd) into the data_dir; not `SAVE HANDOFF`, see the module docs.
+/// `SAVE` (blocking, fsync'd) into the data_dir.
 async fn save(connection: &mut Connection) -> Result<(), SaveError> {
     loop {
         match connection.ask(&["SAVE"]).await {
@@ -348,7 +344,6 @@ mod tests {
             matches!(out, SaveOutcome::Confirmed { last_save: 200 }),
             "{out:?}"
         );
-        // A plain SAVE: with HANDOFF the snapshot might be in RAM only.
         assert_eq!(
             *commands.lock().unwrap(),
             ["INFO persistence", "LASTSAVE", "SAVE", "LASTSAVE"]

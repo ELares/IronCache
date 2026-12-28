@@ -725,20 +725,6 @@ pub struct Config {
     /// byte-unchanged. (It is read by the PERSISTENCE path regardless of cluster mode; the Raft
     /// log use of it is the separate raft-governance concern above.)
     pub data_dir: Option<PathBuf>,
-    /// The tmpfs BASE directory the snapshot of `SAVE HANDOFF` is staged under (#390, Phase 2b).
-    /// Older versions of `ironcache upgrade` ask for it; the present one saves into the durable
-    /// [`Self::data_dir`], so that the snapshot survives whatever happens in between. Staging the
-    /// EPHEMERAL handoff snapshot on a RAM-backed tmpfs mount removes the disk I/O legs. The staging dir is
-    /// `<upgrade_handoff_dir>/ironcache-handoff`; the durable periodic snapshot in `data_dir` is
-    /// UNCHANGED and remains the crash-recovery source.
-    ///
-    /// `None` (the default) resolves to the built-in `/dev/shm` on Linux (a tmpfs on essentially
-    /// every distro); an explicit path overrides the base. Staging is used ONLY when a RAM-headroom
-    /// guard confirms the snapshot fits in available RAM (tmpfs pages ARE RAM), the base is a real
-    /// tmpfs mount, and the OS is Linux -- otherwise the handoff CLEANLY falls back to `data_dir`
-    /// (a warning, not a failure). TOML (`upgrade_handoff_dir = "/dev/shm"`) + the
-    /// `IRONCACHE_UPGRADE_HANDOFF_DIR` env var. Inert with no `data_dir` (persistence off).
-    pub upgrade_handoff_dir: Option<PathBuf>,
     /// Where the two processes of a live upgrade meet (`SIGUSR1`, docs/design/LIVE_UPGRADE.md): the path of a
     /// unix socket, which is only there while an upgrade is running. Every server needs a path of its own, in a
     /// folder that only its user can write to. `None` (the default): this server cannot be upgraded live.
@@ -996,10 +982,6 @@ impl Default for Config {
             // (byte-unchanged pre-existing behavior). Setting it makes the log durable
             // across a reboot that clears /tmp. Meaningful only in raft-governance mode.
             data_dir: None,
-            // No explicit upgrade-handoff dir by default (#390): the resolver picks the built-in
-            // `/dev/shm` on Linux (guarded), else falls back to data_dir. A byte-unchanged default
-            // (the handoff staging only ever runs for `SAVE HANDOFF`).
-            upgrade_handoff_dir: None,
             // Live upgrades have to be switched on (#391).
             handoff_socket: None,
             // Only the old process of a live upgrade starts another one that is not (#391).
@@ -1958,10 +1940,6 @@ pub struct ConfigOverlay {
     /// (`data_dir = "/var/lib/ironcache"`, a string path) + the `IRONCACHE_DATA_DIR` env var.
     /// `None` leaves the lower layer (default `None` = the OS temp dir, byte-unchanged).
     pub data_dir: Option<PathBuf>,
-    /// The tmpfs base dir the upgrade HANDOFF snapshot is staged under (#390). TOML
-    /// (`upgrade_handoff_dir = "/dev/shm"`, a string path) + the `IRONCACHE_UPGRADE_HANDOFF_DIR`
-    /// env var. `None` leaves the lower layer (default `None` = the built-in `/dev/shm`, guarded).
-    pub upgrade_handoff_dir: Option<PathBuf>,
     /// Where the two processes of a live upgrade meet (#391). TOML
     /// (`handoff_socket = "/run/ironcache/handoff.sock"`, a string path) + the
     /// `IRONCACHE_HANDOFF_SOCKET` env var. `None` leaves the lower layer (default `None` = no live
@@ -2102,7 +2080,6 @@ const KNOWN_TOML_KEYS: &[&str] = &[
     "raft_snapshot_chunk_bytes",
     "repl_backlog_disk_bytes",
     "data_dir",
-    "upgrade_handoff_dir",
     "handoff_socket",
     "handoff_role",
     "aclfile",
@@ -2488,12 +2465,6 @@ impl ConfigOverlay {
         if let Ok(v) = env_var("IRONCACHE_DATA_DIR") {
             o.data_dir = Some(PathBuf::from(v));
         }
-        // The upgrade-handoff tmpfs base (#390) is a single scalar path, env-encodable for per-pod
-        // injection. Taken verbatim (no parse can fail); an absent/non-tmpfs dir falls back to
-        // data_dir at handoff time, so a bad value degrades cleanly rather than failing boot.
-        if let Ok(v) = env_var("IRONCACHE_UPGRADE_HANDOFF_DIR") {
-            o.upgrade_handoff_dir = Some(PathBuf::from(v));
-        }
         // Where the two processes of a live upgrade meet (#391): a single scalar path, taken verbatim.
         // Nobody opens it before there is an upgrade, and if that fails then, the old process goes on.
         if let Ok(v) = env_var("IRONCACHE_HANDOFF_SOCKET") {
@@ -2786,9 +2757,6 @@ impl ConfigOverlay {
         }
         if let Some(ref v) = self.data_dir {
             cfg.data_dir = Some(v.clone());
-        }
-        if let Some(ref v) = self.upgrade_handoff_dir {
-            cfg.upgrade_handoff_dir = Some(v.clone());
         }
         if let Some(ref v) = self.handoff_socket {
             cfg.handoff_socket = Some(v.clone());

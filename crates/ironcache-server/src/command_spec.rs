@@ -312,14 +312,8 @@ pub fn check(cmd_upper: &[u8], request: &Request) -> Result<&'static CommandSpec
         }
         _ => None,
     };
-    // An older `ironcache upgrade` sends `SAVE HANDOFF` to the server that it is about to replace. It is not
-    // for anybody else, so the table does not tell of it.
-    let is_handoff = || {
-        cmd_upper == b"SAVE"
-            && matches!(&request.args[..], [_, word] if word.eq_ignore_ascii_case(b"HANDOFF"))
-    };
     let arity = subcommand.map_or(spec.arity, |sub| sub.arity);
-    if arity.accepts(request.args.len()) || is_handoff() {
+    if arity.accepts(request.args.len()) {
         Ok(spec)
     } else {
         Err(ErrorReply::wrong_arity(&full_name(cmd_upper, subcommand)))
@@ -3003,8 +2997,6 @@ mod tests {
             ("memory usage a samples 5", "MEMORY"),
             // DEBUG looks at its words itself.
             ("debug bogus", "DEBUG"),
-            // What an older `ironcache upgrade` sends.
-            ("SAVE HANDOFF", "SAVE"),
         ] {
             assert_eq!(answer(line), Ok(command.as_bytes()), "{line}");
         }
@@ -3023,6 +3015,11 @@ mod tests {
             ),
             ("monitor", "-ERR MONITOR is not supported"),
             ("GET", "-ERR wrong number of arguments for 'get' command"),
+            // What an older `ironcache upgrade` tries first. Then it sends a plain SAVE.
+            (
+                "SAVE HANDOFF",
+                "-ERR wrong number of arguments for 'save' command",
+            ),
             (
                 "get a b",
                 "-ERR wrong number of arguments for 'get' command",

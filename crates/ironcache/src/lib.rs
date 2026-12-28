@@ -51,11 +51,6 @@ pub mod panic_hook;
 /// the manifest commit, LASTSAVE, load-on-boot, and the periodic save policy. Default-off (only
 /// engaged when a `data_dir` is configured); the engine half lives in `ironcache-persist`.
 pub mod persist;
-// The upgrade-handoff snapshot staging target + its RAM-headroom guard (#390): stage the handoff
-// snapshot on tmpfs (/dev/shm) to remove the disk I/O, but ONLY when it fits in available RAM with
-// headroom (tmpfs is RAM -- a too-big snapshot would OOM), else the durable data_dir. Pure decision +
-// a Linux MemAvailable read; the OOM-prevention guard is the correctness core.
-pub mod handoff;
 pub mod pubsub;
 pub mod raft_boot;
 /// Copies of the data of one node on another one.

@@ -510,11 +510,9 @@ pub async fn run_drain_loop(
         // inbox passed here).
         spawn_periodic_save(ctx.clone(), inbox.clone(), Arc::clone(persist));
     }
-    // Mark this shard's data complete: a stop before that has nothing to save. TMPFS HANDOFF CLEANUP
-    // (#390): the shard that drives the node-wide countdown to zero removes the ephemeral tmpfs handoff
-    // staging dir (a no-op unless THIS boot loads from tmpfs). Placed AFTER the shard-0 seed above, so the
-    // durable LASTSAVE seed reads the staging manifest BEFORE cleanup can remove it (shard 0's decrement
-    // is required for the count to reach zero, so the seed always precedes any cleanup).
+    // Mark this shard's data complete: a stop before that has nothing to save. The last shard also deletes the
+    // snapshot that an older build has left for this start, if there was one. Shard 0 has read the time of the last
+    // save from it before (above).
     if let Some(persist) = &persist {
         persist.note_shard_loaded();
     }
@@ -1908,10 +1906,8 @@ fn load_shard_on_boot(
     let store_rc = this_shards_store(ctx);
     let now = UnixMillis(env.borrow().now_unix_millis());
     let layout = ctx.layout();
-    // Load from the dir THIS boot resolved (#390): the tmpfs upgrade-handoff staging dir when a
-    // valid, fresher-or-equal handoff is present, else the durable `data_dir`. Resolved ONCE, by the
-    // first shard that comes here, so every shard loads from the SAME source (no mid-boot flap).
-    let boot = persist.boot_snapshot(&ctx.boot, layout);
+    // The first shard that comes here chooses it, so all of them load the same one.
+    let boot = persist.boot_snapshot(&ctx.boot, layout, now);
     let load_dir = &boot.dir;
     let (loaded, evicted, over_budget) = {
         let mut store = store_rc.borrow_mut();
