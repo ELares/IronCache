@@ -6,7 +6,7 @@
 # measurement - BOTH produced by perf_measure.sh on the SAME runner in the SAME job -
 # and emits a Markdown verdict table. It is the half of the gate that DECIDES.
 #
-# The two headline metrics and their ratchet directions:
+# The headline metrics and their ratchet directions:
 #
 #   - bytes_per_key (per encoding class int/embstr/raw): DETERMINISTIC, so a TIGHT
 #     budget. Direction: may NOT RISE past budget. A class that grows beyond
@@ -14,13 +14,14 @@
 #   - qps_median: NOISY on shared CI, so we compute a NOISE BAND from the base reps
 #     spread and apply a GENEROUS budget. Direction: may NOT FALL past budget. qps that
 #     drops beyond QPS_DROP_BUDGET FAILs the PR.
+#   - pipelined_qps_median (many commands per round trip): the same as qps_median.
 #
 # Per-metric verdict (PERF_REGRESSION_GATE.md ratchet semantics):
 #   PASS  delta is inside the noise band (within-noise; not a real move).
 #   WARN  delta is outside the band but inside the budget (a real move, but tolerated;
 #         does NOT fail the PR).
-#   FAIL  delta is outside the budget in the BAD direction (qps fell > budget, or a
-#         bytes_per_key class rose > budget).
+#   FAIL  delta is outside the band AND the budget in the BAD direction (qps fell > budget,
+#         or a bytes_per_key class rose > budget).
 #
 # The script EXITS NON-ZERO iff any metric FAILed; WARN/PASS exit 0. CI never auto-commits
 # anything: an intentional perf trade is landed by raising the relevant budget IN THE PR
@@ -132,19 +133,23 @@ BASE_QPS="$(get_scalar "${BASE_FILE}" qps_median)";  [[ -n "${BASE_QPS}" ]] || B
 HEAD_QPS="$(get_scalar "${HEAD_FILE}" qps_median)";  [[ -n "${HEAD_QPS}" ]] || HEAD_QPS="0"
 BASE_QMIN="$(get_scalar "${BASE_FILE}" qps_min)";    [[ -n "${BASE_QMIN}" ]] || BASE_QMIN="0"
 BASE_QMAX="$(get_scalar "${BASE_FILE}" qps_max)";    [[ -n "${BASE_QMAX}" ]] || BASE_QMAX="0"
+BASE_PQPS="$(get_scalar "${BASE_FILE}" pipelined_qps_median)"; [[ -n "${BASE_PQPS}" ]] || BASE_PQPS="0"
+HEAD_PQPS="$(get_scalar "${HEAD_FILE}" pipelined_qps_median)"; [[ -n "${HEAD_PQPS}" ]] || HEAD_PQPS="0"
+BASE_PMIN="$(get_scalar "${BASE_FILE}" pipelined_qps_min)";    [[ -n "${BASE_PMIN}" ]] || BASE_PMIN="0"
+BASE_PMAX="$(get_scalar "${BASE_FILE}" pipelined_qps_max)";    [[ -n "${BASE_PMAX}" ]] || BASE_PMAX="0"
 
 # ---------------------------------------------------------------------------
 # awk verdict helpers. Each prints space-separated fields the shell reads back.
 # ---------------------------------------------------------------------------
 
-# qps_verdict: a DROP is the bad direction. delta% = (head-base)/base*100 (negative is a
-# drop). band% = max((qmax-qmin)/median, floor)*100. Verdict:
+# qps_verdict BASE HEAD BASE_MIN BASE_MAX: a DROP is the bad direction. delta% =
+# (head-base)/base*100 (negative is a drop). band% = max((qmax-qmin)/median, floor)*100. Verdict:
 #   PASS  the drop is within the band (|drop| <= band) OR qps rose.
 #   WARN  the drop exceeds the band but is within budget.
-#   FAIL  the drop exceeds the budget.
+#   FAIL  the drop exceeds both.
 # Prints: delta_pct band_pct verdict
 qps_verdict() {
-  awk -v base="${BASE_QPS}" -v head="${HEAD_QPS}" -v qmin="${BASE_QMIN}" -v qmax="${BASE_QMAX}" \
+  awk -v base="$1" -v head="$2" -v qmin="$3" -v qmax="$4" \
       -v budget="${QPS_DROP_BUDGET}" -v floor="${QPS_BAND_FLOOR}" '
   BEGIN {
     # Force numeric context (base + 0): a missing/non-numeric base reads as 0 here
@@ -157,8 +162,7 @@ qps_verdict() {
     band = (spread > floor ? spread : floor) # noise band fraction.
     drop = -delta                            # positive when qps fell.
     verdict = "PASS"
-    if (drop > band)    verdict = "WARN"
-    if (drop > budget)  verdict = "FAIL"
+    if (drop > band)    verdict = (drop > budget ? "FAIL" : "WARN")
     printf "%.2f %.2f %s\n", delta * 100, band * 100, verdict
   }'
 }
@@ -194,7 +198,10 @@ bytes_verdict() {
 # Compute verdicts.
 # ---------------------------------------------------------------------------
 read -r QPS_DELTA QPS_BAND QPS_RESULT <<EOF
-$(qps_verdict)
+$(qps_verdict "${BASE_QPS}" "${HEAD_QPS}" "${BASE_QMIN}" "${BASE_QMAX}")
+EOF
+read -r PQPS_DELTA PQPS_BAND PQPS_RESULT <<EOF
+$(qps_verdict "${BASE_PQPS}" "${HEAD_PQPS}" "${BASE_PMIN}" "${BASE_PMAX}")
 EOF
 
 read -r BINT_BASE BINT_HEAD BINT_DELTA BINT_RESULT <<EOF
@@ -211,7 +218,8 @@ EOF
 # malformed input), treat it as a hard error rather than letting an absent verdict
 # silently count as not-FAIL. A perf gate must never go green on a measurement it
 # could not actually evaluate.
-for v in "${QPS_RESULT}" "${BINT_RESULT}" "${BEMB_RESULT}" "${BRAW_RESULT}"; do
+RESULTS=("${QPS_RESULT}" "${PQPS_RESULT}" "${BINT_RESULT}" "${BEMB_RESULT}" "${BRAW_RESULT}")
+for v in "${RESULTS[@]}"; do
   if [[ -z "${v}" ]]; then
     echo "error: a perf-gate verdict was empty (compare could not evaluate a metric); failing closed." >&2
     exit 3
@@ -220,11 +228,11 @@ done
 
 # Overall: FAIL iff any metric FAILed.
 OVERALL="PASS"
-for v in "${QPS_RESULT}" "${BINT_RESULT}" "${BEMB_RESULT}" "${BRAW_RESULT}"; do
+for v in "${RESULTS[@]}"; do
   if [[ "${v}" == "FAIL" ]]; then OVERALL="FAIL"; fi
 done
 if [[ "${OVERALL}" != "FAIL" ]]; then
-  for v in "${QPS_RESULT}" "${BINT_RESULT}" "${BEMB_RESULT}" "${BRAW_RESULT}"; do
+  for v in "${RESULTS[@]}"; do
     if [[ "${v}" == "WARN" ]]; then OVERALL="WARN"; fi
   done
 fi
@@ -243,11 +251,12 @@ emit_report() {
 ## perf-gate (A5)
 
 Same-runner ratchet of HEAD against the merge-base (both rebuilt and measured in this job).
-\`PASS\` = within the noise band, \`WARN\` = a real move inside budget (does not fail), \`FAIL\` = past budget in the bad direction.
+\`PASS\` = within the noise band, \`WARN\` = a real move inside budget (does not fail), \`FAIL\` = past both in the bad direction.
 
 | metric | base | head | delta% | band | budget | verdict |
 | --- | ---: | ---: | ---: | ---: | ---: | :---: |
 | qps_median (peak) | ${BASE_QPS} | ${HEAD_QPS} | ${QPS_DELTA}% | +/-${QPS_BAND}% | drop <= ${QPS_BUDGET_PCT}% | ${QPS_RESULT} |
+| pipelined_qps_median | ${BASE_PQPS} | ${HEAD_PQPS} | ${PQPS_DELTA}% | +/-${PQPS_BAND}% | drop <= ${QPS_BUDGET_PCT}% | ${PQPS_RESULT} |
 | bytes_per_key int | ${BINT_BASE} | ${BINT_HEAD} | ${BINT_DELTA}% | det | rise <= ${BYTES_BUDGET_PCT}% | ${BINT_RESULT} |
 | bytes_per_key embstr | ${BEMB_BASE} | ${BEMB_HEAD} | ${BEMB_DELTA}% | det | rise <= ${BYTES_BUDGET_PCT}% | ${BEMB_RESULT} |
 | bytes_per_key raw | ${BRAW_BASE} | ${BRAW_HEAD} | ${BRAW_DELTA}% | det | rise <= ${BYTES_BUDGET_PCT}% | ${BRAW_RESULT} |

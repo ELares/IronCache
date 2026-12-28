@@ -48,9 +48,11 @@ published harness stays in #8.
 - Macro: one short open-loop constant-rate (wrk2-style) point reporting
   p99/p999/p9999 free of coordinated omission [coordinated-omission-closed-loop],
   plus a separate brief closed-loop peak-QPS pass; the two are never conflated, per
-  ADR-0016. The macro pass is the throughput-per-core source of truth; criterion
-  alone cannot measure cross-connection peak QPS or honest tails. Note memtier's
-  default printed percentiles stop at p99.9 [memtier-default-percentiles], so the
+  ADR-0016. The peak-QPS pass runs once with one command per round trip, and once
+  with 32: with several shards, a pipeline is mostly about the way to the other
+  shards and back. The macro pass is the throughput-per-core source of truth;
+  criterion alone cannot measure cross-connection peak QPS or honest tails. Note
+  memtier's default printed percentiles stop at p99.9 [memtier-default-percentiles], so the
   open-loop tail path emits its own HdrHistogram artifact rather than relying on
   the tool default.
 
