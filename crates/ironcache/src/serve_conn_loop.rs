@@ -7,12 +7,11 @@ use super::serve_input::Input;
 use super::serve_turn::Turn;
 use super::serve_wait::{ClientSide, PORTION, add_news, cut_off, held_up_for};
 use super::{
-    BlockPark, ClientRegistryGuard, ConnGateGuard, DeferredHop, HomeShard, MAX_PARKED_HOPS, Parked,
-    RoutePlan, adopt_metrics_cell, adopt_process_memory_gauge, count_error,
-    deregister_all_subscriptions, drain_deferred_hops, encode_into, end_watches,
-    ensure_shard_started, hides_reply, note_write, record_command_stats, record_hotkeys,
-    record_slow_command, release_watches, route_and_dispatch, shard_env, shard_started_at,
-    shard_state, shard_store, stop_tracking, tell_shards,
+    BlockPark, ClientRegistryGuard, ConnGateGuard, HomeShard, Hop, Hops, Parked, RoutePlan,
+    adopt_metrics_cell, adopt_process_memory_gauge, count_error, deregister_all_subscriptions,
+    encode_into, end_watches, ensure_shard_started, hides_reply, note_write, record_command_stats,
+    record_hotkeys, record_slow_command, release_watches, route_and_dispatch, shard_env,
+    shard_started_at, shard_state, shard_store, stop_tracking, tell_shards,
 };
 use crate::connection::{Connection, LargeValues};
 use crate::coordinator;
@@ -149,10 +148,8 @@ pub(crate) async fn serve_connection<C: Connection>(
     let mut out: Vec<u8> = Vec::new();
     // What `out` leaves out, because it is sent right out of the store (#515).
     let mut large = LargeValues::default();
-    // CROSS-SHARD HOP OVERLAP (#8): the run of DEFERRED remote hops awaiting assembly. Parked as they
-    // are decoded and drained (in order) at the next barrier / end of batch. Always empty between
-    // batches, so it carries no state across the outer loop.
-    let mut pending: Vec<DeferredHop> = Vec::new();
+    // The commands that wait for other shards (#8). There are none between two batches.
+    let mut hops = Hops::default();
     let mut turn = Turn::default();
 
     // The parts of the connection that a wait is about.
@@ -169,7 +166,22 @@ pub(crate) async fn serve_connection<C: Connection>(
                 listener: &listener,
                 shutdown: &shutdown,
                 input: &mut input,
+                hops: &mut hops,
                 out: &mut out,
+            }
+        };
+    }
+    // The parts that a command is about.
+    macro_rules! here {
+        () => {
+            HomeShard {
+                ctx: &ctx,
+                id: home,
+                inbox: &inbox,
+                env: &env,
+                store_rc: &store_rc,
+                state_rc: &state_rc,
+                persist: persist.as_ref(),
             }
         };
     }
@@ -207,21 +219,14 @@ pub(crate) async fn serve_connection<C: Connection>(
     // Send the parked hops, and put the replies to them into `out`. Everything that is asked before a command
     // runs has been asked for them already: whether there is a CLIENT PAUSE, whether the slot is still here,
     // what the user may do. So nothing that can take long may come before this.
+    //
+    // Another command may be the next one afterwards, and there may be enough for the client. So whoever does this has to
+    // begin again.
     macro_rules! drain_hops {
-        () => {
-            if !pending.is_empty() {
-                let drained = drain_deferred_hops(
-                    &mut pending,
-                    &mut out,
-                    &ctx,
-                    &mut conn,
-                    &env,
-                    &state_rc,
-                    &inbox,
-                );
-                turn.wait(drained).await;
-            }
-        };
+        () => {{
+            let drained = hops.drain(here!(), &mut conn, &mut out);
+            input.are_answered(turn.wait(drained).await);
+        }};
     }
 
     // A batch is what the client has sent by now. Its commands run one after the other, and their replies are
@@ -231,16 +236,20 @@ pub(crate) async fn serve_connection<C: Connection>(
         loop {
             // However many commands there are, the client gets its replies in portions, and the others on this
             // shard get their turn.
-            if turn.is_over() || out.len() + large.bytes() >= PORTION {
-                // How long the replies take is up to the client.
-                drain_hops!();
+            while turn.is_over() || out.len() + large.bytes() >= PORTION || hops.have_a_portion() {
+                if !hops.is_empty() {
+                    // How long the replies take is up to the client.
+                    drain_hops!();
+                }
                 if !flush!() {
                     break 'conn;
                 }
                 if turn.is_over() {
-                    turn.wait(stream.give_way()).await;
+                    stream.give_way().await;
+                    turn = Turn::default();
                 }
             }
+            input.take(hops.skip_answered());
             match input.next(is_logged_out(&ctx, &conn)) {
                 DecodeOutcome::Complete { request, consumed } => {
                     // CLIENT KILL (PROD-7): as in Redis, no other command begins, and the client does
@@ -254,10 +263,9 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // connection's own shard would otherwise overtake them.
                     let plan = RoutePlan::new(&ctx, &conn, &request, home);
                     // A long run is not allowed to grow any further either.
-                    if !pending.is_empty()
-                        && (pending.len() >= MAX_PARKED_HOPS || !plan.joins_hop_run(&conn))
-                    {
+                    if hops.is_one_before() && (hops.are_enough() || !plan.joins_hop_run(&conn)) {
                         drain_hops!();
+                        continue;
                     }
                     // CLIENT PAUSE (#388). Whoever has asked for the pause gets its reply when the
                     // commands are done that got past this point before (`session::wait_for_all`). So
@@ -266,7 +274,10 @@ pub(crate) async fn serve_connection<C: Connection>(
                     if plan.refusal.is_none() && held_up_for(&ctx, &env, &conn, &request).is_some()
                     {
                         // What came before this command must not wait, too.
-                        drain_hops!();
+                        if hops.is_one_before() {
+                            drain_hops!();
+                            continue;
+                        }
                         conn.last_command = command_number(&plan.cmd_upper, &request);
                         if !flush!() || !turn.wait(side!().until_unpaused(&request)).await {
                             break 'conn;
@@ -274,18 +285,21 @@ pub(crate) async fn serve_connection<C: Connection>(
                         // Begin again with this command. Its key may belong to somebody else by now.
                         continue;
                     }
-                    // What others had for the client by now comes before the reply to this command.
-                    if due == 0 {
-                        due = count_messages!();
-                    }
-                    let Some(left) = add_news(&ctx, &mut conn, &listener, due, &mut out) else {
-                        break 'conn;
-                    };
-                    due = left;
-                    if due > 0 {
-                        // That is a portion. Come back to this command when it has been sent.
-                        turn.goes_on(env.borrow().now());
-                        continue;
+                    // What others had for the client by now comes before the reply to this command, but not
+                    // before one that is there already (`Hops::waiting`).
+                    if hops.waiting() == 0 {
+                        if due == 0 {
+                            due = count_messages!();
+                        }
+                        let Some(left) = add_news(&ctx, &mut conn, &listener, due, &mut out) else {
+                            break 'conn;
+                        };
+                        due = left;
+                        if due > 0 {
+                            // That is a portion. Come back to this command when it has been sent.
+                            turn.goes_on(env.borrow().now());
+                            continue;
+                        }
                     }
                     // SLOWLOG TIMING HOOK (PROD-7). When the SLOWLOG is ENABLED (threshold >= 0) read
                     // the monotonic clock ONCE before dispatch; when DISABLED (-1, the default) this
@@ -301,9 +315,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     turn.goes_on(cmd_start);
                     // The offset where THIS command's reply will be appended, so the commandstats
                     // hook can tell an error reply (leading `-`) from a success without re-parsing.
-                    // `mut`: re-based when parked hop replies are spliced in ahead of a hop that was
-                    // refused before it was sent (see below).
-                    let mut out_before = out.len();
+                    let out_before = out.len();
                     // CLIENT TRACKING: whatever the shards do now, they do for this client.
                     inbox.work_for(conn.on_behalf());
                     let wrote_as = plan.writes_as(&ctx, &conn);
@@ -314,7 +326,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // every other one (the hot path), so this is a single stack write per command.
                     let mut block_request: Option<BlockPark> = None;
                     // CROSS-SHARD HOP OVERLAP (#8): route_and_dispatch sets this when the command is a
-                    // single-key REMOTE hop, which it does not send -- we park it in `pending` and drain
+                    // single-key REMOTE hop, which it does not send -- we park it and drain
                     // the run before the next barrier or at the end of the batch, instead of blocking here
                     // on the cross-thread round-trip (which serialized N pipelined hops into 2N wakeups and
                     // made 2 shards slower than 1).
@@ -337,33 +349,22 @@ pub(crate) async fn serve_connection<C: Connection>(
                     )
                     .await;
                     // #8 OVERLAP: a DEFERRED remote hop -- park it and keep decoding, so the next
-                    // command's hop is issued while this owner works. `out` is UNTOUCHED (the reply is
-                    // encoded later, in order), so FIFO on the wire is preserved. A hop is never a
+                    // command's hop is issued while this owner works. `out` is UNTOUCHED (the reply
+                    // comes later, in order), so FIFO on the wire is preserved. A hop is never a
                     // blocking command and never closes the connection, so we skip the hooks + park +
                     // close handling and go straight to the next command; its hooks run at drain time.
-                    if let coordinator::HopOutcome::Deferred(target) = deferred_hop {
-                        pending.push(DeferredHop {
-                            target,
-                            db: conn.db,
+                    if let coordinator::HopOutcome::Deferred(shard) = deferred_hop {
+                        let hop = Hop {
+                            shard,
                             request,
-                            cmd_start,
+                            begin: cmd_start,
                             slow_threshold,
-                            proto: conn.proto,
                             silent: conn.hides_reply(),
                             wrote_as,
-                        });
-                        input.advance(consumed);
+                        };
+                        hops.park(consumed, hop);
+                        input.take(consumed);
                         continue;
-                    }
-                    // REFUSED HOP: hops are still parked, so this command was planned as one of them but
-                    // got an error at a gate (no permission, moved slot, ...) and changed nothing. Lift
-                    // its error reply aside, answer the hops ahead of it, then put the error behind them
-                    // (FIFO), re-basing `out_before` so its own hooks read the right reply slice.
-                    if !pending.is_empty() {
-                        let refusal = out.split_off(out_before);
-                        drain_hops!();
-                        out_before = out.len();
-                        out.extend_from_slice(&refusal);
                     }
                     // A `GET` may have left a large value in the store. Then its key is on this shard, so it
                     // was not parked, and nothing has been awaited since it ran.
@@ -384,8 +385,9 @@ pub(crate) async fn serve_connection<C: Connection>(
                     let cmd_elapsed_us =
                         u64::try_from(cmd_end.saturating_duration_since(cmd_start).as_micros())
                             .unwrap_or(u64::MAX);
+                    let reply = &out[out_before..];
                     conn.last_command =
-                        record_command_stats(&state_rc, &request, out_before, &out, cmd_elapsed_us);
+                        record_command_stats(&state_rc, &request, reply, cmd_elapsed_us);
                     // HOTKEYS (#428): attribute this command's CPU micros + net bytes to its keys
                     // when a tracking session is active. The gate is ONE relaxed atomic load, so the
                     // default (no session) path -- and the perf-gate -- never reach the recorder.
@@ -405,6 +407,20 @@ pub(crate) async fn serve_connection<C: Connection>(
                         out.truncate(out_before);
                         large.truncate(large_before);
                     }
+                    // REFUSED HOP: there are others in the line, so this command was planned as one of them, but
+                    // got an error at a gate (no permission, moved slot, ...) and changed nothing. Its reply comes
+                    // behind theirs.
+                    if !hops.is_empty() {
+                        hops.refuse(consumed, out.split_off(out_before), conn.last_command);
+                        input.take(consumed);
+                        if close {
+                            // The user is gone. So what the shards do not get to now must not run any more.
+                            drain_hops!();
+                            let _ = flush!();
+                            break 'conn;
+                        }
+                        continue;
+                    }
                     note_write(&mut conn, wrote_as, &out[out_before..]);
                     // The watches of a transaction that is over, on other shards.
                     if !conn.unwatch_elsewhere.is_empty() {
@@ -418,15 +434,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // where the stream is, so that it is noticed when the client goes away.
                     if let Some(park) = block_request {
                         drop(request);
-                        let here = HomeShard {
-                            ctx: &ctx,
-                            id: home,
-                            inbox: &inbox,
-                            env: &env,
-                            store_rc: &store_rc,
-                            state_rc: &state_rc,
-                            persist: persist.as_ref(),
-                        };
+                        let here = here!();
                         // The replies to the commands before it must not wait.
                         if !flush!() {
                             park.give_up(here).await;
@@ -464,13 +472,21 @@ pub(crate) async fn serve_connection<C: Connection>(
                         break 'conn;
                     }
                 }
-                DecodeOutcome::Incomplete { .. } => break,
+                DecodeOutcome::Incomplete { .. } => {
+                    if hops.is_empty() {
+                        break;
+                    }
+                    drain_hops!();
+                }
                 DecodeOutcome::Error(e) => {
                     // Protocol error: write it and close the connection (hardening). #8: FIRST drain
                     // any pending cross-shard hops so the replies for the VALID commands that preceded
                     // the malformed frame still go out (in order) before the error + close -- otherwise
                     // the overlap would silently drop them (the inline path flushed them).
-                    drain_hops!();
+                    if !hops.is_empty() {
+                        drain_hops!();
+                        continue;
+                    }
                     count_error(&state_rc, &e);
                     if !conn.hides_reply() {
                         encode_into(&mut out, &Value::Error(e), conn.proto);
@@ -481,10 +497,6 @@ pub(crate) async fn serve_connection<C: Connection>(
             }
         }
 
-        // CROSS-SHARD HOP OVERLAP (#8): the batch ended (decode Incomplete) with a run of remote hops
-        // still pending (no trailing barrier drained them). Assemble their replies into `out` NOW, in
-        // order, BEFORE the flush -- so every reply for this batch is on the wire in command order.
-        drain_hops!();
         // What others have for the client goes along with the replies. If that is more than a portion, the rest
         // comes after them.
         let due = count_messages!();

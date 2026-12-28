@@ -1167,6 +1167,31 @@ async fn config_save_appendonly_and_info_sections_over_the_wire() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A shard may be sent a command more than once, because it did not get to it the first time. That makes no difference.
+#[tokio::test(flavor = "current_thread")]
+async fn each_write_of_a_long_pipeline_counts_once() {
+    const COMMANDS: usize = 10_000;
+    let dir = temp_data_dir("long-pipeline");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 4, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    let sets: Vec<String> = (0..COMMANDS).map(|n| format!("SET {n} {n}\r\n")).collect();
+    c.write_all(sets.concat().as_bytes()).await.unwrap();
+    expect_reply(&mut c, &b"+OK\r\n".repeat(COMMANDS)).await;
+    for (section, figure) in [
+        ("persistence", "rdb_changes_since_last_save:10000\r\n"),
+        ("commandstats", "cmdstat_set:calls=10000,"),
+        ("keyspace", "db0:keys=10000,"),
+    ] {
+        let info = cmd(&mut c, &["INFO", section]).await;
+        let info = String::from_utf8_lossy(&info).into_owned();
+        assert!(info.contains(figure), "{info}");
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// What `ironcache upgrade` does to the old server before it swaps the binary: one confirmed save,
 /// then none on its own. If the upgrade is called off, the save policy is back.
 #[tokio::test(flavor = "current_thread")]

@@ -16,6 +16,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 ironcache::also_with_io_uring!(
     a_client_may_send_everything_before_it_reads,
+    a_client_that_does_not_read_costs_little_memory,
     a_command_may_come_in_pieces,
     what_has_piled_up_does_not_hold_up_the_others,
     what_piles_up_behind_a_large_reply_can_be_seen,
@@ -55,6 +56,44 @@ fn a_client_may_send_everything_before_it_reads() {
         assert!(replies == expected.as_bytes(), "not what was there before");
         assert_eq!(client.ask("PING").await, "+PONG");
         drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// Until it reads, the server does not put together what it has asked for, wherever the keys are. That can take far more
+/// memory than everything that is stored.
+#[test]
+fn a_client_that_does_not_read_costs_little_memory() {
+    const TIMES: usize = 100;
+    /// How much the server uses. That is looked at every 100 ms.
+    async fn memory(client: &mut Client) -> usize {
+        let mut most = 0;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            most = most.max(client.figure("memory", "used_memory").await);
+        }
+        most
+    }
+    run(async {
+        let (server, port) = boot(2);
+        let mut other = Client::connect(port).await;
+        let value = "x".repeat(MEGABYTE / 2);
+        // One of them is on another shard than the client.
+        for key in keys_of_each_shard(2, 1) {
+            other.ask_well(format!("SET {key} {value}")).await;
+            let mut client = Client::connect_with_little_room(port).await;
+            let id = id_of(&mut client).await;
+            let before = memory(&mut other).await;
+            client.send(vec![format!("GET {key}"); TIMES]).await;
+            until(&mut other, &id, "obl", |bytes| bytes != "0").await;
+            let more = memory(&mut other).await.saturating_sub(before);
+            assert!(more < 5 * MEGABYTE, "{key}: {more} bytes");
+
+            let expected = format!("${}\r\n{value}\r\n", value.len()).repeat(TIMES);
+            let replies = client.bytes(expected.len()).await;
+            assert!(replies == expected.as_bytes(), "not what was asked for");
+        }
+        drop(other);
         server.shutdown_and_join().unwrap();
     });
 }

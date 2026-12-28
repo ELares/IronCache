@@ -17,8 +17,7 @@
 //! - [`run_drain_loop`]: the per-shard consumer the bootstrap spawns on each shard's
 //!   LocalSet; it runs each unit of remote work against THIS shard's thread-locals.
 //! - [`dispatch_via_send_owned`], [`dispatch_batch_send`]: the home-core side that enqueues work to
-//!   the owning shard. The serve loop awaits the oneshot replies, then encodes them on the home core
-//!   with the home proto ([`encode_hop_reply`]).
+//!   the owning shard. The connection waits for the replies then (`serve_hop.rs`).
 //!
 //! ## Borrow discipline (critical, ADR-0002/0005)
 //!
@@ -32,7 +31,9 @@
 use crate::keyspace_events::{self, Feed};
 use crate::locks::{self, Held, LockSet};
 use crate::pubsub::Listeners;
-use crate::serve::{ShardState, ShardStoreImpl, shard_env, shard_pubsub, shard_state, shard_store};
+use crate::serve::{
+    PORTION, ShardState, ShardStoreImpl, Turn, shard_env, shard_pubsub, shard_state, shard_store,
+};
 use crate::session::Refusal;
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
@@ -69,14 +70,13 @@ pub const INBOX_DEPTH: usize = 1024;
 ///
 /// All fields are `Send` so the envelope crosses the thread boundary: [`Request`] is
 /// `Vec<Bytes>` (refcounted byte buffers), `db` is a `u32`, and the oneshot sender is
-/// `Send`. The reply travels back as a [`ShardReply`] (or, for a `Batch`, a `Vec` of them).
+/// `Send`. The reply travels back as a [`ShardReply`] (or, for a `Batch`, as [`Replies`]).
 ///
 /// `Batch` is the deep-pipeline SET-squash (#674): a RUN of pipelined cross-shard commands destined
 /// for the SAME owning shard is coalesced into ONE message (one mpsc send + one oneshot) instead of
-/// N, mirroring Dragonfly's MultiCommandSquasher. The owning shard runs each request in order and
-/// replies with a `Vec<ShardReply>` in the SAME order; the home core demuxes them back to their wire
-/// positions. `Single` is the un-coalesced path (a lone hop, or a fan-out leg), byte-identical to the
-/// pre-#674 message.
+/// N, mirroring Dragonfly's MultiCommandSquasher. The owning shard runs them in order, as far as it gets
+/// ([`Replies`]); the home core puts the replies back to their wire positions. `Single` is the un-coalesced path
+/// (a lone hop, or a fan-out leg).
 #[derive(Debug)]
 pub enum ShardWork {
     /// One request to run on the owning shard, its reply on a single-use oneshot.
@@ -90,15 +90,18 @@ pub enum ShardWork {
         /// The channel the owning shard sends the reply back on (consumed once).
         reply: oneshot::Sender<ShardReply>,
     },
-    /// A COALESCED run of requests for one owning shard (#674): run in order, one reply `Vec` back.
+    /// Commands from the pipeline of a client (#674). They run in this order, but not all of them if that takes too
+    /// long, or if their replies get too long: the others on this shard have to get their turn, and the client has to
+    /// read. What has not run by then has to be sent again.
     Batch {
-        /// The requests to run IN ORDER on the owning shard. All share one `db` (a run cannot cross a
-        /// `SELECT`, which is `AlwaysHome` and forces a barrier that drains the run first).
+        /// The commands. The first one always runs.
         requests: Vec<Request>,
-        /// The DB the whole run shares.
+        /// The database the client is in.
         db: u32,
-        /// The reply channel: one [`ShardReply`] per request, in request order (consumed once).
-        reply: oneshot::Sender<Vec<ShardReply>>,
+        /// How it wants its replies.
+        proto: ProtoVersion,
+        /// Where to send them.
+        reply: oneshot::Sender<Replies>,
     },
     /// The commands of a transaction that run on this shard, one after the other with nothing in
     /// between: all of them, or in a session ([`crate::session`]) those up to the next command that
@@ -205,6 +208,30 @@ pub struct ShardReply {
     /// The counter deltas the command produced on the owning shard (already folded
     /// there; see the struct docs for why they ride back).
     pub deltas: CounterDeltas,
+}
+
+/// The replies to a [`ShardWork::Batch`], as the client gets them.
+#[derive(Debug, Default)]
+pub struct Replies {
+    /// All of them, one after the other.
+    bytes: Vec<u8>,
+    /// Where each of them ends.
+    ends: Vec<usize>,
+}
+
+impl Replies {
+    /// The next command has run, and this is its reply.
+    pub(crate) fn add(&mut self, reply: &Value, proto: ProtoVersion) {
+        encode_into(&mut self.bytes, reply, proto);
+        self.ends.push(self.bytes.len());
+    }
+
+    /// The reply to the command at this place. `None`: it has not run.
+    pub(crate) fn get(&self, place: usize) -> Option<&[u8]> {
+        let end = *self.ends.get(place)?;
+        let begin = place.checked_sub(1).map_or(0, |before| self.ends[before]);
+        Some(&self.bytes[begin..end])
+    }
 }
 
 impl ShardReply {
@@ -373,10 +400,7 @@ pub type HopReceiver = oneshot::Receiver<ShardReply>;
 /// The out-param `route_and_dispatch` sets to tell the serve loop whether the command was DEFERRED
 /// as a cross-shard hop (#8 overlap + #674 coalescing): `NotHop` = a synchronous/barrier command
 /// whose reply is already in `out` (run its hooks now); `Deferred(target)` = a remote hop bound for
-/// owning shard `target`, RECORDED but not yet sent (the drain groups a run's hops per shard and
-/// sends ONE coalesced [`ShardWork::Batch`] per shard with >= 2, a [`ShardWork::Single`] for a lone
-/// hop, then demuxes the replies in wire order -- so the per-command send is deferred to drain time,
-/// where the coalescing happens).
+/// owning shard `target`. It is not sent yet, but parked (`serve_hop.rs`).
 #[derive(Debug, Default)]
 pub enum HopOutcome {
     /// The command produced its reply synchronously (or is a park/close); not a deferred hop.
@@ -699,15 +723,16 @@ pub(crate) fn run_shard_work(
         ShardWork::Batch {
             requests,
             db,
+            proto,
             reply,
         } => {
-            let mut replies = Vec::with_capacity(requests.len());
-            for request in &requests {
-                replies.push(run_remote(ctx, request, db, in_session));
+            let run = |request: &Request| {
+                let done = run_remote(ctx, request, db, in_session);
                 // The next one must not get what a client is waiting for.
                 follow_up();
-            }
-            let _ = reply.send(replies);
+                done.value
+            };
+            let _ = reply.send(run_batch(&requests, proto, run));
             return;
         }
         ShardWork::Transaction {
@@ -780,6 +805,27 @@ pub(crate) fn run_shard_work(
         ShardWork::Events => return keyspace_events::is_called(inbox, shard_index),
     }
     follow_up();
+}
+
+/// Run commands from the pipeline of a client one after the other ([`ShardWork::Batch`]), until this has taken a whole turn, or
+/// there is a [`PORTION`] of replies.
+fn run_batch(
+    requests: &[Request],
+    proto: ProtoVersion,
+    run: impl Fn(&Request) -> Value,
+) -> Replies {
+    let env = shard_env();
+    let mut turn = Turn::default();
+    turn.goes_on(env.borrow().now());
+    let mut replies = Replies::default();
+    for request in requests {
+        replies.add(&run(request), proto);
+        turn.goes_on(env.borrow().now());
+        if turn.is_over() || replies.bytes.len() >= PORTION {
+            break;
+        }
+    }
+    replies
 }
 
 /// Do on this shard what follows from a command or whatever else has changed its data: clients that wait
@@ -1159,32 +1205,30 @@ pub async fn dispatch_via_send_owned(
 }
 
 /// The COALESCED send (#674): enqueue ONE [`ShardWork::Batch`] of `requests` (all for owning shard
-/// `target`, all sharing `db`) and return the reply receiver -- one [`ShardReply`] per request, in
-/// order. Collapses a run of same-shard pipelined hops from N messages+oneshots to ONE. `None` = the
-/// owning shard's queue receiver is gone (shutdown / shard died); the drain encodes shard-unavailable
-/// for every hop in the batch, IN ORDER. Same bounded-queue back-pressure as the single send.
+/// `target`, all sharing `db`) and return the reply receiver. Collapses a run of same-shard pipelined hops from N
+/// messages+oneshots to ONE. `None` = the owning shard's queue receiver is gone (shutdown / shard died).
+/// Same bounded-queue back-pressure as the single send.
 pub async fn dispatch_batch_send(
     inbox: &Inbox,
     target: usize,
     requests: Vec<Request>,
     db: u32,
-) -> Option<oneshot::Receiver<Vec<ShardReply>>> {
-    let (tx, rx) = oneshot::channel::<Vec<ShardReply>>();
+    proto: ProtoVersion,
+) -> Option<oneshot::Receiver<Replies>> {
+    let (tx, rx) = oneshot::channel();
     let work = ShardWork::Batch {
         requests,
         db,
+        proto,
         reply: tx,
     };
     inbox.send(target, work).await.then_some(rx)
 }
 
-/// The receiver for a coalesced [`ShardWork::Batch`] (#674): one [`ShardReply`] per request, in order.
-pub type BatchReceiver = oneshot::Receiver<Vec<ShardReply>>;
+/// The receiver for a coalesced [`ShardWork::Batch`] (#674).
+pub type BatchReceiver = oneshot::Receiver<Replies>;
 
-/// Encode ONE already-awaited, demuxed hop reply into `out` (the #674 coalescing drain): `Some(value)`
-/// encodes it with `proto`; `None` (the owning shard was gone, or a short batch reply) encodes the
-/// proto-shaped shard-unavailable error IN ORDER. The caller has already awaited the (batched) reply
-/// and pulled this hop's `Value` out of it in wire order, so this is the pure encode step.
+/// Put the reply of another shard into `out`. `None`: that shard is gone, and nobody knows whether it has run the command.
 pub fn encode_hop_reply(value: Option<Value>, out: &mut Vec<u8>, proto: ProtoVersion) {
     match value {
         Some(v) => encode_into(out, &v, proto),
@@ -2285,9 +2329,8 @@ pub(crate) fn shard_unavailable_error() -> ironcache_protocol::ErrorReply {
     ironcache_protocol::ErrorReply::err(SHARD_UNAVAILABLE_MSG)
 }
 
-/// Encode `value` for `proto` and append to `out` (the home-core encode, mirroring the
-/// serve loop's `encode_into`). Encoding stays on the home core and uses the home
-/// connection's negotiated proto, never the owning shard's.
+/// Encode `value` for `proto` and append to `out`, mirroring the serve loop's `encode_into`. `proto` is always
+/// what the connection of the client has negotiated.
 fn encode_into(out: &mut Vec<u8>, value: &Value, proto: ProtoVersion) {
     // Vec<u8> is a bytes::BufMut sink: encode writes straight into `out` (no temp BytesMut + copy).
     ironcache_protocol::encode(out, value, proto);
@@ -2317,6 +2360,32 @@ mod tests {
     #[should_panic(expected = "at least one shard")]
     fn build_inboxes_rejects_zero() {
         let _ = build_inboxes(0);
+    }
+
+    /// The first command always runs. After that it depends on how long they take, and how long the replies are.
+    #[test]
+    fn a_shard_does_not_run_a_whole_pipeline_in_one_go() {
+        use crate::serve::ENDLESS;
+        let request = Request {
+            args: vec!["GET".into(), "a".into()],
+        };
+        let requests = vec![request; 1000];
+        let get_through = |run: &dyn Fn() -> Value| {
+            let replies = run_batch(&requests, ProtoVersion::Resp2, |_| run());
+            (replies.ends.len(), replies.bytes.len())
+        };
+        let slow = || {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            Value::Integer(1)
+        };
+        assert_eq!(get_through(&slow), (1, 4));
+        ENDLESS.set(true);
+        assert_eq!(get_through(&|| Value::Integer(1)), (1000, 4000));
+        for (length, count) in [(1 << 20, 1), (PORTION, 1), (PORTION / 2 - 100, 3)] {
+            let long = || Value::bulk_str(&"x".repeat(length));
+            let bytes = count * (length + format!("${length}\r\n\r\n").len());
+            assert_eq!(get_through(&long), (count, bytes));
+        }
     }
 
     /// A write that another shard has sent, or that had to wait for its turn, comes when this node has just given its

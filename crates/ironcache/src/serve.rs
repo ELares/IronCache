@@ -79,7 +79,8 @@ mod serve_util;
 #[path = "serve_wait.rs"]
 mod serve_wait;
 
-use serve_hop::{DeferredHop, MAX_PARKED_HOPS, drain_deferred_hops};
+// The commands of a connection that run on other shards.
+pub(crate) use serve_hop::{Hop, Hops};
 // #625: the per-connection serve loop, which is spawned by `run_server_observed` (below).
 pub(crate) use serve_conn_loop::serve_connection;
 // #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch), the
@@ -103,8 +104,11 @@ pub(crate) use serve_spanning::{Place, Spanning, add_parts, run_by_itself, run_s
 pub(crate) use serve_txn::{
     HomeShard, end_watches, release_watches, route_in_multi, watch_across_shards,
 };
-// What becomes of a client that does not read.
-pub(crate) use serve_wait::cut_off;
+// How much a connection does in one go, and what becomes of a client that does not read.
+#[cfg(test)]
+pub(crate) use serve_turn::ENDLESS;
+pub(crate) use serve_turn::Turn;
+pub(crate) use serve_wait::{PORTION, cut_off};
 // Blocking commands.
 pub(crate) use serve_blocking::{BlockPark, First, Parked, begin_blocking};
 // #625: the home-shard command dispatch and the INFO-keyspace gate, for the router.

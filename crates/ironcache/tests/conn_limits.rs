@@ -45,7 +45,7 @@ ironcache::also_with_io_uring!(
     output_buffer_limit_closes_a_connection_over_the_cap,
     query_buffer_limit_closes_a_slow_dribble_multibulk,
     query_buffer_limit_is_config_settable_and_then_closes_a_dribble,
-    output_buffer_limit_cuts_off_a_pipelined_batch_mid_batch,
+    output_buffer_limit_is_not_about_the_length_of_a_pipeline,
     defaults_do_not_reject_or_close_legitimate_connections,
 );
 
@@ -352,10 +352,10 @@ fn query_buffer_limit_is_config_settable_and_then_closes_a_dribble() {
     });
 }
 
-/// #529: the replies of a pipeline go out in portions as they are made. But those that come from another shard come
-/// together, and if they are over the cap together, the connection is closed, too. Afterwards the server goes on.
+/// #529: the replies of a pipeline go out in portions as they are made, wherever they come from. So whoever reads gets all of
+/// them, however many there are. The cap is about what a single command asks for. Afterwards the server goes on.
 #[test]
-fn output_buffer_limit_cuts_off_a_pipelined_batch_mid_batch() {
+fn output_buffer_limit_is_not_about_the_length_of_a_pipeline() {
     let (r, local) = rt();
     local.block_on(&r, async {
         let port = free_port();
@@ -368,15 +368,29 @@ fn output_buffer_limit_cuts_off_a_pipelined_batch_mid_batch() {
             assert_eq!(cmd(&mut c, &["SET", key, &value]).await, b"+OK\r\n");
         }
         let mut batch = Vec::new();
-        for key in ["a", "a", "b", "b"] {
-            batch.extend_from_slice(&encode_args(&["GET", key]));
+        for _ in 0..10 {
+            for key in ["a", "a", "b", "b", "a"] {
+                batch.extend_from_slice(&encode_args(&["GET", key]));
+            }
         }
         c.write_all(&batch).await.unwrap();
-        let sent = until_closed(&mut c).await;
-        assert!(sent < 3 * value.len(), "{sent} bytes were sent");
+        let all = format!("${}\r\n{value}\r\n", value.len()).repeat(50);
+        let mut sent = vec![0; all.len()];
+        let end = tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut sent)).await;
+        end.expect("nothing comes any more").unwrap();
+        assert!(sent == all.as_bytes(), "these are not the values");
 
-        let mut c = connect_retry(port).await;
+        for key in ["a", "b"] {
+            let more = cmd(&mut c, &["APPEND", key, &value]).await;
+            assert_eq!(more, b":1200000\r\n");
+        }
+        for key in ["a", "b"] {
+            let mut c = connect_retry(port).await;
+            c.write_all(&encode_args(&["GET", key])).await.unwrap();
+            assert_eq!(until_closed(&mut c).await, 0, "{key}");
+        }
         assert_eq!(cmd(&mut c, &["PING"]).await, b"+PONG\r\n");
+        drop(c);
         server.shutdown_and_join().unwrap();
     });
 }

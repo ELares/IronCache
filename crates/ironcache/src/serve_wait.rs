@@ -9,7 +9,7 @@
 //! [`is_decided`] does, for a moment.)
 
 use super::serve_input::{Input, SMALL};
-use super::{ShardState, add_mail, ascii_upper};
+use super::{Hops, ShardState, add_mail, ascii_upper};
 use crate::connection::{Connection, LargeValues};
 use crate::pubsub::Listener;
 use crate::replication::AGREEMENT;
@@ -72,6 +72,9 @@ pub(crate) struct ClientSide<'a, C> {
     pub(crate) shutdown: &'a AtomicBool,
     /// What the client sends.
     pub(crate) input: &'a mut Input,
+    /// Its commands that run on other shards. None is on its way now, but there may be replies that have to wait for
+    /// whatever the connection waits for.
+    pub(crate) hops: &'a mut Hops,
     /// What the client is sent next. It is empty while the connection waits for something else.
     pub(crate) out: &'a mut Vec<u8>,
 }
@@ -113,7 +116,9 @@ impl<C: Connection> ClientSide<'_, C> {
             return Event::End(end);
         }
         let (client, listener) = (self.client, self.listener);
-        let has_news = || client.has_mail() || listener.count() > 0;
+        let may_have_news = self.hops.waiting() == 0;
+        let has_news = || may_have_news && (client.has_mail() || listener.count() > 0);
+        self.hops.shrink();
         if self.out.capacity() > SMALL && !has_news() {
             // This may take long, and most clients never need it again.
             *self.out = Vec::new();
@@ -279,8 +284,8 @@ impl<C: Connection> ClientSide<'_, C> {
         Buffers {
             qbuf: self.input.len() as u64,
             qbuf_free: self.input.spare() as u64,
-            rbs: self.out.capacity() as u64,
-            rbp: self.out.len() as u64,
+            rbs: (self.out.capacity() + self.hops.waiting()) as u64,
+            rbp: (self.out.len() + self.hops.waiting()) as u64,
         }
     }
 }
