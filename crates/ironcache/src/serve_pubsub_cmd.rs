@@ -12,7 +12,7 @@ use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::{help, no_such, split, syntax_error};
-use ironcache_server::{ConnState, ProtoVersion, Request, Value};
+use ironcache_server::{ConnState, ICPUBLISH, ICSPUBLISH, ProtoVersion, Request, Value};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -44,10 +44,10 @@ pub(crate) async fn try_handle_pubsub(
         b"SUNSUBSCRIBE" => {
             Kind::ShardChannels.unsubscribe(inbox, here, conn, listener, request, out);
         }
-        // The next three ask all shards.
+        // The next three ask other shards.
         b"PUBSUB" => handle_pubsub(ctx, conn, inbox, home, request, out).await,
-        b"PUBLISH" => handle_publish(conn, inbox, home, request, out).await,
-        b"SPUBLISH" => handle_spublish(conn, inbox, home, request, out).await,
+        b"PUBLISH" => handle_publish(ICPUBLISH, conn, inbox, home, request, out).await,
+        b"SPUBLISH" => handle_publish(ICSPUBLISH, conn, inbox, home, request, out).await,
         b"PING" if conn.is_subscriber() && conn.proto == ProtoVersion::Resp2 => {
             // Like `cmd_ping`, but with the `["pong", <arg>]` array shape instead of `+PONG`.
             let reply = if request.args.len() <= 2 {
@@ -186,29 +186,6 @@ impl Kind {
     }
 }
 
-/// `SPUBLISH shardchannel message` (#410, the sharded analog of PUBLISH). Fan the message out to
-/// every shard's LOCAL `shard_channels` table via the coordinator (node-local; an SPUBLISH never
-/// reaches a SUBSCRIBE subscriber), replying the integer total receiver count.
-pub(crate) async fn handle_spublish(
-    conn: &ConnState,
-    inbox: &coordinator::Inbox,
-    home: ShardId,
-    request: &Request,
-    out: &mut Vec<u8>,
-) {
-    let channel = request.args[1].clone();
-    let payload = request.args[2].clone();
-    let total = coordinator::fan_out_spublish(
-        inbox,
-        channel.as_ref(),
-        payload.as_ref(),
-        conn.db,
-        home.index,
-    )
-    .await;
-    encode_into(out, &Value::Integer(total), conn.proto);
-}
-
 /// `PUBSUB CHANNELS [pattern] | NUMSUB [ch ...] | NUMPAT` (SERVER_PUSH.md #20) -- the
 /// cross-shard introspection GATHER. Subscription state is PER-SHARD (a channel may have
 /// subscribers on several shards), so each subcommand fans the SAME internal `__ICPUBSUB <sub>
@@ -257,28 +234,19 @@ fn pubsub_help() -> Value {
     help("PUBSUB", &lines)
 }
 
-/// `PUBLISH channel payload` (SERVER_PUSH.md #20) -> the total number of receivers across
-/// ALL shards. Classic Pub/Sub channels are not slotted, so delivery FANS OUT to every shard's
-/// local subscriber table via [`coordinator::fan_out_publish`] (the home shard delivers locally,
-/// peers via their drain loops), summing the per-shard counts. Encodes a [`Value::Integer`].
+/// `PUBLISH channel message`, or `SPUBLISH` for a sharded channel. The reply is how many clients get the message. `verb`
+/// says which of them it is: see [`coordinator::fan_out_publish`].
 pub(crate) async fn handle_publish(
+    verb: &'static [u8],
     conn: &ConnState,
     inbox: &coordinator::Inbox,
     home: ShardId,
     request: &Request,
     out: &mut Vec<u8>,
 ) {
-    let channel = request.args[1].clone();
-    let payload = request.args[2].clone();
-    let total = coordinator::fan_out_publish(
-        inbox,
-        channel.as_ref(),
-        payload.as_ref(),
-        conn.db,
-        home.index,
-    )
-    .await;
-    encode_into(out, &Value::Integer(total), conn.proto);
+    let [channel, message] = [&request.args[1], &request.args[2]];
+    let count = coordinator::fan_out_publish(inbox, verb, channel, message, home.index).await;
+    encode_into(out, &Value::Integer(count), conn.proto);
 }
 
 /// The PING reply for a connection in SUBSCRIBE mode under RESP2 (SERVER_PUSH.md #20).

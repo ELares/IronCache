@@ -14,9 +14,8 @@
 use super::{
     Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, comes_too_late,
     dispatch_at_home, encode_into, handle_acl_command, handle_publish, handle_pubsub,
-    handle_request, handle_spublish, info_reply_includes_keyspace, is_cluster_change,
-    is_subscribe_command, node_keyspace, redirect_elsewhere, run_spanning, tell_shards,
-    write_guardrail,
+    handle_request, info_reply_includes_keyspace, is_cluster_change, is_subscribe_command,
+    node_keyspace, redirect_elsewhere, run_spanning, tell_shards, write_guardrail,
 };
 use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
 use crate::keyspace_events;
@@ -30,8 +29,8 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_util::UpperToken;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    ConnState, ProtoVersion, Request, Value, acl_resolve_if_stale, exec_denies, is_blocking_pop,
-    refuse, route,
+    ConnState, ICPUBLISH, ICSPUBLISH, ProtoVersion, Request, Value, acl_resolve_if_stale,
+    exec_denies, is_blocking_pop, refuse, route,
 };
 use ironcache_storage::{Watch, WatchEntry};
 use std::cell::RefCell;
@@ -595,8 +594,8 @@ impl HomeShard<'_> {
     ) {
         let (ctx, id, inbox) = (self.ctx, self.id, self.inbox);
         match cmd_upper {
-            b"PUBLISH" => return handle_publish(conn, inbox, id, request, out).await,
-            b"SPUBLISH" => return handle_spublish(conn, inbox, id, request, out).await,
+            b"PUBLISH" => return handle_publish(ICPUBLISH, conn, inbox, id, request, out).await,
+            b"SPUBLISH" => return handle_publish(ICSPUBLISH, conn, inbox, id, request, out).await,
             b"PUBSUB" => return handle_pubsub(ctx, conn, inbox, id, request, out).await,
             b"ACL" => return handle_acl_command(ctx, conn, self.env, request, out),
             _ => {}

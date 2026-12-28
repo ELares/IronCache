@@ -124,8 +124,8 @@ pub(crate) use serve_cluster_cmd::{build_failover, build_flushslots};
 // route_and_dispatch (interception), the transactions (the handlers of what they may contain) + the
 // connection close path resolve them unchanged.
 pub(crate) use serve_pubsub_cmd::{
-    deregister_all_subscriptions, handle_publish, handle_pubsub, handle_spublish,
-    is_subscribe_command, try_handle_pubsub,
+    deregister_all_subscriptions, handle_publish, handle_pubsub, is_subscribe_command,
+    try_handle_pubsub,
 };
 // CLIENT TRACKING.
 pub(crate) use serve_tracking::{add_mail, stop_tracking, tell_shards};

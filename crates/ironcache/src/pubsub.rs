@@ -2,7 +2,7 @@
 //! Who listens to what on a shard ([`ShardPubSub`]), and what there is for each of these clients ([`Listener`]).
 //! See docs/design/SERVER_PUSH.md.
 //!
-//! A shard only knows the clients whose connections it has. A `PUBLISH` goes to all shards
+//! A shard only knows the clients whose connections it has. A `PUBLISH` goes to all shards where somebody listens
 //! ([`crate::coordinator::fan_out_publish`]), and so do the events of the keyspace ([`crate::keyspace_events`]). So
 //! everything here belongs to one thread, and nothing is locked.
 //!
@@ -244,8 +244,13 @@ impl ShardPubSub {
     }
 
     /// Whether anybody listens to a channel or a pattern. Events of the keyspace are only for them.
-    pub(crate) fn may_hear_of_events(&self) -> bool {
+    pub(crate) fn has_listeners(&self) -> bool {
         !(self.channels.0.is_empty() && self.patterns.0.is_empty())
+    }
+
+    /// Whether anybody listens to a sharded channel.
+    pub(crate) fn has_shard_listeners(&self) -> bool {
+        !self.shard_channels.0.is_empty()
     }
 
     /// Close the connections of all who listen to events of the keyspace. There were `bytes` of events for this shard,
@@ -404,18 +409,18 @@ mod tests {
             for (is_pattern, expected) in [(false, as_channel), (true, as_pattern)] {
                 let listener = listener(1, &runtime(0));
                 let mut table = ShardPubSub::default();
-                assert!(!table.may_hear_of_events());
+                assert!(!table.has_listeners());
                 // This one stays in any case.
                 let other = self::listener(2, &runtime(0));
                 table.shard_channels.add(name.into(), other.clone());
-                assert!(!table.may_hear_of_events());
+                assert!(!table.has_listeners());
                 let names = if is_pattern {
                     &mut table.patterns
                 } else {
                     &mut table.channels
                 };
                 names.add(name.into(), listener.clone());
-                assert!(table.may_hear_of_events());
+                assert!(table.has_listeners());
                 table.cut_off_from_events(3, 2);
                 let is_cut_off = listener.0.client.is_killed();
                 assert_eq!(is_cut_off, expected, "{name:?}, a pattern: {is_pattern}");

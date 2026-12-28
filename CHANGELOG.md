@@ -207,6 +207,9 @@ these three:
   events missed some of them, without any sign of it, as soon as a command changed more than about a
   thousand keys, or many commands came at once. With 4 shards it heard of 1,100 to 1,600 of 3,000
   keys. An event could also come after a message that was published later.
+- `PUBLISH` only asks the shards where somebody listens. It waited for all of them each time: in a
+  pipeline, 48,000 messages per second went through with 4 shards, and now it is 1.2 million if
+  nobody listens.
 - `RENAME`, `RENAMENX`, `COPY`, `LMPOP`, `ZMPOP` and `MSETEX` work with keys on different shards.
   `SMOVE`, `LMOVE`, `MSETNX`, `SORT ... STORE` and all commands that store a combination are atomic
   there: two clients could both move the same member. `SWAPDB` swapped the databases of one shard

@@ -50,6 +50,8 @@ pub(crate) struct Feed {
     queue: mpsc::Sender<ShardWork>,
     /// Whether anybody here listens to a channel or a pattern. If not, nobody has to know what happens elsewhere.
     has_listeners: AtomicBool,
+    /// Whether anybody here listens to a sharded channel. These have no events.
+    has_shard_listeners: AtomicBool,
     /// Whether there is anything new.
     has_news: AtomicBool,
     news: Mutex<News>,
@@ -71,14 +73,25 @@ impl Feed {
         Feed {
             queue,
             has_listeners: AtomicBool::new(false),
+            has_shard_listeners: AtomicBool::new(false),
             has_news: AtomicBool::new(false),
             news: Mutex::default(),
         }
     }
 
+    /// Whether somebody here may want to hear what a client publishes. `is_sharded`: with `SPUBLISH`.
+    pub(crate) fn may_want(&self, is_sharded: bool) -> bool {
+        let has_any = if is_sharded {
+            &self.has_shard_listeners
+        } else {
+            &self.has_listeners
+        };
+        has_any.load(Ordering::Relaxed)
+    }
+
     /// Leave `events` here. A `limit` of 0 is none.
     fn leave(&self, events: &Arc<Events>, limit: u64) {
-        if !self.has_listeners.load(Ordering::Relaxed) {
+        if !self.may_want(false) {
             return;
         }
         let mut news = lock(&self.news);
@@ -172,13 +185,15 @@ pub(crate) fn change_listeners<T>(
     let table = shard_pubsub();
     let mut table = table.borrow_mut();
     let done = change(&mut table);
-    let has_listeners = &inbox.feeds()[home].has_listeners;
-    has_listeners.store(table.may_hear_of_events(), Ordering::Relaxed);
+    let feed = &inbox.feeds()[home];
+    let [any, sharded] = [table.has_listeners(), table.has_shard_listeners()];
+    feed.has_listeners.store(any, Ordering::Relaxed);
+    feed.has_shard_listeners.store(sharded, Ordering::Relaxed);
     done
 }
 
 fn tell(table: &ShardPubSub, events: &[KeyspaceEvent]) {
-    if !table.may_hear_of_events() {
+    if !table.has_listeners() {
         return;
     }
     for event in events {
@@ -195,7 +210,7 @@ fn tell(table: &ShardPubSub, events: &[KeyspaceEvent]) {
 mod tests {
     use super::*;
     use crate::blocking::{Wait, Waiting};
-    use crate::coordinator::{build_inboxes, process_shard_work, run_shard_work};
+    use crate::coordinator::{build_inboxes, fan_out_publish, process_shard_work, run_shard_work};
     use crate::locks::LockSet;
     use crate::shards::{Here, Shards};
     use crate::test_log::begin_log;
@@ -206,7 +221,7 @@ mod tests {
     use ironcache_protocol::{ProtoVersion, Request};
     use ironcache_runtime::bootstrap::ShardId;
     use ironcache_server::cmd_keyspace::record_rename;
-    use ironcache_server::{ConnState, parse_block};
+    use ironcache_server::{ConnState, ICPUBLISH, ICSPUBLISH, parse_block};
     use std::pin::{Pin, pin};
     use std::task::{Context, Wake, Waker};
     use std::time::Duration;
@@ -296,6 +311,69 @@ mod tests {
             run(&ctx, 0, "DEL a");
             publish(&ctx, &inbox, 0);
             assert!(matches!(queues[1].try_recv(), Ok(ShardWork::Events)));
+        });
+    }
+
+    /// Each shard that is asked has to wake up and answer.
+    #[test]
+    fn a_message_only_goes_where_somebody_listens() {
+        on_a_shard(context(), |ctx| async move {
+            let (inbox, mut queues) = build_inboxes(3);
+            let mut asked = |verb| {
+                let mut publishes = pin!(fan_out_publish(&inbox, verb, b"news", b"x", 0));
+                let mut context = Context::from_waker(Waker::noop());
+                let is_done = publishes.as_mut().poll(&mut context).is_ready();
+                let work = queues.iter_mut().map(|queue| queue.try_recv().ok());
+                let shards: Vec<usize> = work
+                    .enumerate()
+                    .filter_map(|(shard, work)| work.map(|_| shard))
+                    .collect();
+                assert_eq!(is_done, shards.is_empty());
+                shards
+            };
+            assert_eq!([ICPUBLISH, ICSPUBLISH].map(&mut asked), [[0; 0], []]);
+            // There are clients on shard 0, but that is where the message comes from.
+            let mut client = Client::connect(&ctx, &inbox).await;
+            listen(&mut client, "SUBSCRIBE news").await;
+            client.send("SSUBSCRIBE news").await;
+            assert_eq!(next(&mut client, 3).await, "ssubscribe news :1");
+            assert_eq!([ICPUBLISH, ICSPUBLISH].map(&mut asked), [[0; 0], []]);
+
+            inbox.feeds()[1]
+                .has_listeners
+                .store(true, Ordering::Relaxed);
+            inbox.feeds()[2]
+                .has_shard_listeners
+                .store(true, Ordering::Relaxed);
+            assert_eq!([ICPUBLISH, ICSPUBLISH].map(&mut asked), [[1], [2]]);
+        });
+    }
+
+    #[test]
+    fn it_is_noted_who_listens() {
+        on_a_shard(context(), |ctx| async move {
+            let inbox = build_inboxes(1).0;
+            let mut client = Client::connect(&ctx, &inbox).await;
+            let feed = &inbox.feeds()[0];
+            let noted = || [false, true].map(|is_sharded| feed.may_want(is_sharded));
+            assert_eq!(noted(), [false, false]);
+            client.ask("HELLO 3").await;
+            for (command, expected) in [
+                ("SUBSCRIBE a", [true, false]),
+                ("SSUBSCRIBE a", [true, true]),
+                ("PSUBSCRIBE a", [true, true]),
+                ("UNSUBSCRIBE", [true, true]),
+                ("PUNSUBSCRIBE", [false, true]),
+                ("SUNSUBSCRIBE", [false, false]),
+                ("SSUBSCRIBE a", [false, true]),
+                ("PSUBSCRIBE a", [true, true]),
+                ("RESET", [false, false]),
+            ] {
+                client.send(command).await;
+                client.send("ECHO done").await;
+                while client.reply().await != "done" {}
+                assert_eq!(noted(), expected, "{command}");
+            }
         });
     }
 
@@ -389,6 +467,17 @@ mod tests {
             }
             assert!(matches!(last, Some(ShardWork::Events)));
         });
+    }
+
+    #[test]
+    fn without_a_limit_there_is_never_too_much() {
+        let inbox = build_inboxes(1).0;
+        let feed = &inbox.feeds()[0];
+        feed.has_listeners.store(true, Ordering::Relaxed);
+        for key in ["a", "b"] {
+            feed.leave(&events(&[key]), 0);
+        }
+        assert_eq!(left_for(&inbox, 0), ["set a", "set b"]);
     }
 
     #[test]
