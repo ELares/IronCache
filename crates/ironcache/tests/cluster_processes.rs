@@ -4,7 +4,7 @@
 mod common;
 
 use common::cluster::{AGREEMENT, change, id, view, with_slots};
-use common::processes::{PROGRAM, Processes, READY};
+use common::processes::{Node, PROGRAM, Processes, READY, TWICE};
 use common::{Client, DEADLINE, free_port, run};
 use ironcache::client::AskError;
 use ironcache::cluster_upgrade::inventory::{self, Target};
@@ -800,7 +800,7 @@ fn a_cluster_is_the_same_after_all_of_its_nodes_have_got_other_ports() {
             until_it_counts(&cluster, node, 3).await;
             assert_eq!(number_of(&cluster, node).await, number);
             // The cluster has agreed on the old addresses, but these are not right any more.
-            until_all_know_it_at(&cluster, "127.0.0.1", cluster.nodes[node].port).await;
+            until_all_know_it_at(&cluster.nodes, "127.0.0.1", cluster.nodes[node].port).await;
         }
         assert_eq!(cluster.nodes[2].client().await.ask("GET b").await, "$1");
     });
@@ -1313,7 +1313,7 @@ fn a_primary_finds_the_data_at_a_replica_that_has_moved() {
         let port = cluster.nodes[1].port;
         let meet = format!("CLUSTER MEET 127.0.0.1 {port}");
         change(&mut cluster.nodes[2].client().await, meet).await;
-        until_all_know_it_at(&cluster, "127.0.0.1", port).await;
+        until_all_know_it_at(&cluster.nodes, "127.0.0.1", port).await;
 
         // So it is the only one that has everything.
         cluster.nodes[2].stop();
@@ -1372,7 +1372,7 @@ fn a_primary_that_does_not_find_its_replica_hears_from_it() {
         let port = cluster.nodes[1].port;
         let meet = format!("CLUSTER MEET 127.0.0.1 {port}");
         change(&mut cluster.nodes[2].client().await, meet).await;
-        until_all_know_it_at(&cluster, "127.0.0.1", port).await;
+        until_all_know_it_at(&cluster.nodes, "127.0.0.1", port).await;
         check_all_nodes(&cluster, 1, 0).await;
     });
 }
@@ -1413,7 +1413,7 @@ fn the_others_notice_that_a_node_has_moved() {
             cluster.nodes[node].start();
             until_it_counts(&cluster, node, 3).await;
             let port = cluster.nodes[node].port;
-            until_all_know_it_at(&cluster, "127.0.0.1", port).await;
+            until_all_know_it_at(&cluster.nodes, "127.0.0.1", port).await;
         }
         let mut client = cluster.nodes[2].client().await;
         for (key, slot, node) in [("b", 3300, 0), ("a", 15495, 1)] {
@@ -1424,11 +1424,11 @@ fn the_others_notice_that_a_node_has_moved() {
     });
 }
 
-/// Wait until all nodes tell their clients that one of them is there.
-async fn until_all_know_it_at(cluster: &Processes, host: &str, port: u16) {
+/// Wait until all these nodes tell their clients that a node is there.
+async fn until_all_know_it_at(nodes: &[Node], host: &str, port: u16) {
     let place = format!(" {host}:{port}@");
     let all_know_it = async {
-        for node in &cluster.nodes {
+        for node in nodes {
             let mut client = node.client().await;
             while !client.ask("CLUSTER NODES").await.contains(&place) {
                 sleep(Duration::from_millis(20)).await;
@@ -1437,6 +1437,99 @@ async fn until_all_know_it_at(cluster: &Processes, host: &str, port: u16) {
     };
     let in_time = timeout(AGREEMENT, all_know_it).await;
     in_time.unwrap_or_else(|_| panic!("they do not hear that it is at{place}"));
+}
+
+/// A node moves to another machine, with all its files. Then somebody switches on the old one again.
+#[test]
+fn a_node_does_not_start_while_another_server_has_its_id() {
+    fn refuses(cluster: &mut Processes, node: usize, other: usize) {
+        let why = cluster.refuses(node);
+        let port = bus_port(cluster.nodes[other].port);
+        let expected = format!(
+            "another server runs with the id of this node, and listens for the others at 127.0.0.1:{port}."
+        );
+        assert!(why.contains(&expected), "{why}");
+    }
+    run(async {
+        let nodes: [(usize, &[[u16; 2]]); 3] = [(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("two-machines", "", &nodes);
+        cluster.start().await;
+        let new = cluster.copy(2);
+        refuses(&mut cluster, new, 2);
+        cluster.nodes[2].stop();
+        cluster.nodes[new].start();
+        let port = cluster.nodes[new].port;
+        until_all_know_it_at(&cluster.nodes[..2], "127.0.0.1", port).await;
+        // In its own files, it is still at the old place.
+        refuses(&mut cluster, 2, new);
+        cluster.nodes[new].stop();
+        cluster.nodes[2].start();
+        let port = cluster.nodes[2].port;
+        until_all_know_it_at(&cluster.nodes[..2], "127.0.0.1", port).await;
+    });
+}
+
+/// Somebody copies the configuration of a node for a new one, and forgets to give that an id of its own.
+#[test]
+fn a_node_is_not_let_in_while_another_server_has_its_id() {
+    run(async {
+        let nodes: [(usize, &[[u16; 2]]); 3] = [(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("same-id", "", &nodes);
+        cluster.start().await;
+        let new = cluster.copy(2);
+        cluster.begins_anew(new);
+        cluster.nodes[new].start();
+        drop(cluster.nodes[new].client().await);
+
+        let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[new].port);
+        let mut client = cluster.nodes[0].client().await;
+        let why = format!(
+            "-ERR Nothing was changed. The cluster knows the node {} at 127.0.0.1:{}, and another server still runs there",
+            id(2),
+            cluster.nodes[2].port
+        );
+        let answer = client.ask(&meet).await;
+        assert!(answer.starts_with(&why), "{answer}");
+        // If it is meant to take the place of the first one, that one has to go.
+        cluster.nodes[2].stop();
+        change(&mut client, meet).await;
+        until_all_know_it_at(&cluster.nodes[..2], "127.0.0.1", cluster.nodes[new].port).await;
+        until_it_counts(&cluster, new, 3).await;
+    });
+}
+
+/// When the second one was started, it did not see the first one.
+#[test]
+fn the_others_notice_that_a_node_runs_twice() {
+    run(async {
+        let nodes: [(usize, &[[u16; 2]]); 3] = [(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("twice", "", &nodes);
+        cluster.start().await;
+        cluster.nodes[2].freeze();
+        let copy = cluster.copy(2);
+        cluster.nodes[copy].start();
+        let port = cluster.nodes[copy].port;
+        until_all_know_it_at(&cluster.nodes[..2], "127.0.0.1", port).await;
+        assert!((0..2).all(|node| !cluster.log(node).contains(TWICE)));
+
+        cluster.nodes[2].thaw();
+        let noticing = async {
+            loop {
+                let mut logs = (0..2).map(|node| cluster.log(node));
+                if let Some(log) = logs.find(|log| log.contains(TWICE)) {
+                    return log;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let log = timeout(AGREEMENT, noticing).await;
+        let log = log.expect("nobody notices");
+        for node in [2, copy] {
+            let port = cluster.nodes[node].port;
+            let place = format!("127.0.0.1:{port} (its messages come from 127.0.0.1)");
+            assert!(log.contains(&place), "{log}");
+        }
+    });
 }
 
 /// Version 0.1.0 told the others the address on which it listened, so they may look for a node there after an upgrade.
@@ -1448,7 +1541,7 @@ fn a_node_that_nobody_can_find_says_where_it_is() {
         cluster.are_at("0.0.0.0");
         cluster.start().await;
         for node in &cluster.nodes {
-            until_all_know_it_at(&cluster, "0.0.0.0", node.port).await;
+            until_all_know_it_at(&cluster.nodes, "0.0.0.0", node.port).await;
         }
         for node in &mut cluster.nodes {
             node.stop();
@@ -1458,7 +1551,7 @@ fn a_node_that_nobody_can_find_says_where_it_is() {
             node.start();
         }
         for node in &cluster.nodes {
-            until_all_know_it_at(&cluster, "127.0.0.1", node.port).await;
+            until_all_know_it_at(&cluster.nodes, "127.0.0.1", node.port).await;
         }
     });
 }

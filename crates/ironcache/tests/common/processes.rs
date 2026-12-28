@@ -30,7 +30,12 @@ pub struct Processes {
     settings: String,
     /// The part of the configuration that names the nodes with which the cluster begins.
     topology: String,
+    /// Whether two servers may have the same id ([`Processes::copy`]).
+    has_copy: bool,
 }
+
+/// This is in the log of a node that hears from two servers with one id.
+pub const TWICE: &str = "raft: two servers run with the id of this node";
 
 pub struct Node {
     pub port: u16,
@@ -59,6 +64,7 @@ impl Processes {
             first_view: views.join(", "),
             settings: settings.to_owned(),
             topology,
+            has_copy: false,
         };
         for (&(shards, _), port) in nodes.iter().zip(ports) {
             cluster.prepare(shards, port, "");
@@ -82,6 +88,39 @@ impl Processes {
         for (&shards, port) in shards.iter().zip(ports) {
             self.prepare(shards, port, &all);
         }
+    }
+
+    /// Copy `node` with all its files, and only give the copy another port. Nobody else hears of that. Returns the number
+    /// of the copy.
+    pub fn copy(&mut self, node: usize) -> usize {
+        let (copy, port) = (self.nodes.len(), port_for_node());
+        let [from, to] = [node, copy].map(|node| self.dir.join(node.to_string()));
+        std::fs::create_dir(&to).unwrap();
+        for file in std::fs::read_dir(&from).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), to.join(file.file_name())).unwrap();
+        }
+        let config = std::fs::read_to_string(self.config(node)).unwrap();
+        let [before, now] = [self.nodes[node].port, port].map(|port| format!("port = {port}\n"));
+        let [from, to] = [from, to].map(|dir| format!("data_dir = \"{}\"\n", dir.display()));
+        let config = config.replace(&before, &now).replace(&from, &to);
+        std::fs::write(self.config(copy), config).unwrap();
+        self.has_config(port);
+        self.has_copy = true;
+        copy
+    }
+
+    /// From its next start on, `node` has no files any more, and its configuration names nobody else. So it waits until a
+    /// cluster lets it in.
+    pub fn begins_anew(&self, node: usize) {
+        let config = std::fs::read_to_string(self.config(node)).unwrap();
+        let mut parts = config.split("[[cluster_topology");
+        let before = parts.next().unwrap();
+        let before = before.replace("_joining = false", "_joining = true");
+        let port = format!("port = {}\n", self.nodes[node].port);
+        let own = parts.find(|part| part.contains(&port)).unwrap();
+        std::fs::write(self.config(node), before + "[[cluster_topology" + own).unwrap();
+        self.loses_its_log(node);
     }
 
     /// From its next start on, the configuration of `node` names these, too.
@@ -243,6 +282,13 @@ impl Processes {
              cluster_raft_joining = {is_joining}\n{settings}\n{topology}{joins}"
         );
         std::fs::write(&config, lines).unwrap();
+        self.has_config(port);
+    }
+
+    /// The configuration of the next node is there. It names this port.
+    fn has_config(&mut self, port: u16) {
+        let node = self.nodes.len();
+        let config = self.config(node);
         let log = File::create(self.dir.join(format!("{node}.log"))).unwrap();
         let metrics_port = free_port();
         let mut command = Command::new(PROGRAM);
@@ -320,12 +366,18 @@ impl Drop for Processes {
                 let _ = process.wait();
             }
         }
-        if std::thread::panicking() {
-            for node in 0..self.nodes.len() {
-                println!("the log of node {node}:\n{}", self.log(node));
-            }
-        }
+        let logs: Vec<_> = (0..self.nodes.len()).map(|node| self.log(node)).collect();
         std::fs::remove_dir_all(&self.dir).ok();
+        if std::thread::panicking() {
+            for (node, log) in logs.iter().enumerate() {
+                println!("the log of node {node}:\n{log}");
+            }
+        } else if !self.has_copy {
+            // A node that is started again is not a second one.
+            let is_wrong = |log: &String| log.contains(TWICE);
+            let wrong: Vec<_> = logs.into_iter().filter(is_wrong).collect();
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
     }
 }
 

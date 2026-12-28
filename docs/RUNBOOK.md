@@ -499,6 +499,8 @@ indexed below with the file that emits them. Message text is verbatim.
 - `the cluster's log in '<file>': it is that of another node, whose id begins with <id>, and this one's begins with <id>. ...`,
   and `the cluster's log in '<file>' belongs to other nodes than those in cluster_topology. Their ids begin with <ids>. ...` --
   the server does not start: [The log of other nodes](#the-log-of-other-nodes).
+- `another server runs with the id of this node, and listens for the others at <host>:<port>. ...` -- the server does not start:
+  [Two servers with one id](#two-servers-with-one-id).
 - `the certificate in cluster_tls_cert_path = '<file>' is no good for the other nodes: <reason>` -- the server does not
   start, because no other node would ever accept this certificate. As a WARN: the server has started, but the others refuse
   it for now. It has expired, or is not valid yet, or no authority in `cluster_ca_path` has signed it. `docs/TLS.md` says
@@ -585,6 +587,8 @@ indexed below with the file that emits them. Message text is verbatim.
   [A node has another address](#a-node-has-another-address).
 - INFO `ironcache: an older version told the cluster that this node was at ... Now clients are sent to ...` -> once after an
   upgrade from 0.1.0.
+- ERROR `raft: two servers run with the id of this node. ...` (fields `node`, `one`, `other`) -> the cluster is in danger. Stop
+  one of them at once: [Two servers with one id](#two-servers-with-one-id).
 - WARN `raft: from now on this node is the only member of a new cluster, as somebody has told it to go on without the
   others` (field `cluster`: its new number) -> the node got a `CLUSTER RECOVER`
   ([Lost raft quorum](#lost-raft-quorum-no-leader), step 7). If the others were not gone after all, there are two clusters
@@ -834,7 +838,9 @@ is not at the old address any more. After about 5 seconds, `CLUSTER NODES` shows
 one of them says `ironcache: a node has another address now, and the whole cluster knows it`. So:
 1. Change the address in the configuration of the node itself: `host` and `port` of its own entry in `cluster_topology`, and
    `port` if that is another one. Clients and all other nodes have to reach it there.
-2. Start it. In its `data_dir`, it finds what it knew about the cluster, also with another port.
+2. If it has moved to another machine, see to it that the server on the old one has stopped, and does not start again with that
+   machine ([Two servers with one id](#two-servers-with-one-id)). Then start the new one. In its `data_dir`, it finds what it
+   knew about the cluster, also with another port.
 3. Change the address in the configurations of the others as well. They only need it if they lose their own logs, or if so many
    nodes move at once that the others can't agree on anything meanwhile.
 
@@ -852,6 +858,27 @@ If the old address does not go away:
 
 A node always shows its own address as its own configuration names it. If the configurations have names for the nodes, and a name
 leads to another address now, there is nothing to do.
+
+### Two servers with one id
+Symptom: a raft-mode node exits at boot with `another server runs with the id of this node, and listens for the others at
+<host>:<port>. ...`. Or `CLUSTER MEET` changes nothing, because `another server still runs there with this id`. Or the log of a
+node says `raft: two servers run with the id of this node. ...`, with the address of each of them (`one`, `other`), and the first
+16 digits of the id (`node`).
+
+Each node has one vote, and the others count on what it has confirmed. If two servers run with its id, each of them only knows
+what it has confirmed itself, but the others take both for one. So something can count as decided that most of the nodes do not
+have, and get lost again: who has which slots, for example. That is why a node does not start if another server with its id
+answers at the address in its own configuration, at the one in its log, or where the others say that the node is. If the two
+don't see each other at that moment, both run. Then the nodes that hear from both write the ERROR into their logs, once a minute.
+1. Find out which one is right. Mostly a node has moved, and its old machine was switched on again. Or somebody has copied a
+   machine or a configuration to add a new node. `CLUSTER NODES` at the other nodes shows where they send clients.
+2. Stop the wrong one, so that it does not start again with its machine: `systemctl disable --now ironcache.socket
+   ironcache.service`. If both run, do that at once.
+3. If the right one had refused to start, start it now. (systemd tries that every 2 seconds anyway.)
+4. If the other one is meant to be a new node, give it an id of its own (`cluster_announce_id`, and `id` in `cluster_topology`)
+   and an empty `data_dir`. Then let it in with `CLUSTER MEET`.
+5. If both have run, clients may have written to the wrong one. Nobody else has that. So keep its `data_dir` until you are certain
+   that nothing is missing. And look at `CLUSTER NODES` on all nodes: each of them has to show the same slots.
 
 ### Slots do not arrive at their new node
 Symptom: `CLUSTER NODES` on their owner still shows slots on their way to another node (`[5->-<id>]` at the end of its own line)

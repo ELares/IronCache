@@ -205,7 +205,7 @@ pub(crate) async fn say_where_this_node_is(ctx: ServerContext) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::test_log::begin_log;
     use crate::test_shard::until;
@@ -222,14 +222,14 @@ mod tests {
     use std::sync::{Arc, mpsc};
     use tokio::net::TcpListener;
 
-    fn run(test: impl Future<Output = ()>) {
+    pub(crate) fn run(test: impl Future<Output = ()>) {
         let mut runtime = tokio::runtime::Builder::new_current_thread();
         let runtime = runtime.enable_all().build().unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, test);
     }
 
     /// Somebody with this id is there, or nobody if there is none. Returns the address.
-    fn somebody(id: Option<&str>) -> Address {
+    pub(crate) fn somebody(id: Option<&str>) -> Address {
         let address = ("127.0.0.1".to_owned(), port_for_node());
         if let Some(id) = id {
             let place = ("127.0.0.1", bus_port(address.1));
@@ -249,7 +249,10 @@ mod tests {
     }
 
     /// The context of a node that knows the node `id` at `known`, and what it proposes.
-    fn knows(id: &str, known: &Address) -> (ServerContext, mpsc::Receiver<EntryPayload>) {
+    pub(crate) fn knows(
+        id: &str,
+        known: &Address,
+    ) -> (ServerContext, mpsc::Receiver<EntryPayload>) {
         let map = Arc::new(SlotMap::empty_self(&"0".repeat(40), "", 1));
         map.meet(NodeEntry {
             id: id.into(),

@@ -55,6 +55,7 @@ use core::time::Duration;
 #[cfg(feature = "tls")]
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 #[cfg(feature = "tls")]
 use std::rc::Rc;
 use std::sync::Arc;
@@ -115,6 +116,9 @@ use proposals::{Asker, Pending};
 
 mod roll_call;
 use roll_call::RollCall;
+
+mod twin;
+use twin::Lives;
 
 mod who;
 pub use who::{Caller, Member, Who, who_is};
@@ -536,6 +540,8 @@ where
     peers: BTreeMap<NodeId, PeerEndpoint>,
     /// Where other nodes can be reached, as they say themselves.
     told: BTreeMap<NodeId, Told>,
+    /// Which processes of the other members have sent something.
+    lives: BTreeMap<NodeId, Lives>,
     /// Nodes that have sent something about another cluster, and about which one.
     strangers: BTreeSet<(NodeId, u64)>,
     /// Which cluster the message is about that this node takes in right now ([`Envelope::cluster`]).
@@ -659,6 +665,7 @@ where
             address: None,
             peers,
             told: BTreeMap::new(),
+            lives: BTreeMap::new(),
             strangers: BTreeSet::new(),
             asked: None,
             roll_call: None,
@@ -772,9 +779,7 @@ where
                 if codec::term_of(&msg).is_some_and(|term| term > latest) {
                     return None;
                 }
-                if let Some(address) = envelope.address {
-                    self.note_address(from, address, now);
-                }
+                self.note_sender(from, &envelope, now);
                 if let Some(call) = &mut self.roll_call {
                     if !call.listens_to(from, now) {
                         self.call_the_roll(now);
@@ -1009,7 +1014,6 @@ pub async fn run_listener_secure<R>(
     #[cfg(feature = "tls")]
     let refused = Rc::new(RefCell::new(links::Refused::default()));
     loop {
-        #[cfg_attr(not(feature = "tls"), allow(unused_variables))]
         let (stream, from) = match rt.accept(&listener).await {
             Ok((stream, from)) => (stream, from.ip()),
             Err(why) => {
@@ -1065,17 +1069,21 @@ pub async fn run_listener_secure<R>(
                 #[cfg(not(feature = "tls"))]
                 Some(_) => ironcache_clusterbus::BusStream::<R>::Runtime(stream),
             };
-            serve_conn::<R>(&rt2, bus, &node2).await;
+            serve_conn::<R>(&rt2, bus, &node2, from).await;
         });
     }
 }
 
-/// Serve one accepted connection: one [`answer`] after the other. Returns when the
+/// Serve one accepted connection, which comes `from` there: one [`answer`] after the other. Returns when the
 /// peer closes or sends something that makes no sense. Reads / writes through
 /// [`ironcache_clusterbus::BusStream`] so the plaintext and the secure (TLS / secret)
 /// transports share one serve loop.
-async fn serve_conn<R>(rt: &R, mut stream: ironcache_clusterbus::BusStream<R>, node: &NodeHandle)
-where
+async fn serve_conn<R>(
+    rt: &R,
+    mut stream: ironcache_clusterbus::BusStream<R>,
+    node: &NodeHandle,
+    from: IpAddr,
+) where
     R: Runtime,
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
 {
@@ -1085,7 +1093,7 @@ where
         match parse_command_array(&pending) {
             Ok(Some((command, consumed))) => {
                 pending.drain(..consumed);
-                let Some(answer) = answer(node, &command).await else {
+                let Some(answer) = answer(node, &command, from).await else {
                     return;
                 };
                 if stream.send(rt, answer).await.is_err() {
@@ -1112,9 +1120,9 @@ where
     }
 }
 
-/// What `node` answers to a command: who it is, or to a [`RAFTMSG`] `+OK`, or why it does not take that one ([`refusal`]).
-/// `None`: the command makes no sense, or the node has stopped.
-async fn answer(node: &NodeHandle, command: &[Vec<u8>]) -> Option<Vec<u8>> {
+/// What `node` answers to a command that comes `from` there: who it is, or to a [`RAFTMSG`] `+OK`, or why it does not take
+/// that one ([`refusal`]). `None`: the command makes no sense, or the node has stopped.
+async fn answer(node: &NodeHandle, command: &[Vec<u8>], from: IpAddr) -> Option<Vec<u8>> {
     if let Some((_, words)) = command
         .split_first()
         .filter(|(verb, _)| verb.eq_ignore_ascii_case(who::RAFTWHO))
@@ -1127,7 +1135,8 @@ async fn answer(node: &NodeHandle, command: &[Vec<u8>]) -> Option<Vec<u8>> {
         let length = format!("${}\r\n", who.len());
         return Some([length.as_bytes(), &who, b"\r\n"].concat());
     }
-    let (from, msg, envelope) = parse_raftmsg(command)?;
+    let (sender, msg, mut envelope) = parse_raftmsg(command)?;
+    envelope.postmark = Some(from);
     let answer = match refusal(node, &envelope) {
         Some(why) => format!("-ERR {why}\r\n"),
         // Acknowledge it: the sender waits for that before it sends more, and takes a
@@ -1139,7 +1148,7 @@ async fn answer(node: &NodeHandle, command: &[Vec<u8>]) -> Option<Vec<u8>> {
     if envelope.to.is_none_or(|to| to == node.id()) {
         // A closed inbox means the node stopped.
         let event = Event::Inbound {
-            from,
+            from: sender,
             msg,
             envelope,
         };
@@ -1971,10 +1980,12 @@ mod tests {
             else {
                 panic!("it does not hear the other node");
             };
-            assert_eq!(
-                (from, msg, envelope),
-                (NodeId(7), vote, Envelope::default())
-            );
+            let postmark = Some(IpAddr::from([127, 0, 0, 1]));
+            let expected = Envelope {
+                postmark,
+                ..Envelope::default()
+            };
+            assert_eq!((from, msg, envelope), (NodeId(7), vote, expected));
         });
     }
 

@@ -427,9 +427,6 @@ fn spawn_control_plane_inner(
              set bind"
         );
     }
-    let listener = bind_exclusive_std(address)
-        .map_err(|e| BootError(format!("the port for the other nodes of the cluster: {e}")))?;
-
     // (3) The log. The port in its name is the one in the topology, as it always was.
     let data_dir = config.data_dir.clone();
 
@@ -481,7 +478,7 @@ fn spawn_control_plane_inner(
                 is_at_work,
             };
             let ended =
-                run_control_plane_thread(params, peers, listener, data_dir, state, &handle_tx);
+                run_control_plane_thread(params, peers, address, data_dir, state, &handle_tx);
             if let Err(why) = ended {
                 let _ = handle_tx.send(Err(why));
             }
@@ -558,7 +555,7 @@ fn voters_to_begin_with(
 fn run_control_plane_thread(
     params: ControlPlaneParams,
     peers: BTreeMap<NodeId, PeerEndpoint>,
-    listener: std::net::TcpListener,
+    listens_at: SocketAddr,
     data_dir: Option<PathBuf>,
     state: ConfigSm,
     handle_tx: &std::sync::mpsc::Sender<BootResult>,
@@ -579,10 +576,6 @@ fn run_control_plane_thread(
         .map_err(|e| BootError(format!("the event loop for the cluster's log: {e}")))?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
-        // The runtime has to know the listener.
-        let listener = tokio::net::TcpListener::from_std(listener)
-            .map_err(|e| BootError(format!("the port for the other nodes of the cluster: {e}")))?;
-
         // It has everything that this node has told the others before.
         let storage = open_log(data_dir.as_deref(), bus_port(own.1), self_node_id)?;
 
@@ -608,6 +601,17 @@ fn run_control_plane_thread(
         );
         node.set_name(name);
         node.set_address(own);
+        // This node does not listen yet, so whoever answers there is somebody else.
+        if let Some(place) = node.twin().await {
+            return Err(BootError(format!(
+                "another server runs with the id of this node, and listens for the others at {place}. Only one of them may \
+                 run. If this is the one to keep, stop the other one first, and see to it that it can't come back. If this is \
+                 meant to be another node, it needs an id of its own (cluster_announce_id), and an empty data_dir"
+            )));
+        }
+        let listener = bind_exclusive_std(listens_at).and_then(tokio::net::TcpListener::from_std);
+        let listener = listener
+            .map_err(|e| BootError(format!("the port for the other nodes of the cluster: {e}")))?;
         node.ask_first(topology_node_ids, !joining);
         // This comes before anybody else has the handle: a node that has just started has no contact yet.
         node.watch_contact(is_at_work);

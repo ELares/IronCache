@@ -246,6 +246,16 @@ mechanics (#75).
   confirmations of another one, a node would break its own word. The logs of versions before this one do not say it. The node
   adds it as soon as it has seen that the log knows at least one of the nodes in its configuration. If it knows none of them, it
   belongs to another cluster, or all nodes have got other ids, and the node does not start either.
+- Only one server may run with the id of a node. If there are two, each of them only knows what it has confirmed itself, and the
+  others count both as one. So before a node takes part, it looks for another server with its id (`twin.rs` in
+  `ironcache-raft-net`): at the address in its own configuration, at the one in its log, and where the others say that the node
+  is. The others matter most. If a node has moved, and somebody switches on its old machine again, nothing on that one says so.
+  If there is another server, the node does not start. It waits for the answers for a second at most. `CLUSTER MEET` asks at the
+  old address of a node in the same way before it changes that. So nobody lets in a copy that has kept the id.
+- If the two don't see each other at that moment, both run. But each message says which process has sent it, with a number that
+  is another one after each start. If a node was started again, the process before is gone, and nothing more comes from it after
+  a few seconds. If both go on to send something, there are two servers, and the log of whoever hears from both says so. The
+  cluster does not decide which of them is the right one.
 
 ### Who notices that a node is gone
 
