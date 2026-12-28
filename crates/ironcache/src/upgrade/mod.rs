@@ -43,6 +43,10 @@ use source::{BinarySource, LocalFile};
 use swap::SwapError;
 use verify::{MinisignVerifier, Sha256Verifier, Verifier, VerifyError};
 
+/// A server may take so many times as long to load its data as it may take to save it (`--save-timeout`), and that does not
+/// count as time in which it is not well. Where we have measured it, loading took up to 4 times as long as saving.
+const LOADING_PER_SAVE: u32 = 10;
+
 /// What to upgrade, and how. `cli::UpgradeArgs` has the defaults.
 #[allow(clippy::struct_excessive_bools)] // One for each switch of the command, and they have nothing to do with each other.
 #[derive(Debug, Clone)]
@@ -59,7 +63,7 @@ pub struct UpgradeArgs {
     pub readyz_addr: String,
     /// Where the server serves its clients.
     pub server: Server,
-    /// How long the new server may take until it is ready.
+    /// How long the new server may take until it is ready, besides the time in which it loads its data.
     pub health_timeout: Duration,
     /// How long the old server may take for the SAVE before the upgrade is called off.
     pub save_timeout: Duration,
@@ -318,6 +322,7 @@ where
         server: args.server.clone(),
         before: Some(before),
         version: Some(versions.new.clone()),
+        may_load: args.save_timeout.saturating_mul(LOADING_PER_SAVE),
     };
     if let Err(reason) = restart(&service, &probe, args, &new) {
         tracing::error!(%reason, "upgrade: the new version does not run as it should");
@@ -881,6 +886,7 @@ mod tests {
         }
 
         fn gate(&self, target: &HealthTarget, _: Duration) -> Result<(), health::ProbeError> {
+            assert_eq!(target.may_load, Duration::from_secs(600));
             let error = |why: &str| Err(health::ProbeError(why.to_owned()));
             let Ok(runs) = self.who_runs(&target.server) else {
                 return error("nobody is there");
