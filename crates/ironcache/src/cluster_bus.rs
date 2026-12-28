@@ -43,45 +43,11 @@ pub fn warn_if_unauthenticated(cfg: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_log::log_of;
     use ironcache_config::{ClusterMode, Config, TlsMode};
-    use std::io::Write;
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
 
-    /// A `MakeWriter` that captures the subscriber's formatted output into a shared buffer, so a
-    /// test can assert (via a tracing capture, the #543 pattern) that the warning actually fired.
-    #[derive(Clone)]
-    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for CaptureWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for CaptureWriter {
-        type Writer = CaptureWriter;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// Run `warn_if_unauthenticated(cfg)` under a thread-local WARN-level capturing subscriber and
-    /// return whatever it logged. `with_default` is thread-scoped, so parallel tests never race.
     fn captured_output(cfg: &Config) -> String {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(CaptureWriter(Arc::clone(&buf)))
-            .with_max_level(tracing::Level::WARN)
-            .with_ansi(false)
-            .finish();
-        tracing::subscriber::with_default(subscriber, || warn_if_unauthenticated(cfg));
-        let bytes = buf.lock().unwrap().clone();
-        String::from_utf8(bytes).unwrap()
+        log_of(|| warn_if_unauthenticated(cfg)).1
     }
 
     #[test]

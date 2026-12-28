@@ -64,6 +64,8 @@ mod spanning_combine;
 mod spanning_move;
 mod spanning_sort;
 #[cfg(test)]
+mod test_log;
+#[cfg(test)]
 mod test_shard;
 pub mod test_support;
 /// The structured topology read endpoint (#365): the versioned JSON `/topology` document the

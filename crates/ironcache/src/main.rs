@@ -11,6 +11,8 @@ mod cli;
 mod cluster_bus;
 mod fd_budget;
 mod sockact_log;
+#[cfg(test)]
+mod test_log;
 
 use anyhow::Context as _;
 use clap::Parser;

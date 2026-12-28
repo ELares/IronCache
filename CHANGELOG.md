@@ -71,6 +71,7 @@ these three:
   `SystemCallFilter=sched_setaffinity`, too.
 - On a Mac, jemalloc stopped half way through its own start, and all threads shared one lock. Linux
   was never affected.
+- A server that can't write to its `data_dir` says so when it starts, not only at the first save.
 
 ### Fixed: upgrading
 
@@ -256,6 +257,10 @@ these three:
 
 ### Fixed: console and deployment
 
+- **A server in Docker could not save to a new volume**, because Docker gave the volume to root. The three
+  nodes of `docker-compose.cluster.yml` did not even start. Now the volume belongs to the server. The Compose
+  files still name image 0.1.0, so they see to that themselves, and README.md says how to do it for
+  `docker run`.
 - The console asks only for what it shows. It could not show large values, one key without rights
   made a whole page an error, and keys beyond the 200th of a page were left out without a word.
 - The console gives a change of the cluster 30 seconds instead of 5, always answers, and writes
