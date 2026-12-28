@@ -633,6 +633,12 @@ snapshot, `dump.manifest` and the `dump-shard-*` files it names) AND the durable
 and the Raft log lands in the OS temp dir (lost on a `/tmp`-clearing reboot) -- so
 ALWAYS set `data_dir` (onto a PVC) for a cluster.
 
+Every server needs a `data_dir` of its own. Of two servers with the same one, each would
+replace the snapshots of the other, so a server locks the folder, and a second one does not
+start: `another process uses the data_dir '...'`. The lock is gone as soon as the server has
+ended, however that happens, and it leaves no file behind. On a network drive it only keeps
+away servers on the same machine.
+
 RPO is governed by the save policy: `save_interval_secs` + `save_min_changes` (the
 Redis `save <seconds> <changes>` cadence). Two different defaults are in play, so
 be precise about which you are running. The BUILT-IN default is

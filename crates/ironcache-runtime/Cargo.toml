@@ -87,9 +87,11 @@ io-uring = { workspace = true, optional = true }
 # The in-flight-op Lifecycle table for the RAW io_uring backend (`io_uring_raw`, #682). Linux +
 # opt-in only; pure-Rust MIT, static-musl safe.
 slab = { workspace = true, optional = true }
-# The sched_* calls of the persist-thread CPU pin (#589, `affinity`), and the constants and types of
-# the RAW io_uring backend. NOT optional, because `affinity` always compiles; its non-Linux path does
-# not touch libc. A workspace dep pinned at the root (MIT/Apache, cargo-deny clean, static-musl safe).
+
+# The locks of `folder_lock`. On Linux also the sched_* calls of the persist-thread CPU pin (#589,
+# `affinity`), and the constants and types of the RAW io_uring backend. A workspace dep pinned at the
+# root (MIT/Apache, cargo-deny clean, static-musl safe).
+[target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 
 # `test-util` enables tokio's PAUSED-clock test harness (`start_paused`), used to fire the bounded

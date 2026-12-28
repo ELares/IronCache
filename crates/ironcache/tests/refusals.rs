@@ -5,7 +5,7 @@
 mod common;
 
 use std::io::{Read as _, Write as _};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::JoinHandle;
@@ -57,6 +57,48 @@ fn a_second_server_on_the_same_port_does_not_start() {
     let expected = format!("cannot listen on {address}");
     assert!(said.contains(&expected), "{said}");
     first.shutdown_and_join().unwrap();
+}
+
+/// Each of the two would replace the snapshots of the other one.
+#[test]
+fn a_second_server_with_the_same_data_dir_does_not_start() {
+    let dir = std::env::temp_dir().join(format!("ironcache-one-dir-{}", std::process::id()));
+    let start = |port: u16| {
+        let mut server = Command::new(PROGRAM);
+        server
+            .args(["server", "--shards", "1", "--metrics-addr", "off", "--port"])
+            .arg(port.to_string())
+            .env("IRONCACHE_DATA_DIR", &dir)
+            .stderr(Stdio::null());
+        server
+    };
+    let port = common::free_port();
+    let answers = || {
+        // 30 seconds at least, before it counts as one that does not start.
+        for _ in 0..1_500 {
+            if let Ok(mut client) = TcpStream::connect(("127.0.0.1", port)) {
+                client.write_all(b"PING\r\n").unwrap();
+                return client.read(&mut [0]).unwrap() == 1;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    };
+    let mut first = start(port).spawn().unwrap();
+    let is_there = answers();
+    let said = error_of(&mut start(common::free_port()));
+    let goes_on = answers();
+    // The next one does not have to clean up after it.
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let mut next = start(port).spawn().unwrap();
+    let is_replaced = answers();
+    next.kill().unwrap();
+    next.wait().unwrap();
+    assert!(is_there && goes_on && is_replaced);
+    let expected = format!("another process uses the data_dir '{}'", dir.display());
+    assert!(said.contains(&expected), "{said}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// It could serve its clients, but it would not be a part of the cluster.

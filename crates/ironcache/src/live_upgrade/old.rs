@@ -94,7 +94,7 @@ async fn upgrade(
     let door = Door::open(socket)?;
     let listener = server.set.listener();
     let listener = listener.map_err(|e| format!("cannot hand over the port: {e}"))?;
-    let new = start::launch(program, socket, ctx.shards, listener)?;
+    let new = start::launch(program, socket, ctx.shards, listener, server.set.data_dir())?;
     tracing::info!(
         pid = new.id(),
         "ironcache: live upgrade: started the new process"

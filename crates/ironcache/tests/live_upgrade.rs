@@ -7,6 +7,7 @@ mod common;
 use common::{Client, DEADLINE, run};
 use ironcache::test_support::runtime;
 use ironcache_env::{Clock as _, SystemEnv};
+use ironcache_runtime::folder_lock::FolderLock;
 use ironcache_runtime::test_ports::free_port;
 use std::cell::Cell;
 use std::fs::Permissions;
@@ -176,6 +177,12 @@ impl Server {
             sleep(LOOK).await;
         }
         panic!("{found:?} instead of {expected:?}:\n{}", self.log());
+    }
+
+    /// Whether nobody uses this folder as a data dir.
+    fn is_free(&self, folder: &str) -> bool {
+        let lock = FolderLock::take(&self.dir.join(folder));
+        lock.unwrap().is_some()
     }
 
     fn log(&self) -> String {
@@ -388,6 +395,7 @@ async fn check_upgrade(mut server: Server, saves: bool) {
 
     // It has saved everything that it has got, and it goes on with that.
     assert_ne!(client.ask("LASTSAVE").await, ":0");
+    assert!(!server.is_free("data"));
     signal(new, libc::SIGKILL);
     assert!(client.is_closed().await);
     server.until_only(&[]).await;
@@ -450,15 +458,38 @@ fn one_live_upgrade_can_follow_another() {
         assert_eq!(client.ask("GET count").await, format!("${count}"));
         check_data(&mut client).await;
         server.until_only(&[pid]).await;
+        assert!(!server.is_free("data"));
 
         // It stops like any other server.
         signal(pid, libc::SIGTERM);
         assert!(client.is_closed().await);
         server.next_line("everything is saved").await;
         server.until_only(&[]).await;
+        assert!(server.is_free("data"));
         server.start().await;
         let mut client = server.connect().await;
         assert_eq!(client.ask("GET count").await, format!("${count}"));
+    });
+}
+
+/// Only the folder that it uses belongs to it.
+#[test]
+fn a_new_process_can_have_another_data_dir() {
+    run(async {
+        let mut server = Server::new("folder");
+        server.command.env_remove("IRONCACHE_DATA_DIR");
+        let use_folder = |server: &Server, name| {
+            let folder = server.dir.join(name);
+            server.configure(&format!("data_dir = '{}'", folder.display()));
+        };
+        use_folder(&server, "data");
+        server.start().await;
+        server.connect().await.ask_well("SET key 1").await;
+        use_folder(&server, "other");
+        upgrade(server.pid());
+        assert!(server.end().await.success(), "{}", server.log());
+        assert_eq!(server.connect().await.ask("GET key").await, "$1");
+        assert!(server.is_free("data") && !server.is_free("other"));
     });
 }
 
@@ -488,6 +519,7 @@ fn a_new_process_that_does_not_work_changes_nothing() {
         client.ask_well("SAVE").await;
         server.until_only(&[pid]).await;
         assert!(!server.dir.join("socket").exists());
+        assert!(!server.is_free("data"));
 
         server.configure("databases = 16");
         upgrade(pid);

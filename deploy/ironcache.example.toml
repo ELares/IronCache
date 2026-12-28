@@ -42,7 +42,7 @@ maxmemory_policy = "allkeys-lru"
 # --- Persistence -------------------------------------------------------------------
 # Durable state directory. Setting data_dir is the single switch that enables the
 # on-disk snapshot (dump.manifest and the dump-shard-* files); leave it unset for a pure
-# in-memory cache. In a container, mount a volume here.
+# in-memory cache. In a container, mount a volume here. Every server needs a folder of its own.
 data_dir = "/var/lib/ironcache"
 
 # Periodic background-save cadence: save if at least `save_min_changes` writes happened

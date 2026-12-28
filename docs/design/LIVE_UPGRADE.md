@@ -45,7 +45,8 @@ one has a connection to shard `n` of the new one, over the unix socket.
 2. **Start.** The old process starts the program with the arguments that it was started with itself. It
    looked for the file when it started, so another version in the same place is found, and a link may lead somewhere
    else by now. The new process reads the configuration again. It gets the listening socket for clients as its
-   standard input, but it does not take connections yet.
+   standard input, but it does not take connections yet. It also gets the lock of the data dir, so that belongs
+   to both of them, and to nobody else at any time.
 3. **Compare.** The new process refuses if the number of shards or databases, the address, the port, or the way the
    keys are divided among the shards is not the same. The number of shards is always that of the old process,
    also if there is another one in the configuration.

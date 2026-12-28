@@ -196,6 +196,8 @@ needs room for two snapshots.
   manifest always mean that the manifest was lost.
 - **Older versions** wrote `dump-shard-<n>.icss` in every save. Load takes the names from the manifest, so
   each version reads the files of the other. The next save replaces them.
+- **Another server** with the same directory would delete these files in step 3, as its manifest does not name them. So a
+  server locks the directory before it reads anything there, and a second one does not start (`data_dir.rs`).
 - **A live upgrade** (LIVE_UPGRADE.md) has two processes with one directory. The old one does not save as long as
   the new one is there. The new one writes everything that it gets, a full file for each shard and small ones with
   what changes later, and makes them the snapshot before the old one hears that it may stop. If the old one goes on

@@ -451,6 +451,8 @@ pub fn run_server_observed(
     // pre-allocated cell per shard, no per-command cost (see the doc comment).
     let metrics_registry =
         metrics_registry.unwrap_or_else(|| ironcache_observe::MetricsRegistry::new(config.shards));
+    // Before anything in it is read.
+    let data_dir = crate::data_dir::lock(config)?;
     let bind: SocketAddr = SocketAddr::new(config.bind, config.port);
     // The new process of a live upgrade has the listening socket of the old one, and must not take any of its
     // clients before it can serve them.
@@ -1019,7 +1021,7 @@ pub fn run_server_observed(
     // Assign the shard set exactly once. At most one of `io_uring_ok` / `raw_uring_ok` is true
     // (`config.runtime` is a single value). Each io_uring body is cfg-gated so a build WITHOUT that
     // feature compiles the (unreachable, provably-not-taken) fallback arm in its place.
-    let set = if io_uring_ok {
+    let mut set = if io_uring_ok {
         #[cfg(all(target_os = "linux", feature = "io_uring"))]
         {
             tracing::info!("runtime = io_uring: using the Linux io_uring datapath (plaintext)");
@@ -1086,6 +1088,9 @@ pub fn run_server_observed(
             drain,
         )?
     };
+    if let Some(data_dir) = data_dir {
+        set.keep_locked(data_dir);
+    }
 
     // The structured-topology read state (#365), captured from the finalized cluster map + node
     // identity (raft_mode read before `raft` is moved into the handles below).

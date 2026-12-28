@@ -92,3 +92,17 @@ The decision stands, but two of its consequences have changed:
   unreadable for any version. These files now have a longer length and the format
   version 2, so an older version does not try to read them: to it they are damaged.
   All other files are as before.
+
+## Amendment (2026-12-27): one server for each data dir
+
+Two servers with the same `data_dir` replaced each other's snapshots without a
+word. Each of them loaded what the other one had saved last, and its own data was
+gone.
+
+A server now locks the folder (`flock`) before it reads anything in it, and a
+second one does not start. What is locked is the folder itself: a lock file would
+have to be left behind, and whoever deletes it lets a second server in. The
+system lets go of the lock when the process has ended, also after a crash. The new
+process of a live upgrade gets it from the old one. Where a folder cannot be
+locked, the server starts all the same and says so, and on a network drive the
+lock only holds for one machine.

@@ -5,7 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::Permissions;
 use std::io;
 use std::net::TcpListener;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixDatagram, UnixStream};
@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::Duration;
 
+use ironcache_runtime::folder_lock::FolderLock;
 use ironcache_runtime::tokio_rt::HANDOFF_LISTEN_FD_ENV;
 use ironcache_server::dispatch::ServerContext;
 use tokio::io::AsyncReadExt as _;
@@ -261,22 +262,39 @@ impl Drop for Door {
 }
 
 /// Start `program`, which is to take over from this process. It finds this one at `socket`, and `listener` is its
-/// standard input. It reads the configuration again, but the number of shards stays what it is.
+/// standard input. It reads the configuration again, but the number of shards stays what it is. The `data_dir` belongs
+/// to both of them as long as both are there.
 pub(super) fn launch(
     program: &Program,
     socket: &Path,
     shards: usize,
     listener: TcpListener,
+    data_dir: Option<&FolderLock>,
 ) -> Result<Child, String> {
-    Command::new(&program.path)
+    let mut command = Command::new(&program.path);
+    command
         .args(&program.args)
         .env("IRONCACHE_HANDOFF_ROLE", "receiver")
         .env("IRONCACHE_HANDOFF_SOCKET", socket)
         .env(HANDOFF_LISTEN_FD_ENV, "0")
         .env("IRONCACHE_SHARDS", shards.to_string())
-        .stdin(OwnedFd::from(listener))
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", program.path.display()))
+        .stdin(OwnedFd::from(listener));
+    let lent = data_dir.map(FolderLock::lend).transpose();
+    let lent = lent.map_err(|e| format!("cannot hand over the data_dir: {e}"))?;
+    if let Some(lock) = &lent {
+        command.env(DATA_DIR_LOCK_ENV, lock.as_raw_fd().to_string());
+    }
+    let new = command.spawn();
+    new.map_err(|e| format!("cannot start {}: {e}", program.path.display()))
+}
+
+/// The number under which the old process has lent the lock of its `data_dir` to the new one.
+const DATA_DIR_LOCK_ENV: &str = "IRONCACHE_HANDOFF_DATA_DIR_LOCK";
+
+/// The lock of the `data_dir` of the old process, which has started this one.
+pub(crate) fn lent_data_dir() -> Option<FolderLock> {
+    let number = std::env::var(DATA_DIR_LOCK_ENV).ok()?;
+    FolderLock::lent(number.parse().ok()?)
 }
 
 /// Where systemd wants to hear something about this service, if there is one and it does.
@@ -568,23 +586,25 @@ mod tests {
         let dir = folder("launch");
         let out = dir.join("out");
         let script = r#"echo "$1, $IRONCACHE_HANDOFF_ROLE, $IRONCACHE_HANDOFF_SOCKET, \
-$IRONCACHE_HANDOFF_LISTEN_FD, $IRONCACHE_SHARDS" > "$0""#;
+$IRONCACHE_HANDOFF_LISTEN_FD, $IRONCACHE_SHARDS, ${IRONCACHE_HANDOFF_DATA_DIR_LOCK:-no lock}" > "$0""#;
         let args = ["-c", script, out.to_str().unwrap(), "an argument"];
         let program = Program {
             path: "/bin/sh".into(),
             args: args.map(OsString::from).to_vec(),
         };
         let port = || TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut new = launch(&program, Path::new("/run/the socket"), 3, port()).unwrap();
+        let socket = Path::new("/run/the socket");
+        let mut new = launch(&program, socket, 3, port(), None).unwrap();
         assert!(new.wait().unwrap().success());
         let said = std::fs::read_to_string(&out).unwrap();
-        assert_eq!(said, "an argument, receiver, /run/the socket, 0, 3\n");
+        let expected = "an argument, receiver, /run/the socket, 0, 3, no lock\n";
+        assert_eq!(said, expected);
 
         let missing = Program {
             path: dir.join("missing"),
             args: Vec::new(),
         };
-        let error = launch(&missing, Path::new("/run/the socket"), 3, port()).unwrap_err();
+        let error = launch(&missing, socket, 3, port(), None).unwrap_err();
         assert!(error.contains("cannot start"), "{error}");
         std::fs::remove_dir_all(&dir).ok();
     }
