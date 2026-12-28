@@ -78,14 +78,8 @@ pub fn run_bounded(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Output, BoundedError> {
-    // Run the whole runtime-driven body on a DEDICATED OS thread. `run_bounded` is a SYNC function
-    // that internally `block_on`s a throwaway current-thread runtime, but it is reachable from WITHIN
-    // a caller's tokio runtime (the health gate `block_on`s `poll_until_healthy`, which calls the
-    // version probe). `block_on` panics ("Cannot start a runtime from within a runtime") if the
-    // current thread is already driving a runtime, so we isolate it onto its own thread, where no
-    // ambient runtime exists. `std::thread::scope` lets the closure borrow `program`/`args` without
-    // `'static` bounds and joins before returning. (This is the short-lived operator CLI; one extra
-    // thread per bounded subprocess is immaterial, and it is NOT a `fork` syscall, invariant 4.)
+    // On a thread of its own: the body builds a runtime, which panics inside of another one, and whoever calls this should
+    // not have to know. (One more thread per command does not matter here, and it is no `fork`, invariant 4.)
     let prog_name = program.display().to_string();
     std::thread::scope(|scope| {
         scope
@@ -344,12 +338,7 @@ mod tests {
         }
     }
 
-    /// REGRESSION GUARD: `run_bounded` is reachable from WITHIN a tokio runtime (the health gate
-    /// `block_on`s `poll_until_healthy`, which calls the version probe on a SUCCESSFULLY-spawning
-    /// binary). Its internal `block_on` must not panic with "Cannot start a runtime from within a
-    /// runtime" -- it runs on a dedicated thread to avoid nesting. This asserts a SUCCESSFUL run works
-    /// from inside a current-thread runtime (the exact prod gate path, and the path the ETXTBSY change
-    /// first tripped on the spawn-failure case).
+    /// Its own runtime must not get in the way of another one.
     #[cfg(unix)]
     #[test]
     fn run_bounded_works_from_within_a_tokio_runtime() {

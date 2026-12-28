@@ -153,14 +153,7 @@ pub fn swap(src: &Path, target: &Path) -> Result<(), SwapError> {
             target: target.display().to_string(),
         });
     }
-    // Refuse a symlink target up front (symlink_metadata does NOT follow the link).
-    if let Ok(meta) = std::fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(SwapError::SymlinkTarget {
-                target: target.display().to_string(),
-            });
-        }
-    }
+    refuse_symlink(target)?;
     let new = new_path(target);
     let old = old_path(target);
 
@@ -182,6 +175,20 @@ pub fn swap(src: &Path, target: &Path) -> Result<(), SwapError> {
     rename(&new, target)?;
     fsync_parent_dir(target);
     Ok(())
+}
+
+/// A symlink must not become a file, see the module docs.
+///
+/// # Errors
+/// [`SwapError::SymlinkTarget`] if `target` is one.
+pub fn refuse_symlink(target: &Path) -> Result<(), SwapError> {
+    // This does not follow the link.
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(SwapError::SymlinkTarget {
+            target: target.display().to_string(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Roll back to the retained predecessor and PRESERVE the slot: restore `.old` onto `target` (via a

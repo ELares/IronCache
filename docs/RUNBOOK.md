@@ -749,8 +749,8 @@ keyspace, or refuses to boot.
    ([Damaged snapshot](#damaged-snapshot), step 4). Or delete the folder if you accept the loss.
 4. To make this fail-closed in future, set `refuse_empty_start_on_version_mismatch = true`
    so the node refuses to boot (`refusing to boot: nothing of the snapshot in ...`) instead of
-   starting empty. `ironcache upgrade` itself is health-gated and auto-rolls-back (it watches
-   `/readyz`, an `ironcache_uptime_seconds` reset, and a version match), so prefer it over a manual
+   starting empty. `ironcache upgrade` itself is health-gated and auto-rolls-back (there has to be
+   a new process with the new version, and `/readyz` has to say 200), so prefer it over a manual
    binary swap.
 
 ### NOAUTH loop

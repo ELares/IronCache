@@ -185,9 +185,9 @@ full contract.
   an fsync'd snapshot first, swaps the binary atomically while keeping exactly one
   rollback slot (the live path is never absent, even if the process is killed
   mid-swap), restarts the node, and health-gates the result: `/readyz`, a real
-  process-restart proof (the `ironcache_uptime_seconds` reset, so a no-op restart or a
-  stale process cannot false-pass), a version match, and a stabilization window. Any
-  miss auto-rolls-back to the previous binary.
+  process-restart proof (another process id, so a no-op restart or a stale process
+  cannot false-pass), the version that the running server reports, and a stabilization
+  window. Any miss auto-rolls-back to the previous binary.
 - **Lossless across the restart**: before the snapshot it issues a node-wide
   `CLIENT PAUSE WRITE` (writes hold; reads and admin like SAVE keep serving) so no
   acknowledged write is lost in the save-to-reload window; `--no-freeze` opts out. A

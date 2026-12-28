@@ -219,8 +219,10 @@ fn cli_knows_no_other_command_than_ping() {
         }
         for other in [&["SET", "a", "1"][..], &["FLUSHALL"], &["-n", "1", "PING"]] {
             let output = run(other);
-            assert!(
-                !output.status.success(),
+            // It has not even looked for a server.
+            assert_eq!(
+                output.status.code(),
+                Some(2),
                 "{program:?} {other:?}: {output:?}"
             );
             assert_eq!(output.stdout, b"", "{program:?} {other:?}");
