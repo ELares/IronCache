@@ -39,7 +39,7 @@ mod serving;
 pub(crate) mod source;
 mod target;
 
-pub(crate) use hand_over::take_over;
+pub(crate) use hand_over::{AGREEMENT, take_over};
 pub(crate) use leave::give_place_away;
 pub use leave::leave_for_good;
 pub(crate) use serving::{

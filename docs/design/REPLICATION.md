@@ -282,8 +282,9 @@ It is the same for a machine that stands still for a while: when it goes on, the
 already, unless it was only for a moment. It may have stopped right after a write. So before a client gets the reply to
 a write, the primary looks once more, and again before each part of a long reply (`LPOP` with a count, for example). If a
 replica may have its place by then, it closes the connection instead, as if it had crashed. Then the client knows that it
-does not know. A primary whose shards hang is replaced, too. It says to the others that it is not well, and does not serve
-any more when its shards go on.
+does not know. (If it is just giving its place away itself, nothing is lost. So the reply waits until that is decided, but
+not longer than 2 seconds.) A primary whose shards hang is replaced, too. It says to the others that it is not well, and
+does not serve any more when its shards go on.
 
 A primary without replicas has nobody who could take its place, so it goes on whatever happens. So does one in a cluster
 with only two nodes that vote: neither of them can decide anything without the other one.

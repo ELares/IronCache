@@ -1972,15 +1972,20 @@ fn a_primary_that_hears_nothing_from_the_others_stops_until_they_are_back() {
         for replica in &mut cluster.nodes[1..] {
             replica.freeze();
         }
-        let (clock, mut last) = (SystemEnv::new(), 0);
+        let (clock, mut last, mut unclear) = (SystemEnv::new(), 0, None);
         let began = clock.now();
         let writing = async {
             loop {
-                let reply = client.ask(format!("SET 0 {}", last + 1)).await;
-                if reply != "+OK" {
-                    return reply;
+                let write = client.ask_if_open(format!("SET 0 {}", last + 1)).await;
+                match write.as_deref() {
+                    Some("+OK") => (last, unclear) = (last + 1, None),
+                    Some(_) => return write.unwrap(),
+                    // It has written that, and then it could not say any more whether it counts.
+                    None => {
+                        unclear = Some(last + 1);
+                        client = cluster.nodes[0].client().await;
+                    }
                 }
-                last += 1;
                 sleep(Duration::from_millis(1)).await;
             }
         };
@@ -2007,7 +2012,8 @@ fn a_primary_that_hears_nothing_from_the_others_stops_until_they_are_back() {
         for node in &cluster.nodes {
             let mut client = node.client().await;
             client.ask_well("READONLY").await;
-            assert_eq!(client.ask("GET 0").await, format!("${last}"));
+            let its = client.ask("GET 0").await;
+            assert_eq!(its, format!("${}", unclear.unwrap_or(last)));
         }
     });
 }
