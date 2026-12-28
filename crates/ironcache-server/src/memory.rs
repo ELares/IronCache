@@ -205,12 +205,9 @@ pub fn admit<S: Store + Admit>(
     if incoming == 0 {
         return Ok(());
     }
-    let Some(limit) = ctx.memory_limit() else {
+    let Some(limit) = ctx.exceeded_limit(store.node_memory(), now) else {
         return Ok(());
     };
-    if limit.excess(store.node_memory()) == 0 {
-        return Ok(());
-    }
     if !store.policy_evicts() {
         return Err(ErrorReply::oom());
     }

@@ -225,6 +225,52 @@ fn a_node_without_traffic_shrinks_to_a_lower_limit() {
     );
 }
 
+/// The commands that make a sorted set of so many members, a thousand with each. About 60 bytes for each member.
+fn add_sorted_set(client: &mut Client, key: &str, members: usize) {
+    for first in (0..members).step_by(1_000) {
+        let words: Vec<String> = (first..first + 1_000)
+            .flat_map(|member| [member.to_string(), format!("member{member:07}")])
+            .collect();
+        let mut command: Vec<&[u8]> = vec![b"ZADD", key.as_bytes()];
+        command.extend(words.iter().map(String::as_bytes));
+        let mut batch = Vec::new();
+        add(&mut batch, &command);
+        client.run(1, &batch);
+    }
+}
+
+/// For the other shards, a collection is something else than data until it is complete. Then it is data, and it must not be
+/// both, not even for a moment. The shard that builds it does nothing else meanwhile, so with one shard nobody would see it.
+#[test]
+fn a_large_collection_drives_out_nothing_that_there_is_room_for() {
+    const MEMBERS: usize = 200_000;
+    let (_node, mut clients) = node(0);
+    fill(&mut clients, 40_000, 100, |batch, i| {
+        let key = format!("s{i:06}");
+        add(batch, &[b"SET", key.as_bytes(), &[b'v'; 16]]);
+    });
+    let before = clients[0].used_memory();
+    add_sorted_set(&mut clients[0], "{large}", MEMBERS);
+    std::thread::sleep(Duration::from_millis(200));
+    let with_one = clients[0].used_memory();
+    let size = with_one - before;
+    clients[0].set_limit(with_one + size + size / 4);
+    for round in 0..3 {
+        let mut command = Vec::new();
+        add(
+            &mut command,
+            &[b"ZUNIONSTORE", b"{large}:copy", b"1", b"{large}"],
+        );
+        clients[0].run(1, &command);
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(clients[0].info("evicted_keys:"), 0, "round {round}");
+        assert_eq!(clients[0].keys(), 40_002, "round {round}");
+        command.clear();
+        add(&mut command, &[b"DEL", b"{large}:copy"]);
+        clients[0].run(1, &command);
+    }
+}
+
 /// What a save or a start needs for itself is memory in use, too. If it were as much as the data, the node
 /// would evict keys to make room for it. And one shard has far more than the others here, which is all right as
 /// long as the node is within its limit.
@@ -289,5 +335,48 @@ fn neither_a_save_nor_a_start_evicts_anything() {
     assert_eq!(clients[0].keys() + evicted, KEYS);
     drop(clients);
     server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Most of the data is one collection, and its shard needs much longer to load it than the others for the rest.
+#[test]
+fn a_start_with_a_large_collection_evicts_nothing() {
+    const KEYS: usize = 20_000;
+    let dir = std::env::temp_dir().join(format!("ic-memory-large-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let start = |maxmemory| {
+        let port = free_port();
+        let config = Config {
+            port,
+            shards: SHARDS,
+            maxmemory,
+            data_dir: Some(dir.clone()),
+            ..Config::default()
+        };
+        (run_server(&config).unwrap(), connect(port))
+    };
+
+    let (server, mut clients) = start(0);
+    fill(&mut clients, KEYS, 100, |batch, i| {
+        let key = format!("s{i:06}");
+        add(batch, &[b"SET", key.as_bytes(), &[b'v'; 100]]);
+    });
+    add_sorted_set(&mut clients[0], "large", 400_000);
+    clients[0].run(1, b"*1\r\n$4\r\nSAVE\r\n");
+    std::thread::sleep(Duration::from_millis(200));
+    let used = clients[0].used_memory();
+    drop(clients);
+    server.shutdown_and_join().unwrap();
+
+    for start_number in 0..3 {
+        let (server, mut clients) = start(used + used / 10);
+        std::thread::sleep(Duration::from_millis(500));
+        let evicted = clients[0].info("evicted_keys:");
+        assert_eq!(evicted, 0, "start {start_number}");
+        assert_eq!(clients[0].keys(), KEYS + 1, "start {start_number}");
+        drop(clients);
+        server.shutdown_and_join().unwrap();
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

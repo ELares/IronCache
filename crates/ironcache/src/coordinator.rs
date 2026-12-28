@@ -512,6 +512,8 @@ pub async fn run_drain_loop(
     // snapshot that an older build has left for this start, if there was one. Shard 0 has read the time of the last
     // save from it before (above).
     if persist.as_ref().is_some_and(|its| its.note_shard_loaded()) {
+        let now = shard_env().borrow().now_unix_millis();
+        ctx.process_memory.has_loaded(now);
         note_if_full(&ctx);
     }
     // READINESS SIGNAL (OBSERVABILITY.md, #152): this shard has now finished its load-on-boot --
@@ -1935,23 +1937,20 @@ fn load_shard_on_boot(
 
 /// After the last shard has loaded its part of the snapshot: tell the operator if that is more than `maxmemory` allows.
 ///
-/// Each shard gives way as it does at any other time (`make_way_tick`). So a shard may have more than the others as long as
-/// the node is within its limit, and a replica evicts nothing. Those that were ready first may have begun.
+/// From now on each shard gives way as it does at any other time (`make_way_tick`). So a shard may have more than the others
+/// as long as the node is within its limit, and a replica evicts nothing.
 fn note_if_full(ctx: &ServerContext) {
-    let Some(limit) = ctx.memory_limit() else {
-        return;
-    };
     let counted = ctx.process_memory.counted();
-    let registry = ctx.metrics_registry.as_ref();
-    let evicted = registry.map_or(0, |registry| registry.aggregate().evicted_keys);
-    if evicted == 0 && limit.excess(counted) == 0 {
+    let is_full = ctx
+        .memory_limit()
+        .is_some_and(|limit| limit.excess(counted) > 0);
+    if !is_full {
         return;
     }
     tracing::warn!(
         used_memory = counted + ctx.process_memory.overhead(),
         maxmemory = ctx.maxmemory(),
         maxmemory_policy = ctx.runtime.policy_name(),
-        evicted,
         "ironcache: the snapshot takes more memory than maxmemory allows. The node evicts what its policy lets it, and \
          refuses writes if that is not enough"
     );
@@ -2478,7 +2477,6 @@ mod tests {
     use super::*;
     use crate::test_log::log_of;
     use crate::test_support::{PRIMARY, REPLICA, context_of, one_of_two};
-    use ironcache_observe::{MetricsRegistry, ShardCounters};
 
     #[test]
     fn build_inboxes_makes_one_queue_per_shard() {
@@ -2526,28 +2524,13 @@ mod tests {
         };
         let says = |ctx: &ServerContext| log_of(|| note_if_full(ctx)).1;
 
-        let mut ctx = of(1000);
+        let ctx = of(1000);
         ctx.process_memory.count_more(1000);
         assert_eq!(says(&ctx), "");
-        // Another shard was ready before this one, and has made room.
-        let registry = MetricsRegistry::new(2);
-        ShardCounters::with_cell(registry.shard_cell(1)).on_evicted(3);
-        ctx.metrics_registry = Some(registry);
-        let figures =
-            |used| format!("used_memory={used} maxmemory=1000 maxmemory_policy=\"allkeys-lru\"");
-        let log = says(&ctx);
-        assert!(
-            log.contains(&figures(1000)) && log.contains("evicted=3"),
-            "{log}"
-        );
-        // Nobody has yet.
-        ctx.metrics_registry = None;
         ctx.process_memory.count_more(1);
         let log = says(&ctx);
-        assert!(
-            log.contains(&figures(1001)) && log.contains("evicted=0"),
-            "{log}"
-        );
+        let figures = "used_memory=1001 maxmemory=1000 maxmemory_policy=\"allkeys-lru\"";
+        assert!(log.contains(figures), "{log}");
 
         // Without a limit it is never too much.
         let ctx = of(0);

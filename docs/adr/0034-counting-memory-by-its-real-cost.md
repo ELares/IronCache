@@ -131,3 +131,30 @@ limit of 200 MB, one save cost 6,225 of 16,000 keys.
 
 A save now writes through a buffer of 256 KB for each shard, and a start reads in the
 same way (`docs/design/PERSISTENCE.md`). So the overhead hardly changes while they run.
+
+## Amendment (2026-12-28): nothing counts twice
+
+The decision stands, but the overhead no longer goes half of the way to a new reading
+every 100 ms.
+
+For the other shards, a large collection is overhead while one of them builds it. When
+it is complete, its shard counts it. For some 100 ms it was there twice then: as data,
+and in the overhead, which went down slowly. On a node with several shards that had
+room for the result and 20 MB more, one `ZUNIONSTORE` with a million members cost 4,300
+to 18,700 of 100,000 other keys, and sometimes the result as well. Under `noeviction`,
+writes were refused for up to 0.1 s. A start with one large collection did the same to
+what the other shards had already loaded.
+
+- **The overhead is the lowest reading of the last 300 to 600 ms.** So it goes down at
+  once, and up only when something has stayed for that long.
+- **Nobody goes by an old figure.** Before a shard evicts anything or refuses a write,
+  the allocator is asked again, unless that was less than 5 ms ago and nobody has
+  counted a large collection since. Asking takes 15 to 40 us, so on a node that is
+  always full it takes less than 1% of one core.
+- **While a save runs**, nobody knows how much of what it holds is still there. The
+  overhead stays as it is, unless what the shards do not count is less than that.
+- **A node that loads its snapshot has no limit** until the last shard has its part. Then
+  the shards make room if the data is too much, and the log says so.
+
+The price is that buffers that grow quickly count 300 to 600 ms later. It was 100 to
+200 ms.

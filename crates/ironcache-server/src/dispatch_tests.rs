@@ -6,6 +6,7 @@ use ironcache_env::{Monotonic, TestEnv};
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_storage::CountingAccounting;
 use ironcache_store::ShardStore;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "client_command_tests.rs"]
 mod client_command;
@@ -1570,6 +1571,27 @@ fn admission_gate_counts_what_only_the_allocator_sees() {
     }
     let (r2, _) = run_admit(&c, &mut s, &mut st, t, &[b"SET", b"k3", b"v3"]);
     assert_eq!(r2, Value::ok());
+}
+
+/// The process needed a lot a moment ago. That refuses no write, because the allocator is asked again before.
+#[test]
+fn no_write_is_refused_because_of_an_old_figure() {
+    static USED: AtomicU64 = AtomicU64::new(50_000);
+    let gauge = ironcache_observe::ProcessMemoryGauge::new();
+    let gauge = gauge.asking(|| (USED.load(Ordering::Relaxed), 0));
+    gauge.read(1_000);
+    let mut c = ctx_full(None, 10_000, "noeviction");
+    c.process_memory = Arc::new(gauge);
+    let mut s = state(&c);
+    let mut st = store_with(c.databases, Policy::NoEviction);
+    let mut is_let_in = |millis| {
+        let words: [&[u8]; 3] = [b"SET", b"k", b"v"];
+        run_admit(&c, &mut s, &mut st, UnixMillis(millis), &words).0 == Value::ok()
+    };
+    assert!(!is_let_in(1_000));
+    USED.store(100, Ordering::Relaxed);
+    assert!(!is_let_in(1_004), "nobody asks that often");
+    assert!(is_let_in(1_005));
 }
 
 #[test]
