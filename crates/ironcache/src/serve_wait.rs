@@ -5,17 +5,19 @@
 //!
 //! Whatever it waits for, it notices at once when the client leaves or must not stay any longer
 //! ([`has_ended`]), and what others have for the client gets sent (SERVER_PUSH.md). Nothing here looks
-//! again every now and then: who changes something nudges the connection ([`ClientHandle::nudge`]).
+//! again every now and then: who changes something nudges the connection ([`ClientHandle::nudge`]). (Only
+//! [`is_decided`] does, for a moment.)
 
 use super::serve_input::{Input, SMALL};
 use super::{ShardState, add_mail, ascii_upper};
 use crate::connection::{Connection, LargeValues};
 use crate::pubsub::Listener;
+use crate::replication::AGREEMENT;
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_observe::clients::{Buffers, Nudges, Unblock};
 use ironcache_observe::{ClientHandle, ShardCounters};
 use ironcache_runtime::{Meanwhile, Runtime, TokioRuntime};
-use ironcache_server::dispatch::ServerContext;
+use ironcache_server::dispatch::{Fate, ServerContext};
 use ironcache_server::{
     ConnState, Request, acl_resolve_if_stale, is_logged_out, request_is_write_for_pause,
 };
@@ -27,6 +29,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
+use tokio::time::{sleep, timeout};
 
 /// What a connection has for its client is sent once there are this many bytes of it, also if there are more commands to
 /// run, or more messages to send. So that never takes much more memory, unless a single reply does.
@@ -173,7 +176,8 @@ impl<C: Connection> ClientSide<'_, C> {
     /// It is closed as well if the client would hear of a write now, and another node may have taken the place of this one
     /// since then, perhaps without that write. A machine that stands still for a while does not notice it. So nothing is
     /// sent then, as if this node had crashed, and the client knows that it does not know. If that happens while a long
-    /// reply is on its way, the rest of it is not sent any more.
+    /// reply is on its way, the rest of it is not sent any more. If this node is just giving its place away itself, the
+    /// client waits until that is decided ([`is_decided`]).
     ///
     /// A client may send any number of commands before it reads the first reply. So what it sends in the
     /// meantime is taken in. If it does not read at all, `timeout` counts.
@@ -208,15 +212,23 @@ impl<C: Connection> ClientSide<'_, C> {
         };
         let out = std::mem::take(self.out);
         let (ctx, wrote_as) = (self.ctx, self.conn.wrote_as.take());
-        let may_be_lost = || wrote_as.is_some_and(|role| ctx.may_have_lost(role));
+        let fate = || wrote_as.map_or(Fate::Kept, |role| ctx.fate_of(role));
         let sent = {
             let mut all = pin!(self.stream.send(out, large, meanwhile));
-            // This look has to be the last thing before the next part of the replies is gone.
-            let mut sending = poll_fn(|cx| {
-                if may_be_lost() {
-                    return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            let mut sending = pin!(async {
+                loop {
+                    // This look has to be the last thing before the next part of the replies is gone.
+                    let sent = poll_fn(|cx| match fate() {
+                        Fate::Kept => all.as_mut().poll(cx).map(Some),
+                        Fate::Undecided | Fate::MayBeLost => Poll::Ready(None),
+                    });
+                    if let Some(sent) = sent.await {
+                        break sent;
+                    }
+                    if !Box::pin(is_decided(&fate)).await {
+                        break Err(io::ErrorKind::ConnectionAborted.into());
+                    }
                 }
-                all.as_mut().poll(cx)
             });
             let mut is_slow = false;
             loop {
@@ -286,6 +298,25 @@ fn input_limit(ctx: &ServerContext, conn: &ConnState) -> usize {
     } else {
         limit
     }
+}
+
+/// Wait until it is decided what has become of something that this node has written: what `fate` says. Returns whether it is
+/// certain that nothing is lost of it.
+///
+/// If this node gives its place away, nobody has to notice that. But between the moment when it asks the others and the one
+/// when it hears that they agree, it can't confirm anything. That only takes some milliseconds. If it takes longer, nobody
+/// knows any more, and all its other clients hear that the cluster is down.
+async fn is_decided(fate: &impl Fn() -> Fate) -> bool {
+    let is_decided = async {
+        loop {
+            match fate() {
+                Fate::Kept => return true,
+                Fate::MayBeLost => return false,
+                Fate::Undecided => sleep(Duration::from_millis(1)).await,
+            }
+        }
+    };
+    timeout(AGREEMENT, is_decided).await.unwrap_or(false)
 }
 
 /// Close the connection of a client, because there is more for it than it may leave unread: `bytes`, while `setting`

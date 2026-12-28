@@ -11,11 +11,13 @@ use ironcache_protocol::ErrorReply;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication};
 use ironcache_runtime::{ShardId, TokioRuntime};
+use ironcache_server::dispatch::Fate;
 use ironcache_server::{CounterDeltas, Value};
 use ironcache_storage::{Admit, ExpireWrite, NewValue, Store};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::task::spawn_local;
 
 /// The per-shard handles that the steps of the background task work on.
 type TimerFixtures = (
@@ -2473,6 +2475,23 @@ fn hand_over(ctx: &ServerContext, to: &str) {
     ctx.replication.as_ref().unwrap().hand_over(role, to);
 }
 
+/// The same, but the others still have to agree. `decides` is what comes of it a moment later.
+fn is_handing_over(
+    ctx: &ServerContext,
+    raft: &ironcache_server::RaftHandle,
+    to: &str,
+    decides: fn(&ServerContext),
+) {
+    hand_over(ctx, to);
+    raft.cut_off_for_test(true);
+    let (ctx, raft) = (ctx.clone(), raft.clone());
+    spawn_local(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        decides(&ctx);
+        raft.cut_off_for_test(false);
+    });
+}
+
 /// If a machine stands still for a while, another node can have its place when it goes on, without the last writes.
 #[test]
 fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
@@ -2526,6 +2545,60 @@ fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
         let expected = "$-1\r\n-CLUSTERDOWN The cluster is down\r\n+PONG\r\n";
         assert_eq!(refused, expected);
     }
+}
+
+/// There is only something to wait for if it has handed over everything.
+#[test]
+fn a_node_knows_what_may_have_become_of_a_write() {
+    let begins = || {
+        let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+        raft.cut_off_for_test(false);
+        let role = ctx.role_number().unwrap();
+        assert_eq!(ctx.fate_of(role), Fate::Kept);
+        (ctx, raft, role)
+    };
+    let (ctx, raft, role) = begins();
+    raft.cut_off_for_test(true);
+    assert_eq!(ctx.fate_of(role), Fate::MayBeLost);
+    hand_over(&ctx, REPLICA);
+    assert_eq!(ctx.fate_of(role), Fate::Undecided);
+    replace(&ctx);
+    // It has heard of that. But as long as it hears nothing else, it could be over again.
+    assert_eq!(ctx.fate_of(role), Fate::Undecided);
+    raft.cut_off_for_test(false);
+    assert_eq!(ctx.fate_of(role), Fate::Kept);
+
+    for successor in [None, Some("another")] {
+        let (ctx, _, role) = begins();
+        if let Some(successor) = successor {
+            hand_over(&ctx, successor);
+            assert_eq!(ctx.fate_of(role), Fate::Kept);
+        }
+        replace(&ctx);
+        assert_eq!(ctx.fate_of(role), Fate::MayBeLost);
+    }
+}
+
+/// If a node gives its place away itself, nothing is lost, and nobody has to notice.
+#[test]
+fn a_client_hears_of_a_write_as_soon_as_it_is_decided_who_has_it() {
+    let writes = "SET b 1\r\nSET a 1\r\n";
+    let all = "+OK\r\n+OK\r\n+PONG\r\n";
+    let ok = || Some(Value::ok());
+    let agree = |ctx: &ServerContext, raft: &ironcache_server::RaftHandle| {
+        is_handing_over(ctx, raft, REPLICA, replace);
+    };
+    let nothing_has_come_of_it = |ctx: &ServerContext, raft: &ironcache_server::RaftHandle| {
+        is_handing_over(ctx, raft, REPLICA, |ctx| {
+            ctx.replication.as_ref().unwrap().keep_role();
+        });
+    };
+    let prefer_another_one = |ctx: &ServerContext, raft: &ironcache_server::RaftHandle| {
+        is_handing_over(ctx, raft, "another", replace);
+    };
+    assert_eq!(is_sent(writes, agree, ok()), all);
+    assert_eq!(is_sent(writes, nothing_has_come_of_it, ok()), all);
+    assert_eq!(is_sent(writes, prefer_another_one, ok()), "");
 }
 
 /// A primary that is about to stop gives its place to a replica first, and takes no writes after that. Its clients must
@@ -2615,10 +2688,14 @@ fn a_transaction_does_not_say_that_it_is_its_own_fault() {
 #[test]
 fn nobody_hears_the_rest_of_it_either() {
     const LENGTH: usize = 30 << 20;
-    for (has_trouble, command) in [
-        (false, "GETDEL b\r\n"),
-        (true, "GETDEL b\r\n"),
-        (true, "GET b\r\n"),
+    type Happens = fn(&ServerContext, &ironcache_server::RaftHandle);
+    let cut_off: Happens = |_, raft| raft.cut_off_for_test(true);
+    let has_given_it: Happens = |ctx, raft| is_handing_over(ctx, raft, REPLICA, replace);
+    for (command, happens, is_all) in [
+        ("GETDEL b\r\n", None, true),
+        ("GETDEL b\r\n", Some(cut_off), false),
+        ("GETDEL b\r\n", Some(has_given_it), true),
+        ("GET b\r\n", Some(cut_off), true),
     ] {
         let (ctx, raft) = one_of_two_with_raft(PRIMARY);
         raft.cut_off_for_test(false);
@@ -2631,13 +2708,13 @@ fn nobody_hears_the_rest_of_it_either() {
             client.write_all(command.as_bytes()).await.unwrap();
             let mut sent = vec![0; 10];
             client.read_exact(&mut sent).await.unwrap();
-            raft.cut_off_for_test(has_trouble);
+            if let Some(happens) = happens {
+                happens(&ctx, &raft);
+            }
             let all = format!("${LENGTH}\r\n{long}\r\n").into_bytes();
             while sent.len() < all.len() && client.read_buf(&mut sent).await.is_ok_and(|n| n > 0) {}
             assert!(all.starts_with(&sent));
-            let is_whole = sent.len() == all.len();
-            let is_write = command.starts_with("GETDEL");
-            assert_eq!(is_whole, !(is_write && has_trouble), "{}", sent.len());
+            assert_eq!(sent.len() == all.len(), is_all, "{}", sent.len());
             drop(client);
             serving.await.unwrap();
         });

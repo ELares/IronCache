@@ -42,7 +42,7 @@ use crate::session::wait_for_all;
 pub(super) const CATCH_UP: Duration = Duration::from_secs(5);
 
 /// So long they may have to wait until the nodes have agreed. After that they hear that the cluster is down.
-pub(super) const AGREEMENT: Duration = Duration::from_secs(2);
+pub(crate) const AGREEMENT: Duration = Duration::from_secs(2);
 
 /// The replica waits for so long until it has the place, or knows why not.
 const LONGEST: Duration = Duration::from_secs(20);

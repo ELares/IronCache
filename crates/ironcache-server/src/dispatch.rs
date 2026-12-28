@@ -91,6 +91,18 @@ pub const TIMERS_PER_CYCLE: usize = 2_000;
 /// when cleanup runs).
 pub const EXPIRE_CYCLE_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);
 
+/// What has become of something that this node has written, or may have become of it ([`ServerContext::fate_of`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// Whoever has the place of this node now has it. Mostly that is this node itself.
+    Kept,
+    /// This node has handed over everything to a replica, and the others are about to agree on that. It hears in a moment
+    /// what has come of it.
+    Undecided,
+    /// Another node may have the place of this one without it.
+    MayBeLost,
+}
+
 /// Immutable, server-wide context a handler may read. It is cloned cheaply onto
 /// each shard; the dynamic per-rollup counters are passed in separately.
 ///
@@ -279,22 +291,29 @@ impl ServerContext {
         self.has_no_contact() || self.has_successor()
     }
 
-    /// Whether something may be lost of what this node has written in the role with this number
-    /// ([`SlotMap::role_number`]): another node has its place now, or may have it without its knowledge. But nothing is, if
-    /// that is the one to which it has handed over everything.
+    /// What has become of what this node has written in the role with this number ([`SlotMap::role_number`]).
     #[must_use]
-    pub fn may_have_lost(&self, role: u64) -> bool {
+    pub fn fate_of(&self, role: u64) -> Fate {
+        let replication = self.replication.as_ref();
+        let successor = || replication.and_then(|replication| replication.successor(role));
         // Once it is in contact again, it has heard of what the others have decided. So the role comes last.
         if self.has_no_contact() {
-            return true;
+            return if successor().is_some() {
+                Fate::Undecided
+            } else {
+                Fate::MayBeLost
+            };
         }
         if self.role_number() == Some(role) {
-            return false;
+            return Fate::Kept;
         }
         let primary = self.cluster.as_ref().and_then(|map| map.my_primary());
-        let replication = self.replication.as_ref();
-        let successor = replication.and_then(|replication| replication.successor(role));
-        successor.is_none_or(|successor| primary.is_none_or(|its| *its.id != *successor))
+        let has_it = |successor: Arc<str>| primary.is_some_and(|its| *its.id == *successor);
+        if successor().is_some_and(has_it) {
+            Fate::Kept
+        } else {
+            Fate::MayBeLost
+        }
     }
 
     /// Whether this node has something to lose, and can't hear of it.
