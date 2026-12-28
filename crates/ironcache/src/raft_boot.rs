@@ -28,21 +28,13 @@
 //! shared-nothing shape the rest of the runtime uses (ADR-0002). All time / randomness it needs
 //! is read through the `SystemEnv` seam INSIDE the adapter (ADR-0003); this module reads none.
 //!
-//! NODE-ID SCHEME / FRESH-CLUSTER-ONLY POSTURE (F1): a `NodeId` is derived from the announce id's
-//! TOP 64 bits ([`node_id_from_announce`]), which is STABLE independent of a node's position in the
-//! topology -- a requirement for runtime `CLUSTER MEET` (a joiner and the leader must agree on the
-//! `NodeId` from the announce id alone). An EARLIER build derived the `NodeId` from a node's
-//! id-SORTED position instead. These two schemes are INCOMPATIBLE: an in-place upgrade onto a node
-//! that already persisted committed Raft state (`<data_dir>/ironcache-raft-<port>.log` + its `.cfg`
-//! baseline) under the old scheme would, on restart, recompute ids that no longer match the
-//! persisted committed config -- the node would not be in its OWN committed voter set, causing
-//! permanent quorum loss / a silent split brain. To make that impossible, raft-mode is
-//! FRESH-CLUSTER-ONLY across the scheme change: [`scheme_mismatch_error`] detects the mismatch at
-//! boot (the recovered committed config is non-empty yet DISJOINT from the topology-derived id set)
-//! and REFUSES to boot with an actionable error. An operator upgrading an existing cluster must
-//! start fresh (remove the log + sidecars) or migrate the persisted state.
+//! A [`NodeId`] is made of the first 16 digits of a node's id ([`node_id_from_announce`]), wherever the node is in the
+//! topology: a node that joins a cluster and the one that lets it in have to come to the same one, and know nothing but the id.
+//! So a node has to keep its id. If its log knows none of the nodes in the topology, the node does not start
+//! ([`claim_log`]): it would not belong to its own cluster.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -50,7 +42,7 @@ use std::time::Duration;
 use ironcache_clusterbus::{ClusterSecurity, PeerEndpoint};
 use ironcache_config::{ClusterMode, ClusterTopology, Config, TlsMode};
 use ironcache_env::SystemEnv;
-use ironcache_raft::{NodeId, RaftConfig, RaftNode, RaftStorage};
+use ironcache_raft::{NodeId, RaftConfig, RaftNode, RaftStorage, StateMachine};
 use ironcache_raft_net::{
     Address, ConfigSm, FileStorage, IsAtWork, NodeHandle, RaftClusterBusNode, RaftHandle,
     run_listener_secure,
@@ -60,14 +52,8 @@ use ironcache_runtime::{Judgement, TokioRuntime, judge_cluster_certificate};
 
 pub use ironcache_clusterbus::bus_port;
 
-/// The durable Raft-log path for a node, keyed by its cluster-bus `port` so co-located nodes do
-/// not share a log. When `data_dir` is `Some`, the log lives at
-/// `<data_dir>/ironcache-raft-<port>.log` (durable across a reboot that clears the OS temp dir).
-/// When `None` (the default), it lives at `<temp>/ironcache-raft-<port>.log`, the byte-unchanged
-/// pre-existing behavior. This is a PURE function (it computes a path, it does NOT create the
-/// directory or touch the file); the caller creates the `data_dir` directory beside opening the
-/// storage so an IO error degrades safely. Reading the OS temp dir is allowed by the determinism
-/// invariant (which forbids only clocks/entropy, not path reads).
+/// Where a node has the log of its cluster: in its `data_dir`, or else in the system's folder for temporary files, which all
+/// servers of the machine share. So the port of its cluster bus is in the name.
 #[must_use]
 pub fn raft_log_path(data_dir: Option<&Path>, port: u16) -> PathBuf {
     let file = format!("ironcache-raft-{port}.log");
@@ -77,10 +63,111 @@ pub fn raft_log_path(data_dir: Option<&Path>, port: u16) -> PathBuf {
     }
 }
 
-/// A FATAL raft-mode boot error: a condition under which a node must REFUSE to boot rather than
-/// silently join (or split-brain) the cluster (F1, the node-id-scheme guard), or run without being
-/// a part of it: its port is in use, or it can't open its log. The control-plane
-/// thread surfaces it back over the handle channel; `spawn_control_plane*` turn it into an
+/// Why a node can't start with the log at `path`.
+fn no_good(path: &Path, why: impl std::fmt::Display) -> BootError {
+    BootError(format!("the cluster's log in '{}': {why}", path.display()))
+}
+
+/// Open the log of the node `me`, whose cluster bus has this port. If there is none, the node is new, or has lost it.
+fn open_log(data_dir: Option<&Path>, port: u16, me: NodeId) -> Result<FileStorage, BootError> {
+    let path = raft_log_path(data_dir, port);
+    if let Some(dir) = data_dir {
+        let was = std::fs::create_dir_all(dir).and_then(|()| earlier_log(dir, &path));
+        if let Some(was) = was.map_err(|why| no_good(&path, why))? {
+            // A part of its files may have the new name already, so it can't be opened yet.
+            let owner = FileStorage::owner_of(&was).map_err(|why| no_good(&was, why))?;
+            check_owner(owner, me, &was)?;
+            tracing::info!(
+                was = %was.display(),
+                is = %path.display(),
+                "ironcache: this node had another port the last time, so the log of its cluster gets another name"
+            );
+            FileStorage::rename(&was, &path).map_err(|why| no_good(&was, why))?;
+        }
+    }
+    let log = FileStorage::open(&path).map_err(|why| no_good(&path, why))?;
+    check_owner(log.owner(), me, &path)?;
+    Ok(log)
+}
+
+/// The log at `path` must not be that of another node than `me`. What that one has told the others does not hold for this one,
+/// and they count on what this one has told them.
+fn check_owner(owner: Option<NodeId>, me: NodeId, path: &Path) -> Result<(), BootError> {
+    let Some(NodeId(owner)) = owner.filter(|&owner| owner != me) else {
+        return Ok(());
+    };
+    let why = format!(
+        "it is that of another node, whose id begins with {owner:016x}, and this one's begins with {:016x}. Has this server got \
+         the data_dir of that node, or another id (cluster_announce_id) than before? It has to keep both",
+        me.0
+    );
+    Err(no_good(path, why))
+}
+
+/// From now on, the log of this node says whose it is. If an older version has written it, it does not do so yet.
+///
+/// But then it may be that of another cluster, and the node can't start with it. In its configuration, some of the other nodes
+/// may be missing, and some may be wrong, but not all of them, since the node itself is among them.
+fn claim_log<M: StateMachine>(
+    raft: &mut RaftNode<FileStorage, M>,
+    in_topology: &BTreeSet<NodeId>,
+) -> Result<(), BootError> {
+    let (me, path) = (raft.id(), raft.storage().path().to_owned());
+    let members = raft.voters().iter().chain(raft.learners());
+    if !members.clone().any(|member| in_topology.contains(member)) {
+        let ids: Vec<_> = members.map(|NodeId(id)| format!("{id:016x}")).collect();
+        // If nothing is in it, nobody is known.
+        if !ids.is_empty() {
+            return Err(BootError(format!(
+                "the cluster's log in '{}' belongs to other nodes than those in cluster_topology. Their ids begin with {}. \
+                 Has this server got the data_dir of another one, or do the nodes have other ids than before? They have to \
+                 keep both. Only if this is to be a new cluster, move that file out of the data_dir, with its .snap and .cfg \
+                 if it has these",
+                path.display(),
+                ids.join(", ")
+            )));
+        }
+    }
+    let log = raft.storage_mut();
+    if log.owner().is_none() {
+        log.set_owner(me).map_err(|why| no_good(&path, why))?;
+    }
+    Ok(())
+}
+
+/// The log of this node, if it does not have the name `path` yet, but one with the port that the node had the last time.
+///
+/// Nobody else has files in the `data_dir` of a server ([`crate::data_dir`]), so the log in there can only be its own. Without
+/// it, the node would have to ask the others what it has told them. And if all of them had other ports now, none of them would
+/// know, and they would begin a new cluster.
+fn earlier_log(dir: &Path, path: &Path) -> io::Result<Option<PathBuf>> {
+    if path.exists() {
+        return Ok(None);
+    }
+    let mut logs = Vec::new();
+    for file in dir.read_dir()? {
+        let Ok(name) = file?.file_name().into_string() else {
+            continue;
+        };
+        let port = name.strip_prefix("ironcache-raft-");
+        let port = port.and_then(|port| port.strip_suffix(".log"));
+        if port.is_some_and(|port| port.parse::<u16>().is_ok()) {
+            logs.push(name);
+        }
+    }
+    logs.sort();
+    if logs.len() > 1 {
+        return Err(io::Error::other(format!(
+            "there is no such file, but more than one that this node may have had with another port: {}. Keep the one that was \
+             written last, and move the others out of this folder, each with its .snap and .cfg if it has these",
+            logs.join(", ")
+        )));
+    }
+    Ok(logs.pop().map(|name| dir.join(name)))
+}
+
+/// Why a node can't start as a part of its cluster: its port is in use, or it can't open its log, or that is the one of another
+/// cluster. The control-plane thread surfaces it back over the handle channel; `spawn_control_plane*` turn it into an
 /// `Err(BootError)` so `run_server` aborts boot with a clear, actionable operator message.
 #[derive(Debug)]
 pub struct BootError(pub String);
@@ -94,8 +181,7 @@ impl std::fmt::Display for BootError {
 impl std::error::Error for BootError {}
 
 /// What the control-plane thread hands back to the spawning thread: either the live `NodeHandle`
-/// (boot proceeded) or a [`BootError`] (a fatal pre-flight refusal, e.g. the F1 node-id-scheme
-/// mismatch detected after recovering the persisted config).
+/// (boot proceeded) or why the node can't start.
 type BootResult = Result<NodeHandle, BootError>;
 
 /// Derive a stable `NodeId(u64)` DETERMINISTICALLY from a node's 40-hex announce id
@@ -239,11 +325,7 @@ pub fn check_own_certificate(config: &Config) -> Result<Option<String>, BootErro
 /// # Errors
 ///
 /// Returns [`BootError`] when the port for the other nodes is in use, when the files for `cluster_tls` or the log can't
-/// be read, and when this node has persisted Raft state whose committed voter/learner set
-/// is DISJOINT from the voter set this build derives from `cluster_topology` (the F1 node-id-scheme
-/// mismatch: an in-place upgrade across the sorted-position -> announce-id-derived `NodeId` change).
-/// Raft-mode is FRESH-CLUSTER-ONLY across that change; the error tells the operator to start fresh
-/// or migrate.
+/// be read, and when none of the nodes of `cluster_topology` is in the log.
 ///
 /// # Panics
 ///
@@ -266,8 +348,7 @@ pub fn spawn_control_plane(
 ///
 /// # Errors
 ///
-/// Returns [`BootError`] under the same F1 node-id-scheme mismatch [`spawn_control_plane`]
-/// documents (a previously-persisted node restarting under the new id scheme).
+/// The same as for [`spawn_control_plane`].
 ///
 /// # Panics
 ///
@@ -300,11 +381,7 @@ fn spawn_control_plane_inner(
     let self_node_id = *id_map
         .get(self_id)
         .expect("self announce id must be present in the topology (validated at boot)");
-    // The FULL set of node ids THIS BUILD derives from the topology under the CURRENT (announce-id)
-    // scheme -- every topology node, INCLUDING self, regardless of `joining`. This is the reference
-    // the F1 boot guard compares the persisted committed config against: a same-scheme restart keeps
-    // its surviving ids inside this set (they overlap), while a scheme CHANGE makes the persisted set
-    // fully disjoint from it.
+    // All of them, also this one, and also if it joins.
     let topology_node_ids: BTreeSet<NodeId> = id_map.values().copied().collect();
 
     // (1b) Peer cluster-bus endpoints: every OTHER node id -> the [`PeerEndpoint`] (host +
@@ -353,14 +430,8 @@ fn spawn_control_plane_inner(
     let listener = bind_exclusive_std(address)
         .map_err(|e| BootError(format!("the port for the other nodes of the cluster: {e}")))?;
 
-    // (3) The durable storage path: <data_dir>/ironcache-raft-<bus-port>.log when a `data_dir` is
-    // configured (durable across a reboot that clears /tmp), else <temp>/ironcache-raft-<bus-port>.log
-    // (the byte-unchanged default). Either way it is keyed by the BUS port so co-located test nodes
-    // do not share a log. It is the port in the topology, as it always was: with another name, the node
-    // would not find its log again. An OS path read / dir create is allowed by the determinism invariant
-    // (which forbids only clocks/entropy); the directory is created on the control-plane thread
-    // beside FileStorage::open.
-    let storage_path = raft_log_path(config.data_dir.as_deref(), bus_port(own.1));
+    // (3) The log. The port in its name is the one in the topology, as it always was.
+    let data_dir = config.data_dir.clone();
 
     // The PRODUCTION RaftConfig: the engine's own default `snapshot_threshold` is 0 (compaction
     // OFF, so the determinism sweep + direct-`RaftConfig` tests stay byte-identical), but a real
@@ -391,7 +462,7 @@ fn spawn_control_plane_inner(
 
     // Build the engine + adapter + handle on the spawned control-plane thread (the engine and its
     // FileStorage / PeerConns are !Send, so they must be constructed where they live). Hand a
-    // BootResult (the Send NodeHandle, or a fatal F1 BootError) back over a std mpsc, mirroring the
+    // BootResult (the Send NodeHandle, or a BootError) back over a std mpsc, mirroring the
     // HA-4a loopback proof's spawn pattern.
     let (handle_tx, handle_rx) = std::sync::mpsc::channel::<BootResult>();
     let outcomes = state.outcomes();
@@ -410,7 +481,7 @@ fn spawn_control_plane_inner(
                 is_at_work,
             };
             let ended =
-                run_control_plane_thread(params, peers, listener, &storage_path, state, &handle_tx);
+                run_control_plane_thread(params, peers, listener, data_dir, state, &handle_tx);
             if let Err(why) = ended {
                 let _ = handle_tx.send(Err(why));
             }
@@ -418,8 +489,7 @@ fn spawn_control_plane_inner(
         .expect("spawn the raft control-plane thread");
 
     // Wait for the thread to publish its BootResult (it does so as the first thing on the runtime,
-    // right after recovering the persisted config and running the F1 scheme guard). A
-    // received Err is surfaced to run_server so boot aborts cleanly.
+    // right after it has looked into its log). A received Err is surfaced to run_server so boot aborts cleanly.
     let handle = handle_rx
         .recv()
         .expect("the raft control-plane thread must hand back its BootResult")?;
@@ -439,10 +509,7 @@ struct ControlPlaneParams {
     own: Address,
     /// Whether this node joins a cluster that is there already.
     joining: bool,
-    /// The FULL set of node ids the topology derives under the CURRENT id scheme (every topology
-    /// node, including self). The F1 boot guard compares the RECOVERED persisted committed config
-    /// against this: disjointness means the persisted state was written under a different node-id
-    /// scheme (an in-place upgrade hazard), so the node must refuse to boot.
+    /// All nodes of the topology, also this one.
     topology_node_ids: BTreeSet<NodeId>,
     raft_config: RaftConfig,
     /// The optional intra-cluster transport SECURITY (PROD-3): the TLS connector + acceptor + shared
@@ -492,7 +559,7 @@ fn run_control_plane_thread(
     params: ControlPlaneParams,
     peers: BTreeMap<NodeId, PeerEndpoint>,
     listener: std::net::TcpListener,
-    storage_path: &Path,
+    data_dir: Option<PathBuf>,
     state: ConfigSm,
     handle_tx: &std::sync::mpsc::Sender<BootResult>,
 ) -> Result<(), BootError> {
@@ -516,50 +583,18 @@ fn run_control_plane_thread(
         let listener = tokio::net::TcpListener::from_std(listener)
             .map_err(|e| BootError(format!("the port for the other nodes of the cluster: {e}")))?;
 
-        // Durable, fsync-backed storage; replays any prior log on restart (HA-4b). With the default
-        // (temp-dir) path the directory is there already, a configured `data_dir` may be missing.
-        let open = || {
-            storage_path
-                .parent()
-                .map_or(Ok(()), std::fs::create_dir_all)?;
-            FileStorage::open(storage_path)
-        };
-        let storage = open().map_err(|e| {
-            let path = storage_path.display();
-            BootError(format!("the cluster's log in '{path}': {e}"))
-        })?;
+        // It has everything that this node has told the others before.
+        let storage = open_log(data_dir.as_deref(), bus_port(own.1), self_node_id)?;
 
         // The engine: this node's id, the voters to begin with, durable storage, the PRODUCTION
         // RaftConfig (default timing + the configured non-zero compaction threshold, HA-3c), and
         // the PRODUCTION ConfigSm over the SHARED Arc<SlotMap> (also ctx.cluster). Constructing it
         // RECOVERS the committed membership from the persisted baseline + the surviving log
-        // (`recompute_config_from_log`), so `voters()`/`learners()` below are the AUTHORITATIVE
-        // recovered config the F1 guard inspects.
+        // (`recompute_config_from_log`), so `voters()`/`learners()` below are those of the log.
         let voters = voters_to_begin_with(&topology_node_ids, self_node_id, joining, &storage);
-        let raft = RaftNode::with_state_machine(self_node_id, voters, storage, raft_config, state);
-
-        // F1 NODE-ID-SCHEME GUARD: refuse to boot on an in-place upgrade onto state persisted under
-        // a DIFFERENT node-id scheme. This build derives a NodeId from the announce id's top 64 bits
-        // (stable for runtime MEET); an older build derived it from the node's sorted position in the
-        // topology. If a node restarts with persisted committed state from the OLD scheme, every
-        // recovered id refers to a node that NO LONGER EXISTS under the new scheme -- the node would
-        // not be in its own committed voter set -> permanent quorum loss / silent split brain. We
-        // detect that as DISJOINTNESS: if the RECOVERED committed config (voters + learners) is
-        // non-empty yet shares NO id with the set this build derives from the topology, the schemes
-        // differ. A legitimate same-scheme restart -- even after a MEET/FORGET churned membership --
-        // keeps the surviving nodes' derived ids inside the topology set, so they OVERLAP and this
-        // never false-positives. A fresh node (empty recovered config) is inert. Raft-mode is
-        // therefore FRESH-CLUSTER-ONLY across this id-scheme change (documented in the module header,
-        // CONTROL_PLANE.md, and SHUTDOWN.md): start fresh, or migrate the persisted state.
-        if let Some(err) = scheme_mismatch_error(
-            raft.voters(),
-            raft.learners(),
-            &topology_node_ids,
-            storage_path,
-        ) {
-            // Do NOT proceed to form Raft on incompatible state.
-            return Err(err);
-        }
+        let mut raft =
+            RaftNode::with_state_machine(self_node_id, voters, storage, raft_config, state);
+        claim_log(&mut raft, &topology_node_ids)?;
 
         let runtime = TokioRuntime::new();
         // SECURITY (PROD-3): the SAME handle drives the dial (new_secure) and the listener
@@ -609,65 +644,11 @@ pub(crate) fn is_always_here(host: &str) -> bool {
     host == "localhost" || host.parse().is_ok_and(is_here)
 }
 
-/// The F1 node-id-scheme guard (PURE, so it is unit-tested directly): given the RECOVERED committed
-/// membership (`recovered_voters` + `recovered_learners`, what the persisted baseline + surviving log
-/// imply) and the set of node ids THIS BUILD derives from the topology (`topology_node_ids`), return
-/// `Some(BootError)` when they are INCOMPATIBLE and the node must refuse to boot, or `None` when boot
-/// is safe.
-///
-/// The check is DISJOINTNESS: a mismatch is flagged iff the recovered set is NON-EMPTY and shares NO
-/// id with the topology set. The rationale (F1):
-///   * A FRESH node recovers an empty config -> `None` (nothing persisted, no hazard).
-///   * A SAME-SCHEME restart keeps every surviving node's derived id inside the topology set, so the
-///     recovered set OVERLAPS it -> `None`. This holds even after a legitimate MEET/FORGET churn: the
-///     survivors keep their announce-id-derived ids, which the topology still lists, so there is
-///     always at least one shared id.
-///   * A SCHEME CHANGE (the in-place upgrade from sorted-position ids to announce-id-derived ids)
-///     makes EVERY recovered id refer to a node that does not exist under the new scheme, so the
-///     recovered set is fully DISJOINT from the topology set -> `Some(BootError)`. Booting anyway
-///     would leave the node out of its own committed voter set: permanent quorum loss / silent split
-///     brain. Refusing with a clear, actionable error is the safe outcome.
-///
-/// `storage_path` is only used to make the error message point the operator at the exact files to
-/// remove (or migrate) for a fresh start.
-fn scheme_mismatch_error(
-    recovered_voters: &BTreeSet<NodeId>,
-    recovered_learners: &BTreeSet<NodeId>,
-    topology_node_ids: &BTreeSet<NodeId>,
-    storage_path: &Path,
-) -> Option<BootError> {
-    // The recovered committed config is voters + learners; an empty union means nothing was
-    // persisted (a fresh node), which is always safe.
-    let recovered_nonempty = !recovered_voters.is_empty() || !recovered_learners.is_empty();
-    if !recovered_nonempty {
-        return None;
-    }
-    // Disjoint iff NO recovered id appears in the topology set. (Disjoint with an empty topology set
-    // would be vacuously true, but Config::validate guarantees a non-empty raft topology, so the
-    // topology set is non-empty here; the disjointness therefore genuinely means a scheme change.)
-    let overlaps = recovered_voters
-        .iter()
-        .chain(recovered_learners.iter())
-        .any(|id| topology_node_ids.contains(id));
-    if overlaps {
-        return None;
-    }
-    // The log path is `<dir>/ironcache-raft-<port>.log`; its sidecars are `<log>.snap` (the snapshot)
-    // and, of an older version, `<log>.cfg` (who the members are). Name all three so the operator knows
-    // precisely what to remove for a fresh start.
-    let log = storage_path.display();
-    Some(BootError(format!(
-        "persisted raft state at {log} uses an incompatible node-id scheme; this build derives \
-         node ids from cluster_announce_id. Start a FRESH cluster (remove {log}, {log}.cfg, and \
-         any {log}.snap) or migrate the persisted state."
-    )))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ironcache_config::{ClusterNode, ClusterTopology};
-    use ironcache_raft::{EntryPayload, LogEntry, MemStorage};
+    use ironcache_raft::{EntryPayload, LogEntry, MemStorage, Members, SnapshotMeta};
 
     #[test]
     fn a_node_looks_at_its_own_certificate_before_it_shows_it_to_others() {
@@ -839,169 +820,128 @@ mod tests {
         );
     }
 
-    /// F1: the node-id-scheme guard PASSES (returns `None`) for a FRESH node. With nothing
-    /// persisted (an empty recovered config), there is no scheme to mismatch, so boot proceeds.
-    #[test]
-    fn scheme_guard_passes_when_recovered_config_is_empty() {
-        let topology = ids(&[0x1111, 0x2222, 0x3333]);
-        let path = Path::new("/var/lib/ironcache/ironcache-raft-17000.log");
-        assert!(
-            scheme_mismatch_error(&BTreeSet::new(), &BTreeSet::new(), &topology, path).is_none()
-        );
+    /// Opens the log of the node 1, and returns its term, or why that is not possible.
+    fn term_in(dir: Option<&Path>, port: u16) -> Result<u64, String> {
+        let log = open_log(dir, port, NodeId(1)).map_err(|why| why.to_string())?;
+        assert_eq!(log.path(), raft_log_path(dir, port));
+        Ok(log.current_term())
     }
 
-    /// F1: the guard PASSES for a SAME-SCHEME restart -- the recovered committed config shares its
-    /// ids with the topology set (the survivors keep their announce-id-derived ids), so it overlaps
-    /// and boot proceeds. Holds even after a legitimate MEET/FORGET churn (the recovered set need
-    /// not equal the topology set; one shared id is enough to prove the same scheme).
     #[test]
-    fn scheme_guard_passes_when_recovered_overlaps_topology() {
-        let topology = ids(&[0x1111, 0x2222, 0x3333]);
-        let path = Path::new("/var/lib/ironcache/ironcache-raft-17000.log");
-        // Exact match.
-        assert!(
-            scheme_mismatch_error(
-                &ids(&[0x1111, 0x2222, 0x3333]),
-                &BTreeSet::new(),
-                &topology,
-                path
-            )
-            .is_none()
-        );
-        // A subset (a node was FORGOTten since the snapshot): still overlaps.
-        assert!(
-            scheme_mismatch_error(&ids(&[0x1111]), &BTreeSet::new(), &topology, path).is_none()
-        );
-        // A recovered learner that overlaps the topology also proves the same scheme.
-        assert!(
-            scheme_mismatch_error(&BTreeSet::new(), &ids(&[0x2222]), &topology, path).is_none()
-        );
-        // A churned set that adds a not-yet-in-topology id (a MEET'd node) but still shares one id.
-        assert!(
-            scheme_mismatch_error(&ids(&[0x1111, 0x9999]), &BTreeSet::new(), &topology, path)
-                .is_none()
-        );
-    }
-
-    /// F1: the guard REFUSES (returns the actionable `BootError`) when the recovered committed
-    /// config is non-empty yet DISJOINT from the topology set -- the in-place-upgrade hazard (the
-    /// persisted ids were written under the OLD sorted-position scheme, so they refer to nodes that
-    /// do not exist under the new announce-id scheme). The error names the files to remove.
-    #[test]
-    fn scheme_guard_refuses_on_disjoint_old_scheme_ids() {
-        // The NEW scheme derives the announce-id-top-64-bit ids; an OLD-scheme persisted config used
-        // sorted-position ids 0/1/2, which share NOTHING with the new set.
-        let topology = ids(&[
-            0x1111_1111_1111_1111,
-            0x2222_2222_2222_2222,
-            0x3333_3333_3333_3333,
-        ]);
-        let old_scheme = ids(&[0, 1, 2]);
-        let path = Path::new("/var/lib/ironcache/ironcache-raft-17000.log");
-        let err = scheme_mismatch_error(&old_scheme, &BTreeSet::new(), &topology, path)
-            .expect("disjoint old-scheme ids must refuse boot");
-        let msg = err.to_string();
-        assert!(msg.contains("incompatible node-id scheme"), "got {msg:?}");
-        assert!(msg.contains("cluster_announce_id"), "got {msg:?}");
-        // The message points the operator at the exact files (log + .cfg + .snap sidecars).
-        assert!(msg.contains("ironcache-raft-17000.log"), "got {msg:?}");
-        assert!(msg.contains(".cfg"), "got {msg:?}");
-        assert!(msg.contains(".snap"), "got {msg:?}");
-
-        // A disjoint set held purely as LEARNERS is the same hazard and also refuses.
-        assert!(scheme_mismatch_error(&BTreeSet::new(), &old_scheme, &topology, path).is_some());
-    }
-
-    /// F1 END-TO-END: persist a snapshot with OLD-scheme ids via `FileStorage`, then recover it
-    /// through a real `RaftNode` (exactly the boot path), and confirm the recovered `voters()` feed
-    /// the guard to a REFUSAL -- proving the wiring (persisted baseline -> recovered config -> guard)
-    /// matches, not just the pure decision. A FRESH log over the same path then boots fine.
-    #[test]
-    fn scheme_guard_refuses_recovered_filestorage_baseline() {
-        use ironcache_raft::{Members, RaftConfig, RaftStorage, SnapshotMeta};
-        use ironcache_raft_net::FileStorage;
-
-        // A unique temp log path so the test is hermetic and does not collide with a real node.
-        let unique = format!(
-            "ironcache-raft-f1-test-{}-{:?}.log",
-            std::process::id(),
-            std::thread::current().id()
-        );
-        let log_path = std::env::temp_dir().join(unique);
-        let snap_path = {
-            let mut p = log_path.clone().into_os_string();
-            p.push(".snap");
-            PathBuf::from(p)
+    fn a_node_with_another_port_finds_its_log() {
+        let dir = std::env::temp_dir().join(format!("ic-raft-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(format!("ironcache-raft-{name}"));
+        // In this log, the node has reached this term.
+        let write = |port: &str, term| {
+            let mut log = FileStorage::open(path(&format!("{port}.log"))).unwrap();
+            log.set_current_term(term);
         };
-        // Clean any leftover from a prior run.
-        let _ = std::fs::remove_file(&log_path);
-        let _ = std::fs::remove_file(&snap_path);
+        // A new node has none, whatever else there is.
+        for name in ["17001.log.snap", "17001.log.old", "old.log", "170010.log"] {
+            std::fs::write(path(name), "").unwrap();
+        }
+        assert_eq!(term_in(Some(&dir), 17_003), Ok(0));
+        std::fs::remove_file(path("17003.log")).unwrap();
+        std::fs::remove_file(path("17001.log.snap")).unwrap();
 
-        // The NEW-scheme topology and the OLD-scheme persisted ids (disjoint).
-        let topology = ids(&[
-            0x1111_1111_1111_1111,
-            0x2222_2222_2222_2222,
-            0x3333_3333_3333_3333,
-        ]);
-        let old_scheme = ids(&[0, 1, 2]);
+        // An older version has written it, so it does not say whose it is.
+        write("17001", 5);
+        for port in [17_003, 17_004, 17_004] {
+            assert_eq!(term_in(Some(&dir), port), Ok(5));
+        }
+        assert!(!path("17001.log").exists() && !path("17003.log").exists());
 
-        // (1) Persist a snapshot in which the members have OLD-scheme ids.
-        {
-            let mut storage = FileStorage::open(&log_path).expect("open file storage");
+        // As long as there is one with the right name, no other one counts.
+        write("17001", 4);
+        assert_eq!(term_in(Some(&dir), 17_004), Ok(5));
+        // Now it does, but nobody can tell which of them is the right one.
+        let why = term_in(Some(&dir), 17_002).unwrap_err();
+        let both = "with another port: ironcache-raft-17001.log, ironcache-raft-17004.log. Keep";
+        assert!(why.contains(both), "{why}");
+        assert!(!path("17002.log").exists());
+        std::fs::remove_file(path("17001.log")).unwrap();
+
+        // The machine went down when only a part of its files had the new name.
+        let mut log = FileStorage::open(path("17004.log")).unwrap();
+        let noop = |index| LogEntry {
+            term: 5,
+            index,
+            payload: EntryPayload::Noop,
+        };
+        log.append(noop(1));
+        log.append(noop(2));
+        let meta = SnapshotMeta {
+            last_included_index: 1,
+            last_included_term: 5,
+        };
+        log.save_snapshot(meta, &Members::of(ids(&[1])), b"");
+        log.compact_to(1);
+        std::fs::rename(path("17004.log.snap"), path("17003.log.snap")).unwrap();
+        assert_eq!(term_in(Some(&dir), 17_003), Ok(5));
+        assert_eq!(term_in(Some(&dir), 17_004), Ok(5));
+
+        // Whatever port it has, it does not take the log of another node.
+        let mut log = FileStorage::open(path("17004.log")).unwrap();
+        log.set_owner(NodeId(2)).unwrap();
+        for port in [17_004, 17_005] {
+            let why = term_in(Some(&dir), port).unwrap_err();
+            let expected = "17004.log': it is that of another node, whose id begins with 0000000000000002, and";
+            assert!(why.contains(expected), "{why}");
+        }
+        assert!(path("17004.log").exists() && !path("17005.log").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Without a `data_dir`, the log is among those of others.
+        let port = ironcache_runtime::test_ports::free_ports_in_a_row(2);
+        let of_another = raft_log_path(None, port + 1);
+        std::fs::write(&of_another, "the log of another one").unwrap();
+        assert_eq!(term_in(None, port), Ok(0));
+        assert!(of_another.exists());
+        for file in [raft_log_path(None, port), of_another] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+
+    /// Opens the log of the node 0x1111, in which these are the `members`. If there are none, it is new.
+    fn node_with(dir: &Path, members: &[u64]) -> RaftNode<FileStorage> {
+        let open = || open_log(Some(dir), 17_001, NodeId(0x1111)).unwrap();
+        let mut storage = open();
+        if !members.is_empty() {
             let meta = SnapshotMeta {
                 last_included_index: 1,
                 last_included_term: 1,
             };
             storage.set_current_term(1);
-            storage.save_snapshot(meta, &Members::of(old_scheme.clone()), b"");
+            storage.save_snapshot(meta, &Members::of(ids(members)), b"");
+            storage = open();
         }
+        RaftNode::new(NodeId(0x1111), ids(&[]), storage, RaftConfig::default())
+    }
 
-        // (2) Recover it through a real RaftNode (the boot path). The constructor seeds its config
-        // from the persisted baseline (the constructor `voters` arg is only a fallback), so the
-        // recovered voters are the OLD-scheme ids.
-        let recovered = {
-            let storage = FileStorage::open(&log_path).expect("reopen file storage");
-            // The constructor voter set is a fresh placeholder; the baseline overrides it.
-            let node = ironcache_raft::RaftNode::new(
-                NodeId(0x1111_1111_1111_1111),
-                ids(&[0x1111_1111_1111_1111]),
-                storage,
-                RaftConfig::default(),
-            );
-            (node.voters().clone(), node.learners().clone())
+    #[test]
+    fn a_node_does_not_start_with_the_log_of_another_cluster() {
+        let dir = std::env::temp_dir().join(format!("ic-raft-other-{}", std::process::id()));
+        let in_topology = ids(&[0x1111, 0x2222, 0x3333]);
+        let claim = |members: &[u64]| {
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut raft = node_with(&dir, members);
+            let claimed = claim_log(&mut raft, &in_topology);
+            (raft.storage().owner(), claimed)
         };
-        assert_eq!(
-            recovered.0, old_scheme,
-            "the baseline must drive the recovered voters"
-        );
-
-        // (3) The guard refuses on the recovered (disjoint) config.
-        assert!(
-            scheme_mismatch_error(&recovered.0, &recovered.1, &topology, &log_path).is_some(),
-            "a recovered old-scheme baseline must refuse boot"
-        );
-
-        // (4) A FRESH log (baseline removed) recovers an empty config -> boot proceeds.
-        let _ = std::fs::remove_file(&snap_path);
-        let _ = std::fs::remove_file(&log_path);
-        {
-            let storage = FileStorage::open(&log_path).expect("fresh file storage");
-            let node = ironcache_raft::RaftNode::new(
-                NodeId(0x1111_1111_1111_1111),
-                ids(&[0x1111_1111_1111_1111]),
-                storage,
-                RaftConfig::default(),
-            );
-            // A fresh node's recovered config is the constructor voter set (in-topology), which
-            // overlaps -> the guard passes.
-            assert!(
-                scheme_mismatch_error(node.voters(), node.learners(), &topology, &log_path)
-                    .is_none()
-            );
+        // It is new, or all is as before, or some have left the cluster, or somebody has joined it.
+        for members in [&[][..], &[0x1111, 0x2222, 0x3333], &[0x2222], &[1, 0x3333]] {
+            let (owner, claimed) = claim(members);
+            assert!(claimed.is_ok(), "{members:?}");
+            assert_eq!(owner, Some(NodeId(0x1111)), "{members:?}");
         }
-
-        // Cleanup.
-        let _ = std::fs::remove_file(&log_path);
-        let _ = std::fs::remove_file(&snap_path);
+        // It knows none of them. The node that it belongs to has to be able to go on with it.
+        let (owner, claimed) = claim(&[1, 2]);
+        assert_eq!(owner, None);
+        let why = claimed.unwrap_err().to_string();
+        assert!(why.contains("ironcache-raft-17001.log'"), "{why}");
+        let members = "begin with 0000000000000001, 0000000000000002.";
+        assert!(why.contains(members), "{why}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

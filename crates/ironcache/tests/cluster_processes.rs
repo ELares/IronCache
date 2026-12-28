@@ -735,12 +735,74 @@ fn a_node_without_a_log_is_found_where_it_is_now() {
         let number = number_of(&cluster, 0).await;
         cluster.nodes[2].stop();
         cluster.moves(2);
+        cluster.loses_its_log(2);
         cluster.nodes[2].start();
         cluster
             .until("0 has 0-8191, 1 has 8192-16383, 2 has nothing")
             .await;
         until_it_counts(&cluster, 2, 3).await;
         assert_eq!(number_of(&cluster, 2).await, number);
+    });
+}
+
+/// The others count on what a node has told them, and that is in its own log.
+#[test]
+fn a_node_does_not_go_on_with_the_log_of_another_one() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("mixed-up", "", nodes);
+        cluster.start().await;
+        for node in [1, 2] {
+            cluster.nodes[node].stop();
+        }
+        cluster.mix_up(1, 2);
+        for (node, of) in [(1, "2222222222222222"), (2, "1111111111111111")] {
+            let said = cluster.refuses(node);
+            let why = format!("it is that of another node, whose id begins with {of}, and");
+            assert!(said.contains(&why), "{said}");
+        }
+        // Nothing has happened to it.
+        cluster.mix_up(1, 2);
+        for node in [1, 2] {
+            cluster.nodes[node].start();
+        }
+        let view = "0 has 0-8191, 1 has 8192-16383, 2 has nothing";
+        cluster.until(view).await;
+        for node in 0..3 {
+            until_it_counts(&cluster, node, 3).await;
+            assert!(!cluster.log(node).contains("gets another name"));
+        }
+    });
+}
+
+/// Their configurations only say which slots they had in the beginning.
+#[test]
+fn a_cluster_is_the_same_after_all_of_its_nodes_have_got_other_ports() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("other-ports", "", nodes);
+        cluster.start().await;
+        let number = number_of(&cluster, 0).await;
+        let moves = format!("CLUSTER SETSLOT 3300 NODE {}", id(2));
+        change(&mut cluster.nodes[0].client().await, moves).await;
+        let last_view = "0 has 0-3299 3301-8191, 1 has 8192-16383, 2 has 3300";
+        cluster.until(last_view).await;
+        assert_eq!(cluster.nodes[2].client().await.ask("SET b 1").await, "+OK");
+        for node in &mut cluster.nodes {
+            node.stop();
+        }
+        cluster.all_move();
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        cluster.until(last_view).await;
+        for node in 0..3 {
+            until_it_counts(&cluster, node, 3).await;
+            assert_eq!(number_of(&cluster, node).await, number);
+            // The cluster has agreed on the old addresses, but these are not right any more.
+            until_all_know_it_at(&cluster, "127.0.0.1", cluster.nodes[node].port).await;
+        }
+        assert_eq!(cluster.nodes[2].client().await.ask("GET b").await, "$1");
     });
 }
 
@@ -1295,8 +1357,6 @@ fn a_primary_that_does_not_find_its_replica_hears_from_it() {
         // primary does not work there.
         pass_on(bus_port(before), bus_port(cluster.nodes[1].port));
         cluster.nodes[1].start();
-        // Before it has the log of the cluster again, the others can't do without each other.
-        until_it_counts(&cluster, 1, 3).await;
         cluster.until(&led_by(0)).await;
         cluster.nodes[2].stop();
         let mut client = cluster.nodes[0].client().await;
@@ -1321,8 +1381,7 @@ fn a_primary_that_does_not_find_its_replica_hears_from_it() {
 #[test]
 fn a_node_with_the_address_of_a_dead_primary_does_not_hold_up_its_replica() {
     run(async {
-        // The one that moves has nothing of the log of the cluster any more, so there have to be enough others.
-        let nodes: [(usize, &[[u16; 2]]); 5] = [(2, ALL), (1, &[]), (1, &[]), (1, &[]), (1, &[])];
+        let nodes: [(usize, &[[u16; 2]]); 3] = [(2, ALL), (1, &[]), (1, &[])];
         let mut cluster = Processes::new("same-place", "failover_timeout_secs = 4", &nodes);
         cluster.start().await;
         let replicate = format!("CLUSTER REPLICATE {}", id(0));
@@ -1335,8 +1394,8 @@ fn a_node_with_the_address_of_a_dead_primary_does_not_hold_up_its_replica() {
         cluster.nodes[2].stop();
         cluster.takes_the_address_of(2, 0);
         cluster.nodes[2].start();
-        let taken_over = "0 copies 1, 1 has 0-16383, 2 has nothing, 3 has nothing, 4 has nothing";
-        cluster.until_one_of(1..5, &[taken_over]).await;
+        let taken_over = "0 copies 1, 1 has 0-16383, 2 has nothing";
+        cluster.until_one_of(1..3, &[taken_over]).await;
         check_all(&mut cluster.nodes[1].client().await, 0).await;
     });
 }
@@ -1348,8 +1407,7 @@ fn the_others_notice_that_a_node_has_moved() {
         let nodes: [(usize, &[[u16; 2]]); 3] = [(2, LOW), (1, HIGH), (1, &[])];
         let mut cluster = Processes::new("moved", "", &nodes);
         cluster.start().await;
-        // Without its log, each of them needs the third node, which is still where its own configuration says.
-        for node in 0..2 {
+        for node in 0..3 {
             cluster.nodes[node].stop();
             cluster.moves(node);
             cluster.nodes[node].start();

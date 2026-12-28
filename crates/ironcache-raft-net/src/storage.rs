@@ -16,8 +16,7 @@
 //! The on-disk file is the SOURCE OF TRUTH across restarts; an in-memory mirror (the
 //! same `(term, vote, Vec<LogEntry>)` shape as [`MemStorage`]) serves every READ so the
 //! hot path never touches the disk. Each persistent mutation appends exactly one record
-//! and is mirrored in memory. The six record kinds map one-to-one to the mutating
-//! [`RaftStorage`] methods:
+//! and is mirrored in memory. Each kind of record comes from one method:
 //!
 //! - [`SetTerm`](Record::SetTerm) from [`set_current_term`](RaftStorage::set_current_term)
 //! - [`SetVote`](Record::SetVote) from [`set_voted_for`](RaftStorage::set_voted_for)
@@ -26,6 +25,7 @@
 //! - [`Truncate`](Record::Truncate) from [`truncate_from`](RaftStorage::truncate_from)
 //! - [`SetCluster`](Record::SetCluster) from [`set_cluster`](RaftStorage::set_cluster)
 //! - [`SetPartial`](Record::SetPartial) from [`set_partial`](RaftStorage::set_partial)
+//! - [`SetOwner`](Record::SetOwner) from [`set_owner`](FileStorage::set_owner), which is not one of the engine's
 //!
 //! A log is never rewritten in place: a `truncate_from` is itself an APPENDED record
 //! (it shrinks the mirror's `Vec`, but the file only grows), so the file is strictly
@@ -83,6 +83,7 @@ const REC_APPEND: u8 = 3;
 const REC_TRUNCATE: u8 = 4;
 const REC_SET_CLUSTER: u8 = 5;
 const REC_SET_PARTIAL: u8 = 6;
+const REC_SET_OWNER: u8 = 7;
 
 // The fixed frame header: a u32 body length followed by a u32 CRC of the body.
 const FRAME_HEADER_LEN: usize = 8;
@@ -124,7 +125,7 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
 
 /// One persisted mutation, the unit the log appends and replay applies.
 ///
-/// Each variant corresponds to exactly one mutating [`RaftStorage`] method; replaying
+/// Each variant corresponds to exactly one mutating method; replaying
 /// the records in file order rebuilds the mirror's `(term, vote, log)` from empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Record {
@@ -141,6 +142,8 @@ enum Record {
     SetCluster(u64),
     /// `set_partial(is_partial)`: whether something may be missing here that the node has confirmed.
     SetPartial(bool),
+    /// `set_owner(node)`: this is the log of `node`.
+    SetOwner(NodeId),
 }
 
 /// Encode a record's BODY (the bytes the frame's length + CRC cover): a kind byte then
@@ -180,6 +183,10 @@ fn encode_body(record: &Record) -> Vec<u8> {
         Record::SetPartial(is_partial) => {
             out.push(REC_SET_PARTIAL);
             out.push(u8::from(*is_partial));
+        }
+        Record::SetOwner(node) => {
+            out.push(REC_SET_OWNER);
+            put_u64(&mut out, node.0);
         }
     }
     out
@@ -233,6 +240,7 @@ fn decode_body(body: &[u8]) -> Option<Record> {
         REC_TRUNCATE => Record::Truncate(cur.u64()?),
         REC_SET_CLUSTER => Record::SetCluster(cur.u64()?),
         REC_SET_PARTIAL => Record::SetPartial(cur.bool()?),
+        REC_SET_OWNER => Record::SetOwner(NodeId(cur.u64()?)),
         _ => return None,
     };
     if cur.at_end() { Some(record) } else { None }
@@ -254,6 +262,8 @@ struct Mirror {
     cluster: Option<u64>,
     /// Whether something may be missing.
     is_partial: bool,
+    /// The node whose log this is, if it says so.
+    owner: Option<NodeId>,
     log: Vec<LogEntry>,
     /// The 1-based index of `log[0]` once a compaction has dropped a prefix (Raft
     /// section 7), mirroring [`MemStorage`](ironcache_raft::MemStorage)'s `log_start`.
@@ -305,6 +315,7 @@ impl Mirror {
             Record::SetVote(vote) => self.voted_for = vote,
             Record::SetCluster(cluster) => self.cluster = Some(cluster),
             Record::SetPartial(is_partial) => self.is_partial = is_partial,
+            Record::SetOwner(node) => self.owner = Some(node),
             // FIX 1 (snapshot-aware replay): DROP an entry that is BELOW the compacted
             // start. After `save_snapshot` writes the `.snap` sidecar at index K but BEFORE
             // `compact_log_to` physically rewrites the log, a crash leaves the sidecar PLUS
@@ -459,6 +470,57 @@ impl FileStorage {
         Ok(FileStorage { file, path, mirror })
     }
 
+    /// Give the log at `from` another name, together with the files that belong to it. If the machine goes down in between, doing
+    /// the same again does the rest.
+    ///
+    /// # Errors
+    ///
+    /// If one of them can't be renamed.
+    pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        // The log comes last. So whoever finds it under its new name has everything.
+        for suffix in [OLD_MEMBERS_SUFFIX, SNAPSHOT_SUFFIX, ""] {
+            match std::fs::rename(beside(from, suffix), beside(to, suffix)) {
+                Ok(()) => fsync_dir(to),
+                // Not every log has them, or the last time it has come as far as this.
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !suffix.is_empty() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// The node whose log this is. `None`: an older version has written it, or nobody has said so yet.
+    #[must_use]
+    pub fn owner(&self) -> Option<NodeId> {
+        self.mirror.owner
+    }
+
+    /// The [`Self::owner`] of the log at `path`. The files that belong to it need not be there.
+    ///
+    /// # Errors
+    ///
+    /// If it can't be read.
+    pub fn owner_of(path: &Path) -> io::Result<Option<NodeId>> {
+        let bytes = std::fs::read(path)?;
+        let (mut at, mut owner) = (0, None);
+        while let Some(body) = body_at(&bytes, at) {
+            if let Some(Record::SetOwner(node)) = decode_body(body) {
+                owner = Some(node);
+            }
+            at += FRAME_HEADER_LEN + body.len();
+        }
+        Ok(owner)
+    }
+
+    /// This is the log of `node`, and no other node must go on with it.
+    ///
+    /// # Errors
+    ///
+    /// If that can't be written down.
+    pub fn set_owner(&mut self, node: NodeId) -> io::Result<()> {
+        self.append_record(Record::SetOwner(node))
+    }
+
     /// The path of the underlying record log (for diagnostics / tests).
     #[must_use]
     pub fn path(&self) -> &Path {
@@ -543,6 +605,7 @@ impl FileStorage {
         if self.mirror.is_partial {
             records.push(Record::SetPartial(true));
         }
+        records.extend(self.mirror.owner.map(Record::SetOwner));
         if !self.mirror.log.is_empty() {
             records.push(Record::Append(self.mirror.log.clone()));
         }
@@ -1035,6 +1098,7 @@ mod tests {
             Record::SetCluster(99),
             Record::SetPartial(false),
             Record::SetPartial(true),
+            Record::SetOwner(NodeId(5)),
         ];
         let mut buf = Vec::new();
         for r in &records {
@@ -1048,6 +1112,7 @@ mod tests {
         assert_eq!(mirror.voted_for, None);
         assert_eq!(mirror.cluster, Some(99));
         assert!(mirror.is_partial);
+        assert_eq!(mirror.owner, Some(NodeId(5)));
         assert_eq!(mirror.log.len(), 1);
         assert_eq!(mirror.log[0].index, 1);
     }
@@ -1300,14 +1365,15 @@ mod tests {
         let mut writes = vec![(0, knows.clone())];
         for _ in 0..20 {
             let next = knows.log.len() as u64 + 1;
-            let record = match random.gen_below(8) {
+            let record = match random.gen_below(9) {
                 0 => Record::SetTerm(knows.current_term + 1),
                 1 => Record::SetVote(Some(NodeId(random.next_u64()))),
                 2 => Record::Truncate(1 + random.gen_below(next)),
                 3 => Record::SetCluster(random.next_u64()),
                 4 => Record::SetPartial(!knows.is_partial),
+                5 => Record::SetOwner(NodeId(random.next_u64())),
                 kind => {
-                    let count = 1 + random.gen_below([1, 1, 12][kind as usize - 5]);
+                    let count = 1 + random.gen_below([1, 1, 12][kind as usize - 6]);
                     let mut one = |index| {
                         let mut some = vec![0; random.gen_below(2000) as usize];
                         let payload = match random.gen_below(5) {
@@ -1477,6 +1543,60 @@ mod tests {
     }
 
     #[test]
+    fn a_log_gets_another_name_with_all_that_belongs_to_it() {
+        let [from, to] =
+            ["from", "to"].map(|name| fresh_path(&format!("a_log_gets_another_name_{name}")));
+        for has_come_to in 0..=3 {
+            let mut storage = FileStorage::open(&from).unwrap();
+            storage.set_current_term(2);
+            for index in 1..=6 {
+                storage.append(LogEntry {
+                    term: 2,
+                    index,
+                    payload: EntryPayload::Noop,
+                });
+            }
+            let meta = SnapshotMeta {
+                last_included_index: 4,
+                last_included_term: 2,
+            };
+            storage.save_snapshot(meta, &members(&[1], &[]), b"state");
+            storage.compact_to(4);
+            drop(storage);
+            std::fs::write(beside(&from, OLD_MEMBERS_SUFFIX), b"of an older version").unwrap();
+            // The machine went down after so many of its files.
+            let suffixes = [OLD_MEMBERS_SUFFIX, SNAPSHOT_SUFFIX, ""];
+            for suffix in &suffixes[..has_come_to] {
+                std::fs::rename(beside(&from, suffix), beside(&to, suffix)).unwrap();
+            }
+            if !to.exists() {
+                FileStorage::rename(&from, &to).unwrap();
+            }
+            for suffix in suffixes {
+                assert!(!beside(&from, suffix).exists(), "{suffix:?}");
+                assert!(beside(&to, suffix).exists(), "{suffix:?}");
+            }
+            let storage = FileStorage::open(&to).unwrap();
+            assert_eq!(storage.load_snapshot().unwrap().1, b"state");
+            assert_eq!(storage.entries_from(1).len(), 2);
+            cleanup(&to);
+        }
+        // A log may be alone, but there has to be one.
+        drop(FileStorage::open(&from).unwrap());
+        FileStorage::rename(&from, &to).unwrap();
+        assert!(to.exists());
+        assert!(FileStorage::rename(&from, &to).is_err());
+        // If something else fails, it can be found under its old name once more.
+        FileStorage::rename(&to, &from).unwrap();
+        std::fs::write(beside(&from, SNAPSHOT_SUFFIX), "").unwrap();
+        std::fs::create_dir(beside(&to, SNAPSHOT_SUFFIX)).unwrap();
+        assert!(FileStorage::rename(&from, &to).is_err());
+        assert!(from.exists() && !to.exists());
+        std::fs::remove_dir(beside(&to, SNAPSHOT_SUFFIX)).unwrap();
+        cleanup(&from);
+    }
+
+    #[test]
     fn snapshot_save_load_and_compaction_survive_reopen() {
         // HA-3c: a FileStorage saves a snapshot, compacts the log below it, and on reopen
         // recovers the snapshot + the surviving log tail with term_at(last_included_index)
@@ -1589,6 +1709,39 @@ mod tests {
             }
         }
         assert_eq!(storage.log_start_index(), 4);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn a_log_still_says_whose_it_is_after_a_restart() {
+        let path = fresh_path("a_log_still_says_whose_it_is_after_a_restart");
+        let mut storage = FileStorage::open(&path).unwrap();
+        assert_eq!(storage.owner(), None);
+        storage.set_owner(NodeId(7)).unwrap();
+        storage.set_current_term(1);
+        storage.append(sample_entries().remove(0));
+        let meta = SnapshotMeta {
+            last_included_index: 1,
+            last_included_term: 1,
+        };
+        for _ in 0..2 {
+            assert_eq!(storage.owner(), Some(NodeId(7)));
+            storage = FileStorage::open(&path).unwrap();
+            assert_eq!(storage.owner(), Some(NodeId(7)));
+            // The file is written once more.
+            storage.save_snapshot(meta, &members(&[1, 2], &[]), b"state");
+            storage.compact_to(1);
+        }
+        let next = LogEntry {
+            term: 1,
+            index: 2,
+            payload: EntryPayload::Noop,
+        };
+        storage.append(next);
+        // Without the snapshot, the log is not complete, but it still says that.
+        std::fs::remove_file(beside(&path, SNAPSHOT_SUFFIX)).unwrap();
+        assert!(FileStorage::open(&path).is_err());
+        assert_eq!(FileStorage::owner_of(&path).unwrap(), Some(NodeId(7)));
         cleanup(&path);
     }
 

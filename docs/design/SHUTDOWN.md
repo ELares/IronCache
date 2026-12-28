@@ -123,23 +123,6 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
 - If that fails, the stop reports it with a non-zero exit code (below) rather than exiting 0 over an
   unwritten snapshot, so an orchestrator does not record a clean stop that lost data.
 
-### Raft node-id scheme: fresh-cluster-only across the in-place upgrade
-
-- A graceful stop persists the Raft committed configuration baseline + log so the
-  NEXT boot recovers the cluster's committed membership. That recovery assumes the
-  same node-id derivation scheme: a `NodeId` is derived from the cluster announce
-  id (CONTROL_PLANE.md), which is stable independent of topology position. A build
-  that derived ids from the node's sorted position instead is INCOMPATIBLE with the
-  announce-id scheme.
-- Consequently a raft-mode node restart (a rollout, a `systemctl restart`, an
-  `ironcache upgrade` #83) ACROSS that scheme change is fresh-cluster-only: the
-  next boot refuses to start if the recovered committed config is non-empty yet
-  disjoint from the topology-derived id set (the in-place-upgrade hazard, which
-  would otherwise leave the node out of its own committed voter set -> silent split
-  brain). The refusal names the files to remove (`<data_dir>/ironcache-raft-*.log`
-  plus the `.cfg` / `.snap` sidecars) for a fresh start, or the operator migrates
-  the persisted state. A same-scheme restart (the common case) recovers normally.
-
 ### Exit-code and grace-timeout contract for orchestrators
 
 - The process exits `0` only if the resolved save, if any, is durable. A save that

@@ -120,14 +120,14 @@ present, not just host RAM, so a containerized IronCache sizes itself correctly.
 
 ### Durable data directory
 
-`data_dir` (TOML key `data_dir`, env `IRONCACHE_DATA_DIR`, no CLI flag, defaulting
-to unset) names the durable directory for on-disk state. Today its only consumer is
-the raft-mode control plane, which writes its committed Raft log to
-`<data_dir>/ironcache-raft-<bus-port>.log` (keyed by the bus port so co-located
-nodes do not share a log) and creates the directory if missing. When `data_dir` is
-unset the log lives under the OS temp directory, which is writable and ephemeral but
-is NOT durable across a reboot that clears the temp dir, so a production raft node
-should set it. An empty `data_dir` is rejected at boot (a likely operator mistake).
+`data_dir` (TOML key `data_dir`, env `IRONCACHE_DATA_DIR`, no CLI flag, unset by
+default) is the folder for everything that has to survive a restart: the snapshots
+(PERSISTENCE.md), and in raft mode the log of the cluster (CONTROL_PLANE.md, "What a
+node has to keep"). The server creates the folder if it is missing, and no other
+server may use the same one. Without it, nothing is saved, and the log of the cluster
+is in the system's folder for temporary files. That is gone after a restart of
+the machine on many systems, so a raft node in production should have a `data_dir`. An
+empty `data_dir` is rejected at boot (a likely operator mistake).
 
 ### Dedicated persist core
 

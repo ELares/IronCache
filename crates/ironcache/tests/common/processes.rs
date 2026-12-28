@@ -152,8 +152,16 @@ impl Processes {
         }
     }
 
-    /// From its next start on, `node` is somewhere else. Only its own configuration says so. (So it has nothing of its log of
-    /// the cluster any more: the name of that file has the port in it.)
+    /// From their next start on, `one` has the files of `other`, and the other way round.
+    pub fn mix_up(&self, one: usize, other: usize) {
+        let [one, other, between] = [one.to_string(), other.to_string(), "between".to_owned()]
+            .map(|name| self.dir.join(name));
+        for (from, to) in [(&one, &between), (&other, &one), (&between, &other)] {
+            std::fs::rename(from, to).unwrap();
+        }
+    }
+
+    /// From its next start on, `node` is somewhere else. Only its own configuration says so.
     pub fn moves(&mut self, node: usize) {
         let config = std::fs::read_to_string(self.config(node)).unwrap();
         let (before, now) = (self.nodes[node].port, port_for_node());
@@ -161,6 +169,23 @@ impl Processes {
         assert_eq!(config.matches(&before).count(), 2);
         std::fs::write(self.config(node), config.replace(&before, &line)).unwrap();
         self.nodes[node].port = now;
+    }
+
+    /// From their next start on, all nodes are somewhere else, and all configurations say so.
+    pub fn all_move(&mut self) {
+        let mut configs: Vec<_> = (0..self.nodes.len())
+            .map(|node| std::fs::read_to_string(self.config(node)).unwrap())
+            .collect();
+        for node in &mut self.nodes {
+            let before = std::mem::replace(&mut node.port, port_for_node());
+            let [before, now] = [before, node.port].map(|port| format!("port = {port}\n"));
+            for config in &mut configs {
+                *config = config.replace(&before, &now);
+            }
+        }
+        for (node, config) in configs.iter().enumerate() {
+            std::fs::write(self.config(node), config).unwrap();
+        }
     }
 
     /// From its next start on, `node` is where `other` has been, which does not run any more. Only its own configuration says
