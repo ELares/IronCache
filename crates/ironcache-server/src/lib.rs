@@ -40,6 +40,7 @@ pub mod conn;
 pub mod dispatch;
 pub mod glob;
 pub mod memory;
+pub mod names;
 pub mod rdb;
 pub mod replication;
 pub mod route;

@@ -77,6 +77,7 @@ use hash::TableHash;
 use hashbrown::HashMap;
 use hashbrown::hash_map::Entry as WatchMapEntry;
 use kvobj::CollVal;
+use set::SetVal;
 
 // THE INDEX BACKEND SEAM (#285). The per-slot INDEX table is the ONLY thing that these
 // cfg'd imports swap: large collections have a `DashIndex`, and the WATCH map above is
@@ -104,8 +105,8 @@ use ironcache_storage::changes::{self, Changed};
 use ironcache_storage::{
     AccountingHook, ActiveExpiry, CountingAccounting, DataType, EncodingThresholds, EvictionHook,
     ExpireWrite, Keyspace, MAX_TABLES, MoveMode, MoveOutcome, NewValue, NullEviction,
-    OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, Store, UnixMillis, ValueRef,
-    WatchEntry, allocated_size,
+    OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, SetValue, Store, UnixMillis,
+    ValueRef, WatchEntry, allocated_size,
 };
 use std::hash::BuildHasher;
 use std::ops::ControlFlow;
@@ -1263,6 +1264,47 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         self.touch(db_idx, key).map(Self::view_of)
     }
 
+    type Set = SetVal;
+
+    fn read_all(&mut self, db: u32, keys: &[Bytes], now: UnixMillis) -> Vec<Option<ValueRef<'_>>> {
+        let db_idx = self.db_index(db);
+        // First comes what changes the store: keys go whose time is up, and the uses are counted.
+        let is_alive = keys.iter().map(|key| {
+            let is_alive = self.expire_if_due(db, db_idx, key, now);
+            if is_alive {
+                self.touch(db_idx, key);
+            }
+            is_alive
+        });
+        let is_alive: Vec<bool> = is_alive.collect();
+        let store = &*self;
+        let look = |(key, is_alive): (&Bytes, bool)| {
+            let entry = store.peek(db, key).filter(|_| is_alive)?;
+            Some(Self::view_of(entry))
+        };
+        keys.iter().zip(is_alive).map(look).collect()
+    }
+
+    fn new_set() -> SetVal {
+        SetVal::new()
+    }
+
+    fn put_set(&mut self, db: u32, key: &[u8], set: SetVal, now: UnixMillis) {
+        debug_assert!(!set.is_empty(), "nothing would remove this key");
+        let db_idx = self.db_index(db);
+        // If there is something whose time is up, it goes for that reason, and not because it is
+        // overwritten.
+        if self.expire_if_due(db, db_idx, key, now) {
+            self.touch(db_idx, key);
+        }
+        let entry = Entry::from_kvobj(KvObj::from_set(key, set, None));
+        self.put_object(db, db_idx, key, entry);
+    }
+
+    fn encoding_thresholds(&self) -> EncodingThresholds {
+        self.encoding_thresholds
+    }
+
     // For the commands on hashes, which do the same with fields whose time is up.
     fn is_passive(&self) -> bool {
         self.passive
@@ -1872,13 +1914,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// the per-command hot path (only on a generation change). Existing keys are NOT re-encoded.
     pub fn set_encoding_thresholds(&mut self, thresholds: EncodingThresholds) {
         self.encoding_thresholds = thresholds;
-    }
-
-    /// The store's CURRENT collection-encoding thresholds snapshot (#40). Test/introspection helper;
-    /// the encoding-transition decision reads this `Copy` field directly.
-    #[must_use]
-    pub fn encoding_thresholds(&self) -> EncodingThresholds {
-        self.encoding_thresholds
     }
 
     /// A copy of the value at `key`, with its encoding and its deadline, or `None` if there is nothing.

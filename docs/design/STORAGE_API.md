@@ -72,6 +72,14 @@ coordinator (#29) into per-shard primitive calls.
   substitute. While a save or a copy for a replica reads the same table on
   another thread, `RMW` has to copy that table before it hands out something
   that can be changed.
+- A command that needs several values at once reads them with one call
+  (`read_all`), which lends all of them for the same time. `SINTER` goes through
+  the smallest set and looks its members up in the others, where they are.
+- A command whose result is a new collection (`SUNIONSTORE`) gets an empty one
+  from the store (`new_set`), fills it, and gives it back with a key (`put_set`).
+  This is an `Upsert` that does not have to build the value from a copy of all
+  members. The command layer only knows the operations of the collection, as with
+  one that is already stored.
 
 ### Callback hooks
 

@@ -9,8 +9,9 @@
 mod common;
 
 use common::made_up::{Like, compare};
-use common::{Client, boot, keys_of_each_shard, run};
+use common::{Client, Reply, boot, keys_of_each_shard, run};
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use tokio::task::JoinSet;
 
@@ -34,6 +35,107 @@ fn it_makes_no_difference_where_the_keys_are() {
 }
 
 const SHARDS: usize = 4;
+
+/// The reply to `command`: a set of numbers.
+async fn numbers(client: &mut Client, command: &str) -> BTreeSet<usize> {
+    client.send([command]).await;
+    let Reply::Array(items) = client.value().await else {
+        panic!("{command} has no set as its reply");
+    };
+    let numbers = items.iter().map(|item| item.to_string()[1..].parse());
+    let numbers: BTreeSet<usize> = numbers.collect::<Result<_, _>>().expect(command);
+    assert_eq!(numbers.len(), items.len(), "{command} has a member twice");
+    numbers
+}
+
+/// A shard only sends all members of a set if there are at most 512, and otherwise says which of a few it
+/// has. The made-up commands above only have small sets. So here are all pairs of sets of any size, and
+/// some more.
+#[test]
+fn sets_of_any_size_are_combined() {
+    // How many members each of them has. They are the multiples of the second number.
+    const SETS: [(usize, usize); 8] = [
+        (100, 3),
+        (512, 1),
+        (513, 1),
+        (3_000, 2),
+        (3_000, 3),
+        (0, 1),
+        (5_000, 1),
+        (10, 5),
+    ];
+    run(async {
+        let (server, port) = boot(SHARDS);
+        let mut client = Client::connect(port).await;
+        let keys = keys_of_each_shard(SHARDS, SETS.len() / SHARDS);
+        let sets = SETS.map(|(count, step)| (0..count).map(|n| n * step).collect::<BTreeSet<_>>());
+        for (key, set) in keys.iter().zip(&sets) {
+            let members: Vec<String> = set.iter().map(usize::to_string).collect();
+            for some in members.chunks(1_000) {
+                let command = format!("SADD {key} {}", some.join(" "));
+                assert_eq!(client.ask(command).await, format!(":{}", some.len()));
+            }
+        }
+
+        let mut choices: Vec<Vec<usize>> = Vec::new();
+        for a in 0..SETS.len() {
+            choices.extend((0..SETS.len()).map(|b| vec![a, b]));
+            choices.push(vec![a, (a + 3) % 8, (a + 6) % 8, 6]);
+            choices.push(vec![3, 6, a]);
+        }
+        for choice in choices {
+            let names: Vec<&str> = choice.iter().map(|&n| keys[n].as_str()).collect();
+            let names = names.join(" ");
+            let first = &sets[choice[0]];
+            let others = || choice[1..].iter().map(|&n| &sets[n]);
+            let both = others().fold(first.clone(), |all, set| &all & set);
+            let count = both.len();
+            for limit in [0, 7] {
+                let command = format!("SINTERCARD {} {names} LIMIT {limit}", choice.len());
+                let count = if limit == 0 { count } else { count.min(limit) };
+                assert_eq!(client.ask(&command).await, format!(":{count}"), "{command}");
+            }
+            for (command, expected) in [
+                ("SINTER", both),
+                (
+                    "SUNION",
+                    others().fold(first.clone(), |all, set| &all | set),
+                ),
+                ("SDIFF", others().fold(first.clone(), |all, set| &all - set)),
+            ] {
+                let read = format!("{command} {names}");
+                assert_eq!(numbers(&mut client, &read).await, expected, "{read}");
+                let store = format!("{command}STORE to {names}");
+                let count = format!(":{}", expected.len());
+                assert_eq!(client.ask(&store).await, count, "{store}");
+                let found = numbers(&mut client, "SMEMBERS to").await;
+                assert_eq!(found, expected, "{store}");
+            }
+        }
+
+        // All of them have to be sets, also if the result is known without them.
+        assert_eq!(client.ask("SET to text").await, "+OK");
+        let (none, large) = (&keys[5], &keys[6]);
+        for command in [
+            "SINTER",
+            "SDIFF",
+            "SUNION",
+            "SINTERSTORE to",
+            "SDIFFSTORE to",
+        ] {
+            for command in [
+                format!("{command} {none} {large} to"),
+                format!("{command} {large} {none} to"),
+            ] {
+                let reply = client.ask(&command).await;
+                assert!(reply.starts_with("-WRONGTYPE"), "{command}: {reply}");
+            }
+        }
+        assert_eq!(client.ask("GET to").await, "$text");
+        drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
 
 /// Have a number of clients send one command each, all at the same moment. Returns the replies.
 async fn all_at_once(clients: &mut Vec<Client>, commands: Vec<String>) -> Vec<String> {

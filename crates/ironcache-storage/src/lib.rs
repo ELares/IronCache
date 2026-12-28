@@ -912,7 +912,7 @@ pub trait HashValue {
 /// The method set is designed to cover ALL the set commands: SADD
 /// ([`add`](SetValue::add)), SREM ([`remove`](SetValue::remove)), SISMEMBER/SMISMEMBER
 /// ([`contains`](SetValue::contains)), SCARD ([`len`](SetValue::len)), SMEMBERS /
-/// SINTER / SUNION / SDIFF ([`members`](SetValue::members) snapshot), SRANDMEMBER
+/// SINTER / SUNION / SDIFF ([`each`](SetValue::each)), SRANDMEMBER
 /// ([`member_at`](SetValue::member_at)), SPOP (the same, and then
 /// [`remove_at`](SetValue::remove_at)), and SSCAN ([`scan`](SetValue::scan)).
 ///
@@ -943,9 +943,20 @@ pub trait SetValue {
         self.len() == 0
     }
 
-    /// A copy of all members (SMEMBERS / SINTER / SUNION / SDIFF). Whole numbers (`intset`) are in order,
-    /// and the members of a small set as they were added. A large set has no particular order.
-    fn members(&self) -> Vec<Vec<u8>>;
+    /// Call `visit` with each member until it breaks off, and say whether it did (SMEMBERS / SINTER /
+    /// SUNION / SDIFF). Whole numbers (`intset`) come in order, and the members of a small set as they
+    /// were added. A large set has no particular order.
+    fn each(&self, visit: &mut dyn FnMut(&[u8]) -> ControlFlow<()>) -> ControlFlow<()>;
+
+    /// A copy of all members, in the order of [`Self::each`].
+    fn members(&self) -> Vec<Vec<u8>> {
+        let mut members = Vec::with_capacity(self.len());
+        let _ = self.each(&mut |member| {
+            members.push(member.to_vec());
+            ControlFlow::Continue(())
+        });
+        members
+    }
 
     /// The member with this number (SRANDMEMBER / SPOP). Each number below [`Self::len`] stands for
     /// another member. Which one that is says nothing, and any change of the set can change it. This
@@ -1657,6 +1668,9 @@ impl AccountingHook for CountingAccounting {
 /// remove) and the absolute `now` deadline basis (ADR-0003: the store never reads
 /// a clock). `db` selects the logical database (KEYSPACE.md per-DB keyspace).
 pub trait Store {
+    /// The sets of this store.
+    type Set: SetValue;
+
     /// Borrow the live value for `key`, or `None` if absent OR lazily expired. An
     /// entry whose deadline has strictly passed (`now > expire_at`, the Valkey
     /// boundary; alive at `now == expire_at`) is removed and reported as `None`
@@ -1666,6 +1680,20 @@ pub trait Store {
     /// another thread reads the table that the key is in, for a save or a replica, [`Self::rmw_mut`]
     /// has to copy that table first, whatever it is asked for.
     fn read(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<ValueRef<'_>>;
+
+    /// Borrow the values at all of `keys` at the same time: for each of them what [`Self::read`] says. A
+    /// command that combines several collections does not have to copy one to look at the next.
+    fn read_all(&mut self, db: u32, keys: &[Bytes], now: UnixMillis) -> Vec<Option<ValueRef<'_>>>;
+
+    /// A set without members, for a command that puts one together. [`Self::put_set`] gives it a key.
+    fn new_set() -> Self::Set;
+
+    /// Put `set` at `key`, without a deadline and whatever is there now. It has to have members: there
+    /// is no key with an empty set.
+    fn put_set(&mut self, db: u32, key: &[u8], set: Self::Set, now: UnixMillis);
+
+    /// The limits that a collection put together for this store goes by.
+    fn encoding_thresholds(&self) -> EncodingThresholds;
 
     /// Whether this store is the copy of another node's data. Then neither keys nor fields of hashes go because
     /// their time is up, only because they are gone in the other one. Until then a reader does not get to see

@@ -36,7 +36,7 @@
 //!
 //! The handlers here are for keys that are all on one shard. When they are not, the coordinator
 //! (COORDINATOR.md) has each shard read or write its own keys with the parts the handlers are made of:
-//! [`read_members`], [`set_combine`], [`store_set`].
+//! [`read_source`], [`which_are_in`], [`store_parts`].
 //!
 //! [`SetValue`]: ironcache_storage::SetValue
 //! [`OccupiedEntryMut::as_set_mut`]: ironcache_storage::OccupiedEntryMut::as_set_mut
@@ -45,15 +45,17 @@ use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{
     ascii_upper, count_distinct, look_at, parse_i64, pick_distinct, pick_random, random_numbers,
 };
+use crate::names::Names;
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
-    ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor, SetValue, Store,
-    UnixMillis, ValueRef,
+    EncodingThresholds, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, ScanCursor,
+    SetValue, Store, UnixMillis, ValueRef,
 };
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::ops::ControlFlow;
 
 /// A no-write rmw step that returns `reply` (value untouched, TTL untouched). The shared
 /// abort/short-circuit path for the set handlers (WRONGTYPE, read replies).
@@ -174,21 +176,23 @@ pub fn cmd_srem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
 }
 
 // ---------------------------------------------------------------------------
-// Read commands: SMEMBERS / SISMEMBER / SMISMEMBER / SCARD. They use rmw_mut with Keep
-// (no write): the typed set view reads through the waist. A missing key reads as empty.
+// Read commands: SMEMBERS / SISMEMBER / SMISMEMBER / SCARD. They only borrow the set. A missing
+// key reads as empty.
 // ---------------------------------------------------------------------------
 
 /// `SMEMBERS key` -> the SET of members (empty if absent); WRONGTYPE on a non-set. Replies
 /// with a RESP3 set (`~`, degrading to a `*` array under RESP2) via [`Value::Set`], matching
-/// Redis's set reply for SMEMBERS. The order is the set's deterministic `members()` order
-/// (unspecified to clients, stable here).
+/// Redis's set reply for SMEMBERS. The order is that of [`SetValue::each`] (unspecified to clients,
+/// stable here).
 pub fn cmd_smembers<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("smembers"));
     }
-    read_members(store, db, now, &req.args[1]).map_or_else(Value::error, |members| {
-        Value::Set(members.into_iter().map(bulk).collect())
-    })
+    match look_at(store, db, now, &req.args[1], ValueRef::as_set) {
+        Ok(Some(set)) => whole_set::<S>(set),
+        Ok(None) => Value::Set(Vec::new()),
+        Err(error) => Value::error(error),
+    }
 }
 
 /// `SISMEMBER key member` -> 1 if the member is present, 0 otherwise (0 on a missing key);
@@ -446,28 +450,14 @@ pub fn cmd_smove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 // (numkeys key... [LIMIT n]). A missing source = empty set.
 // ---------------------------------------------------------------------------
 
-/// Read the members of the set at `key`, one source of a set-algebra command. A key that does not exist
-/// is an empty set, anything but a set is an error.
-///
-/// When the sources are on several shards, each of them reads its own with this too.
-pub fn read_members<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    key: &[u8],
-) -> Result<Vec<Vec<u8>>, ErrorReply> {
-    let set = look_at(store, db, now, key, ValueRef::as_set)?;
-    Ok(set.map_or_else(Vec::new, SetValue::members))
-}
-
 /// The set-algebra operation requested.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetOp {
-    /// SINTER / SINTERSTORE / SINTERCARD: the intersection of all sources.
+    /// SINTER / SINTERSTORE / SINTERCARD: the members that all sources have.
     Inter,
-    /// SUNION / SUNIONSTORE: the union of all sources.
+    /// SUNION / SUNIONSTORE: the members of all sources.
     Union,
-    /// SDIFF / SDIFFSTORE: the first source minus all the rest.
+    /// SDIFF / SDIFFSTORE: the members of the first source that no other one has.
     Diff,
 }
 
@@ -480,96 +470,106 @@ impl SetOp {
             SetOp::Diff => "sdiffstore",
         }
     }
-}
 
-/// The PURE set-algebra combiner: given the already-gathered member lists of the source
-/// keys IN ORIGINAL KEY ORDER (`sources[i]` is key `i`'s members; a missing/empty source
-/// key is an EMPTY `Vec`), return the sorted result members. This is the ONE SOURCE OF
-/// TRUTH for SINTER/SUNION/SDIFF semantics: BOTH the single-shard handler
-/// ([`compute_algebra`], which reads each key's members from the local store) AND the
-/// cross-shard coordinator (which has each key read by its owner shard) call this, so the two
-/// CANNOT drift (COORDINATOR.md #107).
-///
-/// The semantics, preserved EXACTLY from the prior in-line `compute_algebra`:
-/// - **Inter**: any empty source short-circuits to the empty result; otherwise intersect
-///   starting from the SMALLEST source for efficiency.
-/// - **Union**: every member of every source.
-/// - **Diff**: the FIRST source minus all the rest; a missing/empty first source -> empty.
-/// - The result is sorted (a `BTreeSet`) so the reply / stored value is deterministic.
-///
-/// An empty `sources` yields the empty result for every op (the single-shard callers
-/// validate arity >= one source key before gathering, so this is the defensive floor).
-#[must_use]
-pub fn set_combine(op: SetOp, sources: &[Vec<Vec<u8>>]) -> Vec<Vec<u8>> {
-    match op {
-        SetOp::Inter => {
-            if sources.is_empty() {
-                return Vec::new();
+    /// Call `visit` with each member of the result until it breaks off. One that several sources of a
+    /// union have comes several times.
+    ///
+    /// Nothing is copied, except for a difference with many small sets, and nobody is asked for more than
+    /// what is needed. So an intersection takes as long as the smallest set is large.
+    fn each<S: Store>(self, sets: &[Source<'_>], visit: Visit<'_>) {
+        let _ = match self {
+            SetOp::Inter => {
+                // Without one of the sources nothing is left.
+                let sets: Option<Vec<&dyn SetValue>> = sets.iter().copied().collect();
+                let mut sets = sets.unwrap_or_default();
+                sets.sort_by_key(|set| set.len());
+                let Some((smallest, others)) = sets.split_first() else {
+                    return;
+                };
+                smallest.each(&mut |member| {
+                    if others.iter().all(|set| set.contains(member)) {
+                        visit(member)
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
             }
-            // SINTER: any empty/missing source -> empty intersection; otherwise intersect
-            // starting from the SMALLEST set for efficiency (the prior in-line behavior).
-            let sets: Vec<BTreeSet<Vec<u8>>> = sources
-                .iter()
-                .map(|members| members.iter().cloned().collect())
-                .collect();
-            if sets.iter().any(BTreeSet::is_empty) {
-                return Vec::new();
-            }
-            let start = sets
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| s.len())
-                .map_or(0, |(i, _)| i);
-            sets[start]
-                .iter()
-                .filter(|m| sets.iter().all(|s| s.contains(*m)))
-                .cloned()
-                .collect()
-        }
-        SetOp::Union => {
-            let mut result: BTreeSet<Vec<u8>> = BTreeSet::new();
-            for members in sources {
-                result.extend(members.iter().cloned());
-            }
-            result.into_iter().collect()
-        }
-        SetOp::Diff => {
-            // SDIFF: the first set minus all the rest. A missing first key -> empty result.
-            let Some((first, rest)) = sources.split_first() else {
-                return Vec::new();
-            };
-            let mut result: BTreeSet<Vec<u8>> = first.iter().cloned().collect();
-            for members in rest {
-                for m in members {
-                    result.remove(m);
+            SetOp::Union => sets.iter().flatten().try_for_each(|set| set.each(visit)),
+            SetOp::Diff => {
+                let Some((Some(first), others)) = sets.split_first() else {
+                    return;
+                };
+                let mut others: Vec<&dyn SetValue> = others.iter().copied().flatten().collect();
+                // The largest one is the most likely to have a member.
+                others.sort_by_key(|set| Reverse(set.len()));
+                let count: usize = others.iter().map(|set| set.len()).sum();
+                let mut together = S::new_set();
+                if first.len() * others.len() > first.len() + 2 * count {
+                    // There are many small ones. To put them together takes less than to ask each of them
+                    // for all members of the first one.
+                    SetOp::Union.for_all::<S>(&sets[1..], |member| {
+                        together.add(member, &EncodingThresholds::defaults());
+                    });
+                    others = vec![&together];
                 }
+                first.each(&mut |member| {
+                    if others.iter().any(|set| set.contains(member)) {
+                        ControlFlow::Continue(())
+                    } else {
+                        visit(member)
+                    }
+                })
             }
-            result.into_iter().collect()
-        }
+        };
+    }
+
+    /// Call `visit` with each member, as [`Self::each`] does, but never break off.
+    fn for_all<S: Store>(self, sets: &[Source<'_>], mut visit: impl FnMut(&[u8])) {
+        self.each::<S>(sets, &mut |member| {
+            visit(member);
+            ControlFlow::Continue(())
+        });
     }
 }
 
-/// Compute the result of a set-algebra op over the source keys, in a DETERMINISTIC order:
-/// `Ok(members)` (the sorted result) or WRONGTYPE if any source is a non-set. A missing
-/// source key is an EMPTY set. This is the SINGLE-SHARD path: it READS each key's members
-/// from the local store (surfacing a WRONGTYPE on any non-set source), then delegates the
-/// PURE combine to the SHARED [`set_combine`] (the one source of truth the cross-shard
-/// coordinator also calls), so the two cannot drift. We read ALL sources (not short-circuit
-/// on an empty first) so a WRONGTYPE on ANY key is surfaced, matching Redis.
-fn compute_algebra<S: Store>(
-    store: &mut S,
+/// A source of a set operation. A key that does not exist is a set without members.
+type Source<'a> = Option<&'a dyn SetValue>;
+
+/// What to do with a member. It can say that this was the last one.
+type Visit<'a> = &'a mut dyn FnMut(&[u8]) -> ControlFlow<()>;
+
+/// The sources at `keys`. Anything but a set is an error, also if the result does not depend on it.
+fn read_sources<'a, S: Store>(
+    store: &'a mut S,
     db: u32,
     now: UnixMillis,
     keys: &[Bytes],
-    op: SetOp,
-) -> Result<Vec<Vec<u8>>, ErrorReply> {
-    // Gather each source key's members in ORIGINAL KEY ORDER (a missing key -> empty set);
-    // any non-set source aborts with WRONGTYPE BEFORE the combine, exactly as before.
-    let mut sources: Vec<Vec<Vec<u8>>> = Vec::with_capacity(keys.len());
-    for k in keys {
-        sources.push(read_members(store, db, now, k)?);
-    }
-    Ok(set_combine(op, &sources))
+) -> Result<Vec<Source<'a>>, ErrorReply> {
+    let set = |value: ValueRef<'a>| value.as_set().ok_or_else(ErrorReply::wrong_type);
+    let values = store.read_all(db, keys, now).into_iter();
+    values.map(|value| value.map(set).transpose()).collect()
+}
+
+/// The members that `op` finds in `sources`. Those of a union can be there several times.
+fn members_of<S: Store>(op: SetOp, sources: &[Source<'_>]) -> Names {
+    let first = sources.first().copied().flatten();
+    let mut members = Names::with_room_for(first.map_or(0, SetValue::len));
+    op.for_all::<S>(sources, |member| members.push(member));
+    members
+}
+
+/// The same as a set, so each of them is there once.
+fn set_of<S: Store>(op: SetOp, sources: &[Source<'_>], thresholds: &EncodingThresholds) -> S::Set {
+    let mut set = S::new_set();
+    op.for_all::<S>(sources, |member| {
+        set.add(member, thresholds);
+    });
+    set
+}
+
+/// The reply with all members of `set`.
+fn whole_set<S: Store>(set: &dyn SetValue) -> Value {
+    Value::Set(members_of::<S>(SetOp::Union, &[Some(set)]).into_values())
 }
 
 /// `SINTER key [key ...]` / `SUNION key [key ...]` / `SDIFF key [key ...]` -> the result
@@ -587,10 +587,13 @@ fn algebra_generic<S: Store>(
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    let keys: Vec<Bytes> = req.args[1..].to_vec();
-    match compute_algebra(store, db, now, &keys, op) {
-        Ok(members) => Value::Set(members.into_iter().map(bulk).collect()),
-        Err(error) => Value::error(error),
+    let sources = match read_sources(store, db, now, &req.args[1..]) {
+        Ok(sources) => sources,
+        Err(error) => return Value::error(error),
+    };
+    match op {
+        SetOp::Inter | SetOp::Diff => Value::Set(members_of::<S>(op, &sources).into_values()),
+        SetOp::Union => whole_set::<S>(&set_of::<S>(op, &sources, &EncodingThresholds::defaults())),
     }
 }
 
@@ -617,10 +620,20 @@ pub fn cmd_sintercard<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &R
         Ok(parsed) => parsed,
         Err(error) => return Value::error(error),
     };
-    match compute_algebra(store, db, now, keys, SetOp::Inter) {
-        Ok(members) => Value::Integer(members.len().min(limit) as i64),
-        Err(error) => Value::error(error),
-    }
+    let sources = match read_sources(store, db, now, keys) {
+        Ok(sources) => sources,
+        Err(error) => return Value::error(error),
+    };
+    let mut count = 0;
+    SetOp::Inter.each::<S>(&sources, &mut |_| {
+        count += 1;
+        if count < limit {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    });
+    Value::Integer(count as i64)
 }
 
 /// Parse `numkeys key [key ...] [LIMIT limit]`, the arguments of SINTERCARD: the keys, and the number at
@@ -679,44 +692,104 @@ fn store_generic<S: Store>(
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity(op.store_command()));
     }
-    let dest = req.args[1].clone();
-    let keys: Vec<Bytes> = req.args[2..].to_vec();
-    // A WRONGTYPE on any source leaves dest untouched (checked before the write).
-    let members = match compute_algebra(store, db, now, &keys, op) {
-        Ok(members) => members,
+    let thresholds = store.encoding_thresholds();
+    // The destination can be one of the sources, so it is only written to once they have been read. A
+    // WRONGTYPE leaves it untouched.
+    let result = match read_sources(store, db, now, &req.args[2..]) {
+        Ok(sources) => set_of::<S>(op, &sources, &thresholds),
         Err(error) => return Value::error(error),
     };
-    store_set(store, db, now, &dest, op, members)
+    store_result(store, db, now, &req.args[1], op, result)
 }
 
 /// Store the result of `op` at `dest`, whatever is there now, and reply how many members it has. Without
-/// any, nothing is there afterwards.
-pub fn store_set<S: Store>(
+/// any, nothing is there afterwards. The destination of a *STORE has no TTL.
+fn store_result<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     dest: &[u8],
     op: SetOp,
-    members: Vec<Vec<u8>>,
+    result: S::Set,
 ) -> Value {
-    let card = members.len() as i64;
-    if members.is_empty() {
+    let count = result.len() as i64;
+    if count == 0 {
         remove_key(store, db, now, dest);
     } else {
-        // Overwrite dest with the result set (build fresh via the create path, which
-        // applies the encoding ladder). A blind upsert replaces any existing value /
-        // type.
-        store.rmw_mut(db, dest, now, move |_entry| {
-            record(EventClass::Set, op.store_command(), dest, db);
-            RmwStep {
-                action: RmwAction::Insert(new_set(members)),
-                // The destination of a *STORE has no TTL (Redis: STORE clears the dest TTL).
-                expire: ExpireWrite::Clear,
-                reply: (),
-            }
-        });
+        store.put_set(db, dest, result, now);
+        record(EventClass::Set, op.store_command(), dest, db);
     }
-    Value::Integer(card)
+    Value::Integer(count)
+}
+
+// ---------------------------------------------------------------------------
+// The parts of these commands for sources that are on several shards (COORDINATOR.md #107).
+// ---------------------------------------------------------------------------
+
+/// What another shard gets to know about a source at first.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SetPart {
+    /// How many members it has.
+    pub count: usize,
+    /// These are the members, if they are not too many.
+    pub members: Option<Names>,
+}
+
+/// Look at the source at `key`, and take the members along if they are not more than `most`.
+pub fn read_source<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    most: usize,
+) -> Result<SetPart, ErrorReply> {
+    let source = look_at(store, db, now, key, ValueRef::as_set)?;
+    let count = source.map_or(0, SetValue::len);
+    let members = (count <= most).then(|| members_of::<S>(SetOp::Union, &[source]));
+    Ok(SetPart { count, members })
+}
+
+/// For each of `names`, whether the source at `key` has it.
+pub fn which_are_in<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    names: &Names,
+) -> Result<Vec<bool>, ErrorReply> {
+    let source = look_at(store, db, now, key, ValueRef::as_set)?;
+    let is_there = |name: &[u8]| source.is_some_and(|set| set.contains(name));
+    Ok(names.iter().map(is_there).collect())
+}
+
+/// A set of the members in `parts`. One can be there several times.
+pub fn set_of_parts<S: Store>(parts: &[Names], thresholds: &EncodingThresholds) -> S::Set {
+    let mut set = S::new_set();
+    for member in parts.iter().flat_map(Names::iter) {
+        set.add(member, thresholds);
+    }
+    set
+}
+
+/// The reply with the members in `parts`, which are the result of `op`.
+pub fn reply_parts<S: Store>(op: SetOp, mut parts: Vec<Names>) -> Value {
+    match op {
+        SetOp::Inter | SetOp::Diff => Value::Set(parts.pop().unwrap_or_default().into_values()),
+        SetOp::Union => whole_set::<S>(&set_of_parts::<S>(&parts, &EncodingThresholds::defaults())),
+    }
+}
+
+/// Store the members in `parts`, which are the result of `op`, at `dest`.
+pub fn store_parts<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    dest: &[u8],
+    op: SetOp,
+    parts: &[Names],
+) -> Value {
+    let result = set_of_parts::<S>(parts, &store.encoding_thresholds());
+    store_result(store, db, now, dest, op, result)
 }
 
 /// `SINTERSTORE destination key [key ...]` -> the cardinality stored at destination.
@@ -775,6 +848,7 @@ mod tests {
     use super::*;
     use ironcache_storage::{CountingAccounting, DataType, Store};
     use ironcache_store::ShardStore;
+    use std::collections::BTreeSet;
 
     type TestStore = ShardStore<ironcache_eviction::Policy, CountingAccounting>;
 
@@ -1512,6 +1586,181 @@ mod tests {
     }
 
     // ---- SINTERSTORE / SUNIONSTORE / SDIFFSTORE incl. empty-result-deletes-dest. ----
+
+    /// Look for all members of one set in the others, one after the other: that is slow, but hard to get
+    /// wrong. The members are in the order in which the commands reply them.
+    fn by_hand(op: SetOp, sets: &[Vec<Vec<u8>>]) -> Vec<Vec<u8>> {
+        let mut found: Vec<Vec<u8>> = match op {
+            SetOp::Inter => sets.iter().min_by_key(|set| set.len()).unwrap().clone(),
+            SetOp::Diff => sets[0].clone(),
+            SetOp::Union => sets.concat(),
+        };
+        let mut seen = BTreeSet::new();
+        found.retain(|member| {
+            let mut others = sets.iter().skip(1);
+            match op {
+                SetOp::Inter => sets.iter().all(|set| set.contains(member)),
+                SetOp::Diff => !others.any(|set| set.contains(member)),
+                SetOp::Union => seen.insert(member.clone()),
+            }
+        });
+        found
+    }
+
+    fn members(value: &Value) -> Vec<Vec<u8>> {
+        let Value::Set(members) = value else {
+            panic!("expected a set, got {value:?}");
+        };
+        members.iter().map(|m| bulk_bytes(m).unwrap()).collect()
+    }
+
+    /// Made-up sets, small and large ones, of numbers and of names, and sets that are not there. The
+    /// commands and the parts of them for other shards all have to find what is found by hand.
+    #[test]
+    fn set_algebra_finds_what_is_there() {
+        const OPS: [(SetOp, &str); 3] = [
+            (SetOp::Inter, "SINTER"),
+            (SetOp::Union, "SUNION"),
+            (SetOp::Diff, "SDIFF"),
+        ];
+        let mut random = random_numbers(7);
+        let mut below = move |n: usize| (random() % n as u64) as usize;
+        let mut many_small_ones = 0;
+        for round in 0..400 {
+            let mut store = test_store();
+            // What a member is called, and how often a set has one.
+            let (is_named, most) = (below(2) == 0, [6, 40, 300][below(3)]);
+            let mut sets: Vec<Vec<Vec<u8>>> = Vec::new();
+            for key in 0..=below(5) {
+                let mut words = vec![b"SADD".to_vec(), key.to_string().into_bytes()];
+                for _ in 0..below(most) {
+                    let member = below(most);
+                    words.push(if is_named || (key == 1 && member % 7 == 0) {
+                        format!("m{member}").into_bytes()
+                    } else {
+                        member.to_string().into_bytes()
+                    });
+                }
+                if words.len() > 2 {
+                    let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
+                    int(&cmd_sadd(&mut store, 0, NOW, &req(&words)));
+                }
+            }
+            for key in 0..5 {
+                let key = key.to_string();
+                let request = req(&[b"SMEMBERS", key.as_bytes()]);
+                sets.push(members(&cmd_smembers(&mut store, 0, NOW, &request)));
+            }
+
+            let keys: Vec<usize> = (0..=below(12)).map(|_| below(5)).collect();
+            let sources: Vec<Vec<Vec<u8>>> = keys.iter().map(|&key| sets[key].clone()).collect();
+            let names: Vec<Bytes> = keys.iter().map(|key| key.to_string().into()).collect();
+            let sum: usize = sources[1..].iter().map(Vec::len).sum();
+            if sources[0].len() * (sources.len() - 1) > sources[0].len() + 2 * sum {
+                many_small_ones += 1;
+            }
+            for (op, name) in OPS {
+                let at = format!("{name} {keys:?}, round {round}");
+                let mut expected = by_hand(op, &sources);
+                let ask = |command: &str, first: &[&str]| {
+                    let first = first.iter().map(|word| Bytes::from((*word).to_owned()));
+                    let args = std::iter::once(Bytes::from(command.to_owned())).chain(first);
+                    Request {
+                        args: args.chain(names.iter().cloned()).collect(),
+                    }
+                };
+                let request = ask(name, &[]);
+                let mut found = members(&match op {
+                    SetOp::Inter => cmd_sinter(&mut store, 0, NOW, &request),
+                    SetOp::Union => cmd_sunion(&mut store, 0, NOW, &request),
+                    SetOp::Diff => cmd_sdiff(&mut store, 0, NOW, &request),
+                });
+                let parts = keys.iter().map(|key| {
+                    let key = key.to_string();
+                    let part = read_source(&mut store, 0, NOW, key.as_bytes(), usize::MAX);
+                    part.unwrap().members.unwrap()
+                });
+                if op == SetOp::Union {
+                    // The members of a large set have an order of their own.
+                    let parts = reply_parts::<TestStore>(op, parts.collect());
+                    assert_eq!(members(&parts), found, "{at}, in parts");
+                    expected.sort_unstable();
+                    found.sort_unstable();
+                }
+                assert_eq!(found, expected, "{at}");
+
+                let request = ask(op.store_command(), &["to"]);
+                let count = match op {
+                    SetOp::Inter => cmd_sinterstore(&mut store, 0, NOW, &request),
+                    SetOp::Union => cmd_sunionstore(&mut store, 0, NOW, &request),
+                    SetOp::Diff => cmd_sdiffstore(&mut store, 0, NOW, &request),
+                };
+                assert_eq!(int(&count) as usize, expected.len(), "{at}");
+                let stored = cmd_smembers(&mut store, 0, NOW, &req(&[b"SMEMBERS", b"to"]));
+                expected.sort_unstable();
+                assert_eq!(sorted_array(&stored), expected, "{at}, stored");
+                assert_eq!(store.contains(0, b"to", NOW), !expected.is_empty(), "{at}");
+            }
+            let expected = by_hand(SetOp::Inter, &sources).len();
+            for limit in [0, 1, 2, expected, expected + 1] {
+                let mut request = req(&[b"SINTERCARD", names.len().to_string().as_bytes()]);
+                request.args.extend(names.iter().cloned());
+                request.args.push(Bytes::from("LIMIT"));
+                request.args.push(limit.to_string().into());
+                let most = if limit == 0 { usize::MAX } else { limit };
+                assert_eq!(
+                    int(&cmd_sintercard(&mut store, 0, NOW, &request)) as usize,
+                    expected.min(most),
+                    "SINTERCARD {keys:?} LIMIT {limit}, round {round}"
+                );
+            }
+        }
+        // Both ways to work out a difference were taken.
+        assert!((40..360).contains(&many_small_ones), "{many_small_ones}");
+    }
+
+    /// Another shard is only sent the members of a set if they are not too many. It can always ask whether
+    /// the set has some of them.
+    #[test]
+    fn a_source_for_another_shard() {
+        let mut store = test_store();
+        let request = req(&[b"SADD", b"set", b"a", b"b", b"c"]);
+        assert_eq!(cmd_sadd(&mut store, 0, NOW, &request), Value::Integer(3));
+        crate::cmd_string::cmd_set(&mut store, 0, NOW, &req(&[b"SET", b"text", b"a"]));
+        let names = |names: &[&'static [u8]]| names.iter().copied().collect::<Names>();
+        let mut read = |key: &[u8], most| read_source(&mut store, 0, NOW, key, most);
+        let abc = names(&[b"a", b"b", b"c"]);
+        for (key, most, count, members) in [
+            (&b"set"[..], 3, 3, Some(abc.clone())),
+            (b"set", 2, 3, None),
+            (b"none", 0, 0, Some(Names::default())),
+        ] {
+            assert_eq!(read(key, most), Ok(SetPart { count, members }), "{most}");
+        }
+        assert_eq!(read(b"text", 9), Err(ErrorReply::wrong_type()));
+
+        let asked = names(&[b"c", b"x", b"", b"a", b"c"]);
+        let mut which = |key: &[u8]| which_are_in(&mut store, 0, NOW, key, &asked);
+        assert_eq!(which(b"set"), Ok(vec![true, false, false, true, true]));
+        assert_eq!(which(b"none"), Ok(vec![false; 5]));
+        assert_eq!(which(b"text"), Err(ErrorReply::wrong_type()));
+
+        // The members can be there several times.
+        let parts = [abc.clone(), names(&[b"x", b"a"]), Names::default(), abc];
+        let count = store_parts(&mut store, 0, NOW, b"to", SetOp::Union, &parts);
+        assert_eq!(count, Value::Integer(4));
+        let stored = cmd_smembers(&mut store, 0, NOW, &req(&[b"SMEMBERS", b"to"]));
+        assert_eq!(sorted_array(&stored), [b"a", b"b", b"c", b"x"]);
+        let reply = reply_parts::<TestStore>(SetOp::Union, parts.to_vec());
+        assert_eq!(reply, stored);
+        for op in [SetOp::Inter, SetOp::Diff] {
+            let reply = reply_parts::<TestStore>(op, vec![names(&[b"c", b"a"])]);
+            assert_eq!(members(&reply), [b"c", b"a"]);
+        }
+        let count = store_parts(&mut store, 0, NOW, b"to", SetOp::Diff, &[Names::default()]);
+        assert_eq!(count, Value::Integer(0));
+        assert!(!store.contains(0, b"to", NOW));
+    }
 
     #[test]
     fn store_variants_cardinality_overwrite_and_empty_deletes_dest() {
