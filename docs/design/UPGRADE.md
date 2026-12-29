@@ -49,6 +49,15 @@ verified offline. Key rotation is a release-pipeline concern (#84), out of scope
 for the on-node mechanism, which consumes whatever key is pinned at install
 time.
 
+### The unit of the server
+
+systemd restarts whatever it is told to. If `--unit` is not the unit of the server at
+`--resp-addr`, that stops another server, whose writes nobody has held up, or starts one
+that somebody has stopped. So the command looks at this before it touches anything: the
+`process_id` in the server's `INFO` has to be the main process of the unit, or in its
+control group (a unit can start the server from a script). Otherwise the upgrade ends
+there. The probe after the restart sees it as well, but then it has happened.
+
 ### Atomic swap with one retained slot
 
 The new binary is written to a temporary file in the binary's own directory (the
@@ -95,7 +104,14 @@ state-directory health. A versioned archive of old binaries is explicitly
 rejected; one recoverable predecessor is the whole contract. Rollback restores
 `ironcache.old` onto `ironcache` while PRESERVING the `.old` slot (by way of a third name,
 `ironcache.restore`, and an atomic rename), so `.old` always still holds the
-last-known-good binary and a subsequent failed upgrade can still roll back.
+last-known-good binary and a subsequent failed upgrade can still roll back. The third name
+is a copy, so that whoever writes to the binary later does not change both. If there is no
+room for one, because the new version has filled the disk with its log, it is a hard link.
+
+If the new binary is the one that is installed already, byte by byte, `.old` stays as it
+is. This happens when a second unit runs the same binary, or when an upgrade is run again
+after one that ended before anybody knew whether the new version runs. Its predecessor
+would be the new version itself then, and there would be no way back.
 
 ### Post-swap stabilization probe
 
@@ -182,7 +198,9 @@ command does not use it yet.
   single final rename, the new one after it), never absent and never torn
   [self-replace-atomic-rename].
 - Exactly one `ironcache.old` is retained alongside the binary across an
-  upgrade; a second upgrade replaces it (no versioned archive accumulates).
+  upgrade; an upgrade to another version replaces it (no versioned archive accumulates).
+- A `--unit` that the server does not belong to ends the upgrade before anything has
+  changed, for any server.
 - A failed health probe (process down, not exactly the target version, or
   readiness not reached within `--health-timeout`) auto-restores the prior
   binary with no operator action, and the node keeps serving.

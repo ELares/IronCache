@@ -78,9 +78,12 @@ these three:
 - `ironcache upgrade` let the old server write over the snapshot that it had just confirmed, so that
   some or all keys could be gone although the upgrade reported success.
 - It reported success although the old version went on, if `--target` or `--unit` was that of
-  another server. It took a good version back if that needed more than 30 seconds to load its data,
-  if the old server had only just been started, or if `--readyz-addr` was wrong. If the restart
-  failed, the new program stayed in its place.
+  another server. Now it asks systemd first, so that the other server is not restarted. It took a
+  good version back if that needed more than 30 seconds to load its data, if the old server had only
+  just been started, or if `--readyz-addr` was wrong. If the restart failed, the new program stayed
+  in its place.
+- `ironcache.old` is the last program that was different, also if the same version is installed
+  twice. Before, the way back was gone then. To go back also works when the disk is full.
 - With `--binary` it could not use the files of a release, and with `--to` it did not work where
   nothing may be run from `/tmp`. Now it copies the new program next to the old one, checks it
   there, and only then holds up the writes of the server.

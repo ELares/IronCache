@@ -41,8 +41,10 @@ const NO_VERSION: &str = "0.0.0";
 /// A server that runs, by what it says in `INFO`.
 #[derive(Debug, Clone)]
 pub struct Running {
-    /// Its `process_id` and its `run_id`: another process has others. (0.1.0 has the same `run_id` at every start.)
-    process: String,
+    /// Another process has another one, except in a container.
+    process_id: u32,
+    /// This one is different there. (0.1.0 has the same at every start.)
+    run_id: String,
     /// `None` if it does not say one, see [`NO_VERSION`].
     version: Option<String>,
 }
@@ -57,9 +59,16 @@ impl Running {
         };
         let version = field("ironcache_version")?;
         Some(Self {
-            process: format!("{} {}", field("process_id")?, field("run_id")?),
+            process_id: field("process_id")?.parse().ok()?,
+            run_id: field("run_id")?.to_owned(),
             version: (version != NO_VERSION).then(|| version.to_owned()),
         })
+    }
+
+    /// The number of its process.
+    #[must_use]
+    pub fn process_id(&self) -> u32 {
+        self.process_id
     }
 
     /// Its version, if it says one.
@@ -81,7 +90,7 @@ impl Running {
     /// Whether it has been running since `other` was seen.
     #[must_use]
     pub fn is_same_process(&self, other: &Self) -> bool {
-        self.process == other.process
+        self.process_id == other.process_id && self.run_id == other.run_id
     }
 }
 
