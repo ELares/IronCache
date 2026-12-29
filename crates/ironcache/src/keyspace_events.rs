@@ -593,6 +593,7 @@ mod tests {
             let batch = ShardWork::Batch {
                 requests: vec![request("SET b 1")],
                 db: 0,
+                proto: ProtoVersion::Resp2,
                 reply,
             };
             check("set b", pin!(ask(&inbox, batch, replied)));

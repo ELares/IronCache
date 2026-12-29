@@ -606,9 +606,13 @@ impl RoutePlan {
     /// The whole run is sent for the client as it is tracked by then. A `CLIENT CACHING` is only about
     /// the first command after it, so the second one starts another run.
     pub(crate) fn joins_hop_run(&self, conn: &ConnState) -> bool {
+        self.is_hop(conn) && !conn.is_caching()
+    }
+
+    /// Whether it runs on another shard, as it is.
+    fn is_hop(&self, conn: &ConnState) -> bool {
         matches!(self.place, Place::Shard(_))
             && !conn.in_multi
-            && !conn.is_caching()
             && !ironcache_server::is_blocking_command(&self.cmd_upper)
     }
 }
@@ -716,8 +720,8 @@ fn log_web_request(env: &SystemEnv, conn: &ConnState) {
 ///
 /// With shards == 1 every key is home-owned, and nothing is sent to another shard.
 ///
-/// The per-connection `commands_processed` is bumped here for the remote / fan-out paths
-/// (matching the bump `handle_request` does on the home path), so every command is counted
+/// The per-connection `commands_processed` is bumped here for the fan-out paths, for the remote path
+/// by [`super::Hops`], and for the home path by `handle_request`, so every command is counted
 /// exactly once regardless of route.
 ///
 /// `too_many_lines` is allowed: this is the connection's central ROUTING HUB (the commands that need
@@ -746,6 +750,7 @@ pub(crate) async fn route_and_dispatch(
     // concurrently (the owner drains the run FIFO) rather than as N serialized round-trips.
     deferred_hop: &mut coordinator::HopOutcome,
 ) -> bool {
+    let is_hop = plan.is_hop(conn);
     let RoutePlan {
         cmd_upper,
         class,
@@ -851,8 +856,8 @@ pub(crate) async fn route_and_dispatch(
         // layer, NOT the store hot path, so the store primitives are byte-unchanged. It is
         // intentionally approximate (a write that later errors still bumped it), exactly like Redis's
         // `server.dirty` heuristic that drives its own `save` points. The writes of a transaction count
-        // once it has run.
-        if !conn.in_multi && ironcache_server::is_write(&cmd_upper) {
+        // once it has run, and so does a write on another shard (`serve_hop.rs`).
+        if !conn.in_multi && !is_hop && ironcache_server::is_write(&cmd_upper) {
             persist.note_write();
         }
     }
@@ -977,23 +982,11 @@ pub(crate) async fn route_and_dispatch(
             false
         }
         Place::Shard(target) => {
-            // REMOTE keyed hop: the owning shard runs it and folds the data counters; here we only
-            // attribute commands_processed.
-            // What the command does to the data is followed up there too (`coordinator::follow_up`).
-            state_rc.borrow_mut().counters.on_command();
-            // COORDINATOR HOP OBSERVABILITY (#556, the #517 zero-hop measurement harness): THIS shard is
-            // about to DISPATCH a single-target cross-shard keyed hop to `target` -- the hop it PAYS.
-            // Count it here, ONE relaxed atomic on this already-taken remote branch. hop-rate = hops_sent
-            // / (hops_sent + local_served); in shard-owners mode a client dialing owner ports never reaches
-            // this branch, so `hops_sent` trends to ~0 -- the #517 property, now MEASURABLE instead of
-            // merely claimed.
-            state_rc.borrow().counters.on_hop_sent();
+            // REMOTE keyed hop: the owning shard runs it, and what the command does to the data is followed up
+            // there too (`coordinator::follow_up`).
             // #8 OVERLAP + #674 COALESCING: RECORD the owning shard; do NOT send yet. The serve loop
-            // parks this as a `DeferredHop` and `drain_deferred_hops` groups the whole run's hops per
-            // shard, sending ONE coalesced `ShardWork::Batch` per shard with >= 2 hops (a `Single` for
-            // a lone hop) and demuxing the replies in wire order. `out` is left UNTOUCHED (the reply is
-            // encoded later, in order, at drain). Deferring the send to drain is what enables the
-            // coalescing; the decode-overlap it trades away is negligible (decode is not the cost).
+            // parks it, and sends it together with those behind it (`serve_hop.rs`). It is counted when it has run:
+            // before that, it may come by here again.
             *deferred_hop = coordinator::HopOutcome::Deferred(target);
             false
         }

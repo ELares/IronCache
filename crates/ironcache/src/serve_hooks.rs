@@ -12,17 +12,15 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 /// Record one command for INFO COMMANDSTATS / ERRORSTATS (#413) in the counters of the serving shard,
-/// which INFO adds up over all shards. This is driven off the already-encoded reply so there is no second
-/// dispatch: `out_before` is the offset where THIS command's reply began in `out`. `elapsed_us` is this
-/// command's measured micros (shared with the slowlog timing read). A few relaxed atomic adds, no lock
-/// and no allocation.
+/// which INFO adds up over all shards. This is driven off the already-encoded `reply` so there is no second
+/// dispatch. `elapsed_us` is this command's measured micros (shared with the slowlog timing read). A few relaxed
+/// atomic adds, no lock and no allocation.
 ///
 /// Returns the number of the command, for [`ConnState::last_command`].
 pub(crate) fn record_command_stats(
     state_rc: &Rc<RefCell<ShardState>>,
     request: &Request,
-    out_before: usize,
-    out: &[u8],
+    reply: &[u8],
     elapsed_us: u64,
 ) -> usize {
     let state = state_rc.borrow();
@@ -30,13 +28,12 @@ pub(crate) fn record_command_stats(
     // LATENCY HISTOGRAM (#546): the operator-facing tail-latency view (p99/p99.9 graphable from
     // `/metrics`). It must count EVERY command that reached the timing site -- known or not -- to stay
     // consistent with the commands-processed total. This is the single per-command choke point every
-    // serve path funnels through (the serve loop and the deferred-hop drain call it with the SAME reused
+    // serve path funnels through (the serve loop and the hops call it with the SAME reused
     // SLOWLOG/COMMANDSTATS elapsed), so recording here covers them all with no new clock read: a
     // branchless find-bucket + one relaxed atomic increment (see `observe_latency`).
     counters.observe_latency(elapsed_us);
     let cmd_upper = ascii_upper(request.command());
     // An error reply starts with `-`. Only the reply to EXEC can have errors in it.
-    let reply = &out[out_before..];
     let failed = reply.first() == Some(&b'-');
     if failed || cmd_upper.as_slice() == b"EXEC" {
         for code in errors_in(reply) {
@@ -57,6 +54,9 @@ pub(crate) fn record_command_stats(
 
 /// A command has run that this node began in the role `wrote_as` ([`super::RoutePlan::writes_as`]). Unless `reply` is an
 /// error, something is written. If there is a reply, the client is about to hear of that.
+///
+/// Of several roles, the first one counts until the client has heard of it. The commands of a pipeline that run on
+/// different shards may have run in another order than their replies are in.
 pub(crate) fn note_write(conn: &mut ConnState, wrote_as: Option<u64>, reply: &[u8]) {
     let first = reply.first();
     if first == Some(&b'-') {
@@ -64,7 +64,7 @@ pub(crate) fn note_write(conn: &mut ConnState, wrote_as: Option<u64>, reply: &[u
     }
     conn.last_wrote_as = wrote_as.or(conn.last_wrote_as);
     if first.is_some() {
-        conn.wrote_as = conn.wrote_as.or(wrote_as);
+        conn.wrote_as = conn.wrote_as.into_iter().chain(wrote_as).min();
     }
 }
 

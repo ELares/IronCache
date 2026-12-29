@@ -75,7 +75,7 @@ monotonic; graph them with `rate()`.
 |--------|------|--------|---------|
 | `ironcache_connections_received_total` | counter | (none) | Connections accepted since start. |
 | `ironcache_commands_processed_total`   | counter | (none) | Commands processed since start. |
-| `ironcache_client_output_buffer_limit_disconnections_total` | counter | (none) | Clients that were cut off because they left more unread than `output-buffer-limit` or `pubsub-output-buffer-limit` allows. The log names them. |
+| `ironcache_client_output_buffer_limit_disconnections_total` | counter | (none) | Clients that were cut off, because a reply was larger than `output-buffer-limit` allows, or because they left more messages unread than `pubsub-output-buffer-limit` allows. The log names them. |
 | `ironcache_evicted_keys_total`         | counter | (none) | Keys evicted to honor the memory ceiling. |
 | `ironcache_expired_keys_total`         | counter | (none) | Keys reclaimed because their TTL passed. |
 | `ironcache_keyspace_hits_total`        | counter | (none) | Read commands that found a live key. |

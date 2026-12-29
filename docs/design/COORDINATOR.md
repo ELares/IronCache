@@ -99,6 +99,11 @@ test `spanning_commands.rs` holds a server with several shards against one with 
   so a hot or slow shard throttles its producers instead of exhausting memory. The
   await-vs-reject policy (block the coordinator vs reply -BUSY when the queue stays
   full past a threshold) is an open knob below; either way memory is bounded.
+- Replies take memory as well, and a long pipeline can keep a shard busy. So a shard need not
+  get through with the commands of a pipeline that it is sent together. After 1 ms, or with
+  256 KiB of replies, it answers with what it has, and the home core sends the others again
+  later (PROTOCOL.md, "A client that sends more than it reads"). How many it sends at once
+  depends on how far the shards got the last time, so there is little that is sent in vain.
 - The coordinator hop costs roughly one context switch (~5us) plus channel
   latency per remote shard, and a context switch is more expensive than an io_uring
   op (<4us) [glommio-context-switch-vs-io], so the hop is the dominant cost on

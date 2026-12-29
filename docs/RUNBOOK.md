@@ -406,11 +406,13 @@ indexed below with the file that emits them. Message text is verbatim.
 
 ### Clients that do not read (`crates/ironcache/src/serve_wait.rs`)
 - WARN `closed a connection, because there was more for its client to read than the setting allows` (fields `client`:
-  its address, `bytes`, `limit`, `setting`). `setting` is `pubsub-output-buffer-limit` for the messages of channels that
-  the client listens to, and `output-buffer-limit` for replies. -> The client hangs, or it takes longer for a message than
-  it takes until the next one comes. It can connect again, but it has missed what was published in between. If it does keep
-  up on average, and only large bursts are too much, raise the setting (`CONFIG SET`, it counts at once). `CLIENT LIST`
-  shows how much waits for each client (`omem=`) before it comes to this.
+  its address, `bytes`, `limit`, `setting`). `setting` says what this was about:
+  - `output-buffer-limit`: a single command has asked for about that much, or more. How many commands the client sends
+    together makes no difference. -> Ask for less at once (`HSCAN`, `GETRANGE`, or `LRANGE` in steps), or raise the setting.
+  - `pubsub-output-buffer-limit`: the messages of channels that the client listens to. -> The client hangs, or it takes
+    longer for a message than it takes until the next one comes. It can connect again, but it has missed what was published
+    in between. If it does keep up on average, and only large bursts are too much, raise the setting (`CONFIG SET`, it
+    counts at once). `CLIENT LIST` shows how much waits for each client (`omem=`) before it comes to this.
 - The same line for all clients of a shard at once that listen to events of the keyspace: the shard was busy with one
   command for so long that the events of the others became too many. -> `SLOWLOG GET` says which command that was.
 

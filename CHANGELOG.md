@@ -232,6 +232,11 @@ these three:
 - A client that sends a very long pipeline before it reads the first reply (as `redis-py` does) no
   longer waits for ever. One that has sent very many commands no longer keeps a shard to itself, and
   a `SET` of 64 MB no longer blocks it for 18 seconds.
+- **The replies to a long pipeline no longer pile up in memory.** Those from other shards were all put
+  together before the first one went out. So they could take far more memory than everything that was
+  stored, the other clients of the shard had to wait meanwhile, and `output-buffer-limit` cut off
+  clients that did read. Now they come in portions, and only a single very large reply can get over
+  the limit.
 - `CLIENT KILL` closed the wrong clients: ids were given by each shard for itself, and `TYPE`,
   `USER` and `MAXAGE` were ignored. A killed client is gone at once, and what a `CLIENT PAUSE` had
   held up for it does not run any more. `CLIENT LIST` has all fields of Redis 7.4.

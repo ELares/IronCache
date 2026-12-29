@@ -78,8 +78,9 @@ every mainstream client against the ~240-command expectation
 
 ### Interaction model
 
-- Pipelining: the decoder yields commands as fast as they arrive; replies are
-  written in request order. No request reordering.
+- Pipelining: replies are written in the order of the commands. The commands also
+  run in that order, except for those about keys on different shards: they run side by
+  side, if none of them is on the shard of the connection (next section).
 - Push: RESP3 push frames (`>`) carry pub/sub [sharded-pubsub-7.0] and
   client-side-caching invalidation [client-tracking-options]; under RESP2,
   invalidation uses the `__redis__:invalidate` channel [resp2-invalidation-channel].
@@ -98,11 +99,18 @@ only reads when all its commands have been taken. So the server never waits for 
 - After 1 ms the others on the shard get their turn, and only then the next command of this client runs
   (`serve_turn.rs`). A single command is never interrupted.
 - The replies go out at the end of each turn, as soon as there are 256 KiB of them, and when everything has
-  run that has arrived. So they never take much more memory than that, unless a single one does. (Commands
-  for other shards are collected and sent there together, 1024 of them at most, and so come their replies.)
+  run that has arrived. So they never take much more memory than that, unless a single one does.
+- Commands for other shards are collected and sent there together, 1024 of them at most (`serve_hop.rs`). These
+  shards work side by side. Each of them stops when its part has taken 1 ms, or when it has made 256 KiB of
+  replies. What it has not run by then is the next command again, once the client has taken the replies that
+  come before. If a shard gets so far ahead of another one that 256 KiB of replies wait for those before them,
+  it has to wait as well. So a client that does not read costs about 256 KiB for each shard, unless single
+  replies are longer.
 - A command that nothing has held up runs before the connection waits for its client. That is why the
   collected ones go to their shards before any reply goes out. Otherwise one could still run after a
-  `CLIENT PAUSE` has got its reply, whenever the client reads (ADMIN_COMMANDS.md).
+  `CLIENT PAUSE` has got its reply, whenever the client reads (ADMIN_COMMANDS.md). One that its shard did not get
+  to is looked at as if it had only just come: there may be a pause now, its slot may belong to another node, or
+  the user may have lost the right to it.
 - `timeout` counts from the moment when something has got through last, in either direction. So it also
   closes a client that takes nothing of its replies, but not one that is only slow. `CLIENT KILL` closes
   either at once.

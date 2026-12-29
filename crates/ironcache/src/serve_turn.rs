@@ -10,6 +10,13 @@ use std::time::Duration;
 /// of them at once, and nobody else on the shard gets anything until then.
 const TURN: Duration = Duration::from_millis(1);
 
+#[cfg(test)]
+thread_local! {
+    /// No turn ends on this thread. That is for tests that have to know what a connection does in one go, however slow the
+    /// machine is.
+    pub(crate) static ENDLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// For how long a connection has kept its shard to itself.
 #[derive(Default)]
 pub(crate) struct Turn {
@@ -26,6 +33,10 @@ impl Turn {
     }
 
     pub(crate) fn is_over(&self) -> bool {
+        #[cfg(test)]
+        if ENDLESS.get() {
+            return false;
+        }
         self.is_over
     }
 

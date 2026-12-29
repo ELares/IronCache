@@ -80,6 +80,9 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   than `query-buffer-limit` (1 GiB) ahead of its replies, its connection is closed. Redis goes on, and
   keeps all the replies in memory. A single command may have 1,048,576 words, and in Redis 7.4 any
   number ([PROTOCOL.md](design/PROTOCOL.md), [HARDENING.md](design/HARDENING.md)).
+- **The commands of a pipeline about keys on different shards can run side by side.** The replies come in
+  the right order, but another client may see the second change before the first one. If that matters, wait for
+  the first reply, or send both in a `MULTI` ([PROTOCOL.md](design/PROTOCOL.md)).
 - **A step of `SCAN`, `HSCAN`, `SSCAN` or `ZSCAN` may return up to 63 elements more than `COUNT`.** A `SCAN` can
   go on after a restart of the server, and at a replica with as many shards. Then one reply can have a 256th
   of all keys of a shard. The scan of a collection begins once more then, so elements come twice. In Redis they

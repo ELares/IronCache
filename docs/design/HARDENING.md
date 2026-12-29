@@ -44,12 +44,12 @@ Each limit is a config knob (#85) with a safe default and a defined failure mode
   exist in the code; the real protection is this per-connection query-buffer cap
   (its inbound analog is the `output-buffer-limit` output cap below).
 - **Output-buffer cap (`output-buffer-limit`, default 1 GiB, PROD-SAFETY #5 /
-  #529):** the total pending reply bytes for a connection are capped, both at the
-  end of a pipelined batch (pre-flush) AND intra-batch after each command's reply
-  is appended (#529, so a single pipelined batch of large-reply commands cannot
-  accumulate unbounded output and OOM the host before the post-batch check runs).
-  Replies go out in portions of 256 KiB, so it takes a very large one to get over
-  the default, or many large ones that come from other shards together.
+  #529):** how many bytes of replies may be ready for a client at once. The length
+  of its pipeline makes no difference: the replies are made in portions of 256 KiB,
+  wherever the keys are, and there are no more of them until the client has taken
+  these (PROTOCOL.md). So only a single command that asks for very much can get over
+  the cap. What counts is its reply and what is ready from the commands before it,
+  which is less than a portion.
   Exceeding it CLOSES the connection with the oversized buffer dropped unsent. `0`
   disables it. Runtime-settable via `CONFIG SET output-buffer-limit`. The messages of
   channels are no replies and have a limit of their own (SERVER_PUSH.md).
@@ -87,8 +87,10 @@ accumulation is bounded.
   legitimate mainstream-client request trips a default limit.
 - The query-buffer cap (#528) is verified over a real socket to CLOSE a connection
   that dribbles a never-completing multibulk once its inbound buffer crosses the
-  cap, and the output-buffer cap (#529) is verified to cut a single pipelined batch
-  of large-reply commands off mid-batch (`crates/ironcache/tests/conn_limits.rs`).
+  cap. The output-buffer cap (#529) is verified to close a connection for a reply that
+  is over it, and to let a client that reads have all of a long pipeline, although that
+  is far more than the cap (`crates/ironcache/tests/conn_limits.rs`). How much memory a
+  client that does not read can take up is in `tests/pipelines.rs`.
 - What a client may send before it has logged in is compared with Redis
   (`tests/differential.rs`), and a client that gets too far ahead of its replies is
   closed (`tests/pipelines.rs`). That a request costs the same in one piece and in
