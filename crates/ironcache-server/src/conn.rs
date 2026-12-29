@@ -8,6 +8,7 @@
 //! see of it is in its [`ClientHandle`].
 
 use crate::acl::{DEFAULT_USER, User};
+use crate::cmd_util::each_new;
 use crate::replies::Rest;
 use crate::tracking::{self, OnBehalf, Tracking};
 use bytes::Bytes;
@@ -455,6 +456,17 @@ impl ConnState {
         self.dirty_exec = false;
         self.txn_leaves_home = false;
         self.txn_asking = false;
+    }
+
+    /// Those of `keys` that the client does not watch yet, each once. The first look at a key is the one that
+    /// counts: what has changed since another one has changed since the first one, too.
+    #[must_use]
+    pub fn new_to_watch(&self, keys: &[Bytes]) -> Vec<Bytes> {
+        let db = self.db;
+        let elsewhere = self.watch_elsewhere.iter().map(|(_, entry)| entry);
+        let watched = self.watch.iter().chain(elsewhere);
+        let here = watched.filter(move |entry| entry.db == db);
+        each_new(keys, here.map(|entry| &entry.key[..]))
     }
 
     /// Clear the WATCH snapshot list (TRANSACTIONS.md, PR-10b). This drops the

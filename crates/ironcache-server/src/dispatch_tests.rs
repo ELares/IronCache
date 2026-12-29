@@ -5144,6 +5144,39 @@ fn watch_arity_and_multi_key() {
     );
 }
 
+/// As in Redis, it makes no difference how often a client names a key: its first look at it counts.
+#[test]
+fn a_key_is_watched_once() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    let mut ask = |command: &str| {
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        let reply = run_on(&c, &mut s, &mut st, UnixMillis(0), &words);
+        assert_eq!(s.watch.len(), st.watched_count(), "{command}");
+        (reply, s.watch.len())
+    };
+    for (command, watched) in [
+        ("WATCH a", 1),
+        ("WATCH a", 1),
+        ("WATCH b a b", 2),
+        ("WATCH 1 2 3 4 5 a 6 7 8 9 9", 11),
+        // This is another key of the same name.
+        ("SELECT 1", 11),
+        ("WATCH a a", 12),
+        ("SELECT 0", 12),
+        ("WATCH a", 12),
+        ("UNWATCH", 0),
+        ("WATCH a", 1),
+        ("SET a 1", 1),
+        ("WATCH a", 1),
+        ("MULTI", 1),
+    ] {
+        assert_eq!(ask(command), (Value::ok(), watched), "{command}");
+    }
+    assert_eq!(ask("EXEC"), (Value::Array(None), 0));
+}
+
 // -- SHUTDOWN [NOSAVE|SAVE] [NOW] grammar (#139, SHUTDOWN.md). The serve layer drives the actual stop;
 // these cover the SHARED modifier parser + the never-intercepted dispatch fallback. --
 

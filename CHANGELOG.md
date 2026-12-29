@@ -204,7 +204,8 @@ these three:
 
 - **`MULTI`, `EXEC` and `WATCH` work with keys on any shard.** Before, all of them had to be on the
   shard of the connection, so with 8 shards 7 of 8 transactions failed. Commands about all keys,
-  `PUBLISH`, `ACL` and `BGSAVE` work in them as well.
+  `PUBLISH`, `ACL` and `BGSAVE` work in them as well. A key that a client names again in a `WATCH`
+  takes no more memory.
 - **Blocking commands notice what happens on other shards.** With 8 shards, 7 of 8 clients in a
   `BLPOP`, `BLMOVE` or `BZPOPMIN` waited for ever, `BLMOVE` lost elements, and some replies were
   sent twice. Whoever waits longest is served first, whichever command brings the element.

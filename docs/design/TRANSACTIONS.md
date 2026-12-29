@@ -53,6 +53,8 @@ mechanics themselves (COORDINATOR.md #29).
   owning core (ADR-0010 consequence); DISCARD and a completed EXEC both clear all
   watches, matching Redis unwatch timing. WATCH of a key on another shard asks that
   shard to take the stamp, and the end of the watch is reported to it as well.
+- A client watches a key once. To name it again changes nothing, in the same WATCH or in a
+  later one: the first stamp is the oldest one, so it is the one that counts.
 
 ### Three ways to run EXEC
 

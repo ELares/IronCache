@@ -22,7 +22,8 @@ use ironcache_storage::{ActiveExpiry, Admit, Keyspace, PolicySwap, Store, UnixMi
 /// `WATCH key [key ...]` (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Marks each key
 /// watched on the connection's accept shard: per key, [`Watch::watch_snapshot`] records
 /// the key's current version + present/absent status into a [`WatchEntry`] pushed onto
-/// `state.watch`. Replies `+OK`.
+/// `state.watch`. Replies `+OK`. A key that the client watches already goes on as it is
+/// ([`ConnState::new_to_watch`]).
 ///
 /// WATCH inside MULTI is rejected with `-ERR WATCH inside MULTI is not
 /// allowed` WITHOUT dirtying the transaction (the txn stays open + clean, so a following
@@ -41,9 +42,8 @@ pub(crate) fn cmd_watch<S: Store + Watch>(
     if state.in_multi {
         return Value::error(ErrorReply::watch_inside_multi());
     }
-    let db = state.db;
-    for key in &req.args[1..] {
-        let entry = store.watch_snapshot(db, key, now);
+    for key in state.new_to_watch(&req.args[1..]) {
+        let entry = store.watch_snapshot(state.db, &key, now);
         state.watch.push(entry);
     }
     Value::ok()
