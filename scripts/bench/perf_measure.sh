@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # IronCache per-PR perf-regression MEASURE step (PERF_REGRESSION_GATE.md #159, PR-A5 of
-# the performance track). It measures the two HEADLINE gate metrics for the CURRENT
+# the performance track). It measures the HEADLINE gate metrics for the CURRENT
 # working tree and writes a compact JSON the compare step ratchets against a baseline:
 #
 #   1. bytes_per_key  - the allocator-true total_bytes_per_key per encoding class, from
@@ -12,6 +12,9 @@
 #                       NOISY on shared CI, so we run N reps, capture each rep's qps, and
 #                       emit the MEDIAN plus the min/max (the compare step turns the
 #                       min/max spread into a noise band, then a GENEROUS budget).
+#   3. pipelined qps    - the same with PIPELINE commands per round trip. Most of them are
+#                       about keys of another shard than the one that has the connection.
+#                       So this is about how they get there, and how the replies come back.
 #
 # This is the per-tree HALF of the gate: the workflow runs it TWICE on the same runner
 # (once in a merge-base worktree, once on HEAD) and feeds both JSONs to perf_compare.sh.
@@ -32,6 +35,7 @@
 #   CONNECTIONS      closed-loop fan-out (default 16).
 #   READ_RATIO       op-mix (default 0.9, 90% GET).
 #   VALUE_SIZE       SET value bytes (default 128).
+#   PIPELINE         commands per round trip of the pipelined reps (default 32).
 #   THETA            zipf exponent (default 0.99).
 #   SEED             workload seed (default the loadgen locked seed).
 #   WARMUP_SECS      write-only warmup before the reps (default 1).
@@ -60,6 +64,7 @@ KEYSPACE="${KEYSPACE:-100000}"            # distinct keys (small-ish).
 CONNECTIONS="${CONNECTIONS:-16}"          # closed-loop fan-out.
 READ_RATIO="${READ_RATIO:-0.9}"           # 90% GET / 10% SET.
 VALUE_SIZE="${VALUE_SIZE:-128}"           # SET value bytes.
+PIPELINE="${PIPELINE:-32}"                # commands per round trip of the pipelined reps.
 THETA="${THETA:-0.99}"                    # zipf exponent.
 SEED="${SEED:-6342047879154770157}"       # 0x5DEE_CE66_D1CE_5EED, fixed.
 WARMUP_SECS="${WARMUP_SECS:-1}"           # write-only warmup before the reps.
@@ -278,22 +283,29 @@ echo "[perf] warmup: write-only (--read-ratio 0) for ${WARMUP_SECS}s..." >&2
 run_loadgen --mode closed --read-ratio 0 --duration-secs "${WARMUP_SECS}" \
   --connections "${CONNECTIONS}" --out - >/dev/null
 
-# Reps: collect each rep's qps into a space-separated list. A temp file per rep keeps the
-# loadgen JSON off this script's stdout (which is reserved for the final JSON when --out
-# is "-"); we only read back the qps scalar.
+# measure_qps WHAT FLAGS...: run QPS_REPS short closed-loop points with these loadgen flags,
+# and collect the qps of each in QPS_LIST, separated by spaces. The loadgen writes its JSON to a
+# temp file, because this script's stdout is reserved for the final JSON when --out is "-".
+measure_qps() {
+  local what="$1" i q
+  shift
+  QPS_LIST=""
+  for i in $(seq 1 "${QPS_REPS}"); do
+    echo "[perf] ${what} rep ${i}/${QPS_REPS} (closed, ${DURATION_SECS}s, ${CONNECTIONS} conns, keyspace ${KEYSPACE})..." >&2
+    run_loadgen --mode closed --read-ratio "${READ_RATIO}" --duration-secs "${DURATION_SECS}" \
+      --connections "${CONNECTIONS}" --out "${REP_TMP}" "$@"
+    q="$(qps_of "${REP_TMP}")"
+    [[ -n "${q}" ]] || q="0"
+    echo "[perf]   rep ${i} qps=${q}" >&2
+    QPS_LIST="${QPS_LIST:+${QPS_LIST} }${q}"
+  done
+}
+
 REP_TMP="$(mktemp -t ironcache-perf-rep.XXXXXX)"
-QPS_LIST=""
-i=1
-while [[ "${i}" -le "${QPS_REPS}" ]]; do
-  echo "[perf] qps rep ${i}/${QPS_REPS} (closed, ${DURATION_SECS}s, ${CONNECTIONS} conns, keyspace ${KEYSPACE})..." >&2
-  run_loadgen --mode closed --read-ratio "${READ_RATIO}" --duration-secs "${DURATION_SECS}" \
-    --connections "${CONNECTIONS}" --out "${REP_TMP}"
-  q="$(qps_of "${REP_TMP}")"
-  [[ -n "${q}" ]] || q="0"
-  echo "[perf]   rep ${i} qps=${q}" >&2
-  if [[ -z "${QPS_LIST}" ]]; then QPS_LIST="${q}"; else QPS_LIST="${QPS_LIST} ${q}"; fi
-  i=$(( i + 1 ))
-done
+measure_qps "qps"
+PLAIN_LIST="${QPS_LIST}"
+measure_qps "pipelined qps" --pipeline "${PIPELINE}"
+PIPELINED_LIST="${QPS_LIST}"
 rm -f "${REP_TMP}" 2>/dev/null || true
 
 # Stop the server now (the reps are done); the trap is a safety net for early exits.
@@ -306,30 +318,35 @@ rm -f "${SERVER_LOG}" 2>/dev/null || true
 # Reduce the reps: MEDIAN (the headline) + MIN/MAX (the band source). awk does the float
 # sort/median so there is no bc/python dependency. Also emit the reps as a JSON array.
 # ---------------------------------------------------------------------------
-read -r QPS_MEDIAN QPS_MIN QPS_MAX <<EOF
-$(printf '%s\n' "${QPS_LIST}" | awk '{
-  n = NF
-  for (i = 1; i <= n; i++) v[i] = $i + 0
-  # insertion sort (n is tiny: a handful of reps).
-  for (i = 2; i <= n; i++) { x = v[i]; j = i - 1; while (j >= 1 && v[j] > x) { v[j+1] = v[j]; j-- } v[j+1] = x }
-  if (n == 0) { print "0 0 0"; exit }
-  mn = v[1]; mx = v[n]
-  if (n % 2 == 1) { med = v[(n+1)/2] } else { med = (v[n/2] + v[n/2+1]) / 2.0 }
-  printf "%.2f %.2f %.2f\n", med, mn, mx
-}')
-EOF
-[[ -n "${QPS_MEDIAN}" ]] || QPS_MEDIAN="0"
-[[ -n "${QPS_MIN}" ]] || QPS_MIN="0"
-[[ -n "${QPS_MAX}" ]] || QPS_MAX="0"
+median_min_max() {
+  printf '%s\n' "$1" | awk '{
+    n = NF
+    for (i = 1; i <= n; i++) v[i] = $i + 0
+    # insertion sort (n is tiny: a handful of reps).
+    for (i = 2; i <= n; i++) { x = v[i]; j = i - 1; while (j >= 1 && v[j] > x) { v[j+1] = v[j]; j-- } v[j+1] = x }
+    if (n == 0) { print "0 0 0"; exit }
+    mn = v[1]; mx = v[n]
+    if (n % 2 == 1) { med = v[(n+1)/2] } else { med = (v[n/2] + v[n/2+1]) / 2.0 }
+    printf "%.2f %.2f %.2f\n", med, mn, mx
+  }'
+}
 
 # reps as a JSON array, e.g. [73368.19, 72950.10].
-QPS_REPS_JSON="$(printf '%s\n' "${QPS_LIST}" | awk '{
-  out = "["
-  for (i = 1; i <= NF; i++) { out = out (i > 1 ? ", " : "") ($i + 0) }
-  out = out "]"
-  print out
-}')"
-[[ -n "${QPS_REPS_JSON}" ]] || QPS_REPS_JSON="[]"
+json_array() {
+  printf '%s\n' "$1" | awk '{
+    out = "["
+    for (i = 1; i <= NF; i++) { out = out (i > 1 ? ", " : "") ($i + 0) }
+    out = out "]"
+    print out
+  }'
+}
+
+read -r QPS_MEDIAN QPS_MIN QPS_MAX <<EOF
+$(median_min_max "${PLAIN_LIST}")
+EOF
+read -r PIPELINED_MEDIAN PIPELINED_MIN PIPELINED_MAX <<EOF
+$(median_min_max "${PIPELINED_LIST}")
+EOF
 
 # ---------------------------------------------------------------------------
 # Emit the JSON. To stdout when --out is "-", else to the file.
@@ -353,6 +370,7 @@ emit_json() {
     "duration_secs": ${DURATION_SECS},
     "keyspace": ${KEYSPACE},
     "connections": ${CONNECTIONS},
+    "pipeline": ${PIPELINE},
     "read_ratio": ${READ_RATIO},
     "value_size": ${VALUE_SIZE},
     "theta": ${THETA},
@@ -360,9 +378,13 @@ emit_json() {
     "shards": ${SHARDS}
   },
   "qps_median": ${QPS_MEDIAN},
-  "qps_reps": ${QPS_REPS_JSON},
+  "qps_reps": $(json_array "${PLAIN_LIST}"),
   "qps_min": ${QPS_MIN},
   "qps_max": ${QPS_MAX},
+  "pipelined_qps_median": ${PIPELINED_MEDIAN},
+  "pipelined_qps_reps": $(json_array "${PIPELINED_LIST}"),
+  "pipelined_qps_min": ${PIPELINED_MIN},
+  "pipelined_qps_max": ${PIPELINED_MAX},
   "bytes_per_key": {
     "int": ${BYTES_INT},
     "embstr": ${BYTES_EMBSTR},

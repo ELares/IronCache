@@ -263,7 +263,7 @@ merge-base.
 
 ### What it measures
 
-The two HEADLINE metrics, both the *smaller* halves of ADR-0016, ratcheted per PR:
+The HEADLINE metrics, all of them the *smaller* halves of ADR-0016, ratcheted per PR:
 
 - **`bytes_per_key`** (per encoding class `int` / `embstr` / `raw`): the allocator-true
   `total_bytes_per_key` from the A1 `memmodel` binary. It is DETERMINISTIC (no server, no
@@ -273,6 +273,9 @@ The two HEADLINE metrics, both the *smaller* halves of ADR-0016, ratcheted per P
   It is NOISY on shared CI, so `perf_measure.sh` runs `QPS_REPS` reps (default 5, short
   duration), takes the **median**, and records the min/max so the compare step can derive
   a noise band. The budget is GENEROUS. Ratchet direction: it may NOT **fall** past budget.
+- **pipelined `qps`**: the same with `PIPELINE` commands per round trip (default 32). With a
+  shard per core, most of these commands are about keys of another shard than the one that has
+  the connection. So this is about how they get there, and how the replies come back.
 
 Open-loop p99 tails and the criterion micro-benches are **reported, not failed** (tail
 noise on shared CI is high; the doc tracks tails as a trend, not a per-PR hard gate). To
@@ -287,8 +290,8 @@ verdict:
 - **PASS** - the delta is inside the noise band (within-noise; not a real move).
 - **WARN** - the delta is outside the band but inside the budget (a real move, tolerated;
   does NOT fail the PR).
-- **FAIL** - the delta is outside the budget in the bad direction (qps fell beyond the
-  budget, or a `bytes_per_key` class rose beyond the budget).
+- **FAIL** - the delta is outside the band and the budget in the bad direction (qps fell
+  beyond the budget, or a `bytes_per_key` class rose beyond the budget).
 
 The compare step exits non-zero iff any metric FAILed; WARN and PASS exit 0. The workflow
 makes the check red iff the compare exits non-zero.
@@ -344,8 +347,8 @@ bash scripts/bench/perf_compare.sh --base /tmp/base.json --head /tmp/head.json  
 
 `SMOKE=1` (or `--smoke`) shrinks to a single 1s rep over a tiny keyspace for fast local
 validation; it is not a publishable measurement. Every knob (`QPS_REPS`, `DURATION_SECS`,
-`KEYSPACE`, `CONNECTIONS`, `READ_RATIO`, `VALUE_SIZE`, `THETA`, `SEED`, `WARMUP_SECS`,
-`PORT`, `MAXMEMORY`, `SHARDS`) is env-overridable. The same server-lifecycle discipline as
+`KEYSPACE`, `CONNECTIONS`, `READ_RATIO`, `VALUE_SIZE`, `PIPELINE`, `THETA`, `SEED`,
+`WARMUP_SECS`, `PORT`, `MAXMEMORY`, `SHARDS`) is env-overridable. The same server-lifecycle discipline as
 `run.sh` applies: a pre-launch `/dev/tcp` port-free check, a PID trap-kill on
 EXIT/INT/TERM, and a `redis-cli PING` readiness probe, so no orphan server survives a run.
 
