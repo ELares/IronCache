@@ -4,6 +4,7 @@ use super::*;
 use bytes::Bytes;
 use ironcache_env::{Monotonic, TestEnv};
 use ironcache_eviction::{Policy, map_policy_name};
+use ironcache_protocol::encode_to_vec;
 use ironcache_storage::CountingAccounting;
 use ironcache_store::ShardStore;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4372,7 +4373,7 @@ fn a_command_fails_if_its_values_are_too_much() {
     // `$95`, the value, and the ends of both lines; and `$-1` with its end.
     let limit = 3 * 102 + 5;
     c.runtime.set_output_buffer_limit(limit);
-    let too_much = Value::error(ErrorReply::values_too_long(limit));
+    let too_much = Value::error(ErrorReply::reply_too_long(limit));
     let some = || bulk(value.as_bytes());
     let all = Value::Array(Some(vec![some(), Value::Null, some(), some()]));
     let ttl = |seconds| Value::Array(Some(vec![Value::Integer(seconds)]));
@@ -4396,6 +4397,62 @@ fn a_command_fails_if_its_values_are_too_much() {
     c.runtime.set_output_buffer_limit(0);
     let all = Value::Array(Some(vec![some(); 9]));
     assert_eq!(run("MGET k k k k k k k k k"), all);
+}
+
+/// A short command can ask for a long reply: for the same element any number of times, or for what there is to say about a
+/// command. The parts count here as well, and what counts is what the client gets. One byte less, and there is no reply.
+#[test]
+fn a_command_fails_if_it_asks_for_too_much() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    let mut run = |command: &str, limit: usize| {
+        c.runtime.set_output_buffer_limit(limit as u64);
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        run_on(&c, &mut s, &mut st, UnixMillis(1_000), &words)
+    };
+    let value = "x".repeat(95);
+    for command in ["SADD s", "HSET h f", "ZADD z 1.25"] {
+        let added = run(&format!("{command} {value}"), 0);
+        assert_eq!(added, Value::Integer(1));
+    }
+    for command in [
+        "SRANDMEMBER s -3",
+        "HRANDFIELD h -3",
+        "HRANDFIELD h -3 WITHVALUES",
+        "ZRANDMEMBER z -3",
+        "ZRANDMEMBER z -3 WITHSCORES",
+        "COMMAND INFO get config|get get",
+        "MGET none none none",
+        "HMGET h f none f",
+    ] {
+        let all = run(command, 0);
+        // The parts, without `*3` (or `*6`) and the end of its line.
+        let length = encode_to_vec(&all, ProtoVersion::Resp2).len() - 4;
+        assert_eq!(run(command, length), all, "{command}");
+        let too_long = Value::error(ErrorReply::reply_too_long(length as u64 - 1));
+        assert_eq!(run(command, length - 1), too_long, "{command}");
+    }
+    // This gets everything that there is at most.
+    let one = Value::Array(Some(vec![bulk(value.as_bytes())]));
+    assert_eq!(run("SRANDMEMBER s 1000", 1), one);
+}
+
+#[test]
+fn a_command_is_described_in_the_protocol_of_the_client() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    for (proto, flags) in [
+        (ProtoVersion::Resp2, "*2\r\n+readonly\r\n+fast\r\n"),
+        (ProtoVersion::Resp3, "~2\r\n+readonly\r\n+fast\r\n"),
+    ] {
+        s.proto = proto;
+        let command: [&[u8]; 3] = [b"COMMAND", b"INFO", b"get"];
+        let reply = run_on(&c, &mut s, &mut st, UnixMillis(0), &command);
+        let reply = String::from_utf8(encode_to_vec(&reply, proto)).unwrap();
+        assert!(reply.contains(flags), "{reply}");
+    }
 }
 
 #[test]

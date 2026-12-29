@@ -9,6 +9,7 @@ use crate::cmd_util::{ascii_upper, parse_i64};
 use crate::command_stats::{command_name, command_number};
 use crate::conn::{ConnState, ReplyMode};
 use crate::dispatch::ServerContext;
+use crate::replies::Allowance;
 use crate::subcommands::{self, no_such, split, syntax_error};
 use crate::tracking::Tracking;
 use bytes::Bytes;
@@ -178,7 +179,7 @@ impl Kind {
     }
 }
 
-/// `CLIENT LIST [TYPE <type> | ID <id> ...]`.
+/// `CLIENT LIST [TYPE <type> | ID <id> ...]`. As in Redis, there is a line for each time that an id is named.
 fn list(ctx: &ServerContext, now_ms: u64, args: &[Bytes]) -> Result<Value, ErrorReply> {
     let clients = match args {
         [] => ctx.clients.snapshot(),
@@ -198,9 +199,14 @@ fn list(ctx: &ServerContext, now_ms: u64, args: &[Bytes]) -> Result<Value, Error
         }
         _ => return Err(ErrorReply::syntax_error()),
     };
+    let allowance = Allowance::of(ctx);
     let mut lines = String::new();
     for client in &clients {
+        let before = lines.len();
         describe(&mut lines, client, now_ms);
+        if !allowance.count((lines.len() - before) as u64) {
+            return Err(allowance.exceeded());
+        }
     }
     Ok(Value::text(lines))
 }

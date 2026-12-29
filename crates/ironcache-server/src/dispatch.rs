@@ -785,7 +785,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         b"UNWATCH" => cmd_unwatch(state, store),
         b"EXEC" => exec_transaction(ctx, state, env, store, now, rollup, keyspace, mem, deltas),
         b"CLIENT" => cmd_client(ctx, state, env, req),
-        b"COMMAND" => crate::cmd_command::cmd_command(req),
+        b"COMMAND" => crate::cmd_command::cmd_command(req, &Allowance::of(ctx), state.proto),
         // SLOWLOG GET/LEN/RESET/HELP (PROD-7 operability). Reads/resets the node-level ring in
         // `ctx.slowlog`; the per-command timing HOOK that POPULATES the ring lives in the serve
         // layer (it needs the client addr/name + the Env clock). AlwaysHome, no key.
@@ -1047,7 +1047,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
             // handler read no RNG. Draw ONLY for HRANDFIELD so the per-command RNG stream
             // is not perturbed by other commands (mirrors the RANDOMKEY draw block).
             let seed = env.rng().next_u64();
-            cmd_hash::cmd_hrandfield(store, db, seed, now, req)
+            cmd_hash::cmd_hrandfield(store, db, seed, now, req, &Allowance::of(ctx))
         }
         b"HSCAN" => cmd_hash::cmd_hscan(store, db, now, req),
         // -- Set commands (PR-7) over the in-place-mutation RMW extension. Mutating
@@ -1073,7 +1073,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         }
         b"SRANDMEMBER" => {
             let seed = env.rng().next_u64();
-            cmd_set::cmd_srandmember(store, db, seed, now, req)
+            cmd_set::cmd_srandmember(store, db, seed, now, req, &Allowance::of(ctx))
         }
         b"SMOVE" => cmd_set::cmd_smove(store, db, now, req),
         b"SINTER" => cmd_set::cmd_sinter(store, db, now, req),
@@ -1112,7 +1112,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
             // RNG. Draw ONLY for ZRANDMEMBER so the per-command RNG stream is not perturbed
             // (mirrors the SRANDMEMBER/HRANDFIELD/RANDOMKEY draw blocks).
             let seed = env.rng().next_u64();
-            cmd_zset::cmd_zrandmember(store, db, seed, now, req)
+            cmd_zset::cmd_zrandmember(store, db, seed, now, req, &Allowance::of(ctx))
         }
         b"ZSCAN" => cmd_zset::cmd_zscan(store, db, now, req),
         b"ZRANGESTORE" => cmd_zset::cmd_zrangestore(store, db, now, req),

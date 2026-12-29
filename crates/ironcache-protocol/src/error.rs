@@ -926,12 +926,12 @@ impl ErrorReply {
         ))
     }
 
-    /// The reply to a command such as `MGET` if the values in its reply are more than `limit` bytes, which is what
-    /// `output-buffer-limit` allows. Redis closes the connection then.
+    /// The reply to a command such as `MGET` that asks for more than `limit` bytes, which is what `output-buffer-limit`
+    /// allows. Redis closes the connection then.
     #[must_use]
-    pub fn values_too_long(limit: u64) -> Self {
+    pub fn reply_too_long(limit: u64) -> Self {
         ErrorReply::err(format!(
-            "The values that this command asks for are more than the {limit} bytes that output-buffer-limit allows"
+            "The reply to this command would be longer than the {limit} bytes that output-buffer-limit allows"
         ))
     }
 

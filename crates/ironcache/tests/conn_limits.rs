@@ -512,7 +512,7 @@ fn output_buffer_limit_makes_it_an_error_if_many_values_are_too_much() {
             assert_eq!(set, b":1\r\n");
         }
         let error = format!(
-            "-ERR The values that this command asks for are more than the {cap} bytes that output-buffer-limit allows\r\n"
+            "-ERR The reply to this command would be longer than the {cap} bytes that output-buffer-limit allows\r\n"
         );
         let one = format!("${}\r\n{value}\r\n", value.len());
         for (command, names) in [

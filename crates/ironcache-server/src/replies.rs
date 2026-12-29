@@ -2,8 +2,9 @@
 //! The replies of which a short command can ask for any amount, until the client has got them. While the server puts them
 //! together, they count ([`Allowance`]), so that they never take more memory than `output-buffer-limit` allows.
 //!
-//! **A command that returns values by their names**, such as `MGET`: the client can name the same key any number of times.
-//! If the values are too much, the command fails, before they are all copied ([`Values`]).
+//! **A command that returns what the client names**, such as `MGET`, or as often as it says (`SRANDMEMBER key -1000`): it can
+//! name the same thing any number of times. If the reply gets too much, the command fails, before all of it is there
+//! ([`Values`]).
 //!
 //! **A transaction** (TRANSACTIONS.md): all replies together are the reply to its `EXEC`, so all commands have run before
 //! the client is sent the first one.
@@ -45,10 +46,16 @@ impl Allowance {
         Allowance::new(ctx.runtime.output_buffer_limit())
     }
 
-    /// Count `bytes` more. Returns whether all of it together is still allowed.
-    fn count(&self, bytes: u64) -> bool {
+    /// Count `bytes` more. Returns whether all of it together is still allowed. If not, a command that can still fail
+    /// replies [`Self::exceeded`].
+    pub(crate) fn count(&self, bytes: u64) -> bool {
         let before = self.taken.fetch_add(bytes, Ordering::Relaxed);
         before.saturating_add(bytes) <= self.limit
+    }
+
+    /// The error for a command whose reply would be more than that.
+    pub(crate) fn exceeded(&self) -> ErrorReply {
+        ErrorReply::reply_too_long(self.limit)
     }
 
     /// Whether a command may have `values` in its reply (`None`: a nil). This is for one that has to know before it changes
@@ -60,7 +67,7 @@ impl Allowance {
         if self.count(values.map(length_of).sum()) {
             Ok(())
         } else {
-            Err(ErrorReply::values_too_long(self.limit))
+            Err(self.exceeded())
         }
     }
 
@@ -115,12 +122,12 @@ fn size(reply: &Value) -> usize {
     }
 }
 
-/// Values that a command copies for its reply. They count at the same time, and once there is too much, there are none any
-/// more.
+/// The parts of a reply that is an array, most of them copies of values. They count at the same time, and once there is too
+/// much, there are none any more.
 #[derive(Debug)]
 pub struct Values<'a> {
     allowance: &'a Allowance,
-    copies: Vec<Value>,
+    parts: Vec<Value>,
     /// How many bytes the allowance has not been told of yet.
     untold: u64,
     is_too_much: bool,
@@ -136,7 +143,7 @@ impl<'a> Values<'a> {
     pub fn new(allowance: &'a Allowance, count: usize) -> Self {
         Values {
             allowance,
-            copies: Vec::with_capacity(count),
+            parts: Vec::with_capacity(count),
             untold: 0,
             is_too_much: false,
         }
@@ -144,20 +151,33 @@ impl<'a> Values<'a> {
 
     /// Add a copy of `value`, or a nil if there is none.
     pub fn add(&mut self, value: Option<&[u8]>) {
-        self.untold += length_of(value);
-        if self.untold >= Self::AT_ONCE {
-            self.tell();
-        }
+        self.count(length_of(value));
         if !self.is_too_much {
             let copy = value.map(Bytes::copy_from_slice);
-            self.copies.push(copy.map_or(Value::Null, Value::bulk));
+            self.parts.push(copy.map_or(Value::Null, Value::bulk));
+        }
+    }
+
+    /// Add a part that is encoded already. Its data can be the same as that of other parts, and is only there once then. But
+    /// the client is sent all of them, so each of them counts.
+    pub(crate) fn add_encoded(&mut self, part: Bytes) {
+        self.count(part.len() as u64);
+        if !self.is_too_much {
+            self.parts.push(Value::Encoded(part));
+        }
+    }
+
+    fn count(&mut self, bytes: u64) {
+        self.untold += bytes;
+        if self.untold >= Self::AT_ONCE {
+            self.tell();
         }
     }
 
     fn tell(&mut self) {
         if !self.allowance.count(std::mem::take(&mut self.untold)) {
             self.is_too_much = true;
-            self.copies = Vec::new();
+            self.parts = Vec::new();
         }
     }
 
@@ -165,9 +185,9 @@ impl<'a> Values<'a> {
     pub fn finish(mut self) -> Result<Vec<Value>, ErrorReply> {
         self.tell();
         if self.is_too_much {
-            Err(ErrorReply::values_too_long(self.allowance.limit))
+            Err(self.allowance.exceeded())
         } else {
-            Ok(self.copies)
+            Ok(self.parts)
         }
     }
 
@@ -181,12 +201,13 @@ impl<'a> Values<'a> {
 
 /// How many bytes `value` is in a reply, or a nil if there is none.
 fn length_of(value: Option<&[u8]>) -> u64 {
-    let Some(value) = value else {
-        return b"$-1\r\n".len() as u64;
-    };
-    let length = value.len() as u64;
+    value.map_or(b"$-1\r\n".len() as u64, |value| length_as_bulk(value.len()))
+}
+
+/// How many bytes a string of this `length` is in a reply: `$<length>`, the string itself, and the end of both lines.
+pub(crate) fn length_as_bulk(length: usize) -> u64 {
+    let length = length as u64;
     let digits = length.checked_ilog10().unwrap_or(0) + 1;
-    // `$<length>`, the value itself, and the end of both lines.
     1 + u64::from(digits) + 2 + length + 2
 }
 
@@ -396,7 +417,7 @@ mod tests {
                 let copies = copies_of(&allowance, &values);
                 assert!(copies == Ok(expected.clone()), "{length}, {limit}");
             }
-            let too_much = ErrorReply::values_too_long(bytes - 1);
+            let too_much = ErrorReply::reply_too_long(bytes - 1);
             let allowance = || Allowance::new(bytes - 1);
             assert_eq!(allowance().check(values.into_iter()), Err(too_much.clone()));
             let copies = copies_of(&allowance(), &values);
@@ -412,13 +433,14 @@ mod tests {
         let mut shards = [Values::new(&allowance, 9), Values::new(&allowance, 9)];
         for (shard, copied) in [(0, 1), (1, 1), (0, 2), (1, 0)] {
             shards[shard].add(Some(&value));
-            assert_eq!(shards[shard].copies.len(), copied);
+            assert_eq!(shards[shard].parts.len(), copied);
         }
         let [here, mut there] = shards;
         there.add(None);
-        assert!(there.copies.is_empty());
+        there.add_encoded(Bytes::from_static(b"+OK\r\n"));
+        assert!(there.parts.is_empty());
         // This one hears of it at the end.
-        let too_much = ErrorReply::values_too_long(100_000);
+        let too_much = ErrorReply::reply_too_long(100_000);
         assert!(here.finish() == Err(too_much.clone()));
         assert_eq!(there.into_reply(), Value::error(too_much));
     }

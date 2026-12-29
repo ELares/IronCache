@@ -25,7 +25,7 @@
 //! takes more memory than the source that it is about.
 
 use crate::serve::ShardStoreImpl;
-use crate::shards::{Here, Shards};
+use crate::shards::{Here, Keys, Shards};
 use bytes::Bytes;
 use ironcache_protocol::ErrorReply;
 use ironcache_server::cmd_bitmap::{bitop_compute, parse_bitop, store_bits};
@@ -39,39 +39,8 @@ use ironcache_server::cmd_zset_combine::{
 use ironcache_server::names::{Names, Scored};
 use ironcache_server::parts::{Members, Most, Part};
 use ironcache_server::{Request, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
-
-/// The keys that a command names.
-struct Keys {
-    /// Each of them once, in the order in which they come up first.
-    different: Vec<Bytes>,
-    /// For each time that the command names a key, where that is in `different`.
-    mentions: Vec<usize>,
-}
-
-impl Keys {
-    fn of(keys: &[Bytes]) -> Self {
-        let mut different = Vec::new();
-        let mut places = HashMap::new();
-        let mentions = keys.iter().map(|key| {
-            *places.entry(key).or_insert_with(|| {
-                different.push(key.clone());
-                different.len() - 1
-            })
-        });
-        let mentions = mentions.collect();
-        Keys {
-            different,
-            mentions,
-        }
-    }
-
-    /// `known` is what there is about each of the different keys. This is the same for each mention.
-    fn for_each_mention<'a, T>(&self, known: &'a [T]) -> impl Iterator<Item = &'a T> {
-        self.mentions.iter().map(|&place| &known[place])
-    }
-}
 
 pub(crate) async fn combine(
     shards: Shards<'_>,
@@ -420,16 +389,6 @@ mod tests {
     use super::*;
     use crate::test_shard::{NO_CHANGE, on_a_shard, on_one_shard, on_two_shards, two_shards};
     use ironcache_server::dispatch::ServerContext;
-
-    #[test]
-    fn a_key_is_there_once_however_often_it_is_named() {
-        let of = |names: &[&'static str]| names.iter().map(|name| Bytes::from(*name)).collect();
-        let named: Vec<Bytes> = of(&["b", "a", "b", "", "a", "b"]);
-        let keys = Keys::of(&named);
-        assert_eq!(keys.different, <Vec<Bytes>>::from_iter(of(&["b", "a", ""])));
-        let known: Vec<&i32> = keys.for_each_mention(&[1, 2, 3]).collect();
-        assert_eq!(known, [&1, &2, &1, &3, &2, &1]);
-    }
 
     /// The reply to such a command, and what the second shard was asked for it ([`on_two_shards`]).
     async fn combined(

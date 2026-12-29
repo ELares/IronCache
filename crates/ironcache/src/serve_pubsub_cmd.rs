@@ -3,12 +3,14 @@
 //! `PING` of a client that listens. They are here in the serve layer and not in the dispatcher, because they need
 //! what only the connection has ([`Listener`]), the table of its shard ([`ShardPubSub`]), or the other shards.
 
-use super::{ShardState, encode_into};
+use super::{ShardState, encode_into, shard_pubsub};
 use crate::coordinator;
 use crate::keyspace_events::change_listeners;
+use crate::locks::LockSet;
 use crate::pubsub::{Listener, Listeners, ShardPubSub};
+use crate::shards::{Here, Keys, Shards};
 use bytes::Bytes;
-use ironcache_protocol::ErrorReply;
+use ironcache_protocol::{ErrorReply, encode_bulk_ref};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::{help, no_such, split, syntax_error};
@@ -16,6 +18,7 @@ use ironcache_server::{ConnState, ICPUBLISH, ICSPUBLISH, ProtoVersion, Request, 
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Run `request` if it is a command of Pub/Sub. `Some(false)` if it is one: none of them closes the connection. `None`
 /// if it is not. Then nothing has happened, and it goes the usual way.
@@ -186,16 +189,70 @@ impl Kind {
     }
 }
 
-/// `PUBSUB CHANNELS [pattern] | NUMSUB [ch ...] | NUMPAT` (SERVER_PUSH.md #20) -- the
-/// cross-shard introspection GATHER. Subscription state is PER-SHARD (a channel may have
-/// subscribers on several shards), so each subcommand fans the SAME internal `__ICPUBSUB <sub>
-/// [args]` request out to EVERY shard via [`coordinator::fan_out_pubsub`] (the home shard runs
-/// it locally, peers via their drain loops) and MERGES the per-shard partials per subcommand:
-/// CHANNELS unions+dedups the channel names, NUMSUB sums the per-channel counts, NUMPAT unions
-/// the pattern names and counts the DISTINCT total. `commands_processed` was already bumped by
-/// the caller.
-///
-/// `SHARDCHANNELS` and `SHARDNUMSUB` (#410) are the same for sharded channels.
+/// What all shards know. Each of them has the clients of its own connections in its table, so the same name can be in the
+/// tables of several ones.
+impl Kind {
+    /// Ask every shard about those that listen to something of this kind there.
+    async fn ask_all<T: Send + 'static>(
+        self,
+        shards: Shards<'_>,
+        ask: impl Fn(&Listeners) -> T + Clone + Send + 'static,
+    ) -> Result<Vec<T>, ErrorReply> {
+        let work = (0..shards.home.total).map(|shard| {
+            let ask = ask.clone();
+            let work = move |_: &mut Here<'_>| {
+                let table = shard_pubsub();
+                ask(self.listeners(&mut table.borrow_mut()))
+            };
+            (shard, LockSet::default(), work)
+        });
+        shards.on_each(work).await
+    }
+
+    /// The names that somebody listens to, or only those that fit `pattern`.
+    async fn all_names(
+        self,
+        shards: Shards<'_>,
+        pattern: Option<&Bytes>,
+    ) -> Result<HashSet<Bytes>, ErrorReply> {
+        let pattern = pattern.cloned();
+        let ask = move |listeners: &Listeners| listeners.names(pattern.as_deref());
+        let names = self.ask_all(shards, ask).await?;
+        Ok(names.into_iter().flatten().collect())
+    }
+
+    /// `PUBSUB CHANNELS` or `SHARDCHANNELS`: the same as a list.
+    async fn list(self, shards: Shards<'_>, pattern: Option<&Bytes>) -> Result<Value, ErrorReply> {
+        let names = self.all_names(shards, pattern).await?;
+        let names = names.into_iter().map(Value::bulk).collect();
+        Ok(Value::Array(Some(names)))
+    }
+
+    /// `PUBSUB NUMSUB` or `SHARDNUMSUB`: each of `names`, and how many clients listen to it. They are in the reply as often
+    /// as the client names them, but the shards are asked once.
+    async fn count(self, shards: Shards<'_>, names: &[Bytes]) -> Result<Value, ErrorReply> {
+        let keys = Keys::of(names);
+        let different: Arc<[Bytes]> = keys.different.as_slice().into();
+        let ask = move |listeners: &Listeners| -> Vec<i64> {
+            let names = different.iter();
+            names.map(|name| listeners.count(name)).collect()
+        };
+        let mut counts = vec![0; keys.different.len()];
+        for counted in self.ask_all(shards, ask).await? {
+            for (count, more) in counts.iter_mut().zip(counted) {
+                *count += more;
+            }
+        }
+        let mut reply = format!("*{}\r\n", 2 * names.len()).into_bytes();
+        for (name, count) in names.iter().zip(keys.for_each_mention(&counts)) {
+            encode_bulk_ref(&mut reply, name);
+            reply.extend_from_slice(format!(":{count}\r\n").as_bytes());
+        }
+        Ok(Value::Encoded(reply.into()))
+    }
+}
+
+/// `PUBSUB`: what the clients of this node listen to.
 pub(crate) async fn handle_pubsub(
     ctx: &ServerContext,
     conn: &ConnState,
@@ -204,16 +261,27 @@ pub(crate) async fn handle_pubsub(
     request: &Request,
     out: &mut Vec<u8>,
 ) {
+    let shards = Shards {
+        ctx,
+        home,
+        inbox,
+        db: conn.db,
+    };
     let (sub, args) = split(request);
     let reply = match (sub.as_slice(), args) {
-        (b"CHANNELS" | b"SHARDCHANNELS", [] | [_])
-        | (b"NUMSUB" | b"SHARDNUMSUB", _)
-        | (b"NUMPAT", []) => coordinator::fan_out_pubsub(ctx, inbox, request, home.index).await,
-        (b"HELP", []) => pubsub_help(),
-        (b"CHANNELS" | b"SHARDCHANNELS", _) => Value::error(syntax_error(request)),
-        _ => Value::error(no_such(request)),
+        (b"CHANNELS", [] | [_]) => Kind::Channels.list(shards, args.first()).await,
+        (b"SHARDCHANNELS", [] | [_]) => Kind::ShardChannels.list(shards, args.first()).await,
+        (b"NUMSUB", channels) => Kind::Channels.count(shards, channels).await,
+        (b"SHARDNUMSUB", channels) => Kind::ShardChannels.count(shards, channels).await,
+        (b"NUMPAT", []) => {
+            let patterns = Kind::Patterns.all_names(shards, None).await;
+            patterns.map(|patterns| Value::Integer(patterns.len() as i64))
+        }
+        (b"HELP", []) => Ok(pubsub_help()),
+        (b"CHANNELS" | b"SHARDCHANNELS", _) => Err(syntax_error(request)),
+        _ => Err(no_such(request)),
     };
-    encode_into(out, &reply, conn.proto);
+    encode_into(out, &reply.unwrap_or_else(Value::error), conn.proto);
 }
 
 /// `PUBSUB HELP`, in the words of Redis.
