@@ -124,8 +124,19 @@ rejected. The new process must, within a bounded `--health-timeout`:
 2. Say in `INFO` that it is exactly the requested version. The `--version` of the
    file proves nothing: the unit may run another file, and then the old version
    comes back up.
-3. Say that it is ready (`/readyz`), which it only does when it has loaded its data. Accepting
-   connections on an empty cache is not a successful upgrade.
+3. Say that it is ready (`/readyz`), which it only does when it has loaded its data.
+
+Accepting connections on an empty cache is not a successful upgrade, and `/readyz` does not
+tell: a server that finds nothing in its `data_dir` is ready at once. After a start, `INFO`
+has the time of the snapshot that was loaded (`rdb_last_save_time`). It has to be the one
+that the old server has confirmed, or a later one, and the server must not say that a part is
+missing (`snapshot_load_status`). The first look at the ready server counts, because later
+it may have saved an empty cache.
+
+Resolved decision (missing data): this is an error, but not one that brings back
+`ironcache.old`. The unit gives both versions the same folder, so the old one would not find
+more. And a server that is stopped saves first, which can put the little that it has in the
+place of the snapshot. So the command leaves everything as it is, and says what is wrong.
 
 Resolved decision (version match): exact equality to the requested target,
 not a compat range. An exact match keeps the probe unambiguous: the operator
@@ -201,6 +212,8 @@ command does not use it yet.
   upgrade; an upgrade to another version replaces it (no versioned archive accumulates).
 - A `--unit` that the server does not belong to ends the upgrade before anything has
   changed, for any server.
+- A new server that has loaded another snapshot than the one that was confirmed before, or
+  only a part of it, is never reported as a success.
 - A failed health probe (process down, not exactly the target version, or
   readiness not reached within `--health-timeout`) auto-restores the prior
   binary with no operator action, and the node keeps serving.

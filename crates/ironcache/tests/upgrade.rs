@@ -350,6 +350,8 @@ fn an_upgrade_loses_nothing_that_a_client_was_told_is_done() {
         assert_eq!(upgraded.installed_version, "0.1.0");
         assert_eq!(upgraded.previous_version.as_deref(), Some("1.0.0"));
         assert!(upgraded.save_confirmed);
+        // One of them is the counter.
+        assert_eq!((upgraded.keys_before, upgraded.keys), (1_001, 1_001));
         counts.join().unwrap()
     });
     assert!(counted > 0);
@@ -368,6 +370,33 @@ fn a_version_that_does_not_start_is_taken_back() {
     let failed = service.upgrade(&broken, |_| ()).unwrap_err().to_string();
     let expected = "auto-rolled back to the prior binary, which is back and healthy";
     assert!(failed.contains(expected), "{failed}");
+    service.is_as_before();
+}
+
+/// Somebody has changed the configuration since the old server was started, so the new one looks somewhere else.
+#[test]
+fn a_new_version_without_the_data_is_no_success() {
+    let service = Service::new("nodata");
+    let new = service.write_version("new", "0.1.0", true);
+    let config = service.dir.join("config.toml");
+    let right = std::fs::read_to_string(&config).unwrap();
+    std::fs::create_dir(service.dir.join("other")).unwrap();
+    std::fs::write(&config, right.replace("/data'", "/other'")).unwrap();
+    let failed = service.upgrade(&new, |_| ()).unwrap_err();
+    let is_right = matches!(failed, UpgradeError::NoData { .. });
+    assert!(is_right, "{failed}");
+    let why = "it has found no snapshot in its data_dir";
+    assert!(failed.to_string().contains(why), "{failed}");
+    // It serves, and nobody restarts it once more.
+    assert_eq!(service.version_of("ironcache"), "0.1.0");
+    assert_eq!(service.ask("DBSIZE"), "0");
+    service.ask("SET new 1");
+
+    // Everything is where the old server has saved it.
+    std::fs::write(&config, right).unwrap();
+    service.stop();
+    service.start();
+    service.until_ready();
     service.is_as_before();
 }
 

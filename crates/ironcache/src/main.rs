@@ -712,14 +712,18 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
                 version = %outcome.installed_version,
                 previous = outcome.previous_version.as_deref().unwrap_or("(unknown)"),
                 save_confirmed = outcome.save_confirmed,
+                keys_before = outcome.keys_before,
+                keys = outcome.keys,
                 "ironcache upgrade: SUCCESS"
             );
             // Whoever has started this may be gone by now.
             let _ = writeln!(
                 std::io::stdout(),
-                "upgrade succeeded: now running {} (was {}){}",
+                "upgrade succeeded: now running {} (was {}), with {} keys ({} before the restart){}",
                 outcome.installed_version,
                 outcome.previous_version.as_deref().unwrap_or("unknown"),
+                outcome.keys,
+                outcome.keys_before,
                 if outcome.save_confirmed {
                     ""
                 } else {

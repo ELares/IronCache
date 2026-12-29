@@ -184,7 +184,8 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    ```
 
    If `used_memory` is greater than `maxmemory`, first set `maxmemory` in the configuration to a tenth
-   more than `used_memory`. The server takes that much already.
+   more than `used_memory`. The server takes that much already. (`ironcache upgrade` looks at this as
+   well, and warns before it asks whether to go on. With `--yes` the warning is only in its log.)
 
    In a container without a `maxmemory` the limit is 70 % of the container's memory. 0.1.0 had no limit
    there. So give the container more memory if `used_memory` is above that.
@@ -981,6 +982,9 @@ The time in which the server loads its data (`/readyz` says `not ready: load-on-
 not count, up to ten times the `--save-timeout`: it depends on the data, and going back takes as long
 once more. If the server ends while it is loading, that time does count.
 
+A new version that runs, but has not loaded what the old one has just saved, is not taken back. That is
+an error of its own, see [If data is missing](#if-data-is-missing).
+
 The error says what has become of it. If the server was not restarted at all, because systemd has
 refused it, only the file is put back, and the old server goes on with its writes and its save
 policy. If the old version runs again after the restart, the unit runs another file than `--target`;
@@ -988,6 +992,26 @@ that one is put back as well.
 
 A node of a Raft cluster that comes from an older release must not go back alone. Opt out there:
 [From an older release](#from-an-older-release-all-nodes-at-once).
+
+### If data is missing
+
+`ironcache upgrade` knows when the old server has saved, and asks the new one which snapshot it has
+loaded. If that is another one, or not all of it, the command ends with an error and leaves the server
+as it is. It does not go back by itself: the unit would give the old version the same folder, and a server
+that is stopped saves first. Nothing is lost so far.
+
+- `it has found no snapshot in its data_dir`, or it is `older than the last one`: the new server looks
+  somewhere else than the old one. Somebody may have changed the unit or the configuration since the old
+  one was started, or a volume is not mounted. `systemctl cat ironcache` and the configuration file say
+  which `data_dir` it has now. Correct that, and restart the server. What it has got since the upgrade is
+  saved in the wrong folder.
+- `it could not load all of its snapshot`: its log names the files, and
+  [Damaged snapshot](RUNBOOK.md#damaged-snapshot) says what to do with them. If the old version could read
+  them, copy the `data_dir` first. Then stop the server without a save (`SHUTDOWN NOSAVE`), and go
+  [back by hand](#manual).
+
+At the end of an upgrade the command says how many keys there are, and how many the old server had. Some
+less are normal: those whose time was up in the meantime.
 
 ### Manual
 

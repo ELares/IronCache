@@ -82,6 +82,9 @@ these three:
   good version back if that needed more than 30 seconds to load its data, if the old server had only
   just been started, or if `--readyz-addr` was wrong. If the restart failed, the new program stayed
   in its place.
+- It reported success although the new server had found nothing in its `data_dir`, or an older
+  snapshot. Now this is an error, which leaves everything as it is. The command also says how many
+  keys there are, and warns if an old server takes more memory than its `maxmemory`.
 - `ironcache.old` is the last program that was different, also if the same version is installed
   twice. Before, the way back was gone then. To go back also works when the disk is full.
 - With `--binary` it could not use the files of a release, and with `--to` it did not work where
