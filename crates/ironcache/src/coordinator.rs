@@ -484,6 +484,7 @@ pub async fn run_drain_loop(
     persist: Option<Arc<crate::persist::PersistState>>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     ready: Option<Arc<crate::metrics_http::ReadyState>>,
+    opening: crate::serve::Opening,
     arrival: Option<Arc<crate::live_upgrade::new::Arrival>>,
     replication: Option<Arc<crate::replication::Setup>>,
 ) {
@@ -548,6 +549,15 @@ pub async fn run_drain_loop(
         // inbox passed here).
         spawn_periodic_save(ctx.clone(), inbox.clone(), Arc::clone(persist));
     }
+    // READINESS SIGNAL (OBSERVABILITY.md, #152): this shard has now finished its load-on-boot --
+    // either it has got its data above, or there was none (persistence off). Decrement the per-shard readiness
+    // countdown so `/readyz` reports 200 only AFTER every shard reaches this point, never while a
+    // snapshot restore is still in flight (k8s would otherwise route to an empty/partial keyspace).
+    // This MUST come after the load above and before the clients get in below, so that a server which
+    // answers them also says that it is ready. `None` when the metrics endpoint is off (a no-op).
+    if let Some(ready) = ready.as_ref() {
+        ready.signal_shard_loaded();
+    }
     // Mark this shard's data complete: a stop before that has nothing to save. The last shard also deletes the
     // snapshot that an older build has left for this start, if there was one. Shard 0 has read the time of the last
     // save from it before (above).
@@ -555,15 +565,10 @@ pub async fn run_drain_loop(
         let now = shard_env().borrow().now_unix_millis();
         ctx.process_memory.has_loaded(now);
         note_if_full(&ctx);
-    }
-    // READINESS SIGNAL (OBSERVABILITY.md, #152): this shard has now finished its load-on-boot --
-    // either it has got its data above, or there was none (persistence off). Decrement the per-shard readiness
-    // countdown so `/readyz` reports 200 only AFTER every shard reaches this point, never while a
-    // snapshot restore is still in flight (k8s would otherwise route to an empty/partial keyspace).
-    // This MUST come after the load above and before the drain loop services any work. `None` when
-    // the metrics endpoint is off (a no-op).
-    if let Some(ready) = ready.as_ref() {
-        ready.signal_shard_loaded();
+        // After a live upgrade the clients are in already.
+        if arrival.is_none() {
+            opening.has_loaded();
+        }
     }
     // From now on other nodes can have a copy of what is here, and this shard can have one of another node. Only
     // in raft mode the nodes agree on who has a copy of whom.

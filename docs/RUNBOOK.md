@@ -85,7 +85,7 @@ means a shard has not finished restoring its on-disk snapshot.
 
 - Check: `du -h <data_dir>/dump-shard-*.icss` -- a large snapshot legitimately takes
   time to load; readiness deliberately holds traffic so you never serve an empty or
-  partial keyspace.
+  partial keyspace. Whoever connects without asking for it has to wait as well.
 - Check stderr for the version-mismatch error (below): a snapshot this binary cannot
   read is discarded, and depending on config either logged or refused (fail-closed).
 - With persistence OFF every shard's load is an immediate no-op, so readiness should
@@ -183,8 +183,8 @@ Load-bearing fields per section:
   `maxmemory_policy`, `mem_fragmentation_ratio` (RSS/used), `mem_allocator`.
   `maxmemory` limits `used_memory`, which is what the process has allocated. The RSS
   is larger: with 64 MB in use we have seen 68 to 95 MB. A save needs more on top.
-- `# Persistence`: `loading:0` (always 0 -- the readiness gate holds traffic until load
-  completes, so `INFO` is only served post-load), `rdb_changes_since_last_save`,
+- `# Persistence`: `loading:0` (always 0: nobody gets an answer before all data is
+  loaded, whoever connects has to wait for that), `rdb_changes_since_last_save`,
   `rdb_bgsave_in_progress` (`1` while any save runs), `rdb_last_save_time`, `aof_enabled:0`
   (snapshots only, no AOF), `persistence_enabled`, `save` (the active policy
   `"<secs> <changes>"`, empty when off), `rdb_last_bgsave_status:ok|err` (the explicit
@@ -384,7 +384,14 @@ indexed below with the file that emits them. Message text is verbatim.
 
 ### Boot facts (info)
 - `ironcache: binding` with `version`, `bind`, `port`, `shards` (`main.rs`).
-- `ironcache: ready (PING -> +PONG). Ctrl-C to stop.` -- boot complete, process live.
+- `ironcache: loading the snapshot; whoever connects waits until that is done` with `dir` and
+  `keys` (`boot_snapshot.rs`). Clients can connect, but they get no answer yet, and `/readyz`
+  is 503.
+- `ironcache: there is no snapshot here, so this server starts empty` with `dir`. That is right
+  for a new server. If there should be one, look whether the volume of the `data_dir` is mounted:
+  what clients write from now on is saved in the wrong place.
+- `ironcache: ready (PING -> +PONG). Ctrl-C to stop.` -- everything is loaded, and clients are
+  served.
 - `metrics: serving /metrics, /livez, /readyz` with `addr` (`metrics_http.rs`) -- the ops
   endpoint bound.
 - `ironcache: shutting down` -- a stop signal was received.

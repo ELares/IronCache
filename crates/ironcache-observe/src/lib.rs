@@ -2582,8 +2582,8 @@ pub fn build_info<C: Clock>(
 /// `rdb_last_save_time` and `rdb_changes_since_last_save`. IronCache persists via SNAPSHOTS only (no
 /// AOF), so `aof_enabled` is always `0` and the `rdb_*` fields are the durability signal. The `save`
 /// line reports the REAL active save policy (the periodic cadence), or empty when off, so an
-/// operator can see whether durability is actually on. `loading:0` because the readiness gate holds
-/// traffic until load-on-boot completes (we never serve mid-load).
+/// operator can see whether durability is actually on. `loading:0`, because nobody can ask before all
+/// data is loaded.
 fn push_persistence_section(out: &mut String, p: &PersistenceInfo) {
     use core::fmt::Write as _;
     out.push_str("# Persistence\r\n");

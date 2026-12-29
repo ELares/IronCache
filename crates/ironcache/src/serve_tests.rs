@@ -56,6 +56,33 @@ fn plant_expired(store: &Rc<RefCell<ShardStoreImpl>>, key: &[u8]) {
     );
 }
 
+/// Whoever waits for that line in the log may use everything from then on, the metrics endpoint as well.
+#[test]
+fn a_server_is_ready_when_it_has_started_and_loaded() {
+    for loads_first in [true, false] {
+        let gate = AcceptGate::new(false);
+        let opening = Opening::new(gate.clone(), true);
+        let is_ready = |has_loaded: bool| {
+            let ((), log) = crate::test_log::log_of(|| {
+                if has_loaded {
+                    opening.has_loaded();
+                } else {
+                    opening.has_started();
+                }
+            });
+            log.contains("ironcache: ready")
+        };
+        assert!(!is_ready(loads_first));
+        assert_eq!(gate.is_open(), loads_first, "only the data matters to them");
+        assert!(is_ready(!loads_first));
+        assert!(gate.is_open());
+    }
+    // Without a data_dir there is nothing to wait for.
+    let opening = Opening::new(AcceptGate::new(true), false);
+    let ((), log) = crate::test_log::log_of(|| opening.has_started());
+    assert!(log.contains("ironcache: ready"));
+}
+
 /// SIGNAL SEAM (arm selection, deterministic): [`resolve_signal`] maps SIGINT and SIGTERM to
 /// `Shutdown`, SIGUSR1 to `LiveUpgrade` and SIGHUP to `Reload`, whichever fires. Driven with plain futures (a
 /// `ready` for the arm under test, `pending` for the others) so it is hermetic -- no real signals reach

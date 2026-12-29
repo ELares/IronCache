@@ -1048,6 +1048,7 @@ fn a_log_that_cannot_be_written_does_not_end_the_server() {
         .spawn()
         .unwrap();
     let mut log = std::io::BufReader::new(child.stderr.take().unwrap());
+    read_log_until(&mut log, "so this server starts empty");
     read_log_until(&mut log, "ironcache: ready");
     drop(log);
 

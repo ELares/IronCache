@@ -152,6 +152,13 @@ save would replace what is left of it. Therefore a start reads all files once be
    as many shards as before, that is just the file that the same shard has written, so the shards together
    read the snapshot once. With another number, most shards read more than one file.
 
+Nobody gets in before the last shard has its data: whoever connects meanwhile waits in the queue of the
+listening socket (`AcceptGate`, which a live upgrade uses as well). Until then a client would see the data of
+some shards only, and get no answer from the others. And what it writes could be lost although it was confirmed:
+the save of a stop needs all shards, and does not wait for ever for one that is still loading. Redis lets clients
+in and refuses their commands with `-LOADING`. For that a shard would have to load in small pieces, and look after
+its clients in between. As a shard loads some hundred MB per second, that has not been worth it so far.
+
 Both go through the files with small buffers, so a start needs little more memory than the data takes
 afterwards. A hash, a set or a sorted set is put together element by element in its final form, so the time for it
 only grows with its size. The same code reads what a replica gets from its primary.

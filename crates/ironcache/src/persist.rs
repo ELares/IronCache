@@ -187,11 +187,11 @@ impl PersistState {
                 self.stats.set_load_incomplete();
             }
             self.count_set_aside(&snapshots);
+            boot.log();
             boot
         })
     }
 
-    /// Whether a shard does not have all of its data yet, because this process has just started.
     /// How far the snapshot is with which this process has started, if it says so, and if all of it could be
     /// loaded. That may still turn out to be wrong until every shard has loaded its part.
     pub(crate) fn loaded_point(&self) -> Option<Point> {
@@ -199,6 +199,7 @@ impl PersistState {
         manifest.point.filter(|_| !self.stats.load_incomplete())
     }
 
+    /// Whether a shard does not have all of its data yet, because this process has just started.
     pub(crate) fn is_loading(&self) -> bool {
         self.shards_pending_load.load(Ordering::Acquire) > 0
     }

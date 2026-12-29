@@ -72,6 +72,10 @@ these three:
 - On a Mac, jemalloc stopped half way through its own start, and all threads shared one lock. Linux
   was never affected.
 - A server that can't write to its `data_dir` says so when it starts, not only at the first save.
+- While a server was loading its data, clients got in already. Some commands had to wait for a shard
+  that was not ready, and what others wrote could be lost if the server was stopped then. Now
+  whoever connects waits until all data is there. The log says how many keys a server loads, or that
+  it starts empty.
 
 ### Fixed: upgrading
 

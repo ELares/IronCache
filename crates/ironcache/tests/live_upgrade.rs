@@ -389,6 +389,10 @@ async fn check_upgrade(mut server: Server, saves: bool) {
     let keys = KEYS_OF_EACH_TYPE * 6 + 8;
     assert_eq!(client.ask("DBSIZE").await, format!(":{keys}"));
     server.until_ready().await;
+    // Both have said so.
+    for _ in [old, new] {
+        server.next_line("ironcache: ready").await;
+    }
     if !saves {
         return;
     }

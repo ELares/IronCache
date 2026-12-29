@@ -377,7 +377,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // each shard signals the `/readyz` countdown itself once its `load_shard_on_boot` returns (#152).
     // The raft-leader gate, when applicable, is evaluated live by `/readyz` from the raft handle.
     live.store(true, std::sync::atomic::Ordering::SeqCst);
-    tracing::info!("ironcache: ready (PING -> +PONG). Ctrl-C to stop. SIGUSR1 -> live upgrade.");
+    handles.opening.has_started();
 
     // THE SIGNAL LOOP. Only a stop ends it (#139): `wait_for_signal` has then already armed the second-signal
     // force-exit watcher. A SIGUSR1 (#638) starts a new process that takes over; this one ends as
@@ -440,8 +440,8 @@ fn cmd_cli(host: &str, port: u16, tls: &cli::TlsArgs) -> anyhow::Result<()> {
         ..Server::at(&address)
     };
     let ping = async { Connection::open(&server).await?.ask(&["PING"]).await };
-    // Health checks go by the exit code. An error is an answer, too: the server may want a login, or still
-    // be loading its data, and that is no reason to restart it.
+    // Health checks go by the exit code. An error is an answer, too: the server may want a login, and that is no
+    // reason to restart it. (While it loads its data it does not answer at all.)
     match within(std::time::Duration::from_secs(10), ping) {
         Ok(answer) => println!("+{answer}"),
         Err(AskError::Refused(why)) => println!("-{why}"),

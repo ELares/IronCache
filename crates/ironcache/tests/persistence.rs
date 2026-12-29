@@ -8,13 +8,17 @@
 //! `snapshot_chunk`) -> the atomic manifest commit -> load-on-boot in each shard's drain loop.
 
 use ironcache::client::Server;
+use ironcache::metrics_http::ReadyState;
+use ironcache::serve::{run_server, run_server_observed};
 use ironcache::test_support::{
     run_persist_server_for_test, run_persist_server_with_auth_for_test,
     run_persist_server_with_deltas_for_test, run_server_for_test,
 };
 use ironcache::upgrade::save::{LoopbackSaver, SaveError, SaveOutcome, SaveTarget, Saver};
 use ironcache::upgrade::stop::Stop;
+use ironcache_config::Config;
 use ironcache_runtime::test_ports::free_port;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -269,6 +273,48 @@ async fn save_restart_reloads_keyspace() {
         server.shutdown_and_join().unwrap();
     }
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Whoever gets an answer before that sees only a part of the data. And what they write could be lost if the server is
+/// stopped then, because a save needs all shards.
+#[tokio::test(flavor = "current_thread")]
+async fn nobody_gets_an_answer_before_all_data_is_there() {
+    let dir = temp_data_dir("gate");
+    let config = Config {
+        port: free_port(),
+        shards: 2,
+        data_dir: Some(dir.clone()),
+        ..Config::default()
+    };
+    let server = run_server(&config).unwrap();
+    let mut client = connect_retry(config.port).await;
+    // One shard needs a while to load this. The other one has nothing to do.
+    let long = cmd_line(&mut client, &["SETRANGE", "long", "100000000", "x"]).await;
+    assert_eq!(long, b":100000001\r\n");
+    assert_eq!(cmd1(&mut client, "SAVE").await, b"+OK\r\n");
+    drop(client);
+    server.shutdown_and_join().unwrap();
+
+    let ready = Arc::new(ReadyState::with_shards(config.shards));
+    let server = run_server_observed(&config, None, Some(Arc::clone(&ready))).unwrap();
+    // What a shard needs while it loads must not make the other one evict anything.
+    let memory = Arc::clone(&server.ctx.process_memory);
+    assert!(memory.is_loading(), "the limit applies too early");
+    // Each shard gets one of them.
+    let mut one = connect_retry(config.port).await;
+    let mut other = connect_retry(config.port).await;
+    for client in [&mut one, &mut other] {
+        client.write_all(b"PING\r\n").await.unwrap();
+    }
+    tokio::select! {
+        () = expect_reply(&mut one, b"+PONG\r\n") => {}
+        () = expect_reply(&mut other, b"+PONG\r\n") => {}
+    }
+    assert!(ready.load_done(), "a shard is still loading");
+    assert!(!memory.is_loading(), "nobody looks at the limit");
+    drop((one, other));
+    server.set.shutdown_and_join().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 
