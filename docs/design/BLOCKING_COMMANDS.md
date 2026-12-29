@@ -33,6 +33,9 @@ a wait ends early. Out of scope: the connection-lifecycle reaper itself
   the client waits at each of them. BLMOVE waits for its source only.
 - A line is for a key in one database, and for one type. Who waits for a list is not
   concerned with a sorted set of that name. It keeps its place until the key is a list.
+- **While a client waits, the server only keeps a copy of its command**, and nothing else
+  of what has come in with it. At each shard it has one place in the line of a key, however
+  often the command names that key.
 - **No element slips through** between the look at the keys and the wait. If all keys are
   on one shard, that shard does both in one step, on its own account or because of one
   message (`ShardWork::Wait`). If they are on several, the command runs like a transaction

@@ -1,34 +1,46 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 use super::*;
+use crate::test_shard::{connect_to, on_a_shard, request, run, two_shards, until};
 use crate::test_support::{PRIMARY, REPLICA, one_of_two, one_of_two_with_raft};
 use ironcache_cluster::SlotMap;
 use ironcache_repl::status::Replication;
-use ironcache_server::{ProtoVersion, parse_block};
+use ironcache_server::ProtoVersion;
 use std::pin::pin;
 use std::task::Poll;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use tokio::task::spawn_local;
+use tokio::time::timeout;
 
 /// The only shard.
 const HERE: usize = 0;
 const LAYOUT: Layout = Layout::ranges(1);
 
-/// A client that has sent `command`, and what it waits for.
-fn a_client(command: &str) -> (Waiting, Arc<Client>, BlockSpec) {
+/// A client that has sent `request`.
+fn who_sends(request: &Request) -> (Waiting, Arc<Client>) {
     let conn = ConnState::new(1, ProtoVersion::Resp2, false, String::new(), String::new());
-    let request = Request {
-        args: command
-            .split(' ')
-            .map(|arg| Bytes::copy_from_slice(arg.as_bytes()))
-            .collect(),
-    };
-    let spec = parse_block(request.command(), &request).expect("a blocking command");
-    let (waiting, client) = Waiting::new(&conn, &request, None);
-    (waiting, client, spec)
+    Waiting::new(&conn, request, None)
 }
 
-/// Have a client wait here that has sent `command` in the database `db`. Returns its place.
+/// A client that has sent `command`.
+fn a_client(command: &str) -> (Waiting, Arc<Client>) {
+    who_sends(&request(command))
+}
+
+/// Have the client wait here, in the database `db`. Returns its place.
+fn wait_here(client: Arc<Client>, db: u32) -> u64 {
+    line_up(LAYOUT, HERE, db, client).expect("a blocking command")
+}
+
+/// The same for a client that has sent `command`.
 fn wait_for(command: &str, db: u32) -> u64 {
-    let (_, client, spec) = a_client(command);
-    line_up(LAYOUT, HERE, db, &spec, client)
+    wait_here(a_client(command).1, db)
+}
+
+/// Who has this place.
+fn at(place: u64) -> Rc<Waiter> {
+    LINES.with_borrow(|lines| Rc::clone(&lines.waiting[&place]))
 }
 
 fn name(db: u32, data_type: DataType, key: &'static str) -> Name {
@@ -80,12 +92,52 @@ fn who_comes_first_is_the_first_in_line() {
     assert_nobody_waits();
 }
 
+/// However often a client names a key, it is served once, and does not need more memory.
 #[test]
 fn a_key_named_twice_is_one_place() {
-    let place = wait_for("BLPOP k k 0", 0);
-    assert_eq!(first(&list("k")), Some(place));
-    leave(place);
-    assert_nobody_waits();
+    for command in ["BLPOP k j k k 0", "BLMPOP 0 4 k j k k LEFT"] {
+        let place = wait_for(command, 0);
+        assert_eq!(first(&list("k")), Some(place));
+        assert_eq!(first(&list("j")), Some(place));
+        let waiter = at(place);
+        assert_eq!(waiter.spec.keys, ["k", "j"]);
+        assert_eq!(waiter.touches.keys().count(), 2);
+        leave(place);
+        assert_nobody_waits();
+    }
+}
+
+/// A client may wait for ever. Until then it keeps what it needs, and not whatever came with its command.
+#[test]
+fn a_client_that_waits_keeps_nothing_but_its_command() {
+    for command in ["BLPOP k j 0", "BLMOVE k j LEFT LEFT 0"] {
+        let input = Bytes::from([command.as_bytes(), &[b' '; 100]].concat());
+        let words = command.split(' ');
+        let args = words.map(|word| input.slice_ref(word_in(&input, word)));
+        let request = Request {
+            args: args.collect(),
+        };
+        let (waiting, client) = who_sends(&request);
+        let first = wait_here(Arc::clone(&client), 0);
+        drop(request);
+        assert!(input.is_unique(), "{command}");
+
+        // Another one comes to the same lines. When the first one has left, nothing of its command is needed.
+        let second = wait_for(command, 0);
+        let key = client.request.args[1].clone();
+        assert!(!key.is_unique());
+        leave(first);
+        drop((waiting, client));
+        assert!(key.is_unique(), "{command}");
+        leave(second);
+        assert_nobody_waits();
+    }
+}
+
+/// The place in `input` where `word` is.
+fn word_in<'a>(input: &'a [u8], word: &str) -> &'a [u8] {
+    let mut places = input.windows(word.len());
+    places.find(|part| *part == word.as_bytes()).unwrap()
 }
 
 #[test]
@@ -164,26 +216,30 @@ fn a_client_waits_at_a_shard_for_the_keys_of_that_shard() {
     let [zero, one] = [0, 1].map(of_shard);
     assert!(zero.len() >= 2 && one.len() >= 2);
     let here = 1;
-    let waiter = |place| LINES.with_borrow(|lines| Rc::clone(&lines.waiting[&place]));
+    let touches = |waiter: &Waiter, keys: &[&String]| {
+        let keys: Vec<Bytes> = keys.iter().map(|&key| key.clone().into()).collect();
+        assert_eq!(waiter.touches, LockSet::of_keys(&keys, Access::Write));
+    };
 
     let command = format!("BLPOP {} {} {} {} 0", zero[0], one[1], zero[1], one[0]);
-    let (_, client, spec) = a_client(&command);
-    let place = line_up(layout, here, 0, &spec, client);
-    let pops = waiter(place);
-    let mine = [one[1], one[0]].map(|key| key.clone().into_bytes());
-    assert_eq!(pops.spec.keys, mine);
-    let names = pops.names.iter().map(|(_, _, key)| key.to_vec());
-    assert_eq!(names.collect::<Vec<_>>(), mine);
-    let touched = LockSet::of_keys(&mine.map(Bytes::from), locks::Access::Write);
-    assert_eq!(pops.touches, touched);
+    let place = line_up(layout, here, 0, a_client(&command).1).unwrap();
+    let pops = at(place);
+    let mine = [one[1], one[0]];
+    assert_eq!(pops.spec.keys, mine.map(String::as_str));
+    assert_eq!(pops.spec.keys.capacity(), 2, "it keeps room for the others");
+    let names = pops.names().map(|(_, _, key)| key);
+    assert_eq!(names.collect::<Vec<_>>(), pops.spec.keys);
+    touches(&pops, &mine);
+    assert!(!pops.moves_away_from(here, layout));
     leave(place);
 
-    for (to, away) in [(&zero[0], true), (&one[0], false)] {
-        let (_, client, spec) = a_client(&format!("BRPOPLPUSH {} {to} 0", one[1]));
-        let place = line_up(layout, here, 0, &spec, client);
-        let moves = waiter(place);
-        assert_eq!(moves.spec.keys, spec.keys);
+    for (to, away) in [(zero[0], true), (one[0], false), (one[1], false)] {
+        let command = format!("BRPOPLPUSH {} {to} 0", one[1]);
+        let place = line_up(layout, here, 0, a_client(&command).1).unwrap();
+        let moves = at(place);
+        assert_eq!(moves.spec.keys, [one[1].as_str()]);
         assert_eq!(moves.moves_away_from(here, layout), away);
+        touches(&moves, &[one[1], to][..if away { 1 } else { 2 }]);
         leave(place);
     }
     assert_nobody_waits();
@@ -228,8 +284,8 @@ fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Option<F::Output> {
 #[test]
 fn a_replica_sends_those_away_who_wait() {
     let ctx = one_of_two(PRIMARY);
-    let (mut waiting, client, spec) = a_client("BLPOP a 0");
-    line_up(LAYOUT, HERE, 0, &spec, Arc::clone(&client));
+    let (mut waiting, client) = a_client("BLPOP a 0");
+    wait_here(Arc::clone(&client), 0);
     send_away(&ctx);
     assert_eq!(poll(pin!(waiting.answer())), None);
 
@@ -255,8 +311,8 @@ fn a_replica_sends_those_away_who_wait() {
 fn whoever_waits_for_a_key_is_sent_after_its_slot() {
     let ctx = one_of_two(PRIMARY);
     let mut waiting = ["BLPOP a 0", "BLPOP b 0"].map(|command| {
-        let (waiting, client, spec) = a_client(command);
-        (waiting, line_up(LAYOUT, HERE, 0, &spec, client))
+        let (waiting, client) = a_client(command);
+        (waiting, wait_here(client, 0))
     });
     let [(a, _), (b, place)] = &mut waiting;
     let (map, replication) = parts(&ctx);
@@ -277,8 +333,8 @@ fn whoever_waits_for_a_key_is_sent_after_its_slot() {
 #[test]
 fn a_primary_that_is_cut_off_sends_those_away_who_wait() {
     let (ctx, raft) = one_of_two_with_raft(PRIMARY);
-    let (mut waiting, client, spec) = a_client("BLPOP a 0");
-    line_up(LAYOUT, HERE, 0, &spec, client);
+    let (mut waiting, client) = a_client("BLPOP a 0");
+    wait_here(client, 0);
     send_away(&ctx);
     assert_eq!(poll(pin!(waiting.answer())), None);
     raft.cut_off_for_test(true);
@@ -296,8 +352,8 @@ fn a_client_that_gives_up_still_gets_what_a_shard_has_for_it() {
     let (inbox, mut queues) = coordinator::build_inboxes(2);
     let home = ShardId { index: 0, total: 2 };
     let start = || {
-        let (mut waiting, client, spec) = a_client("BLPOP k 0");
-        let place = line_up(LAYOUT, HERE, 0, &spec, Arc::clone(&client));
+        let (mut waiting, client) = a_client("BLPOP k 0");
+        let place = wait_here(Arc::clone(&client), 0);
         waiting.is_in_line(0, place);
         waiting.is_in_line(1, 7);
         (waiting, client)
@@ -342,9 +398,76 @@ fn a_client_that_gives_up_still_gets_what_a_shard_has_for_it() {
     assert_nobody_waits();
 }
 
+/// Otherwise the lines get longer and longer. The connection is on one of two shards, which has the key `b`, and the other
+/// one has `a`. (In truth both are this thread, with the same lines.)
+#[test]
+fn a_client_leaves_every_line_when_its_wait_is_over() {
+    on_a_shard(two_shards(), |ctx| async move {
+        let (inbox, queues) = coordinator::build_inboxes(2);
+        for (shard, mut queue) in queues.into_iter().enumerate() {
+            let (ctx, inbox) = (ctx.clone(), inbox.clone());
+            spawn_local(async move {
+                while let Some(work) = queue.recv().await {
+                    coordinator::process_shard_work(&ctx, &inbox, shard, work);
+                }
+            });
+        }
+        let home = ShardId { index: 0, total: 2 };
+        let (mut client, _) = connect_to(&ctx, &inbox, home).await;
+        let in_line = || LINES.with_borrow(|lines| lines.waiting.len());
+        for (command, keys) in [
+            ("BLPOP a", vec!["a"]),
+            ("BLPOP b", vec!["b"]),
+            ("BLPOP a b", vec!["a", "b"]),
+            ("BRPOP b a b", vec!["b", "a"]),
+            ("BLMOVE a b LEFT LEFT", vec!["a"]),
+            ("BLMOVE b a LEFT LEFT", vec!["b"]),
+        ] {
+            // Its time is up.
+            send(&mut client, &format!("{command} 0.02")).await;
+            hears(&mut client, "*-1\r\n").await;
+            until(|| in_line() == 0).await;
+            assert_nobody_waits();
+
+            // One of the keys gets an element.
+            for &key in &keys {
+                send(&mut client, &format!("{command} 0")).await;
+                until(|| in_line() == keys.len()).await;
+                assert_eq!(run(&ctx, 0, &format!("RPUSH {key} 1")), Some(true));
+                let shard = ctx.layout().shard_of(key.as_bytes());
+                coordinator::follow_up(&ctx, &inbox, shard, None);
+                if command.starts_with("BLMOVE") {
+                    hears(&mut client, "$1\r\n1\r\n").await;
+                } else {
+                    let popped = format!("*2\r\n$1\r\n{key}\r\n$1\r\n1\r\n");
+                    hears(&mut client, &popped).await;
+                }
+                until(|| in_line() == 0).await;
+                assert_nobody_waits();
+                assert_eq!(run(&ctx, 0, "DEL a b"), Some(true));
+            }
+        }
+    });
+}
+
+async fn send(client: &mut TcpStream, command: &str) {
+    let line = format!("{command}\r\n");
+    client.write_all(line.as_bytes()).await.unwrap();
+}
+
+async fn hears(client: &mut TcpStream, reply: &str) {
+    let mut sent = Vec::new();
+    while sent.len() < reply.len() {
+        let more = timeout(Duration::from_secs(10), client.read_buf(&mut sent)).await;
+        let more = more.unwrap_or_else(|_| panic!("{reply:?} does not come after {sent:?}"));
+        assert_ne!(more.unwrap(), 0, "the connection is closed");
+    }
+    assert_eq!(String::from_utf8_lossy(&sent), reply);
+}
+
 #[test]
 fn a_client_whose_shards_are_gone_is_disconnected() {
-    let (mut waiting, client, _) = a_client("BLPOP k 0");
+    let (mut waiting, client) = a_client("BLPOP k 0");
     drop(client);
     assert_eq!(poll(pin!(waiting.answer())), Some(Outcome::Disconnect));
 }
@@ -352,7 +475,7 @@ fn a_client_whose_shards_are_gone_is_disconnected() {
 /// The connection may end without a word, for example while it sends earlier replies.
 #[test]
 fn nobody_takes_an_element_for_a_connection_that_is_gone() {
-    let (waiting, client, _) = a_client("BLPOP k 0");
+    let (waiting, client) = a_client("BLPOP k 0");
     drop(waiting);
     assert_eq!(client.status.take(), Err(Status::OVER));
 }

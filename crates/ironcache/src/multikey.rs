@@ -28,6 +28,7 @@ use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_list::parse_mpop_args;
 use ironcache_server::cmd_string::{SetAll, set_pairs, strings};
+use ironcache_server::cmd_util::each_once;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{Allowance, Layout, ProtoVersion, Request, UnixMillis, Value, parse_block};
 use std::collections::BTreeMap;
@@ -248,12 +249,14 @@ pub(crate) async fn pop_from_first(
     cmd_upper: &[u8],
     request: &Request,
 ) -> Result<Value, ErrorReply> {
-    // The command has to make sense as a whole, also if none of the keys exists.
-    match cmd_upper {
-        b"LMPOP" => drop(parse_mpop_args(request, "lmpop", &[b"LEFT", b"RIGHT"])?),
-        b"ZMPOP" => drop(parse_mpop_args(request, "zmpop", &[b"MIN", b"MAX"])?),
-        _ => drop(parse_block(cmd_upper, request)?),
-    }
+    let args = &request.args;
+    // The command has to make sense as a whole, also if none of the keys exists. If one comes again, there
+    // is nothing new to find out about it.
+    let keys = match cmd_upper {
+        b"LMPOP" => each_once(parse_mpop_args(&args[1..], "lmpop", &[b"LEFT", b"RIGHT"])?.keys),
+        b"ZMPOP" => each_once(parse_mpop_args(&args[1..], "zmpop", &[b"MIN", b"MAX"])?.keys),
+        _ => parse_block(cmd_upper, request)?.keys,
+    };
     // `LMPOP numkeys key [key ...] LEFT`, `BLMPOP timeout numkeys key [key ...] LEFT`, and
     // `BLPOP key [key ...] timeout`.
     let numkeys_at = match cmd_upper {
@@ -261,10 +264,8 @@ pub(crate) async fn pop_from_first(
         b"BLMPOP" | b"BZMPOP" => Some(2),
         _ => None,
     };
-    let args = &request.args;
     let from = numkeys_at.map_or(1, |at| at + 1);
     let to = from + locks::keys_of(cmd_upper, request).count();
-    let keys = &args[from..to];
     let exist = shards.exist(keys.iter()).await?;
     let nothing = Value::Array(None);
     for (key, _) in keys.iter().zip(exist).filter(|(_, exists)| *exists) {
@@ -294,6 +295,7 @@ fn encode_into(out: &mut Vec<u8>, value: &Value, proto: ProtoVersion) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_shard::{NO_CHANGE, on_a_shard, on_one_shard, on_two_shards, two_shards};
     use ironcache_observe::CounterDeltas;
 
     fn reply(value: Value) -> ShardReply {
@@ -308,6 +310,63 @@ mod tests {
             .iter()
             .map(|p| bytes::Bytes::copy_from_slice(p))
             .collect()
+    }
+
+    /// A shard is asked once which of its keys exist, and then the first of those gives what it has.
+    #[test]
+    fn a_pop_asks_about_each_key_once() {
+        on_a_shard(two_shards(), |ctx| async move {
+            let pop = async |shards: Shards<'_>, request: &Request| {
+                pop_from_first(shards, &request.args[0], request).await
+            };
+            for (command, expected, left) in [
+                (
+                    "LMPOP 5 x{a} l{a} x{a} l{a} y{a} RIGHT COUNT 2",
+                    "x{a} l{a} y{a}, l{a}",
+                    1,
+                ),
+                (
+                    "BLMPOP 0 5 x{a} l{a} x{a} l{a} y{a} RIGHT COUNT 2",
+                    "x{a} l{a} y{a}, l{a}",
+                    1,
+                ),
+                ("BLPOP x{a} l{a} x{a} l{a} 0", "x{a} l{a}, l{a}", 2),
+                (
+                    "ZMPOP 5 x{a} z{a} x{a} z{a} y{a} MIN COUNT 2",
+                    "x{a} z{a} y{a}, z{a}",
+                    1,
+                ),
+                (
+                    "BZMPOP 0 5 x{a} z{a} x{a} z{a} y{a} MIN COUNT 2",
+                    "x{a} z{a} y{a}, z{a}",
+                    1,
+                ),
+                ("BZPOPMAX x{a} z{a} x{a} z{a} 0", "x{a} z{a}, z{a}", 2),
+                // Nobody has anything.
+                ("LMPOP 3 x{a} y{a} x{a} LEFT", "x{a} y{a}", 3),
+            ] {
+                for prepare in [
+                    "DEL l{a} z{a}",
+                    "RPUSH l{a} 1 2 3",
+                    "ZADD z{a} 1 one 2 two 3 three",
+                ] {
+                    on_one_shard(&ctx, prepare);
+                }
+                let (reply, asked) = on_two_shards(&ctx, command, NO_CHANGE, pop).await;
+                assert_eq!(asked.join(", "), expected, "{command}");
+                let kind = if command.contains('Z') {
+                    "ZCARD z{a}"
+                } else {
+                    "LLEN l{a}"
+                };
+                assert_eq!(on_one_shard(&ctx, kind), Value::Integer(left), "{command}");
+                assert_eq!(
+                    reply == Ok(Value::Array(None)),
+                    left == 3,
+                    "{command}: {reply:?}"
+                );
+            }
+        });
     }
 
     #[test]

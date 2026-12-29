@@ -2,14 +2,15 @@
 //! For tests of what passes on the data of a shard: a thread that is one, clients that do anything with its data, and
 //! what there is in the end.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
-use ironcache_protocol::{ProtoVersion, Request, Value};
+use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
 use ironcache_repl::encode_kvobj;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::tls::ClientStream;
@@ -21,8 +22,13 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, JoinSet, LocalSet, spawn_local, yield_now};
 use tokio::time::{sleep, timeout};
 
-use crate::coordinator::{Inbox, run_transaction, this_shards_store};
+use crate::coordinator::{
+    Inbox, ShardWork, build_inboxes, process_shard_work, run_transaction, this_shards_store,
+};
+use crate::locks;
 use crate::serve::{ShardStoreImpl, is_shard_closed, serve_connection};
+use crate::shards::Shards;
+use crate::test_support::context_of;
 
 /// Run `test` on a thread of its own. That is the only shard of the server `ctx`, and has no data yet.
 pub(crate) fn on_a_shard<F: Future<Output = ()>>(
@@ -101,16 +107,84 @@ pub(crate) fn differences(a: &Contents, b: &Contents) -> BTreeSet<String> {
         .collect()
 }
 
-/// Run a command. Returns `None` if the shard refuses it, and otherwise whether it is not an error.
-pub(crate) fn run(ctx: &ServerContext, db: u32, command: &str) -> Option<bool> {
+/// A command as it comes from a client.
+pub(crate) fn request(command: &str) -> Request {
     let words = command.split(' ');
     let words = words.map(|word| bytes::Bytes::copy_from_slice(word.as_bytes()));
-    let request = Request {
+    Request {
         args: words.collect(),
-    };
-    let replies = run_transaction(ctx, &[], db, &[request], None, false).ok()?;
+    }
+}
+
+/// Run a command. Returns `None` if the shard refuses it, and otherwise whether it is not an error.
+pub(crate) fn run(ctx: &ServerContext, db: u32, command: &str) -> Option<bool> {
+    let replies = run_transaction(ctx, &[], db, &[request(command)], None, false).ok()?;
     Some(!matches!(replies[0], Value::Error(_)))
 }
+
+/// A server with two shards, for [`on_two_shards`].
+pub(crate) fn two_shards() -> ServerContext {
+    context_of(Config {
+        shards: 2,
+        ..Config::default()
+    })
+}
+
+/// The reply to a command if all its keys are on the shard of the client.
+pub(crate) fn on_one_shard(ctx: &ServerContext, command: &str) -> Value {
+    let replies = run_transaction(ctx, &[], 0, &[request(command)], None, false);
+    replies.unwrap().pop().unwrap()
+}
+
+/// What `run` answers to a command if the client is on the first shard. All keys are on the second one, except for `b`.
+/// (In truth both shards are this thread, and have the same data.) With the reply comes what the second shard was asked:
+/// for each message, the keys that it was about.
+///
+/// Before it gets message number `at` (they count from 0), somebody sends it the command `change`.
+pub(crate) async fn on_two_shards(
+    ctx: &ServerContext,
+    command: &str,
+    (at, change): (usize, &str),
+    run: impl AsyncFnOnce(Shards<'_>, &Request) -> Result<Value, ErrorReply>,
+) -> (Result<Value, ErrorReply>, Vec<String>) {
+    let (inbox, mut inboxes) = build_inboxes(2);
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let second_shard = {
+        let (ctx, inbox, asked) = (ctx.clone(), inbox.clone(), Rc::clone(&asked));
+        let (mut messages, change) = (inboxes.remove(1), change.to_owned());
+        spawn_local(async move {
+            while let Some(work) = messages.recv().await {
+                if asked.borrow().len() == at {
+                    let reply = on_one_shard(&ctx, &change);
+                    assert!(!matches!(reply, Value::Error(_)), "{change}: {reply:?}");
+                }
+                let text = |key: &[u8]| String::from_utf8_lossy(key).into_owned();
+                let keys: Vec<String> = match &work {
+                    ShardWork::Step(step) => step.touches.keys().map(text).collect(),
+                    ShardWork::Single { request, .. } => {
+                        let keys = locks::keys_of(&request.args[0], request);
+                        keys.map(|(key, _)| text(key)).collect()
+                    }
+                    _ => panic!("{work:?}"),
+                };
+                asked.borrow_mut().push(keys.join(" "));
+                process_shard_work(&ctx, &inbox, 1, work);
+            }
+        })
+    };
+    let shards = Shards {
+        ctx,
+        home: ShardId { index: 0, total: 2 },
+        inbox: &inbox,
+        db: 0,
+    };
+    let reply = run(shards, &request(command)).await;
+    second_shard.abort();
+    (reply, asked.take())
+}
+
+/// For [`on_two_shards`]: nobody changes anything.
+pub(crate) const NO_CHANGE: (usize, &str) = (usize::MAX, "");
 
 /// A client of the shard `home`, and the task that serves it.
 pub(crate) async fn connect_to(

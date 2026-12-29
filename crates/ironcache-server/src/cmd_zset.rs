@@ -54,6 +54,7 @@
 //! [`OccupiedEntryMut::as_zset_mut`]: ironcache_storage::OccupiedEntryMut::as_zset_mut
 
 use crate::cmd_keyspace::remove_key;
+use crate::cmd_list::parse_mpop_args;
 use crate::cmd_util::{
     ascii_upper, look_at, parse_i64, parse_lex_bound, parse_score, parse_score_bound, pick_random,
 };
@@ -1101,14 +1102,29 @@ fn zmpop_members(pairs: Vec<(Vec<u8>, f64)>) -> Value {
 /// This is for keys that are all on one shard. When they are not, the coordinator finds the first key
 /// that exists, and then runs the command for that one alone.
 pub fn cmd_zmpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    let parsed = match crate::cmd_list::parse_mpop_args(req, "zmpop", &[b"MIN", b"MAX"]) {
+    let parsed = match parse_mpop_args(&req.args[1..], "zmpop", &[b"MIN", b"MAX"]) {
         Ok(p) => p,
         Err(e) => return Value::error(e),
     };
     let max = parsed.direction == b"MAX";
-    for key in &parsed.keys {
-        let key = Bytes::copy_from_slice(key);
-        let outcome = store.rmw_mut(db, &key, now, |entry| match entry {
+    // No key held a non-empty zset: the NULL ARRAY reply (Redis ZMPOP calls addReplyNullArray
+    // -> RESP2 `*-1`, RESP3 `_`).
+    pop_some_from_first(store, db, now, parsed.keys, max, parsed.count)
+        .unwrap_or(Value::Array(None))
+}
+
+/// The pop of `ZMPOP` and `BZMPOP`: up to `count` members from the first of `keys` that exists. `None`
+/// if none of them does.
+pub(crate) fn pop_some_from_first<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    keys: &[Bytes],
+    max: bool,
+    count: usize,
+) -> Option<Value> {
+    for key in keys {
+        let outcome = store.rmw_mut(db, key, now, |entry| match entry {
             // A missing key contributes nothing; keep scanning (the Null sentinel signals skip).
             RmwEntry::Vacant => keep(Value::Null),
             RmwEntry::OccupiedMut(mut o) => {
@@ -1116,24 +1132,22 @@ pub fn cmd_zmpop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
                     return wrong_type();
                 };
                 let popped = if max {
-                    zset.pop_max(parsed.count)
+                    zset.pop_max(count)
                 } else {
-                    zset.pop_min(parsed.count)
+                    zset.pop_min(count)
                 };
-                let reply = Value::Array(Some(vec![bulk(key.to_vec()), zmpop_members(popped)]));
-                finish_removal(zset, pop_event(max), &key, db, reply)
+                let reply = vec![Value::bulk(key.clone()), zmpop_members(popped)];
+                finish_removal(zset, pop_event(max), key, db, Value::Array(Some(reply)))
             }
             RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
         });
         match outcome {
             // Skip a missing key and keep scanning; return any real reply / WRONGTYPE.
             Value::Null => {}
-            other => return other,
+            other => return Some(other),
         }
     }
-    // No key held a non-empty zset: the NULL ARRAY reply (Redis ZMPOP calls addReplyNullArray
-    // -> RESP2 `*-1`, RESP3 `_`). DISTINCT from a missing-key skip's `Value::Null` sentinel.
-    Value::Array(None)
+    None
 }
 
 // ===========================================================================

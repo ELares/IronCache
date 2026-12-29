@@ -160,24 +160,15 @@ mod tests {
     use super::*;
     use crate::coordinator::turn;
     use crate::locks;
-    use crate::test_shard::on_a_shard;
+    use crate::test_shard::{on_a_shard, request};
     use crate::test_support::{
         PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
     };
-    use bytes::Bytes;
     use ironcache_raft::NodeId;
-    use ironcache_server::{RaftHandle, Request};
+    use ironcache_server::RaftHandle;
     use std::sync::Arc;
     use std::sync::atomic::AtomicU64;
     use tokio::task::{spawn_local, yield_now};
-
-    fn request(command: &str) -> Request {
-        let words = command.split(' ');
-        let words = words.map(|word| Bytes::copy_from_slice(word.as_bytes()));
-        Request {
-            args: words.collect(),
-        }
-    }
 
     /// What this node says to `command` when it is about to run.
     fn says(ctx: &ServerContext, command: &str) -> Result<(), String> {

@@ -21,8 +21,8 @@
 //! mutation path (the rmw closures), so a blocking pop fires the same `lpop`/`rpop`/
 //! `zpopmin`/`zpopmax` event as the non-blocking pop.
 
-use crate::cmd_list::{MpopArgs, parse_mpop_args, record_pop};
-use crate::cmd_util::{ascii_upper, parse_f64, parse_i64};
+use crate::cmd_list::{move_generic, parse_mpop_args, record_pop};
+use crate::cmd_util::{ascii_upper, each_once, parse_f64, parse_i64};
 use crate::cmd_zset::{finish_removal, pop_event};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -115,24 +115,15 @@ fn bulk(bytes: Vec<u8>) -> Value {
 pub struct BlockSpec {
     /// The blocking timeout (ms), or `None` for "block forever".
     pub timeout_ms: BlockTimeoutMs,
-    /// The keys of the command, in its own order: it takes from the first one that has something.
-    /// A move has two, the source and the destination.
-    pub keys: Vec<Vec<u8>>,
+    /// The keys that the command takes from, and waits for: from the first one that has something.
+    /// So a key that comes again makes no difference, and is here only once. These are parts of the
+    /// request, not copies, and keep all of it alive.
+    pub keys: Vec<Bytes>,
     /// The concrete operation + its parsed parameters.
     pub op: BlockOp,
 }
 
 impl BlockSpec {
-    /// The keys that the command waits for: all of them, but of a move ([`BlockOp::Move`]) only the
-    /// source. What happens to its destination does not matter until there is something to move.
-    #[must_use]
-    pub fn wait_keys(&self) -> &[Vec<u8>] {
-        match self.op {
-            BlockOp::Move { .. } => &self.keys[..self.keys.len().min(1)],
-            _ => &self.keys,
-        }
-    }
-
     /// What it takes from: a list or a sorted set.
     #[must_use]
     pub fn takes_from(&self) -> DataType {
@@ -148,8 +139,13 @@ impl BlockSpec {
 pub enum BlockOp {
     /// BLPOP / BRPOP: pop one element from the first non-empty list. `left` selects the end.
     Pop { left: bool },
-    /// BLMOVE / BRPOPLPUSH: move one element src->dst. `keys` holds `[src, dst]`.
-    Move { from_left: bool, to_left: bool },
+    /// BLMOVE / BRPOPLPUSH: move one element from the only key to the list `to`, which can be the same
+    /// one. What happens to `to` does not matter until there is something to move.
+    Move {
+        to: Bytes,
+        from_left: bool,
+        to_left: bool,
+    },
     /// BLMPOP: pop up to `count` from the first non-empty list at the chosen end.
     LMPop { left: bool, count: usize },
     /// BZPOPMIN / BZPOPMAX: pop one extreme member from the first non-empty zset.
@@ -160,17 +156,17 @@ pub enum BlockOp {
 
 /// Parse + validate a blocking command (NOT `WAIT`, which the serve layer handles directly:
 /// it touches no keys). Returns the [`BlockSpec`] on success, or the byte-exact error reply
-/// for a malformed command (wrong arity, a bad timeout, a bad direction/COUNT). The serve
-/// layer calls this ONCE; an `Err` is replied immediately and the client never waits.
+/// for a malformed command (wrong arity, a bad timeout, a bad direction/COUNT): that is
+/// replied immediately, and the client never waits.
 pub fn parse_block(cmd_upper: &[u8], req: &Request) -> Result<BlockSpec, ErrorReply> {
     match cmd_upper {
-        b"BLPOP" | b"BRPOP" => parse_bpop(req, cmd_upper == b"BLPOP", cmd_name(cmd_upper)),
+        b"BLPOP" => parse_pop(req, "blpop", BlockOp::Pop { left: true }),
+        b"BRPOP" => parse_pop(req, "brpop", BlockOp::Pop { left: false }),
         b"BLMOVE" => parse_blmove(req),
         b"BRPOPLPUSH" => parse_brpoplpush(req),
         b"BLMPOP" => parse_blmpop(req),
-        b"BZPOPMIN" | b"BZPOPMAX" => {
-            parse_bzpop(req, cmd_upper == b"BZPOPMAX", cmd_name(cmd_upper))
-        }
+        b"BZPOPMIN" => parse_pop(req, "bzpopmin", BlockOp::ZPop { max: false }),
+        b"BZPOPMAX" => parse_pop(req, "bzpopmax", BlockOp::ZPop { max: true }),
         b"BZMPOP" => parse_bzmpop(req),
         // The router only calls this for `is_blocking_command` minus WAIT, so this is
         // unreachable in practice; treat any stray token as a wrong-arity defensive error.
@@ -178,34 +174,16 @@ pub fn parse_block(cmd_upper: &[u8], req: &Request) -> Result<BlockSpec, ErrorRe
     }
 }
 
-/// The lowercase command name for arity errors.
-fn cmd_name(cmd_upper: &[u8]) -> &'static str {
-    match cmd_upper {
-        b"BLPOP" => "blpop",
-        b"BRPOP" => "brpop",
-        b"BZPOPMIN" => "bzpopmin",
-        b"BZPOPMAX" => "bzpopmax",
-        _ => "blocking",
+/// `BLPOP key [key ...] timeout` and its relatives with the same words: BRPOP, BZPOPMIN, BZPOPMAX.
+fn parse_pop(req: &Request, name: &str, op: BlockOp) -> Result<BlockSpec, ErrorReply> {
+    match req.args.as_slice() {
+        [_, keys @ .., timeout] if !keys.is_empty() => Ok(BlockSpec {
+            timeout_ms: parse_timeout_secs(timeout)?,
+            keys: each_once(keys),
+            op,
+        }),
+        _ => Err(ErrorReply::wrong_arity(name)),
     }
-}
-
-/// `BLPOP key [key ...] timeout` / `BRPOP ...`: keys are args[1..len-1], the timeout is the
-/// LAST arg. `left == true` for BLPOP (pop the head), `false` for BRPOP (pop the tail).
-fn parse_bpop(req: &Request, left: bool, name: &str) -> Result<BlockSpec, ErrorReply> {
-    // Minimum: command + 1 key + timeout = 3 args.
-    if req.args.len() < 3 {
-        return Err(ErrorReply::wrong_arity(name));
-    }
-    let timeout_ms = parse_timeout_secs(&req.args[req.args.len() - 1])?;
-    let keys: Vec<Vec<u8>> = req.args[1..req.args.len() - 1]
-        .iter()
-        .map(|b| b.to_vec())
-        .collect();
-    Ok(BlockSpec {
-        timeout_ms,
-        keys,
-        op: BlockOp::Pop { left },
-    })
 }
 
 /// `BLMOVE src dst LEFT|RIGHT LEFT|RIGHT timeout`.
@@ -216,11 +194,14 @@ fn parse_blmove(req: &Request) -> Result<BlockSpec, ErrorReply> {
     let from_left = parse_lr(&req.args[3])?;
     let to_left = parse_lr(&req.args[4])?;
     let timeout_ms = parse_timeout_secs(&req.args[5])?;
-    let keys = vec![req.args[1].to_vec(), req.args[2].to_vec()];
     Ok(BlockSpec {
         timeout_ms,
-        keys,
-        op: BlockOp::Move { from_left, to_left },
+        keys: vec![req.args[1].clone()],
+        op: BlockOp::Move {
+            to: req.args[2].clone(),
+            from_left,
+            to_left,
+        },
     })
 }
 
@@ -230,11 +211,11 @@ fn parse_brpoplpush(req: &Request) -> Result<BlockSpec, ErrorReply> {
         return Err(ErrorReply::wrong_arity("brpoplpush"));
     }
     let timeout_ms = parse_timeout_secs(&req.args[3])?;
-    let keys = vec![req.args[1].to_vec(), req.args[2].to_vec()];
     Ok(BlockSpec {
         timeout_ms,
-        keys,
+        keys: vec![req.args[1].clone()],
         op: BlockOp::Move {
+            to: req.args[2].clone(),
             from_left: false,
             to_left: true,
         },
@@ -250,75 +231,41 @@ fn parse_lr(arg: &[u8]) -> Result<bool, ErrorReply> {
     }
 }
 
-/// `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT n]`: the leading `timeout` is
-/// stripped, then the REMAINDER is exactly the LMPOP grammar, so we reuse `parse_mpop_args`
-/// on a synthesized `LMPOP numkeys key... LEFT|RIGHT [COUNT n]` view.
+/// `BLMPOP timeout numkeys key [key ...] LEFT|RIGHT [COUNT n]`: after the leading `timeout`, the
+/// REMAINDER is exactly the LMPOP grammar.
 fn parse_blmpop(req: &Request) -> Result<BlockSpec, ErrorReply> {
     // Minimum: command + timeout + numkeys + 1 key + direction = 5 args.
     if req.args.len() < 5 {
         return Err(ErrorReply::wrong_arity("blmpop"));
     }
     let timeout_ms = parse_timeout_secs(&req.args[1])?;
-    let inner = mpop_inner_request(req);
-    let parsed: MpopArgs = parse_mpop_args(&inner, "blmpop", &[b"LEFT", b"RIGHT"])?;
-    let left = parsed.direction == b"LEFT";
+    let parsed = parse_mpop_args(&req.args[2..], "blmpop", &[b"LEFT", b"RIGHT"])?;
     Ok(BlockSpec {
         timeout_ms,
-        keys: parsed.keys,
+        keys: each_once(parsed.keys),
         op: BlockOp::LMPop {
-            left,
+            left: parsed.direction == b"LEFT",
             count: parsed.count,
         },
     })
 }
 
-/// `BZPOPMIN key [key ...] timeout` / `BZPOPMAX ...`: keys args[1..len-1], timeout LAST.
-fn parse_bzpop(req: &Request, max: bool, name: &str) -> Result<BlockSpec, ErrorReply> {
-    if req.args.len() < 3 {
-        return Err(ErrorReply::wrong_arity(name));
-    }
-    let timeout_ms = parse_timeout_secs(&req.args[req.args.len() - 1])?;
-    let keys: Vec<Vec<u8>> = req.args[1..req.args.len() - 1]
-        .iter()
-        .map(|b| b.to_vec())
-        .collect();
-    Ok(BlockSpec {
-        timeout_ms,
-        keys,
-        op: BlockOp::ZPop { max },
-    })
-}
-
-/// `BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT n]`: strip the leading timeout, then
-/// reuse the ZMPOP grammar via `parse_mpop_args`.
+/// `BZMPOP timeout numkeys key [key ...] MIN|MAX [COUNT n]`: after the leading `timeout`, this is
+/// the ZMPOP grammar.
 fn parse_bzmpop(req: &Request) -> Result<BlockSpec, ErrorReply> {
     if req.args.len() < 5 {
         return Err(ErrorReply::wrong_arity("bzmpop"));
     }
     let timeout_ms = parse_timeout_secs(&req.args[1])?;
-    let inner = mpop_inner_request(req);
-    let parsed: MpopArgs = parse_mpop_args(&inner, "bzmpop", &[b"MIN", b"MAX"])?;
-    let max = parsed.direction == b"MAX";
+    let parsed = parse_mpop_args(&req.args[2..], "bzmpop", &[b"MIN", b"MAX"])?;
     Ok(BlockSpec {
         timeout_ms,
-        keys: parsed.keys,
+        keys: each_once(parsed.keys),
         op: BlockOp::ZMPop {
-            max,
+            max: parsed.direction == b"MAX",
             count: parsed.count,
         },
     })
-}
-
-/// Build the LMPOP/ZMPOP "inner" request for the shared `parse_mpop_args`: the B*MPOP
-/// command is `<CMD> timeout numkeys key... DIR [COUNT n]`, so the inner view is `<CMD>` (as
-/// the token placeholder) followed by `args[2..]` (everything after the timeout). The token
-/// `args[0]` is irrelevant to `parse_mpop_args` (it reads args[1] = numkeys onward).
-fn mpop_inner_request(req: &Request) -> Request {
-    let mut args: Vec<Bytes> = Vec::with_capacity(req.args.len() - 1);
-    // Placeholder token (parse_mpop_args ignores args[0]).
-    args.push(req.args[0].clone());
-    args.extend(req.args[2..].iter().cloned());
-    Request { args }
 }
 
 /// ATTEMPT the non-blocking operation against `store`. Returns:
@@ -335,14 +282,25 @@ pub fn try_block_op<S: Store>(
     now: UnixMillis,
     spec: &BlockSpec,
 ) -> Option<Value> {
+    let keys = &spec.keys;
     match &spec.op {
-        BlockOp::Pop { left } => try_bpop(store, db, now, &spec.keys, *left),
-        BlockOp::Move { from_left, to_left } => {
-            try_bmove(store, db, now, &spec.keys, *from_left, *to_left)
+        BlockOp::Pop { left } => try_bpop(store, db, now, keys, *left),
+        BlockOp::Move {
+            to,
+            from_left,
+            to_left,
+        } => keys.iter().find_map(|from| {
+            // Without a source, a move says nil.
+            let moved = move_generic(store, db, now, from, to, *from_left, *to_left);
+            (moved != Value::Null).then_some(moved)
+        }),
+        BlockOp::LMPop { left, count } => {
+            crate::cmd_list::pop_some_from_first(store, db, now, keys, *left, *count)
         }
-        BlockOp::LMPop { left, count } => try_blmpop(store, db, now, &spec.keys, *left, *count),
-        BlockOp::ZPop { max } => try_bzpop(store, db, now, &spec.keys, *max),
-        BlockOp::ZMPop { max, count } => try_bzmpop(store, db, now, &spec.keys, *max, *count),
+        BlockOp::ZPop { max } => try_bzpop(store, db, now, keys, *max),
+        BlockOp::ZMPop { max, count } => {
+            crate::cmd_zset::pop_some_from_first(store, db, now, keys, *max, *count)
+        }
     }
 }
 
@@ -385,12 +343,11 @@ fn try_bpop<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
-    keys: &[Vec<u8>],
+    keys: &[Bytes],
     left: bool,
 ) -> Option<Value> {
     for key in keys {
-        let key_b = Bytes::copy_from_slice(key);
-        let outcome = store.rmw_mut(db, &key_b, now, |entry| match entry {
+        let outcome = store.rmw_mut(db, key, now, |entry| match entry {
             // Absent: skip (the Null sentinel keeps scanning).
             RmwEntry::Vacant => keep(Value::Null),
             RmwEntry::OccupiedMut(mut o) => {
@@ -408,7 +365,7 @@ fn try_bpop<S: Store>(
                     return keep(Value::Null);
                 };
                 record_pop(key, db, left);
-                let reply = Value::Array(Some(vec![bulk(key.clone()), bulk(elem)]));
+                let reply = Value::Array(Some(vec![Value::bulk(key.clone()), bulk(elem)]));
                 let action = if list.is_empty() {
                     RmwAction::Delete
                 } else {
@@ -431,67 +388,6 @@ fn try_bpop<S: Store>(
     None
 }
 
-/// BLMOVE/BRPOPLPUSH attempt: move one element src->dst, replying the moved element. `None`
-/// if src is absent/empty. A WRONGTYPE on src or dst is a ready error. Reuses the
-/// non-blocking [`crate::cmd_list::cmd_lmove`] body shape via a synthesized LMOVE request so
-/// the SOURCE-FIRST ordering + the dst-restore-on-WRONGTYPE are byte-identical.
-fn try_bmove<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    keys: &[Vec<u8>],
-    from_left: bool,
-    to_left: bool,
-) -> Option<Value> {
-    let src = &keys[0];
-    let dst = &keys[1];
-    let from = if from_left {
-        b"LEFT".as_slice()
-    } else {
-        b"RIGHT"
-    };
-    let to = if to_left {
-        b"LEFT".as_slice()
-    } else {
-        b"RIGHT"
-    };
-    let lmove = Request {
-        args: vec![
-            Bytes::from_static(b"LMOVE"),
-            Bytes::copy_from_slice(src),
-            Bytes::copy_from_slice(dst),
-            Bytes::copy_from_slice(from),
-            Bytes::copy_from_slice(to),
-        ],
-    };
-    let reply = crate::cmd_list::cmd_lmove(store, db, now, &lmove);
-    match reply {
-        // src absent/empty -> nil from LMOVE -> the client waits.
-        Value::Null => None,
-        // The moved element, OR a WRONGTYPE error: ready.
-        other => Some(other),
-    }
-}
-
-/// BLMPOP attempt: the non-blocking LMPOP over `keys` at the chosen end, popping up to
-/// `count`. `None` if every key is empty/absent.
-fn try_blmpop<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    keys: &[Vec<u8>],
-    left: bool,
-    count: usize,
-) -> Option<Value> {
-    let dir = if left { b"LEFT".as_slice() } else { b"RIGHT" };
-    let lmpop = synth_mpop(b"LMPOP", keys, dir, count);
-    match crate::cmd_list::cmd_lmpop(store, db, now, &lmpop) {
-        // Every key empty/absent -> the null array -> the client waits.
-        Value::Array(None) => None,
-        other => Some(other),
-    }
-}
-
 /// BZPOPMIN/BZPOPMAX attempt: pop one extreme member from the FIRST non-empty zset (in
 /// `keys` order), replying `[key, member, score]`. `None` if every key is empty/absent.
 // `member`/`max` read as similar to clippy but are distinct (the popped member vs the
@@ -501,12 +397,11 @@ fn try_bzpop<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
-    keys: &[Vec<u8>],
+    keys: &[Bytes],
     max: bool,
 ) -> Option<Value> {
     for key in keys {
-        let key_b = Bytes::copy_from_slice(key);
-        let outcome = store.rmw_mut(db, &key_b, now, |entry| match entry {
+        let outcome = store.rmw_mut(db, key, now, |entry| match entry {
             RmwEntry::Vacant => keep(Value::Null),
             RmwEntry::OccupiedMut(mut o) => {
                 let Some(zset) = o.as_zset_mut() else {
@@ -525,7 +420,7 @@ fn try_bzpop<S: Store>(
                 // protocols (the score a RESP3 double / RESP2 bulk), unlike ZPOPMIN's
                 // WITHSCORES nested pair shape.
                 let reply = Value::Array(Some(vec![
-                    bulk(key.clone()),
+                    Value::bulk(key.clone()),
                     bulk(member),
                     Value::Double(score),
                 ]));
@@ -539,40 +434,6 @@ fn try_bzpop<S: Store>(
         }
     }
     None
-}
-
-/// BZMPOP attempt: the non-blocking ZMPOP over `keys` at the chosen end, popping up to
-/// `count`. `None` if every key is empty/absent.
-fn try_bzmpop<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    keys: &[Vec<u8>],
-    max: bool,
-    count: usize,
-) -> Option<Value> {
-    let dir = if max { b"MAX".as_slice() } else { b"MIN" };
-    let zmpop = synth_mpop(b"ZMPOP", keys, dir, count);
-    match crate::cmd_zset::cmd_zmpop(store, db, now, &zmpop) {
-        Value::Array(None) => None,
-        other => Some(other),
-    }
-}
-
-/// Synthesize a non-blocking `LMPOP`/`ZMPOP` request from the parsed keys + direction +
-/// count, so the blocking attempt reuses the canonical non-blocking handler unchanged
-/// (preserving its first-non-empty-wins order, WRONGTYPE rules, and keyspace events).
-fn synth_mpop(token: &'static [u8], keys: &[Vec<u8>], dir: &[u8], count: usize) -> Request {
-    let mut args: Vec<Bytes> = Vec::with_capacity(keys.len() + 5);
-    args.push(Bytes::copy_from_slice(token));
-    args.push(Bytes::copy_from_slice(keys.len().to_string().as_bytes()));
-    for k in keys {
-        args.push(Bytes::copy_from_slice(k));
-    }
-    args.push(Bytes::copy_from_slice(dir));
-    args.push(Bytes::from_static(b"COUNT"));
-    args.push(Bytes::copy_from_slice(count.to_string().as_bytes()));
-    Request { args }
 }
 
 #[cfg(test)]
@@ -850,24 +711,87 @@ mod tests {
         assert!(matches!(reply, Value::Array(Some(_))));
     }
 
+    /// What a command given in one line is about.
+    fn parse(command: &str) -> BlockSpec {
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        parse_block(words[0], &req(&words)).expect("a blocking command")
+    }
+
     #[test]
     fn a_pop_waits_for_all_its_keys_and_a_move_for_its_source() {
-        let bpop = parse_block(b"BLPOP", &req(&[b"BLPOP", b"k1", b"k2", b"0"])).unwrap();
-        assert_eq!(bpop.wait_keys(), &[b"k1".to_vec(), b"k2".to_vec()]);
-        let blmove = parse_block(
-            b"BLMOVE",
-            &req(&[b"BLMOVE", b"src", b"dst", b"LEFT", b"RIGHT", b"0"]),
-        )
-        .unwrap();
-        assert_eq!(blmove.keys, vec![b"src".to_vec(), b"dst".to_vec()]);
-        assert_eq!(blmove.wait_keys(), &[b"src".to_vec()]);
-        let brpoplpush =
-            parse_block(b"BRPOPLPUSH", &req(&[b"BRPOPLPUSH", b"src", b"dst", b"0"])).unwrap();
-        assert_eq!(brpoplpush.wait_keys(), &[b"src".to_vec()]);
-        assert_eq!(brpoplpush.takes_from(), DataType::List);
-        let sorted = parse_block(b"BZPOPMIN", &req(&[b"BZPOPMIN", b"z1", b"z2", b"0"])).unwrap();
-        assert_eq!(sorted.wait_keys(), &[b"z1".to_vec(), b"z2".to_vec()]);
+        assert_eq!(parse("BLPOP k1 k2 0").keys, ["k1", "k2"]);
+        for command in [
+            "BLMOVE src dst LEFT RIGHT 0",
+            "BRPOPLPUSH src dst 0",
+            // It is the same list.
+            "BLMOVE dst dst RIGHT LEFT 0",
+        ] {
+            let moves = parse(command);
+            let source = command.split(' ').nth(1).unwrap();
+            assert_eq!(moves.keys, [source]);
+            let BlockOp::Move { to, .. } = &moves.op else {
+                panic!("{:?}", moves.op)
+            };
+            assert_eq!(to, "dst");
+            assert_eq!(moves.takes_from(), DataType::List);
+        }
+        let sorted = parse("BZPOPMIN z1 z2 0");
+        assert_eq!(sorted.keys, ["z1", "z2"]);
         assert_eq!(sorted.takes_from(), DataType::ZSet);
+    }
+
+    /// It takes from the first key that has something. So only the first time matters that a key is named.
+    #[test]
+    fn a_key_is_there_once_however_often_it_is_named() {
+        for command in [
+            "BLPOP b a b b c a 0",
+            "BRPOP b a b b c a 0",
+            "BZPOPMIN b a b b c a 0",
+            "BZPOPMAX b a b b c a 0",
+            "BLMPOP 0 6 b a b b c a LEFT COUNT 2",
+            "BZMPOP 0 6 b a b b c a MAX",
+        ] {
+            assert_eq!(parse(command).keys, ["b", "a", "c"], "{command}");
+        }
+    }
+
+    /// A client may wait with a great many of them.
+    #[test]
+    fn the_keys_are_parts_of_the_request() {
+        for words in [
+            vec![b"BLPOP".as_slice(), b"a", b"b", b"0"],
+            vec![b"BRPOPLPUSH", b"a", b"b", b"0"],
+            vec![b"BLMPOP", b"0", b"2", b"a", b"b", b"LEFT"],
+            vec![b"BZMPOP", b"0", b"2", b"a", b"b", b"MIN"],
+        ] {
+            let request = req(&words);
+            let spec = parse_block(words[0], &request).unwrap();
+            let mut keys = spec.keys;
+            if let BlockOp::Move { to, .. } = spec.op {
+                keys.push(to);
+            }
+            assert_eq!(keys, ["a", "b"]);
+            for key in keys {
+                let is_it = |arg: &Bytes| arg.as_ptr() == key.as_ptr();
+                assert!(request.args.iter().any(is_it), "{words:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_from_a_list_to_itself_turns_it() {
+        let mut store = test_store();
+        rpush(&mut store, b"k", &[b"a", b"b", b"c"]);
+        for (command, moved, list) in [
+            ("BLMOVE k k LEFT RIGHT 0", "a", ["b", "c", "a"]),
+            ("BRPOPLPUSH k k 0", "a", ["a", "b", "c"]),
+        ] {
+            let reply = try_block_op(&mut store, 0, NOW, &parse(command));
+            assert_eq!(reply, Some(Value::bulk(moved)), "{command}");
+            let all = req(&[b"LRANGE", b"k", b"0", b"-1"]);
+            let now = crate::cmd_list::cmd_lrange(&mut store, 0, NOW, &all);
+            assert_eq!(now, Value::Array(Some(list.map(Value::bulk).into())));
+        }
     }
 
     #[test]

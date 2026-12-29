@@ -91,7 +91,7 @@ pub(crate) async fn begin_blocking(
     let until = from_now(home, spec.timeout_ms);
     match place {
         Place::Home => begin_here(home, conn, &spec, request, until).await,
-        Place::Shard(shard) => begin_on(home, shard, conn, spec, request, until).await,
+        Place::Shard(shard) => begin_on(home, shard, conn, request, until).await,
         Place::Spanning(_) => {
             begin_on_several(home, place, conn, &spec, cmd_upper, request, until).await
         }
@@ -133,17 +133,15 @@ async fn begin_here(
 ) -> Result<First, ErrorReply> {
     let turn = home.inbox.turn(home.ctx, request).await?;
     let pop = || try_now(home.ctx, conn.db, request, spec);
-    let first = home.inbox.on_behalf(pop).map(|popped| {
-        popped.map_or_else(
-            || {
-                let (mut waiting, client) = Waiting::new(conn, request, until);
-                let here = home.id.index;
-                let place = line_up(home.ctx.layout(), here, conn.db, spec, client);
-                waiting.is_in_line(here, place);
-                First::Waits(BlockPark::Element(waiting))
-            },
-            First::Reply,
-        )
+    let first = home.inbox.on_behalf(pop).and_then(|popped| {
+        if let Some(popped) = popped {
+            return Ok(First::Reply(popped));
+        }
+        let (mut waiting, client) = Waiting::new(conn, request, until);
+        let here = home.id.index;
+        let place = line_up(home.ctx.layout(), here, conn.db, client)?;
+        waiting.is_in_line(here, place);
+        Ok(First::Waits(BlockPark::Element(waiting)))
     });
     // A move has filled another list.
     coordinator::follow_up(home.ctx, home.inbox, home.id.index, turn.as_ref());
@@ -156,7 +154,6 @@ async fn begin_on(
     home: HomeShard<'_>,
     shard: usize,
     conn: &ConnState,
-    spec: BlockSpec,
     request: &Request,
     until: Option<Monotonic>,
 ) -> Result<First, ErrorReply> {
@@ -164,7 +161,6 @@ async fn begin_on(
     let (reply, tried) = oneshot::channel();
     let wait = Wait {
         db: conn.db,
-        spec,
         client,
         reply,
     };
@@ -235,16 +231,16 @@ async fn line_up_on_each(
 ) -> Result<Waiting, ErrorReply> {
     let (mut waiting, client) = Waiting::new(conn, request, until);
     let (db, layout) = (shards.db, shards.ctx.layout());
-    let keys = spec.wait_keys().iter();
+    let keys = spec.keys.iter();
     let at: BTreeSet<usize> = keys.map(|key| layout.shard_of(key)).collect();
     let work = at.iter().map(|&shard| {
-        let (spec, client) = (spec.clone(), Arc::clone(&client));
-        let work = move |_: &mut Here<'_>| line_up(layout, shard, db, &spec, client);
+        let client = Arc::clone(&client);
+        let work = move |_: &mut Here<'_>| line_up(layout, shard, db, client);
         (shard, LockSet::default(), work)
     });
     let places = shards.on_each(work).await?;
     for (&shard, place) in at.iter().zip(places) {
-        waiting.is_in_line(shard, place);
+        waiting.is_in_line(shard, place?);
     }
     Ok(waiting)
 }

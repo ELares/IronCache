@@ -64,7 +64,9 @@ pub(crate) async fn move_element(
 ) -> Result<Value, ErrorReply> {
     let (from_left, to_left) = if is_blocking_pop(cmd_upper) {
         match parse_block(cmd_upper, request)?.op {
-            BlockOp::Move { from_left, to_left } => (from_left, to_left),
+            BlockOp::Move {
+                from_left, to_left, ..
+            } => (from_left, to_left),
             _ => return Err(ErrorReply::syntax_error()),
         }
     } else {

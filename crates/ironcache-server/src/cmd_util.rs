@@ -3,10 +3,25 @@
 //! tier and the new string/keyspace modules). Kept in one place so the command
 //! modules do not each re-roll case-folding and integer parsing.
 
+use bytes::Bytes;
 use ironcache_protocol::ErrorReply;
 pub use ironcache_protocol::parse_i64;
 use ironcache_storage::{Store, UnixMillis, ValueRef};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// Each of `keys` once, in the order in which they come up first. No key is copied.
+#[must_use]
+pub fn each_once(keys: &[Bytes]) -> Vec<Bytes> {
+    // A few are quicker to compare than to hash.
+    if keys.len() <= 8 {
+        let numbered = keys.iter().enumerate();
+        let different = numbered.filter(|&(place, key)| !keys[..place].contains(key));
+        return different.map(|(_, key)| key.clone()).collect();
+    }
+    let mut known = HashSet::new();
+    let different = keys.iter().filter(|&key| known.insert(key));
+    different.cloned().collect()
+}
 
 /// What is at `key`, for a command that changes nothing. `kind` says what it has to be:
 /// [`ValueRef::as_set`], for example. This is `None` if there is nothing, and WRONGTYPE if it is
@@ -309,6 +324,24 @@ mod tests {
         let names: [&[u8]; 5] = [b"b", b"a", b"", b"b", b"a"];
         assert_eq!(count_distinct(names.into_iter()), 3);
         assert_eq!(count_distinct(std::iter::empty()), 0);
+    }
+
+    #[test]
+    fn a_key_that_comes_again_is_there_once() {
+        let words = |words: &[&'static str]| -> Vec<Bytes> {
+            words.iter().map(|&word| Bytes::from(word)).collect()
+        };
+        for (keys, different) in [
+            (&[] as &[_], &[] as &[_]),
+            (&["b"], &["b"]),
+            (&["b", "b"], &["b"]),
+            (&["b", "a", "", "b", "aa", "a", ""], &["b", "a", "", "aa"]),
+        ] {
+            let (keys, different) = (words(keys), words(different));
+            assert_eq!(each_once(&keys), different);
+            // The same with many.
+            assert_eq!(each_once(&vec![keys; 9].concat()), different);
+        }
     }
 
     #[test]
