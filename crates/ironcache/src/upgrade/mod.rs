@@ -14,6 +14,7 @@
 //! 5. Swap the programs. The old one stays next to the new one.
 //! 6. Restart the unit ([`service`]).
 //! 7. See whether the new version runs, and is well ([`health`]). If not, put the old program back.
+//! 8. See whether it has loaded what the old one has saved. If not, nobody touches it: another restart could cost more.
 //!
 //! However this ends, the old server gets back what was taken from it if it is still there: its writes, and its save
 //! policy. That goes for Ctrl-C and a lost SSH session, too ([`stop`]).
@@ -81,7 +82,8 @@ pub struct UpgradeArgs {
     pub no_freeze: bool,
 }
 
-/// Why there is no new version. In every case but [`Self::HealthGate`] the old program has never left its place.
+/// Why there is no new version. In every case but the last two that are about the new one ([`Self::HealthGate`],
+/// [`Self::NoData`]) the old program has never left its place.
 #[derive(Debug, thiserror::Error)]
 pub enum UpgradeError {
     /// There is no new program.
@@ -136,7 +138,7 @@ pub enum UpgradeError {
         reason: String,
     },
     /// The server does not say who it is, so nobody could say whether the new version runs.
-    #[error("the running server does not answer `INFO server`. Nothing was changed: {0}")]
+    #[error("the running server does not answer `INFO`. Nothing was changed: {0}")]
     NoInfo(AskError),
     /// To restart this unit would not restart the server, but do something else that nobody wants.
     #[error(
@@ -207,6 +209,17 @@ pub enum UpgradeError {
         /// What runs instead, see [`go_back`].
         rollback: String,
     },
+    /// The new version runs, but it has not loaded what the old one has saved. That is still there, and the old version need
+    /// not find more: the unit gives both of them the same folder.
+    #[error(
+        "the new version runs, but {reason}. It was left as it is, because the next restart may \
+         save over something that is still there. \"If data is missing\" in docs/UPGRADE.md says what \
+         to do"
+    )]
+    NoData {
+        /// What is wrong, see [`HealthTarget::is_missing`].
+        reason: String,
+    },
     /// The file with the password cannot be read.
     #[error("reading --auth-file {path}: {source}")]
     AuthFile {
@@ -253,6 +266,10 @@ pub struct UpgradeOutcome {
     pub previous_version: Option<String>,
     /// Whether the old server has saved everything. (With `--yes` it need not have a `data_dir`.)
     pub save_confirmed: bool,
+    /// How many keys the old server had in the end.
+    pub keys_before: u64,
+    /// How many keys the new version had when it was ready. Those whose time was up in between are gone.
+    pub keys: u64,
 }
 
 /// Do an upgrade, with the signature of the release's `SHA256SUMS` checked if this program knows a key for that
@@ -363,7 +380,9 @@ where
         let unfreeze = String::new();
         return Err(UpgradeError::Stopped { unfreeze });
     }
-    let (save_confirmed, held) = freeze_and_save(&pauser, &saver, args, &stop)?;
+    let (last_save, held) = freeze_and_save(&pauser, &saver, args, &stop)?;
+    // Nobody changes anything any more.
+    let before = probe.who_runs(&args.server).unwrap_or(before);
     if !stop.may_swap() {
         let unfreeze = release(&pauser, &saver, &held);
         return Err(UpgradeError::Stopped { unfreeze });
@@ -374,36 +393,47 @@ where
     }
     tracing::info!(target = %args.target.display(), "upgrade: atomic swap complete (.old retained)");
 
+    let keys_before = before.data().keys;
     let new = HealthTarget {
         readyz_addr: args.readyz_addr.clone(),
         server: args.server.clone(),
         before: Some(before),
         version: Some(versions.new.clone()),
         may_load: args.save_timeout.saturating_mul(LOADING_PER_SAVE),
+        last_save,
     };
-    if let Err(reason) = restart(&service, &probe, args, &new) {
-        tracing::error!(%reason, "upgrade: the new version does not run as it should");
-        let runs = probe.who_runs(&args.server).ok();
-        let has_gone_on = matches!(
-            (&runs, &new.before), (Some(runs), Some(before)) if runs.is_same_process(before)
-        );
-        let mut rollback = if args.no_rollback {
-            " (--no-rollback: the new binary is left in place)".to_owned()
-        } else {
-            go_back(&service, &probe, args, &new, runs, has_gone_on)
-        };
-        // This comes last: if the old server ends only now, it must not save on its way out.
-        let given_back = release(&pauser, &saver, &held);
-        if has_gone_on {
-            rollback.push_str(&given_back);
+    let runs = match restart(&service, &probe, args, &new) {
+        Ok(runs) => runs,
+        Err(reason) => {
+            tracing::error!(%reason, "upgrade: the new version does not run as it should");
+            let runs = probe.who_runs(&args.server).ok();
+            let has_gone_on = matches!(
+                (&runs, &new.before), (Some(runs), Some(before)) if runs.is_same_process(before)
+            );
+            let mut rollback = if args.no_rollback {
+                " (--no-rollback: the new binary is left in place)".to_owned()
+            } else {
+                go_back(&service, &probe, args, &new, runs, has_gone_on)
+            };
+            // This comes last: if the old server ends only now, it must not save on its way out.
+            let given_back = release(&pauser, &saver, &held);
+            if has_gone_on {
+                rollback.push_str(&given_back);
+            }
+            return Err(UpgradeError::HealthGate { reason, rollback });
         }
-        return Err(UpgradeError::HealthGate { reason, rollback });
+    };
+    if let Some(reason) = new.is_missing(&runs) {
+        return Err(UpgradeError::NoData { reason });
     }
-    tracing::info!(version = %versions.new, "upgrade: the new version runs, and is well");
+    let keys = runs.data().keys;
+    tracing::info!(version = %versions.new, keys_before, keys, "upgrade: the new version runs, and is well");
     Ok(UpgradeOutcome {
         installed_version: versions.new,
         previous_version: versions.installed,
-        save_confirmed,
+        save_confirmed: last_save.is_some(),
+        keys_before,
+        keys,
     })
 }
 
@@ -506,28 +536,32 @@ fn ask_the_operator(
     confirm: &mut dyn Confirm,
 ) -> Result<(), UpgradeError> {
     let installed = versions.installed.as_deref();
+    let mut warnings = String::new();
+    let mut warn = |text: &str| {
+        tracing::warn!("upgrade: {text}");
+        warnings.extend(["\n  WARNING: ", text]);
+    };
     // It may be right all the same: somebody may have replaced the file, and not restarted the server.
-    let other = before.version().filter(|own| installed != Some(own));
-    if let Some(version) = other {
-        tracing::warn!(
-            runs = version,
-            at_target = installed.unwrap_or("(unknown)"),
-            "upgrade: the server that runs has another version than the program at --target, so it \
-             may run another file"
-        );
+    if let Some(version) = before.version().filter(|own| installed != Some(own)) {
+        warn(&format!(
+            "the server that runs says that its version is {version}, so it may run another file \
+             than this target"
+        ));
+    }
+    if let Some((used, limit)) = before.data().takes_too_much() {
+        warn(&format!(
+            "the server that runs takes {used} bytes of memory, although its maxmemory is {limit}. \
+             Releases up to 0.1.0 do not count everything. The new version does, so it removes keys \
+             when it loads them, or refuses writes. First set maxmemory to a tenth more than what \
+             the server takes (docs/UPGRADE.md, check 7)"
+        ));
     }
     if args.yes {
         return Ok(());
     }
-    let warning = other.map_or_else(String::new, |version| {
-        format!(
-            "\n  WARNING: the server that runs says that its version is {version}, so it may run \
-             another file than this target"
-        )
-    });
     let summary = format!(
         "ironcache upgrade:\n  target  = {}\n  unit    = {}\n  from    = {}\n  to      = {}\n  \
-         rollback= {}{warning}",
+         rollback= {}{warnings}",
         args.target.display(),
         args.unit,
         installed.unwrap_or("(unknown)"),
@@ -556,13 +590,13 @@ struct Held {
 }
 
 /// Hold up the writes, and then have the server save, so that the snapshot has everything that a client was told is done.
-/// Returns whether it is saved. If this fails, the server has got everything back.
+/// Returns when it was saved, if it was. If this fails, the server has got everything back.
 fn freeze_and_save<Pz: Pauser, Sv: Saver>(
     pauser: &Pz,
     saver: &Sv,
     args: &UpgradeArgs,
     stop: &Stop,
-) -> Result<(bool, Held), UpgradeError> {
+) -> Result<(Option<i64>, Held), UpgradeError> {
     let mut held = Held {
         frozen: false,
         ptarget: PauseTarget {
@@ -590,7 +624,7 @@ fn freeze_and_save<Pz: Pauser, Sv: Saver>(
         );
     }
     match save_everything(saver, args, &mut held) {
-        Ok(is_saved) => Ok((is_saved, held)),
+        Ok(last_save) => Ok((last_save, held)),
         Err(e) => {
             let unfreeze = release(pauser, saver, &held);
             Err(match e {
@@ -605,12 +639,13 @@ fn freeze_and_save<Pz: Pauser, Sv: Saver>(
     }
 }
 
-/// Have the server save. After that it must not touch the snapshot any more, least of all when it is stopped ([`save`]).
+/// Have the server save, and return when that was, or `None` if it can't save and need not. After that it must not touch the
+/// snapshot any more, least of all when it is stopped ([`save`]).
 fn save_everything<Sv: Saver>(
     saver: &Sv,
     args: &UpgradeArgs,
     held: &mut Held,
-) -> Result<bool, UpgradeError> {
+) -> Result<Option<i64>, UpgradeError> {
     let failed = |source| UpgradeError::Save {
         source,
         unfreeze: String::new(),
@@ -629,7 +664,7 @@ fn save_everything<Sv: Saver>(
                      again when it is stopped"
                 );
             }
-            Ok(true)
+            Ok(Some(last_save))
         }
         save::SaveOutcome::NoPersistence { reason } if args.yes => {
             tracing::warn!(
@@ -637,7 +672,7 @@ fn save_everything<Sv: Saver>(
                 "upgrade: persistence is NOT configured; proceeding under --yes, the restart WILL \
                  LOSE in-memory data"
             );
-            Ok(false)
+            Ok(None)
         }
         save::SaveOutcome::NoPersistence { reason } => Err(UpgradeError::NoPersistence { reason }),
     }
@@ -676,18 +711,15 @@ fn release<Pz: Pauser, Sv: Saver>(pauser: &Pz, saver: &Sv, held: &Held) -> Strin
 fn unfreeze<Pz: Pauser>(pauser: &Pz, ptarget: &PauseTarget) -> String {
     match pauser.unfreeze(ptarget) {
         Ok(()) => {
-            tracing::info!(
-                "upgrade: aborted while the write-freeze was active; CLIENT UNPAUSE issued (writes \
-                 resume)"
-            );
+            tracing::info!("upgrade: the write-freeze is lifted (CLIENT UNPAUSE), writes go on");
             " (the write-freeze was lifted: CLIENT UNPAUSE issued)".to_owned()
         }
         Err(e) => {
             tracing::error!(
                 error = %e,
                 window_ms = ptarget.window_ms,
-                "upgrade: aborted while the write-freeze was active, but CLIENT UNPAUSE FAILED (the \
-                 old process may have already died, which is harmless); the pause window will \
+                "upgrade: the write-freeze could not be lifted, CLIENT UNPAUSE failed (the old \
+                 process may have already died, which is harmless); the pause window will \
                  self-expire if the old process is still alive"
             );
             format!(
@@ -699,13 +731,13 @@ fn unfreeze<Pz: Pauser>(pauser: &Pz, ptarget: &PauseTarget) -> String {
     }
 }
 
-/// Restart the unit, and wait until the server that should run is well. Returns why it is not.
+/// Restart the unit, and wait until the server that should run is well. Returns what it said then, or why it is not well.
 fn restart<M: ServiceManager, P: HealthProbe>(
     service: &M,
     probe: &P,
     args: &UpgradeArgs,
     target: &HealthTarget,
-) -> Result<(), String> {
+) -> Result<Running, String> {
     match service.restart(&args.unit) {
         Ok(()) => tracing::info!(unit = %args.unit, "upgrade: restart issued"),
         // It may have worked, and the server will show it.
@@ -753,7 +785,13 @@ fn go_back<M: ServiceManager, P: HealthProbe>(
         ..new.clone()
     };
     match restart(service, probe, args, &old) {
-        Ok(()) => " (auto-rolled back to the prior binary, which is back and healthy)".to_owned(),
+        Ok(runs) => match old.is_missing(&runs) {
+            None => " (auto-rolled back to the prior binary, which is back and healthy)".to_owned(),
+            Some(why) => format!(
+                " (auto-rolled back to the prior binary, which runs, but {why}: \"If data is \
+                 missing\" in docs/UPGRADE.md says what to do)"
+            ),
+        },
         Err(why) => format!(
             " (rolled back the binary, but that does not run as it should, either: {why}; manual \
              intervention required)"
@@ -801,6 +839,11 @@ mod tests {
         fails: &'static str,
         /// This version runs, but it is not well.
         broken: Cell<&'static str>,
+        /// What a server says about its data after a restart. Before that it has a thousand keys, saved at 100. The last
+        /// ones come shortly before nobody can write any more.
+        finds: &'static str,
+        /// How much memory it takes. The limit is 1,000.
+        memory: u64,
         /// During this step a signal comes.
         signal_during: &'static str,
         stop: Stop,
@@ -830,6 +873,8 @@ mod tests {
                 unit_runs: dir.join("ironcache"),
                 fails,
                 broken: Cell::new(""),
+                finds: "rdb_last_save_time:100\ndb0:keys=998,expires=0\n",
+                memory: 1_000,
                 signal_during: "",
                 stop: Stop::default(),
                 saves: true,
@@ -1003,11 +1048,24 @@ mod tests {
             let Some((number, version)) = &*self.process.borrow() else {
                 return Err(AskError::Refused("nobody is there".to_owned()));
             };
-            let info = format!("process_id:{number}\nrun_id:0\nironcache_version:{version}\n");
+            let data = match (number, self.is_frozen.get()) {
+                (1, false) => {
+                    "rdb_last_save_time:0\ndb0:keys=900,expires=0\ndb1:keys=90,expires=0\n"
+                }
+                (1, true) => {
+                    "rdb_last_save_time:100\ndb0:keys=900,expires=0\ndb1:keys=100,expires=0\n"
+                }
+                _ => self.finds,
+            };
+            let info = format!(
+                "process_id:{number}\nrun_id:0\nironcache_version:{version}\nused_memory:{}\n\
+                 maxmemory:1000\n{data}",
+                self.memory
+            );
             Ok(Running::new(&info).unwrap())
         }
 
-        fn gate(&self, target: &HealthTarget, _: Duration) -> Result<(), health::ProbeError> {
+        fn gate(&self, target: &HealthTarget, _: Duration) -> Result<Running, health::ProbeError> {
             assert_eq!(target.may_load, Duration::from_secs(600));
             let error = |why: &str| Err(health::ProbeError(why.to_owned()));
             let Ok(runs) = self.who_runs(&target.server) else {
@@ -1026,7 +1084,7 @@ mod tests {
             if runs.version() == Some(self.broken.get()) {
                 return error("not ready");
             }
-            Ok(())
+            Ok(runs)
         }
     }
 
@@ -1087,7 +1145,7 @@ mod tests {
                 return Err(SaveError::Stopped);
             }
             Ok(if self.saves {
-                save::SaveOutcome::Confirmed { last_save: 1 }
+                save::SaveOutcome::Confirmed { last_save: 100 }
             } else {
                 let reason = "no data_dir".to_owned();
                 save::SaveOutcome::NoPersistence { reason }
@@ -1130,6 +1188,7 @@ mod tests {
         assert_eq!(done.installed_version, "2.0.0");
         assert_eq!(done.previous_version.as_deref(), Some("1.0.0"));
         assert!(done.save_confirmed);
+        assert_eq!((done.keys_before, done.keys), (1_000, 998));
         assert_eq!(
             machine.after(),
             "freeze, save, stop saves, restart: 2.0.0 is installed, 2.0.0 runs"
@@ -1208,7 +1267,7 @@ mod tests {
         for (fails, why) in [
             ("checksum", "could not check"),
             ("readyz", "there is no /readyz at 127.0.0.1:1"),
-            ("info", "does not answer `INFO server`"),
+            ("info", "does not answer `INFO`"),
             (
                 "systemctl",
                 "belongs to the unit ironcache. Nothing was changed: could not run systemctl: not found",
@@ -1372,6 +1431,28 @@ mod tests {
         );
     }
 
+    /// An old release can take more than its `maxmemory`. The new version removes what is too much.
+    #[test]
+    fn the_operator_hears_of_a_limit_that_is_too_small() {
+        for (memory, is_too_much) in [(1_000, false), (1_300, true)] {
+            let mut machine = Machine::new("memory", "");
+            machine.memory = memory;
+            machine.upgrade(|_| ()).unwrap();
+            let asked = machine.asked.borrow();
+            let warning = "\n  WARNING: the server that runs takes 1300 bytes of memory, although \
+                           its maxmemory is 1000. ";
+            assert_eq!(asked.contains(warning), is_too_much, "{asked}");
+            assert_eq!(asked.contains("WARNING"), is_too_much, "{asked}");
+        }
+        // Nobody is asked, but it is in the log.
+        let mut machine = Machine::new("memory", "");
+        machine.memory = 1_300;
+        let (done, log) = crate::test_log::log_of(|| machine.upgrade(|args| args.yes = true));
+        done.unwrap();
+        assert_eq!(*machine.asked.borrow(), "");
+        assert!(log.contains("takes 1300 bytes of memory"), "{log}");
+    }
+
     #[test]
     fn without_a_data_dir_it_needs_a_yes() {
         let mut machine = Machine::new("nodata", "");
@@ -1388,6 +1469,52 @@ mod tests {
         assert!(!done.save_confirmed);
         let after = "freeze, save, restart: 2.0.0 is installed, 2.0.0 runs";
         assert_eq!(machine.after(), after);
+    }
+
+    /// Somebody may have changed the unit since the old server was started, or a volume is not there any more.
+    #[test]
+    fn a_new_version_without_the_data_is_no_success() {
+        for (finds, why) in [
+            (
+                "rdb_last_save_time:0\n",
+                "it has found no snapshot in its data_dir",
+            ),
+            (
+                "rdb_last_save_time:40\ndb0:keys=1000,expires=0\n",
+                "the snapshot in its data_dir is 60 s older than the last one",
+            ),
+            (
+                "rdb_last_save_time:100\nsnapshot_load_status:incomplete\n",
+                "it could not load all of its snapshot, and its log says why",
+            ),
+        ] {
+            let mut machine = Machine::new("nodata", "");
+            machine.finds = finds;
+            let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+            let begin = format!("the new version runs, but {why}. It was left as it is, ");
+            assert!(failed.starts_with(&begin), "{failed}");
+            assert_eq!(
+                machine.after(),
+                "freeze, save, stop saves, restart: 2.0.0 is installed, 2.0.0 runs"
+            );
+            assert_eq!(machine.installed("ironcache.old"), "1.0.0");
+
+            // The old version may not find it any more, either.
+            let mut machine = Machine::new("nodata", "");
+            machine.finds = finds;
+            machine.broken.set("2.0.0");
+            let failed = machine.upgrade(|_| ()).unwrap_err().to_string();
+            assert!(
+                failed.contains(&format!("which runs, but {why}: ")),
+                "{failed}"
+            );
+
+            // There was nothing to save, and the operator knows that.
+            let mut machine = Machine::new("nodata", "");
+            machine.finds = finds;
+            machine.saves = false;
+            machine.upgrade(|args| args.yes = true).unwrap();
+        }
     }
 
     /// Whatever goes wrong with the restart: afterwards the old version runs, and lacks nothing.

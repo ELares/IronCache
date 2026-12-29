@@ -12,6 +12,8 @@
 //!
 //! All of this has to happen in time, or the old version comes back. The time in which the server loads its data does not
 //! count ([`HealthTarget::may_load`]): it depends on the data, and the old version would need it as well.
+//!
+//! A server is also ready if it has found nothing to load. So it says which data it has ([`Data`]).
 
 use std::io;
 use std::time::Duration;
@@ -47,22 +49,72 @@ pub struct Running {
     run_id: String,
     /// `None` if it does not say one, see [`NO_VERSION`].
     version: Option<String>,
+    data: Data,
+}
+
+/// What a server says about its data in `INFO`. What it does not say is 0.
+#[derive(Debug, Clone, Default)]
+pub struct Data {
+    /// How many keys there are, in all databases.
+    pub keys: u64,
+    /// When it has saved last, in seconds since 1970, or 0 if it never has. Of a server that has just been started, this is
+    /// when the snapshot was saved that it has loaded.
+    last_save: i64,
+    /// Whether it could not load a part of that snapshot.
+    is_incomplete: bool,
+    /// How much memory it takes, in bytes.
+    used_memory: u64,
+    /// How much it may take. 0 is no limit.
+    maxmemory: u64,
+}
+
+impl Data {
+    /// How much memory it takes, and how much it may take, in bytes, if that is clearly less. Releases up to 0.1.0 only
+    /// counted the keys and values, and none of what it takes to store them.
+    #[must_use]
+    pub fn takes_too_much(&self) -> Option<(u64, u64)> {
+        let (used, limit) = (self.used_memory, self.maxmemory);
+        // A server that counts everything can also be a little above its limit for a moment.
+        let is_clear = limit > 0 && used > limit.saturating_add(limit / 20);
+        is_clear.then_some((used, limit))
+    }
 }
 
 impl Running {
-    /// From the reply to `INFO server`. `None` if that is not the reply of an IronCache server.
+    /// From the reply to `INFO`. `None` if that is not the reply of an IronCache server.
     #[must_use]
     pub fn new(info: &str) -> Option<Self> {
         let field = |name: &str| {
             let mut lines = info.lines();
             lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
         };
+        let number = |name: &str| field(name).and_then(|number| number.parse().ok());
+        // `db0:keys=1000,expires=0,avg_ttl=0`
+        let keys = info.lines().filter_map(|line| {
+            let (_, keys) = line.strip_prefix("db")?.split_once(":keys=")?;
+            keys.split(',').next()?.parse::<u64>().ok()
+        });
         let version = field("ironcache_version")?;
         Some(Self {
             process_id: field("process_id")?.parse().ok()?,
             run_id: field("run_id")?.to_owned(),
             version: (version != NO_VERSION).then(|| version.to_owned()),
+            data: Data {
+                keys: keys.fold(0, u64::saturating_add),
+                last_save: field("rdb_last_save_time")
+                    .and_then(|time| time.parse().ok())
+                    .unwrap_or(0),
+                is_incomplete: field("snapshot_load_status") == Some("incomplete"),
+                used_memory: number("used_memory").unwrap_or(0),
+                maxmemory: number("maxmemory").unwrap_or(0),
+            },
         })
+    }
+
+    /// What it has said about its data.
+    #[must_use]
+    pub fn data(&self) -> &Data {
+        &self.data
     }
 
     /// The number of its process.
@@ -107,6 +159,27 @@ pub struct HealthTarget {
     pub version: Option<String>,
     /// So much of the time in which it loads its data does not count. (One that hangs has to come to an end, too.)
     pub may_load: Duration,
+    /// When the data was saved that it has to load, in seconds since 1970, if there is any.
+    pub last_save: Option<i64>,
+}
+
+impl HealthTarget {
+    /// The server is well. What is wrong with the data that it has loaded, if that is not what it should be?
+    #[must_use]
+    pub fn is_missing(&self, runs: &Running) -> Option<String> {
+        let data = runs.data();
+        // It may have saved again by now.
+        let older = self.last_save?.saturating_sub(data.last_save);
+        if data.is_incomplete {
+            Some("it could not load all of its snapshot, and its log says why".to_owned())
+        } else if older > 0 && data.last_save == 0 {
+            Some("it has found no snapshot in its data_dir".to_owned())
+        } else {
+            let text =
+                || format!("the snapshot in its data_dir is {older} s older than the last one");
+            (older > 0).then(text)
+        }
+    }
 }
 
 /// Why a look has found no server that is ready.
@@ -155,11 +228,12 @@ pub trait HealthProbe {
     fn who_runs(&self, server: &Server) -> Result<Running, AskError>;
 
     /// Wait until the server that should run is well, which may take as long as `budget`, not counting the time in which it
-    /// loads its data, and see whether it stays like that.
+    /// loads its data, and see whether it stays like that. Returns what it said when it was well for the first time: it has
+    /// hardly had the time to save anything since it was started.
     ///
     /// # Errors
     /// If it does not get there.
-    fn gate(&self, target: &HealthTarget, budget: Duration) -> Result<(), ProbeError>;
+    fn gate(&self, target: &HealthTarget, budget: Duration) -> Result<Running, ProbeError>;
 }
 
 /// Asks the real server.
@@ -177,7 +251,7 @@ impl HealthProbe for LoopbackProbe {
         within(ATTEMPT_TIMEOUT, ask_who_runs(server))
     }
 
-    fn gate(&self, target: &HealthTarget, budget: Duration) -> Result<(), ProbeError> {
+    fn gate(&self, target: &HealthTarget, budget: Duration) -> Result<Running, ProbeError> {
         run(async {
             let env = SystemEnv::new();
             let mut watch = Watch {
@@ -220,7 +294,7 @@ struct Watch<'a> {
     loading: Duration,
     /// When the last look was, if it was loading then.
     seen_loading: Option<Monotonic>,
-    /// The server that is well, and since when.
+    /// The server that is well, as it was when that began, and since when.
     well: Option<(Running, Monotonic)>,
 }
 
@@ -230,7 +304,7 @@ impl Watch<'_> {
         &mut self,
         looked: Result<Running, NotReady>,
         now: Monotonic,
-    ) -> Option<Result<(), String>> {
+    ) -> Option<Result<Running, String>> {
         let waited = now.saturating_duration_since(self.start);
         let looked = self.note_loading(looked, now);
         let counts = waited.saturating_sub(self.loading.min(self.target.may_load));
@@ -255,16 +329,18 @@ impl Watch<'_> {
             ),
             Ok(server) => {
                 // Whoever is well in time gets the rest of the time that it needs, but only once.
-                let since = match &self.well {
-                    Some((one, since)) if one.is_same_process(&server) => *since,
+                let (first, since) = match self.well.take() {
+                    Some((first, since)) if first.is_same_process(&server) => (first, since),
                     Some(_) if counts >= self.budget => {
                         return Some(Err("the server does not stay up".to_owned()));
                     }
-                    _ => now,
+                    _ => (server, now),
                 };
-                self.well = Some((server, since));
-                let is_stable = now.saturating_duration_since(since) >= STABILIZATION_WINDOW;
-                return is_stable.then_some(Ok(()));
+                if now.saturating_duration_since(since) >= STABILIZATION_WINDOW {
+                    return Some(Ok(first));
+                }
+                self.well = Some((first, since));
+                return None;
             }
             Err(why) => (why, self.budget),
         };
@@ -338,7 +414,8 @@ async fn attempt<T>(
 
 async fn ask_who_runs(server: &Server) -> Result<Running, AskError> {
     let mut connection = Connection::open(server).await?;
-    let info = connection.ask(&["INFO", "server"]).await?;
+    // 0.1.0 can't answer for some of the sections, only for one or for all of them.
+    let info = connection.ask(&["INFO"]).await?;
     Ok(Running::new(&info).ok_or_else(|| {
         io::Error::other("this INFO does not say which process and which version it is")
     })?)
@@ -391,10 +468,14 @@ mod tests {
     use std::io::{Read as _, Write as _};
     use std::net::{TcpListener, TcpStream};
 
-    /// What `INFO server` of 0.1.0 begins with.
+    /// Of what `INFO` of 0.1.0 says, the parts that matter here, and some others.
     const INFO_010: &str = "# Server\r\nredis_version:7.4.0\r\nironcache_version:0.0.0\r\n\
         redis_mode:standalone\r\nos:linux\r\narch_bits:64\r\nprocess_id:24543\r\n\
-        run_id:0000000000000000000000000000000000000000\r\ntcp_port:6379\r\n";
+        run_id:0000000000000000000000000000000000000000\r\ntcp_port:6379\r\n\r\n\
+        # Memory\r\nused_memory:10585760\r\nused_memory_human:10.10M\r\n\
+        maxmemory:8388608\r\nmaxmemory_policy:allkeys-lru\r\n\r\n\
+        # Persistence\r\nrdb_last_save_time:1798582643\r\npersistence_enabled:1\r\n\r\n\
+        # Keyspace\r\ndb0:keys=1100,expires=0,avg_ttl=0\r\ndb12:keys=10,expires=0,avg_ttl=0\r\n";
 
     fn running(process: u32, version: &str) -> Running {
         let info = format!("ironcache_version:{version}\r\nprocess_id:{process}\r\nrun_id:ab\r\n");
@@ -426,6 +507,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn info_says_which_data_a_server_has() {
+        let data = |info: &str| Running::new(info).unwrap().data;
+        assert_eq!(data(INFO_010).keys, 1_110);
+        assert_eq!(running(7, "1.0.0").data.keys, 0, "it says nothing");
+
+        let missing = |info: &str, last_save| {
+            let target = HealthTarget {
+                readyz_addr: String::new(),
+                server: Server::at(""),
+                before: None,
+                version: None,
+                may_load: Duration::ZERO,
+                last_save,
+            };
+            target.is_missing(&Running::new(info).unwrap())
+        };
+        let saved = Some(1_798_582_643);
+        // It has loaded the last snapshot, or has saved another one since then.
+        for time in ["1798582643", "1798582644"] {
+            let info = INFO_010.replace("1798582643", time);
+            assert_eq!(missing(&info, saved), None);
+        }
+        let old = INFO_010.replace("1798582643", "1798582600");
+        let none = INFO_010.replace("1798582643", "0");
+        let part = INFO_010.replace("persistence_enabled:1", "snapshot_load_status:incomplete");
+        for (info, why) in [
+            (
+                &*old,
+                "the snapshot in its data_dir is 43 s older than the last one",
+            ),
+            (&none, "it has found no snapshot in its data_dir"),
+            (
+                &part,
+                "it could not load all of its snapshot, and its log says why",
+            ),
+        ] {
+            assert_eq!(missing(info, saved).as_deref(), Some(why));
+            assert_eq!(missing(info, None), None, "there was nothing to load");
+        }
+        let whole = part.replace("incomplete", "ok");
+        assert_eq!(missing(&whole, saved), None);
+    }
+
+    #[test]
+    fn a_server_may_be_a_little_above_its_limit() {
+        let limit = "maxmemory:8388608";
+        let too_much = |maxmemory: &str| {
+            let info = INFO_010.replace(limit, maxmemory);
+            Running::new(&info).unwrap().data.takes_too_much()
+        };
+        assert_eq!(too_much(limit), Some((10_585_760, 8_388_608)));
+        assert_eq!(
+            too_much("maxmemory:10000000"),
+            Some((10_585_760, 10_000_000))
+        );
+        for enough in [
+            "maxmemory:10100000",
+            "maxmemory:20000000",
+            "maxmemory:0",
+            "x:0",
+        ] {
+            assert_eq!(too_much(enough), None, "{enough}");
+        }
+    }
+
     /// What each of these looks, which are a second apart, leads to: nothing yet (`.`), success (`+`), or an error.
     /// `-` is no server, `L` one that is loading its data, for which it has 6 seconds, `~` one that is not ready for another
     /// reason, `N` process N with the new version, and `oN` process N with the old one. Process 1 was there before the
@@ -437,6 +584,7 @@ mod tests {
             before: Some(running(1, "1.0.0")),
             version: Some("2.0.0".to_owned()),
             may_load: Duration::from_secs(6),
+            last_save: None,
         };
         let second = |count| Monotonic::from_since_origin(Duration::from_secs(count));
         let mut watch = Watch {
@@ -458,11 +606,44 @@ mod tests {
             };
             match watch.note(looked, second(count)) {
                 None => said.push('.'),
-                Some(Ok(())) => return said + "+",
+                Some(Ok(_server)) => return said + "+",
                 Some(Err(why)) => return said + &why,
             }
         }
         said
+    }
+
+    /// Later it may have saved, and then it does not show any more what it has loaded.
+    #[test]
+    fn what_a_server_says_first_is_what_counts() {
+        let target = HealthTarget {
+            readyz_addr: String::new(),
+            server: Server::at(""),
+            before: Some(running(1, "1.0.0")),
+            version: None,
+            may_load: Duration::ZERO,
+            last_save: None,
+        };
+        let start = Monotonic::ZERO;
+        let mut watch = Watch {
+            target: &target,
+            budget: Duration::from_secs(30),
+            start,
+            loading: Duration::ZERO,
+            seen_loading: None,
+            well: None,
+        };
+        let mut keys = None;
+        // The third second has another process.
+        for (process, second) in [2, 2, 3, 3, 3, 3, 3, 3].into_iter().zip(0..) {
+            assert!(keys.is_none());
+            let mut server = running(process, "2.0.0");
+            server.data.keys = second;
+            let now = start.saturating_add(Duration::from_secs(second));
+            let end = watch.note(Ok(server), now);
+            keys = end.map(|server| server.unwrap().data.keys);
+        }
+        assert_eq!(keys, Some(2));
     }
 
     #[test]
@@ -528,6 +709,7 @@ mod tests {
             before: None,
             version: None,
             may_load: Duration::ZERO,
+            last_save: None,
         };
         let start = Monotonic::from_since_origin(Duration::from_secs(100));
         let mut end = |looked: &Running, version: Option<&str>| {
@@ -541,13 +723,13 @@ mod tests {
                 well: None,
             };
             let later = start.saturating_add(STABILIZATION_WINDOW);
-            assert_eq!(watch.note(Ok(looked.clone()), start), None);
+            assert!(watch.note(Ok(looked.clone()), start).is_none());
             watch.note(Ok(looked.clone()), later).unwrap()
         };
-        assert_eq!(end(&running(1, "1.0.0"), None), Ok(()));
+        assert!(end(&running(1, "1.0.0"), None).is_ok());
         // 0.1.0 does not say its version.
         let of_010 = Running::new(INFO_010).unwrap();
-        assert_eq!(end(&of_010, Some("0.1.0")), Ok(()));
+        assert!(end(&of_010, Some("0.1.0")).is_ok());
         let refused = end(&of_010, Some("2.0.0")).unwrap_err();
         assert!(refused.contains("its version is 0.0.0"), "{refused}");
     }
@@ -604,6 +786,7 @@ mod tests {
             before: None,
             version: None,
             may_load: Duration::ZERO,
+            last_save: None,
         };
         let look = |replies: &[&str]| {
             std::thread::scope(|scope| {
@@ -635,10 +818,7 @@ mod tests {
         let (looked, asked) = look(&[ready, &info]);
         assert!(looked.unwrap().may_be("0.1.0"));
         assert!(asked.starts_with(get), "{asked}");
-        assert!(
-            asked.ends_with("*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n"),
-            "{asked}"
-        );
+        assert!(asked.ends_with("*1\r\n$4\r\nINFO\r\n"), "{asked}");
 
         let (looked, _) = look(&[ready, "-NOPERM no\r\n"]);
         assert_eq!(refusal(looked), r#"Other("INFO: NOPERM no")"#);
