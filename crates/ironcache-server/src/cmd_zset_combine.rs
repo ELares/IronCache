@@ -10,7 +10,7 @@
 //! A set can be a source, too. Its members all have the score 1.
 //!
 //! When the sources are on several shards, the one that has the client puts the result together, with the
-//! same code. The others send it what matters of their sources ([`Part`], COORDINATOR.md #107).
+//! same code. The others send it what matters of their sources ([`Elsewhere`], COORDINATOR.md #107).
 //!
 //! ## The scores
 //!
@@ -25,11 +25,11 @@ use crate::cmd_set::{is_quicker_together, parse_limit};
 use crate::cmd_util::{ascii_upper, parse_i64, parse_score};
 use crate::cmd_zset::store_zset;
 use crate::names::{Names, Scored};
+use crate::parts::{Members, Most, Part};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{SetValue, Store, UnixMillis, ValueRef, ZSetValue};
 use std::borrow::Cow;
-use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 /// What a command does with its sources.
@@ -91,24 +91,34 @@ pub enum Source<'a> {
     Nothing,
     SortedSet(&'a dyn ZSetValue),
     Set(&'a dyn SetValue),
-    /// Another shard has it. The table with the scores is only made when somebody asks for one.
-    Elsewhere(&'a Part, OnceCell<HashMap<&'a [u8], f64>>),
+    Elsewhere(&'a Elsewhere),
 }
 
-/// What a shard sends of a source to the one that puts the result together.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Part {
-    /// How many members the source has.
+/// What another shard has told about a source.
+#[derive(Debug)]
+pub struct Elsewhere {
+    /// How many members it has.
     pub count: usize,
-    /// All of them, or those that matter. Without them, there are too many to send all of them, and nobody
-    /// has said yet which ones matter.
-    pub members: Option<Scored>,
+    pub known: Known,
 }
 
-impl Part {
-    #[must_use]
-    pub fn as_source(&self) -> Source<'_> {
-        Source::Elsewhere(self, OnceCell::new())
+/// What is known about the members of a source on another shard.
+#[derive(Debug)]
+pub enum Known {
+    /// All of them.
+    All(Scored),
+    /// For an intersection: the scores that the members of its smallest source have in this one, in the
+    /// order of those members. `None`: it is not there.
+    Scores(Vec<Option<f64>>),
+}
+
+/// A source of which all members have been sent.
+impl From<Part<Scored>> for Elsewhere {
+    fn from(part: Part<Scored>) -> Self {
+        Elsewhere {
+            count: part.count,
+            known: Known::All(part.members.unwrap_or_default()),
+        }
     }
 }
 
@@ -128,7 +138,7 @@ impl<'a> Source<'a> {
             Source::Nothing => 0,
             Source::SortedSet(set) => set.len(),
             Source::Set(set) => set.len(),
-            Source::Elsewhere(part, _) => part.count,
+            Source::Elsewhere(source) => source.count,
         }
     }
 
@@ -142,20 +152,29 @@ impl<'a> Source<'a> {
             Source::Nothing => return None,
             Source::SortedSet(set) => set.member_at(place)?,
             Source::Set(set) => return Some((set.member_at(place)?, 1.0)),
-            Source::Elsewhere(part, _) => part.members.as_ref()?.get(place)?,
+            Source::Elsewhere(source) => match &source.known {
+                Known::All(members) => members.get(place)?,
+                Known::Scores(_) => return None,
+            },
         };
         Some((Cow::Borrowed(name), score))
     }
 
-    fn score(&self, name: &[u8]) -> Option<f64> {
+    /// The score of a member of the source that the command goes through. `place` is its place there.
+    fn score(&self, place: usize, name: &[u8]) -> Option<f64> {
         match self {
             Source::Nothing => None,
             Source::SortedSet(set) => set.score(name),
             Source::Set(set) => set.contains(name).then_some(1.0),
-            Source::Elsewhere(part, scores) => {
-                let table = || part.members.iter().flat_map(Scored::iter).collect();
-                scores.get_or_init(table).get(name).copied()
-            }
+            Source::Elsewhere(source) => match &source.known {
+                Known::Scores(scores) => *scores.get(place)?,
+                // This is the source that the command goes through. The client has named it more than once.
+                Known::All(members) => {
+                    let (same, score) = members.get(place)?;
+                    debug_assert_eq!(same, name);
+                    Some(score)
+                }
+            },
         }
     }
 }
@@ -255,12 +274,14 @@ impl Aggregation {
     fn common<'a>(&self, sources: &[Source<'a>]) -> impl Iterator<Item = Member<'a>> {
         let sources = self.smallest_first(sources);
         let first = sources.first().map(|&(source, _)| source);
-        let members = first.into_iter().flat_map(Source::members);
-        members.filter_map(move |(name, score)| {
+        let members = first.into_iter().flat_map(Source::members).enumerate();
+        members.filter_map(move |(place, (name, score))| {
             let mut all = or_zero(score * sources[0].1);
             for (source, weight) in &sources[1..] {
                 // This can be something that is not a number. Redis only looks at the sum.
-                all = self.aggregate.add(all, source.score(&name)? * weight);
+                all = self
+                    .aggregate
+                    .add(all, source.score(place, &name)? * weight);
             }
             Some((name, all))
         })
@@ -288,13 +309,16 @@ fn only_in_first<'a>(sources: &[Source<'a>]) -> Vec<Member<'a>> {
         let members = first.members();
         return members.filter(|(name, _)| !others.contains(name)).collect();
     }
-    let is_in = |name: &[u8]| others.iter().any(|other| other.score(name).is_some());
-    first.members().filter(|(name, _)| !is_in(name)).collect()
+    let members = first.members().enumerate();
+    let left = members.filter(|(place, (name, _))| {
+        let mut others = others.iter();
+        others.all(|other| other.score(*place, name).is_none())
+    });
+    left.map(|(_, member)| member).collect()
 }
 
 /// The reply to ZINTERCARD: how many members every source has, up to `limit`.
-#[must_use]
-pub fn count_common(sources: &[Source<'_>], limit: usize) -> Value {
+fn count_common(sources: &[Source<'_>], limit: usize) -> Value {
     let any_scores = Aggregation {
         op: AggOp::Inter,
         weights: vec![1.0; sources.len()],
@@ -333,37 +357,66 @@ fn read_sources<'a, S: Store>(
     values.map(Source::new).collect()
 }
 
-/// What there is to say about the source at `key`. The members only come along if they are not more than
-/// `most`.
-pub fn read_part<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    key: &[u8],
-    most: usize,
-) -> Result<Part, ErrorReply> {
-    let source = Source::new(store.read(db, key, now))?;
-    let count = source.len();
-    let members = (count <= most).then(|| source.members().collect());
-    Ok(Part { count, members })
+/// The members of a sorted set, or of a set.
+impl Members for Scored {
+    fn names(&self) -> &Names {
+        self.names()
+    }
+
+    fn retain(&mut self, mut stays: impl FnMut(&[u8]) -> bool) {
+        let left: Scored = self.iter().filter(|(name, _)| stays(name)).collect();
+        if left.len() < self.len() {
+            *self = left;
+        }
+    }
+
+    fn read<S: Store>(
+        store: &mut S,
+        db: u32,
+        now: UnixMillis,
+        key: &[u8],
+        most: Most,
+    ) -> Result<Part<Self>, ErrorReply> {
+        let source = Source::new(store.read(db, key, now))?;
+        let count = source.len();
+        let mut members = None;
+        if count <= most.members {
+            let mut bytes = 0;
+            let some = source.members().take_while(|(name, _)| {
+                bytes += name.len();
+                bytes <= most.bytes
+            });
+            let some: Scored = some.collect();
+            members = (some.len() == count).then_some(some);
+        }
+        Ok(Part { count, members })
+    }
+
+    fn which_are_in<S: Store>(
+        store: &mut S,
+        db: u32,
+        now: UnixMillis,
+        key: &[u8],
+        names: &Names,
+    ) -> Result<Vec<bool>, ErrorReply> {
+        let scores = scores_of(store, db, now, key, names)?;
+        Ok(scores.iter().map(Option::is_some).collect())
+    }
 }
 
-/// The same, but of the members those come along that are among `names`.
-pub fn read_those<S: Store>(
+/// The scores that `names` have in the source at `key`. `None`: it is not there.
+pub fn scores_of<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     key: &[u8],
     names: &Names,
-) -> Result<Part, ErrorReply> {
+) -> Result<Vec<Option<f64>>, ErrorReply> {
     let source = Source::new(store.read(db, key, now))?;
-    let those = names
-        .iter()
-        .filter_map(|name| Some((name, source.score(name)?)));
-    Ok(Part {
-        count: source.len(),
-        members: Some(those.collect()),
-    })
+    let names = names.iter().enumerate();
+    Ok(names
+        .map(|(place, name)| source.score(place, name))
+        .collect())
 }
 
 /// ZUNION, ZINTER or ZDIFF: `numkeys key [key ...]` and the options of [`Aggregation::parse`].
@@ -449,6 +502,7 @@ mod tests {
     use crate::cmd_string::cmd_set;
     use crate::cmd_util::random_numbers;
     use crate::cmd_zset::{cmd_zadd, cmd_zrange};
+    use crate::parts::Members as _;
     use std::collections::BTreeSet;
 
     type TestStore = ironcache_store::ShardStore;
@@ -817,28 +871,56 @@ mod tests {
         (weights, aggregate, words)
     }
 
-    /// What the shards would send of these sources if each of them was on another one. Everything in the
-    /// result is in the source number `first`, except for a union. So of the others only those members
-    /// matter that this one has too.
-    fn in_parts(
+    /// What there is to know about these sources to work out the result if each of them is on another shard.
+    /// `first` is the place of the smallest one.
+    fn elsewhere(
         store: &mut TestStore,
         below: Below<'_>,
+        op: AggOp,
         keys: &[String],
-        first: Option<usize>,
-    ) -> Vec<Part> {
-        let mut whole = |key: &str| read_part(store, 0, NOW, key.as_bytes(), usize::MAX).unwrap();
-        let Some(first) = first else {
-            return keys.iter().map(|key| whole(key)).collect();
+        first: usize,
+    ) -> Vec<Elsewhere> {
+        let whole = |store: &mut TestStore, key: &str| {
+            Scored::read(store, 0, NOW, key.as_bytes(), Most::ALL).unwrap()
         };
-        let its_members = whole(&keys[first]).members.unwrap();
-        let parts = keys.iter().enumerate().map(|(place, key)| {
-            if place == first || below(2) == 0 {
-                read_part(store, 0, NOW, key.as_bytes(), usize::MAX)
+        if op == AggOp::Union {
+            let all = keys.iter().map(|key| whole(store, key).into());
+            return all.collect();
+        }
+        let smallest = whole(store, &keys[first]).members.unwrap();
+        let parts = keys.iter().map(|key| {
+            let part = whole(store, key);
+            if *key == keys[first] {
+                return part.into();
+            }
+            let scores = if below(2) == 0 {
+                part.members.unwrap().scores_of(smallest.names())
             } else {
-                read_those(store, 0, NOW, key.as_bytes(), its_members.names())
+                scores_of(store, 0, NOW, key.as_bytes(), smallest.names()).unwrap()
+            };
+            Elsewhere {
+                count: part.count,
+                known: Known::Scores(scores),
             }
         });
-        parts.map(Result::unwrap).collect()
+        parts.collect()
+    }
+
+    /// The members of the first source that are left when each of the other ones was asked which of them it
+    /// has.
+    fn left_of_first(store: &mut TestStore, keys: &[String]) -> Elsewhere {
+        let first = Scored::read(store, 0, NOW, keys[0].as_bytes(), Most::ALL);
+        let mut left = first.unwrap().members.unwrap();
+        for key in &keys[1..] {
+            let which = Scored::which_are_in(store, 0, NOW, key.as_bytes(), left.names());
+            let mut which = which.unwrap().into_iter();
+            left.retain(|_| !which.next().unwrap());
+            assert_eq!(which.next(), None);
+        }
+        Elsewhere {
+            count: left.len(),
+            known: Known::All(left),
+        }
     }
 
     /// The commands, and the parts of them for several shards, have to find what is found by hand.
@@ -887,13 +969,13 @@ mod tests {
                 assert!(is_same(&stored, &expected), "{at}: {stored:?} {expected:?}");
                 assert_eq!(store.contains(0, b"to", NOW), !expected.is_empty(), "{at}");
 
-                let first = match op {
-                    AggOp::Union => None,
-                    AggOp::Inter => (0..sizes.len()).min_by_key(|&place| sizes[place]),
-                    AggOp::Diff => Some(0),
+                let parts = if op == AggOp::Diff {
+                    vec![left_of_first(&mut store, &keys)]
+                } else {
+                    let first = (0..sizes.len()).min_by_key(|&place| sizes[place]).unwrap();
+                    elsewhere(&mut store, &mut below, op, &keys, first)
                 };
-                let parts = in_parts(&mut store, &mut below, &keys, first);
-                let sources: Vec<Source<'_>> = parts.iter().map(Part::as_source).collect();
+                let sources: Vec<Source<'_>> = parts.iter().map(Source::Elsewhere).collect();
                 let options: Vec<Bytes> = options.into_iter().map(Bytes::from).collect();
                 let how = Aggregation::parse(op, keys.len(), &options, true).unwrap();
                 let combined = how.combine(&sources);
@@ -906,7 +988,6 @@ mod tests {
                         let expected = Value::Integer(expected.len().min(most) as i64);
                         let count = run(&mut store, &format!("ZINTERCARD {words} LIMIT {limit}"));
                         assert_eq!(count, expected, "{at} LIMIT {limit}");
-                        assert_eq!(count_common(&sources, most), expected, "{at}, in parts");
                     }
                 }
             }
@@ -920,35 +1001,42 @@ mod tests {
     #[test]
     fn a_part_has_what_another_shard_needs() {
         let mut store = with_some();
-        let scored = |members: &[(&str, f64)]| Some(members.iter().copied().collect::<Scored>());
-        for (key, most, count, members) in [
-            ("a", 3, 3, scored(&[("x", 1.0), ("y", 2.0), ("z", 3.0)])),
-            ("a", 2, 3, None),
-            ("none", 0, 0, scored(&[])),
-            ("five", 1, 1, scored(&[("m", 5.0)])),
+        let sorted = |members: &[(&str, f64)]| Some(members.iter().copied().collect::<Scored>());
+        for (key, members, bytes, count, sent) in [
+            ("a", 3, 3, 3, sorted(&[("x", 1.0), ("y", 2.0), ("z", 3.0)])),
+            ("a", 2, 3, 3, None),
+            ("a", 3, 2, 3, None),
+            ("none", 0, 0, 0, sorted(&[])),
+            ("five", 1, 1, 1, sorted(&[("m", 5.0)])),
         ] {
-            let part = read_part(&mut store, 0, NOW, key.as_bytes(), most);
-            assert_eq!(part, Ok(Part { count, members }), "{key} {most}");
+            let most = Most { members, bytes };
+            let part = Scored::read(&mut store, 0, NOW, key.as_bytes(), most);
+            let members = sent;
+            assert_eq!(part, Ok(Part { count, members }), "{key} {most:?}");
         }
-        let part = read_part(&mut store, 0, NOW, b"set", 2).unwrap();
+        let part = Scored::read(&mut store, 0, NOW, b"set", Most::FEW).unwrap();
         let mut members: Vec<_> = part.members.iter().flat_map(Scored::iter).collect();
         members.sort_by_key(|(name, _)| *name);
         assert_eq!(
             (part.count, members),
             (2, vec![(&b"v"[..], 1.0), (b"x", 1.0)])
         );
+        let part = Scored::read(&mut store, 0, NOW, b"text", Most::NOTHING);
+        assert_eq!(part, Err(ErrorReply::wrong_type()));
 
         let names: Names = [&b"z"[..], b"none", b"x", b""].into_iter().collect();
-        let mut those = |key: &str| read_those(&mut store, 0, NOW, key.as_bytes(), &names);
-        for (key, count, members) in [
-            ("a", 3, scored(&[("z", 3.0), ("x", 1.0)])),
-            ("set", 2, scored(&[("x", 1.0)])),
-            ("none", 0, scored(&[])),
+        for (key, expected) in [
+            ("a", [Some(3.0), None, Some(1.0), None]),
+            ("set", [None, None, Some(1.0), None]),
+            ("none", [None; 4]),
         ] {
-            assert_eq!(those(key), Ok(Part { count, members }), "{key}");
+            let scores = scores_of(&mut store, 0, NOW, key.as_bytes(), &names);
+            assert_eq!(scores, Ok(expected.to_vec()), "{key}");
+            let which = Scored::which_are_in(&mut store, 0, NOW, key.as_bytes(), &names);
+            let expected = expected.iter().map(Option::is_some);
+            assert_eq!(which, Ok(expected.collect()), "{key}");
         }
-        assert_eq!(those("text"), Err(ErrorReply::wrong_type()));
-        let part = read_part(&mut store, 0, NOW, b"text", 9);
-        assert_eq!(part, Err(ErrorReply::wrong_type()));
+        let which = Scored::which_are_in(&mut store, 0, NOW, b"text", &names);
+        assert_eq!(which, Err(ErrorReply::wrong_type()));
     }
 }

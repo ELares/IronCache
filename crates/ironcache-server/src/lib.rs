@@ -42,6 +42,7 @@ pub mod dispatch;
 pub mod glob;
 pub mod memory;
 pub mod names;
+pub mod parts;
 pub mod rdb;
 pub mod replication;
 pub mod replies;

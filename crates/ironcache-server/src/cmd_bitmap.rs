@@ -61,6 +61,7 @@ use ironcache_protocol::{ErrorReply, Request, Value, parse_i64};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
+use std::borrow::Cow;
 
 // ---------------------------------------------------------------------------
 // The bit-offset ceiling (Redis proto-max-bit-offset, BITMAPS.md size ceiling).
@@ -315,12 +316,12 @@ pub fn cmd_bitcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Req
         Err(e) => return Value::error(e),
     };
     let data = match store.read(db, &req.args[1], now) {
-        Some(v) if v.data_type() == DataType::String => v.as_bytes().to_vec(),
+        Some(v) if v.data_type() == DataType::String => v.as_bytes(),
         Some(_) => return Value::error(ErrorReply::wrong_type()),
         None => return Value::Integer(0),
     };
     match range {
-        None => Value::Integer(popcount(&data) as i64),
+        None => Value::Integer(popcount(data) as i64),
         Some((start, end, unit)) => {
             let total_bits = (data.len() as u64) * 8;
             let (lo, hi) = match unit {
@@ -338,7 +339,7 @@ pub fn cmd_bitcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Req
                     (bs, be)
                 }
             };
-            Value::Integer(popcount_bit_range(&data, lo, hi) as i64)
+            Value::Integer(popcount_bit_range(data, lo, hi) as i64)
         }
     }
 }
@@ -462,14 +463,14 @@ pub fn cmd_bitpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     };
 
     let data = match store.read(db, &req.args[1], now) {
-        Some(v) if v.data_type() == DataType::String => v.as_bytes().to_vec(),
+        Some(v) if v.data_type() == DataType::String => v.as_bytes(),
         Some(_) => return Value::error(ErrorReply::wrong_type()),
         // A missing key is an empty string: searching for 0 -> 0, for 1 -> -1
         // (Redis: BITPOS on a non-existent key behaves like an empty string).
         None => return Value::Integer(if target == 0 { 0 } else { -1 }),
     };
 
-    Value::Integer(bitpos(&data, target, start_arg, end_arg, unit))
+    Value::Integer(bitpos(data, target, start_arg, end_arg, unit))
 }
 
 /// The BITPOS core, factored out for unit testing. `start`/`end` are the optional raw
@@ -554,17 +555,18 @@ pub fn cmd_bitop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
         Ok(op) => op,
         Err(error) => return Value::error(error),
     };
-    // Read every source string. A WRONGTYPE on any source aborts with no write (checked before
-    // the dest mutation). A missing source contributes an empty string (zero-padded to the
-    // longest in the op).
-    let mut sources: Vec<Vec<u8>> = Vec::with_capacity(req.args.len() - 3);
-    for k in &req.args[3..] {
-        match crate::cmd_string::read_string(store, db, now, k) {
-            Ok(source) => sources.push(source.unwrap_or_default()),
-            Err(error) => return Value::error(error),
-        }
-    }
-    let result = bitop_compute(op.as_slice(), &sources);
+    // A key that does not exist is an empty string. Anything but a string is an error, and then nothing is
+    // written.
+    let values = store.read_all(db, &req.args[3..], now).into_iter();
+    let sources = values.map(|value| match value {
+        Some(value) if value.data_type() == DataType::String => Ok(value.as_bytes()),
+        Some(_) => Err(ErrorReply::wrong_type()),
+        None => Ok(&b""[..]),
+    });
+    let result = match sources.collect::<Result<Vec<&[u8]>, ErrorReply>>() {
+        Ok(sources) => bitop_compute(op.as_slice(), &sources),
+        Err(error) => return Value::error(error),
+    };
     store_bits(store, db, now, &req.args[2], result)
 }
 
@@ -596,8 +598,8 @@ pub fn store_bits<S: Store>(
     Value::Integer(len)
 }
 
-/// Compute the BITOP result bytes over `sources` (already materialized, missing keys
-/// as empty vecs). The result length equals the LONGEST source (shorter sources
+/// Compute the BITOP result bytes over `sources` (a missing key is an empty one). The
+/// result length equals the LONGEST source (shorter sources
 /// zero-padded); NOT inverts the single source to an equal-length result. The Redis 8.2
 /// set-algebra ops combine the FIRST source against the disjunction (bitwise OR) of the
 /// rest: DIFF = `first & !disjunction`, DIFF1 = `!first & disjunction`, ANDOR =
@@ -611,7 +613,7 @@ pub fn store_bits<S: Store>(
 /// re-comparing the op byte-slice for every byte. (A word-at-a-time SIMD pass is the next
 /// lever and is tracked with the other bit-kernel SIMD work, not here.)
 #[must_use]
-pub fn bitop_compute(op: &[u8], sources: &[Vec<u8>]) -> Vec<u8> {
+pub fn bitop_compute(op: &[u8], sources: &[&[u8]]) -> Vec<u8> {
     #[derive(Clone, Copy)]
     enum Op {
         And,
@@ -638,15 +640,15 @@ pub fn bitop_compute(op: &[u8], sources: &[Vec<u8>]) -> Vec<u8> {
     };
     if let Op::Not = op {
         // NOT: exactly one source (the caller enforced arity); invert every byte.
-        let src = sources.first().map_or(&[][..], Vec::as_slice);
+        let src = sources.first().copied().unwrap_or_default();
         return src.iter().map(|b| !b).collect();
     }
-    let max_len = sources.iter().map(Vec::len).max().unwrap_or(0);
+    let max_len = sources.iter().map(|source| source.len()).max().unwrap_or(0);
     if max_len == 0 {
         return Vec::new();
     }
     // `byte_at(s, i)` reads source `s`'s byte `i`, zero-padding past its end.
-    let byte_at = |s: &[Vec<u8>], idx: usize, i: usize| s[idx].get(i).copied().unwrap_or(0);
+    let byte_at = |s: &[&[u8]], idx: usize, i: usize| s[idx].get(i).copied().unwrap_or(0);
     let mut out = vec![0u8; max_len];
     for (i, byte) in out.iter_mut().enumerate() {
         // The first source seeds the byte; the rest fold in. Each source byte is read once.
@@ -841,11 +843,11 @@ fn bitfield_generic<S: Store>(
     if !has_write {
         // All-GET (or BITFIELD_RO): a borrow of the string bytes is enough.
         let data = match store.read(db, &req.args[1], now) {
-            Some(v) if v.data_type() == DataType::String => v.as_bytes().to_vec(),
+            Some(v) if v.data_type() == DataType::String => v.as_bytes(),
             Some(_) => return Value::error(ErrorReply::wrong_type()),
-            None => Vec::new(),
+            None => b"",
         };
-        let (results, _) = run_bitfield_ops(&mut data.clone(), &ops);
+        let (results, _) = run_bitfield_ops(&mut Cow::Borrowed(data), &ops);
         return Value::Array(Some(results));
     }
 
@@ -856,8 +858,8 @@ fn bitfield_generic<S: Store>(
             RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
                 return keep_err(ErrorReply::wrong_type());
             }
-            RmwEntry::Occupied(o) => o.as_bytes().to_vec(),
-            RmwEntry::Vacant => Vec::new(),
+            RmwEntry::Occupied(o) => Cow::Borrowed(o.as_bytes()),
+            RmwEntry::Vacant => Cow::default(),
             // Unreachable: BITFIELD uses the read-only `rmw`, never `rmw_mut`.
             RmwEntry::OccupiedMut(_) => unreachable!("cmd_bitfield uses rmw, not rmw_mut"),
         };
@@ -866,7 +868,7 @@ fn bitfield_generic<S: Store>(
         // nothing to store. A missing key stays missing then.
         let action = if changed {
             record(EventClass::String, "setbit", &req.args[1], db);
-            RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(buf)))
+            RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(buf.into_owned())))
         } else {
             RmwAction::Keep
         };
@@ -1007,14 +1009,14 @@ fn parse_field_offset(arg: &[u8], ty: FieldType, ceiling: u64) -> Result<u64, Er
     Ok(bits)
 }
 
-/// Run the parsed BITFIELD ops over the working buffer `buf` (a `Vec<u8>` the caller
-/// will write back), returning the reply array (one [`Value`] per op). GET reads the
+/// Run the parsed BITFIELD ops over `buf`, returning the reply array (one [`Value`] per
+/// op). The first write makes a copy, which the caller will write back. GET reads the
 /// field; SET writes the new value and returns the OLD; INCRBY applies the increment
 /// under the op's overflow mode and returns the new value (or nil under FAIL). A
 /// field beyond the current end grows + zero-fills the buffer exactly as SETBIT does.
 ///
 /// With the replies comes whether any op changed something.
-fn run_bitfield_ops(buf: &mut Vec<u8>, ops: &[BitfieldOp]) -> (Vec<Value>, bool) {
+fn run_bitfield_ops(buf: &mut Cow<'_, [u8]>, ops: &[BitfieldOp]) -> (Vec<Value>, bool) {
     let length = buf.len();
     let mut changed = false;
     let mut out = Vec::with_capacity(ops.len());
@@ -1032,7 +1034,7 @@ fn run_bitfield_ops(buf: &mut Vec<u8>, ops: &[BitfieldOp]) -> (Vec<Value>, bool)
                 let old = get_field(buf, offset, ty);
                 match clamp_overflow(value, ty, overflow) {
                     Some(v) => {
-                        set_field(buf, offset, ty, v);
+                        set_field(buf.to_mut(), offset, ty, v);
                         changed |= v != old;
                         out.push(Value::Integer(old as i64));
                     }
@@ -1053,7 +1055,7 @@ fn run_bitfield_ops(buf: &mut Vec<u8>, ops: &[BitfieldOp]) -> (Vec<Value>, bool)
                 let sum = cur + incr;
                 match clamp_overflow(sum, ty, overflow) {
                     Some(v) => {
-                        set_field(buf, offset, ty, v);
+                        set_field(buf.to_mut(), offset, ty, v);
                         changed |= v != cur;
                         out.push(Value::Integer(v as i64));
                     }

@@ -284,7 +284,10 @@ these three:
   took 3 ms and now 1 us.
 - `SINTER`, `SUNION`, `SDIFF`, `ZINTER`, `ZUNION`, `ZDIFF` and their `STORE` forms copy no sources
   any more. With a small set and one with a million members, `SINTER` took 222 ms and now takes 0.1,
-  `ZINTER` 330 and now 0.07.
+  `ZINTER` 330 and now 0.07. A key on another shard is sent once, however often the command names it.
+  The same goes for `BITOP`, `PFCOUNT` and `PFMERGE`.
+- `BITCOUNT`, `BITPOS`, `BITFIELD_RO` and a `BITFIELD` that only reads do not copy the string any more,
+  and neither does `BITOP` if all keys are on one shard.
 - `RENAME` and `MOVE` take the value along instead of copying it (between two shards it is still
   copied).
 - An `HSET` with 100,000 new fields took 41 seconds, and now takes well under one. `SADD` and `ZADD`

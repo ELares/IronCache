@@ -7,6 +7,7 @@
 
 use bytes::Bytes;
 use ironcache_protocol::Value;
+use std::collections::HashMap;
 
 /// See the module documentation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,6 +43,12 @@ impl Names {
         self.ends.is_empty()
     }
 
+    /// How many bytes they have together.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// The name number `place`. They count from 0, in the order in which they were added.
     #[must_use]
     pub fn get(&self, place: usize) -> Option<&[u8]> {
@@ -53,19 +60,6 @@ impl Names {
     /// All of them, in the order in which they were added.
     pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
         self.ranges().map(|(from, to)| &self.bytes[from..to])
-    }
-
-    /// Keep only those that `stays` is true for. It is called with each of them, in order.
-    pub fn retain(&mut self, mut stays: impl FnMut(&[u8]) -> bool) {
-        let mut left = Names::default();
-        for name in self.iter() {
-            if stays(name) {
-                left.push(name);
-            }
-        }
-        if left.len() < self.len() {
-            *self = left;
-        }
     }
 
     /// The same as the elements of a reply, which all share the memory.
@@ -131,6 +125,13 @@ impl Scored {
         self.names.iter().zip(self.scores.iter().copied())
     }
 
+    /// The score that each of `names` has here. `None`: it is not there.
+    #[must_use]
+    pub fn scores_of(&self, names: &Names) -> Vec<Option<f64>> {
+        let scores: HashMap<&[u8], f64> = self.iter().collect();
+        names.iter().map(|name| scores.get(name).copied()).collect()
+    }
+
     /// A reply with the names, and with their scores too if the client wants to have them.
     #[must_use]
     pub fn into_reply(self, with_scores: bool) -> Value {
@@ -162,6 +163,7 @@ impl<N: AsRef<[u8]>> FromIterator<(N, f64)> for Scored {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parts::Members;
 
     const SOME: [&[u8]; 6] = [b"a", b"", b"long name", b"\r\n\0\xff", b"", b"a"];
 
@@ -176,6 +178,7 @@ mod tests {
             names.push(name);
             assert!(!names.is_empty());
         }
+        assert_eq!(names.bytes(), SOME.concat().len());
         assert!(names.iter().eq(SOME));
         assert_eq!(names, SOME.into_iter().collect());
         assert_eq!(names.into_values(), SOME.map(Value::bulk));
@@ -193,6 +196,9 @@ mod tests {
             assert_eq!(all.names().get(place), Some(member.0));
         }
         assert_eq!((all.get(6), all.names().get(6)), (None, None));
+        let asked = [b"long name", &b"none"[..], b"\r\n\0\xff", b"long name"];
+        let found = all.scores_of(&asked.into_iter().collect());
+        assert_eq!(found, [Some(2.0), None, Some(f64::INFINITY), Some(2.0)]);
 
         let names = SOME.map(Value::bulk);
         let reply = Value::Array(Some(names.to_vec()));
@@ -205,18 +211,30 @@ mod tests {
         assert_eq!(none.into_reply(true), Value::Pairs(Vec::new()));
     }
 
-    #[test]
-    fn it_keeps_what_stays() {
-        let mut names: Names = SOME.into_iter().collect();
+    /// The same with and without scores: `first` gives those that are there at first.
+    fn check_what_stays<M: Members>(first: impl Fn() -> M) {
+        let mut members = first();
         let mut seen = Vec::new();
-        names.retain(|name| {
+        members.retain(|name| {
             seen.push(name.to_vec());
             true
         });
-        assert!(names.iter().eq(SOME) && seen == SOME);
-        names.retain(|name| !name.is_empty());
-        assert!(names.iter().eq([SOME[0], SOME[2], SOME[3], SOME[5]]));
-        names.retain(|_| false);
-        assert!(names.is_empty());
+        assert!(members.names().iter().eq(SOME) && seen == SOME);
+        members.retain(|name| !name.is_empty());
+        let left = [SOME[0], SOME[2], SOME[3], SOME[5]];
+        assert!(members.names().iter().eq(left));
+        members.retain(|_| false);
+        assert!(members.names().is_empty());
+    }
+
+    #[test]
+    fn it_keeps_what_stays() {
+        check_what_stays(|| SOME.into_iter().collect::<Names>());
+        let scores = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let all: Scored = SOME.into_iter().zip(scores).collect();
+        check_what_stays(|| all.clone());
+        let mut left = all;
+        left.retain(|name| name == b"a");
+        assert!(left.iter().eq([(SOME[0], 1.0), (SOME[5], 6.0)]));
     }
 }
