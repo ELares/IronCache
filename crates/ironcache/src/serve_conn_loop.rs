@@ -23,7 +23,7 @@ use ironcache_runtime::Meanwhile;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    ConnState, DecodeOutcome, Limits, ProtoVersion, Value, command_number, is_logged_out,
+    ConnState, DecodeOutcome, Limits, ProtoVersion, Rest, Value, command_number, is_logged_out,
 };
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -151,6 +151,8 @@ pub(crate) async fn serve_connection<C: Connection>(
     // The commands that wait for other shards (#8). There are none between two batches.
     let mut hops = Hops::default();
     let mut turn = Turn::default();
+    // The connection is closed as soon as the client has got the replies so far.
+    let mut closes = false;
 
     // The parts of the connection that a wait is about.
     macro_rules! side {
@@ -197,12 +199,13 @@ pub(crate) async fn serve_connection<C: Connection>(
     // OUTPUT-BUFFER hard cap (PROD-SAFETY #5): whether the replies so far take more memory than
     // `output-buffer-limit` allows. The connection has to be closed then, and they are not sent (as Redis closes
     // a client over the limit). `0` disables the cap; the default is a high ceiling, so that a legitimate large
-    // reply is never affected.
+    // reply is never affected. A transaction has counted its replies itself, while it ran.
     macro_rules! is_too_much {
         () => {{
             let limit = ctx.runtime.output_buffer_limit();
-            let bytes = (out.len() + large.bytes()).saturating_sub(listener.on_the_way());
-            let is_too_much = limit > 0 && bytes as u64 > limit;
+            let bytes = out.len() + large.bytes() + conn.rest.bytes();
+            let bytes = bytes.saturating_sub(listener.on_the_way());
+            let is_too_much = conn.rest.is_too_much() || (limit > 0 && bytes as u64 > limit);
             if is_too_much {
                 let counters = &state_rc.borrow().counters;
                 cut_off(&client, counters, "output-buffer-limit", bytes, limit);
@@ -236,7 +239,11 @@ pub(crate) async fn serve_connection<C: Connection>(
         loop {
             // However many commands there are, the client gets its replies in portions, and the others on this
             // shard get their turn.
-            while turn.is_over() || out.len() + large.bytes() >= PORTION || hops.have_a_portion() {
+            while turn.is_over()
+                || out.len() + large.bytes() >= PORTION
+                || hops.have_a_portion()
+                || !conn.rest.is_empty()
+            {
                 if !hops.is_empty() {
                     // How long the replies take is up to the client.
                     drain_hops!();
@@ -248,6 +255,18 @@ pub(crate) async fn serve_connection<C: Connection>(
                     stream.give_way().await;
                     turn = Turn::default();
                 }
+                if !conn.rest.is_empty() {
+                    // These are parts of one reply, so nothing else may come in between. That can take a while, too.
+                    if client.is_killed() {
+                        break 'conn;
+                    }
+                    conn.rest.put_next(&mut out, PORTION);
+                    turn.goes_on(env.borrow().now());
+                }
+            }
+            if closes {
+                let _ = flush!();
+                break 'conn;
             }
             input.take(hops.skip_answered());
             match input.next(is_logged_out(&ctx, &conn)) {
@@ -392,9 +411,9 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // when a tracking session is active. The gate is ONE relaxed atomic load, so the
                     // default (no session) path -- and the perf-gate -- never reach the recorder.
                     if ctx.hotkeys.is_active() {
-                        let from_store = large.bytes() - large_bytes_before;
+                        let elsewhere = large.bytes() - large_bytes_before + conn.rest.bytes();
                         let reply_bytes =
-                            u64::try_from(out.len().saturating_sub(out_before) + from_store)
+                            u64::try_from(out.len().saturating_sub(out_before) + elsewhere)
                                 .unwrap_or(u64::MAX);
                         record_hotkeys(&ctx, &env, &request, cmd_elapsed_us, reply_bytes);
                     }
@@ -406,6 +425,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     if silent {
                         out.truncate(out_before);
                         large.truncate(large_before);
+                        conn.rest = Rest::default();
                     }
                     // REFUSED HOP: there are others in the line, so this command was planned as one of them, but
                     // got an error at a gate (no permission, moved slot, ...) and changed nothing. Its reply comes
@@ -463,14 +483,11 @@ pub(crate) async fn serve_connection<C: Connection>(
                         note_write(&mut conn, wrote_as, &out[begin..]);
                         continue;
                     }
-                    if close {
-                        let _ = flush!();
-                        break 'conn;
-                    }
                     // Before the reply to the next command makes it even more (#529).
                     if is_too_much!() {
                         break 'conn;
                     }
+                    closes = close;
                 }
                 DecodeOutcome::Incomplete { .. } => {
                     if hops.is_empty() {

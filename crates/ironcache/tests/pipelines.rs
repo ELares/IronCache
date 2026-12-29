@@ -5,7 +5,7 @@
 mod common;
 
 use common::others::{id_of, until, until_connected, until_it_waits};
-use common::{Client, boot, keys_of_each_shard, run};
+use common::{Client, DEADLINE, boot, keys_of_each_shard, run};
 use std::fmt::Write as _;
 use std::time::Duration;
 
@@ -17,6 +17,8 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 ironcache::also_with_io_uring!(
     a_client_may_send_everything_before_it_reads,
     a_client_that_does_not_read_costs_little_memory,
+    a_long_reply_to_a_transaction_comes_in_portions,
+    a_transaction_that_ends_its_connection_is_answered_first,
     a_command_may_come_in_pieces,
     what_has_piled_up_does_not_hold_up_the_others,
     what_piles_up_behind_a_large_reply_can_be_seen,
@@ -60,20 +62,21 @@ fn a_client_may_send_everything_before_it_reads() {
     });
 }
 
+/// How much the server uses, and with it this program. That is looked at every 100 ms.
+async fn memory(client: &mut Client) -> usize {
+    let mut most = 0;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        most = most.max(client.figure("memory", "used_memory").await);
+    }
+    most
+}
+
 /// Until it reads, the server does not put together what it has asked for, wherever the keys are. That can take far more
 /// memory than everything that is stored.
 #[test]
 fn a_client_that_does_not_read_costs_little_memory() {
     const TIMES: usize = 100;
-    /// How much the server uses. That is looked at every 100 ms.
-    async fn memory(client: &mut Client) -> usize {
-        let mut most = 0;
-        for _ in 0..5 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            most = most.max(client.figure("memory", "used_memory").await);
-        }
-        most
-    }
     run(async {
         let (server, port) = boot(2);
         let mut other = Client::connect(port).await;
@@ -93,6 +96,90 @@ fn a_client_that_does_not_read_costs_little_memory() {
             let replies = client.bytes(expected.len()).await;
             assert!(replies == expected.as_bytes(), "not what was asked for");
         }
+        drop(other);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// The client gets nothing before all commands of its transaction have run. After that, what it has got takes no memory any
+/// more. And nothing comes in between, because all of it is one reply.
+#[test]
+fn a_long_reply_to_a_transaction_comes_in_portions() {
+    const TIMES: usize = 40;
+    run(async {
+        let (server, port) = boot(2);
+        let mut other = Client::connect(port).await;
+        let value = "x".repeat(MEGABYTE / 2);
+        let keys = keys_of_each_shard(2, 1);
+        for key in &keys {
+            other.ask_well(format!("SET {key} {value}")).await;
+        }
+        let mut expected = format!("+OK\r\n{}*{TIMES}\r\n", "+QUEUED\r\n".repeat(TIMES));
+        let one = format!("${}\r\n{value}\r\n", value.len());
+        expected.push_str(&one.repeat(TIMES));
+        let (first, rest) = expected.as_bytes().split_at(expected.len() / 4 * 3);
+        // Whichever shard the client is on: everything is there, everything is on the other one, or there is something on
+        // each.
+        for places in [[0, 0], [1, 1], [0, 1]] {
+            let mut client = Client::connect_with_little_room(port).await;
+            let id = id_of(&mut client).await;
+            client.ask_well("HELLO 3").await;
+            client.ask_well("SUBSCRIBE news").await;
+            let before = memory(&mut other).await;
+            let gets = places.into_iter().cycle().take(TIMES);
+            let gets = gets.map(|place| format!("GET {}", keys[place]));
+            let commands = std::iter::once("MULTI".to_owned()).chain(gets);
+            client.send(commands.chain(["EXEC".to_owned()])).await;
+
+            // Whoever looks for the client that takes up the memory sees all of it, and it is there only once.
+            let is_most = |bytes: &str| bytes.parse::<usize>().unwrap() > 10 * MEGABYTE;
+            until(&mut other, &id, "obl", is_most).await;
+            let more = memory(&mut other).await.saturating_sub(before);
+            assert!(more < (TIMES / 2 + 3) * MEGABYTE, "{places:?}: {more}");
+            assert_eq!(other.ask("PUBLISH news hello").await, ":1");
+
+            let sent = client.bytes(first.len()).await;
+            assert!(sent == first, "{places:?}: not what was asked for");
+            drop(sent);
+            let is_let_go =
+                async { while memory(&mut other).await > before + (TIMES / 8 + 3) * MEGABYTE {} };
+            let in_time = tokio::time::timeout(DEADLINE, is_let_go).await.is_ok();
+            assert!(
+                in_time,
+                "{places:?}: what the client has got is still there"
+            );
+
+            let sent = client.bytes(rest.len()).await;
+            assert!(sent == rest, "{places:?}: not what was asked for");
+            assert_eq!(client.reply().await, "[> $message $news $hello]");
+        }
+        drop(other);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// It may do that with a command. The others run all the same.
+#[test]
+fn a_transaction_that_ends_its_connection_is_answered_first() {
+    run(async {
+        let (server, port) = boot(2);
+        let mut other = Client::connect(port).await;
+        let value = "x".repeat(MEGABYTE);
+        // One of them is on another shard than the client.
+        for key in keys_of_each_shard(2, 1) {
+            other.ask_well(format!("SET {key} {value}")).await;
+            let mut client = Client::connect(port).await;
+            let id = id_of(&mut client).await;
+            let get = format!("GET {key}");
+            let end = format!("CLIENT KILL ID {id} SKIPME no");
+            client.send(["MULTI", &get, &end, &get, "EXEC"]).await;
+            let one = format!("${}\r\n{value}\r\n", value.len());
+            let queued = "+QUEUED\r\n".repeat(3);
+            let expected = format!("+OK\r\n{queued}*3\r\n{one}:1\r\n{one}");
+            let sent = client.all_bytes().await;
+            assert!(sent == expected.as_bytes(), "{key}: {} bytes", sent.len());
+        }
+        until_connected(&mut other, 1).await;
         drop(other);
         server.shutdown_and_join().unwrap();
     });

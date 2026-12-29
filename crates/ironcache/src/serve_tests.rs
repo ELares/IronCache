@@ -682,7 +682,7 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
     let (inbox, _queues) = build_inboxes(1);
     let home = ShardId { index: 0, total: 1 };
     let (get, set) = (rreq(&[b"GET", b"k"]), rreq(&[b"SET", b"k", b"v"]));
-    let run = |commands: &[Request]| run_transaction(&ctx, &[], 0, commands, false);
+    let run = |commands: &[Request]| run_transaction(&ctx, &[], 0, commands, None, false);
     let open = |command: &Request| {
         let part = Part {
             locks: LockSet::of_all([command]),
@@ -719,6 +719,7 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
                 watched: Vec::new(),
                 db: 0,
                 commands: vec![set.clone(), set.clone()],
+                kept: None,
                 reply,
             };
             run_shard_work(&ctx, &inbox, 0, work, None, in_session);
@@ -737,6 +738,26 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
     assert_eq!(run(&[set, get]).unwrap().len(), 2);
 }
 
+/// Nobody gets the reply to one command of a transaction before all have run, on whichever shards that is. So each shard
+/// counts what the others keep, too.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shard_keeps_no_more_replies_than_the_client_may_have() {
+    use crate::coordinator::run_transaction;
+    use ironcache_server::Allowance;
+    let ctx = guardrail_ctx(0, 0);
+    let kept = (Allowance::new(10), ProtoVersion::Resp2);
+    let run = |commands: &[Request]| {
+        let replies = run_transaction(&ctx, &[], 0, commands, Some(&kept), false);
+        replies.unwrap()
+    };
+    let (set, get) = (rreq(&[b"SET", b"k", b"some"]), rreq(&[b"GET", b"k"]));
+    let some = || Value::bulk_str("some");
+    let first = run(&[set, get.clone(), get.clone()]);
+    assert_eq!(first, [Value::ok(), some(), some()]);
+    // There is only room for a part of the third one.
+    assert_eq!(run(&[get]), [Value::Null]);
+}
+
 /// Over the memory limit, a shard evicts before it lets something in that adds data. It does not wait for
 /// the background task.
 #[tokio::test(flavor = "current_thread")]
@@ -751,10 +772,8 @@ async fn a_transaction_makes_room_on_the_shards_it_writes_on() {
         ctx.runtime.set_maxmemory(0);
         let set = |i: u32| rreq(&[b"SET", &i.to_be_bytes(), &[b'x'; 100]]);
         let sets: Vec<Request> = (0..400).map(set).collect();
-        assert_eq!(
-            run_transaction(&ctx, &[], 0, &sets, false).unwrap().len(),
-            400
-        );
+        let replies = run_transaction(&ctx, &[], 0, &sets, None, false);
+        assert_eq!(replies.unwrap().len(), 400);
         let used = store.borrow().used_memory();
         ctx.runtime.set_maxmemory(used / 2);
         used
@@ -765,10 +784,10 @@ async fn a_transaction_makes_room_on_the_shards_it_writes_on() {
     // The policy is changed at the same time, and no command has told this shard yet.
     fill();
     ctx.runtime.set_policy_name("allkeys-lru");
-    run_transaction(&ctx, &[], 0, &[get.clone(), get], false).unwrap();
+    run_transaction(&ctx, &[], 0, &[get.clone(), get], None, false).unwrap();
     assert_eq!((store.borrow().len(), evicted()), (400, 0));
     let used = fill();
-    run_transaction(&ctx, &[], 0, &[set.clone(), set.clone()], false).unwrap();
+    run_transaction(&ctx, &[], 0, &[set.clone(), set.clone()], None, false).unwrap();
     let left = store.borrow().used_memory();
     // A new key may bring a table with it.
     assert!(left <= used / 2 + 3_000, "{left} of {used}");
@@ -2691,11 +2710,16 @@ fn nobody_hears_the_rest_of_it_either() {
     type Happens = fn(&ServerContext, &ironcache_server::RaftHandle);
     let cut_off: Happens = |_, raft| raft.cut_off_for_test(true);
     let has_given_it: Happens = |ctx, raft| is_handing_over(ctx, raft, REPLICA, replace);
-    for (command, happens, is_all) in [
-        ("GETDEL b\r\n", None, true),
-        ("GETDEL b\r\n", Some(cut_off), false),
-        ("GETDEL b\r\n", Some(has_given_it), true),
-        ("GET b\r\n", Some(cut_off), true),
+    let transaction = "MULTI\r\nGETDEL b\r\nEXEC\r\n";
+    // What the client is sent before the value.
+    let begin = "+OK\r\n+QUEUED\r\n*1\r\n";
+    for (commands, begin, happens, is_all) in [
+        ("GETDEL b\r\n", "", None, true),
+        ("GETDEL b\r\n", "", Some(cut_off), false),
+        ("GETDEL b\r\n", "", Some(has_given_it), true),
+        ("GET b\r\n", "", Some(cut_off), true),
+        (transaction, begin, Some(cut_off), false),
+        (transaction, begin, Some(has_given_it), true),
     ] {
         let (ctx, raft) = one_of_two_with_raft(PRIMARY);
         raft.cut_off_for_test(false);
@@ -2705,13 +2729,13 @@ fn nobody_hears_the_rest_of_it_either() {
             assert_eq!(run(&ctx, 0, &format!("SET b {long}")), Some(true));
             let home = ShardId { index: 0, total: 1 };
             let (mut client, serving) = connect_to(&ctx, &inbox, home).await;
-            client.write_all(command.as_bytes()).await.unwrap();
+            client.write_all(commands.as_bytes()).await.unwrap();
             let mut sent = vec![0; 10];
             client.read_exact(&mut sent).await.unwrap();
             if let Some(happens) = happens {
                 happens(&ctx, &raft);
             }
-            let all = format!("${LENGTH}\r\n{long}\r\n").into_bytes();
+            let all = format!("{begin}${LENGTH}\r\n{long}\r\n").into_bytes();
             while sent.len() < all.len() && client.read_buf(&mut sent).await.is_ok_and(|n| n > 0) {}
             assert!(all.starts_with(&sent));
             assert_eq!(sent.len() == all.len(), is_all, "{}", sent.len());

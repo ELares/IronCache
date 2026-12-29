@@ -603,6 +603,7 @@ mod tests {
                 watched: Vec::new(),
                 db: 0,
                 commands: vec![request("SET c 1"), request("DEL a")],
+                kept: None,
                 reply,
             };
             check("set c, del a", pin!(ask(&inbox, transaction, replied)));

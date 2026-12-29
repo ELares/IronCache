@@ -20,7 +20,9 @@ use ironcache_env::Clock;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{CounterDeltas, Request, UnixMillis, Value, tracking};
+use ironcache_server::{
+    Allowance, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, tracking,
+};
 use ironcache_storage::Store;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -126,16 +128,21 @@ impl Shards<'_> {
         commands: [(&Bytes, Request); N],
     ) -> Result<[Value; N], ErrorReply> {
         let commands = commands.map(|(key, command)| (self.owner(key), command));
-        let replies = self.run_all(commands.into()).await.into_iter();
+        let replies = self.run_all(commands.into(), None).await.into_iter();
         let replies: Vec<Value> = replies.map(no_error).collect::<Result<_, _>>()?;
         Ok(replies.try_into().expect("one reply for each command"))
     }
 
     /// Run each command on the shard given with it. The shards work at the same time, and each runs its
-    /// commands in the order they have here. The replies come in that order too.
+    /// commands in the order they have here. The replies come in that order too, and for `kept` see
+    /// [`ShardWork::Transaction`].
     ///
     /// What the commands for this shard have to tell others (keyspace events) is left to be published.
-    pub(crate) async fn run_all(self, commands: Vec<(usize, Request)>) -> Vec<Value> {
+    pub(crate) async fn run_all(
+        self,
+        commands: Vec<(usize, Request)>,
+        kept: Option<&(Allowance, ProtoVersion)>,
+    ) -> Vec<Value> {
         let mut replies = vec![Value::Null; commands.len()];
         let mut batches: BTreeMap<usize, Batch> = BTreeMap::new();
         for (place, (shard, command)) in commands.into_iter().enumerate() {
@@ -163,6 +170,7 @@ impl Shards<'_> {
                 watched: Vec::new(),
                 db: self.db,
                 commands,
+                kept: kept.cloned(),
                 reply,
             };
             // If the shard is gone, so is the sending end of the reply.
@@ -173,9 +181,9 @@ impl Shards<'_> {
             let touches = || LockSet::of_all(&commands);
             let done = match self.inbox.turn_for(self.ctx, touches).await {
                 Ok(_turn) => {
-                    let let_in = self.inbox.in_session();
+                    let (ctx, db, let_in) = (self.ctx, self.db, self.inbox.in_session());
                     let run =
-                        || coordinator::run_transaction(self.ctx, &[], self.db, &commands, let_in);
+                        || coordinator::run_transaction(ctx, &[], db, &commands, kept, let_in);
                     self.inbox.on_behalf(run).map_err(Refusal::into_error)
                 }
                 Err(error) => Err(error),

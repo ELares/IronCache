@@ -110,35 +110,16 @@ error_codes! {
     ReadOnly = "READONLY",
 }
 
-/// The codes of the errors in an encoded reply. That is the reply itself, or some of the replies in that to
-/// an `EXEC`.
-pub fn errors_in(mut reply: &[u8]) -> impl Iterator<Item = ErrorCode> {
-    std::iter::from_fn(move || {
-        // Every value begins with a line, and only after that of a string comes something else than the
-        // next value.
-        loop {
-            let end = reply.iter().position(|&b| b == b'\n')?;
-            let (line, rest) = reply.split_at(end + 1);
-            let line = line.trim_ascii_end();
-            reply = rest;
-            match line.first()? {
-                b'-' => {
-                    let token = line[1..].split(|&b| b == b' ').next()?;
-                    let mut codes = ErrorCode::ALL.iter();
-                    let code = codes.find(|code| code.token().as_bytes() == token);
-                    return Some(code.copied().unwrap_or(ErrorCode::Err));
-                }
-                b'$' | b'=' | b'!' => {
-                    let length = std::str::from_utf8(&line[1..]).ok()?.parse::<usize>();
-                    // Without a length it is a null.
-                    if let Ok(length) = length {
-                        reply = reply.get(length + 2..)?;
-                    }
-                }
-                _ => {}
-            }
-        }
-    })
+impl ErrorCode {
+    /// Which error this encoded reply is, if it is one.
+    #[must_use]
+    pub fn of(reply: &[u8]) -> Option<Self> {
+        let error = reply.strip_prefix(b"-")?;
+        let token = error.split(u8::is_ascii_whitespace).next()?;
+        let mut codes = Self::ALL.iter().copied();
+        let code = codes.find(|code| code.token().as_bytes() == token);
+        Some(code.unwrap_or(ErrorCode::Err))
+    }
 }
 
 /// A fully-formed error reply: a [`ErrorCode`] plus the message text that follows
@@ -1838,31 +1819,25 @@ mod tests {
     }
 
     #[test]
-    fn the_errors_in_a_reply_are_found() {
+    fn an_encoded_reply_tells_which_error_it_is() {
         use crate::{ProtoVersion, Value};
-        let codes = |value: &Value, proto| {
-            let mut encoded = Vec::new();
-            crate::encode(&mut encoded, value, proto);
-            errors_in(&encoded).collect::<Vec<_>>()
-        };
-        let text = |text: &str| Value::bulk_str(text);
-        let wrong_type = || Value::error(ErrorReply::wrong_type());
-        let exec = Value::Array(Some(vec![
-            Value::ok(),
-            wrong_type(),
-            // What only looks like an error, in a string.
-            text("-ERR x\r\n-OOM y\r\n"),
-            text(""),
-            Value::Null,
-            Value::Array(Some(vec![text("-NOAUTH"), Value::Integer(-1)])),
-            Value::Array(None),
-            Value::Map(vec![(text("-ERR"), Value::Double(1.5))]),
-            Value::error(ErrorReply::syntax_error()),
-        ]));
-        for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
-            assert_eq!(codes(&exec, proto), [ErrorCode::WrongType, ErrorCode::Err]);
-            assert_eq!(codes(&wrong_type(), proto), [ErrorCode::WrongType]);
-            assert!(codes(&text("-ERR x"), proto).is_empty());
+        let code_of = |reply: &str| ErrorCode::of(reply.as_bytes());
+        for code in ErrorCode::ALL {
+            let error = ErrorReply::new(*code, "some text");
+            let reply = crate::encode_to_vec(&Value::error(error), ProtoVersion::Resp2);
+            assert_eq!(ErrorCode::of(&reply), Some(*code));
+        }
+        assert_eq!(code_of("-OOM\r\n"), Some(ErrorCode::Oom));
+        // This one is not in the catalog.
+        assert_eq!(code_of("-OOMS some text\r\n"), Some(ErrorCode::Err));
+        for reply in [
+            "",
+            "+OK\r\n",
+            ":-1\r\n",
+            "$4\r\n-OOM\r\n",
+            "*1\r\n-OOM x\r\n",
+        ] {
+            assert_eq!(code_of(reply), None, "{reply}");
         }
     }
 }

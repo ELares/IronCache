@@ -5,7 +5,7 @@
 
 use super::{ShardState, ascii_upper, is_subscribe_command};
 use ironcache_env::{Clock, SystemEnv};
-use ironcache_protocol::{ErrorReply, errors_in};
+use ironcache_protocol::{ErrorCode, ErrorReply};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, Request, command_number, was_refused};
 use std::cell::RefCell;
@@ -33,13 +33,12 @@ pub(crate) fn record_command_stats(
     // branchless find-bucket + one relaxed atomic increment (see `observe_latency`).
     counters.observe_latency(elapsed_us);
     let cmd_upper = ascii_upper(request.command());
-    // An error reply starts with `-`. Only the reply to EXEC can have errors in it.
-    let failed = reply.first() == Some(&b'-');
-    if failed || cmd_upper.as_slice() == b"EXEC" {
-        for code in errors_in(reply) {
-            counters.on_error(code as usize);
-        }
+    // Only the reply to an EXEC can have errors in it. Those have been counted already (`answer_exec`).
+    let error = ErrorCode::of(reply);
+    if let Some(code) = error {
+        counters.on_error(code as usize);
     }
+    let failed = error.is_some();
     let number = command_number(&cmd_upper, request);
     // What does not exist has no name to be counted under.
     if number != 0 {

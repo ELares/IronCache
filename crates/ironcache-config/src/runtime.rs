@@ -103,9 +103,8 @@ pub struct RuntimeConfig {
     /// restart, dropping every client). Seeded from the boot config.
     timeout_secs: AtomicU64,
     /// The per-connection output-buffer hard cap in bytes (PROD-SAFETY #5). `0` disables the cap.
-    /// Runtime-settable via `CONFIG SET output-buffer-limit`; the serve loop reads it (one relaxed
-    /// load) after each batch is rendered, so a `CONFIG SET` takes effect for subsequent batches.
-    /// Seeded from the boot config.
+    /// Runtime-settable via `CONFIG SET output-buffer-limit`, which counts from the next command on:
+    /// the serve loop reads it (one relaxed load) after each one. Seeded from the boot config.
     output_buffer_limit: AtomicU64,
     /// See [`crate::Config::pubsub_output_buffer_limit`].
     pubsub_output_buffer_limit: AtomicU64,
@@ -438,16 +437,16 @@ impl RuntimeConfig {
     }
 
     /// The current effective per-connection output-buffer hard cap in bytes (PROD-SAFETY #5);
-    /// `0` disables the cap. A single relaxed atomic load: the serve loop reads it after each
-    /// rendered batch (off the per-command decode/dispatch hot path).
+    /// `0` disables the cap. A single relaxed atomic load: the serve loop reads it after each command
+    /// and before it sends something, and a transaction when it begins to run.
     #[must_use]
     pub fn output_buffer_limit(&self) -> u64 {
         self.output_buffer_limit.load(Ordering::Relaxed)
     }
 
     /// `CONFIG SET output-buffer-limit <bytes>`: store the new per-connection output-buffer cap
-    /// (a relaxed atomic store); `0` disables it. The serve loop reads `output_buffer_limit()`
-    /// after each rendered batch, so the new value applies to subsequent batches (PROD-SAFETY #5).
+    /// (a relaxed atomic store); `0` disables it. It counts from the next command on
+    /// (PROD-SAFETY #5).
     pub fn set_output_buffer_limit(&self, bytes: u64) {
         self.output_buffer_limit.store(bytes, Ordering::Relaxed);
     }

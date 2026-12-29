@@ -11,6 +11,7 @@
 use super::{ServerContext, acl_enforce, acl_resolve_if_stale, ascii_upper, dispatch_inner};
 use crate::conn::ConnState;
 use crate::memory::{admit, room_needed};
+use crate::replies::Allowance;
 use crate::subcommands::name_of;
 use crate::{KeyspaceFn, MemoryFn, RollupFn};
 use ironcache_env::Env;
@@ -124,6 +125,9 @@ pub fn exec_denies(
 /// Over `maxmemory`, a transaction with a command that adds data is refused as a whole
 /// ([`admit`]). Once it is let in, none of its commands is refused for lack of memory.
 ///
+/// If the replies are more than the client may leave unread, all commands run, but it does not get
+/// any reply ([`Allowance`]).
+///
 /// Every key is on this connection's accept shard: a transaction that needs other shards is run by the
 /// serve loop. So nothing gets in between, and no lock is needed.
 ///
@@ -196,6 +200,7 @@ pub(crate) fn exec_transaction<
     // relaxed load + compare as the router, so a transaction that ran with no concurrent ACL change
     // pays nothing here.
     let deauthed = !acl_resolve_if_stale(ctx, state);
+    let allowance = Allowance::new(ctx.runtime.output_buffer_limit());
     let mut replies = Vec::with_capacity(queued.len());
     for q in &queued {
         // Re-derive the uppercased token per queued command (cheap; the request was
@@ -214,7 +219,8 @@ pub(crate) fn exec_transaction<
                 ctx, state, env, store, now, rollup, keyspace, mem, deltas, q, &qcmd,
             )
         };
-        replies.push(reply);
+        // A `HELLO` counts for its own reply, too.
+        replies.push(allowance.keep(reply, state.proto));
     }
-    Value::Array(Some(replies))
+    allowance.reply_to_exec(state, replies)
 }

@@ -49,7 +49,9 @@ Each limit is a config knob (#85) with a safe default and a defined failure mode
   wherever the keys are, and there are no more of them until the client has taken
   these (PROTOCOL.md). So only a single command that asks for very much can get over
   the cap. What counts is its reply and what is ready from the commands before it,
-  which is less than a portion.
+  which is less than a portion. The replies to the commands of a transaction are one
+  reply: the client gets none of them before all have run. So they count together
+  while it runs (TRANSACTIONS.md, "The replies").
   Exceeding it CLOSES the connection with the oversized buffer dropped unsent. `0`
   disables it. Runtime-settable via `CONFIG SET output-buffer-limit`. The messages of
   channels are no replies and have a limit of their own (SERVER_PUSH.md).

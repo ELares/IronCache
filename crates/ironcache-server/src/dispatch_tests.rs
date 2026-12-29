@@ -4325,6 +4325,34 @@ fn empty_multi_exec_is_an_empty_array() {
     assert!(!s.in_multi);
 }
 
+/// Nothing of a transaction is taken back. So all of it runs, although the client will not hear of it.
+#[test]
+fn a_transaction_runs_to_its_end_however_long_the_replies_are() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    let t = UnixMillis(0);
+    let value = [b'x'; 60];
+    let set = run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", &value]);
+    assert_eq!(set, Value::ok());
+    c.runtime.set_output_buffer_limit(120);
+    let all = vec![bulk(&value), bulk(&value), Value::Integer(1)];
+    for (gets, expected) in [
+        (2, Value::Array(Some(all))),
+        (3, Value::Encoded(Bytes::new())),
+    ] {
+        assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"MULTI"]), Value::ok());
+        for _ in 0..gets {
+            let _ = run_on(&c, &mut s, &mut st, t, &[b"GET", b"k"]);
+        }
+        let _ = run_on(&c, &mut s, &mut st, t, &[b"INCR", b"n"]);
+        let reply = run_on(&c, &mut s, &mut st, t, &[b"EXEC"]);
+        assert_eq!(reply, expected);
+        assert_eq!(s.rest.is_too_much(), gets == 3);
+    }
+    assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"GET", b"n"]), bulk(b"2"));
+}
+
 #[test]
 fn discard_drops_the_queue_and_exits_multi() {
     let c = ctx(None);

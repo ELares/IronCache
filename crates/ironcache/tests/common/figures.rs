@@ -19,6 +19,17 @@ const ERRORS: &[(&[&str], &[&str])] = &[
         &["MULTI", "LPUSH text a", "SET other 1", "INCR text", "EXEC"],
         &["WRONGTYPE", "ERR"],
     ),
+    // Also those behind a long reply.
+    (
+        &[
+            "MULTI",
+            "SETRANGE long 1000000 x",
+            "GET long",
+            "INCR text",
+            "EXEC",
+        ],
+        &["ERR"],
+    ),
     (&["MULTI", "LPUSH text a", "DISCARD"], &[]),
     (&["MULTI", "GET", "EXEC"], &["ERR", "EXECABORT"]),
     // This is a value and no error.

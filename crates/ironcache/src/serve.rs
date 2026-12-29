@@ -102,7 +102,7 @@ pub(crate) use serve_wait::request_is_client_unpause;
 pub(crate) use serve_spanning::{Place, Spanning, add_parts, run_by_itself, run_spanning};
 // MULTI, EXEC and WATCH.
 pub(crate) use serve_txn::{
-    HomeShard, end_watches, release_watches, route_in_multi, watch_across_shards,
+    HomeShard, answer_exec, end_watches, release_watches, route_in_multi, watch_across_shards,
 };
 // How much a connection does in one go, and what becomes of a client that does not read.
 #[cfg(test)]

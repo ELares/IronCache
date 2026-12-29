@@ -115,6 +115,20 @@ way without a `MULTI` (COORDINATOR.md, "Commands with several keys").
 - The rights of the user are checked again as well. A command they no longer allow gets
   `NOPERM` as its reply, and the others run.
 
+### The replies
+
+- Once the first command has run, nothing can be refused or taken back. So the client gets nothing
+  before all of them have run. Until then each shard keeps the replies to its commands, in the form
+  in which the client gets them. (A `HELLO` in the transaction can change the form of those after
+  it.)
+- Together they may take as much memory as `output-buffer-limit` allows, on all shards. If there is
+  more, the rest is not kept, but the commands run all the same. Then the connection is closed
+  without a reply, as in Redis: an error would mean that nothing has happened.
+- After that they go out in portions of 256 KiB, like the replies to a pipeline (HARDENING.md), and
+  what is on its way is not kept any longer. So they are in memory only once, however long they are.
+  Still they are one reply. The next command of the client waits until all of it has gone out, and so
+  do the messages of the channels that it listens to.
+
 ### What atomicity does not cover
 
 - Outside of a `MULTI`, a command that only reads, or for which every key is a matter of its own,
@@ -162,6 +176,10 @@ way without a `MULTI` (COORDINATOR.md, "Commands with several keys").
   waits, and agrees with a simple model over random sequences (`locks_tests.rs`).
 - A transaction with a shard that takes no writes applies nothing (`serve_tests.rs`).
 - A queue past its limit makes EXEC error; a pipelined MULTI ... EXEC applies as one unit.
+- A command has the same reply as on its own, wherever it runs and whatever protocol the client has
+  (`tests/coordinator_txn.rs`). If there are more replies than `output-buffer-limit` allows, all
+  commands have run, and the connection is closed (`tests/conn_limits.rs`). What the client has got of
+  a long reply takes no memory any more, and nothing comes in between (`tests/pipelines.rs`).
 
 ## References
 
