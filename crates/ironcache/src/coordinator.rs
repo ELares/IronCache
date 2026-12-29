@@ -115,7 +115,7 @@ pub enum ShardWork {
         /// The commands, in order.
         commands: Vec<Request>,
         /// How to keep their replies until the client gets them, which has this protocol. `None`: somebody needs the values.
-        kept: Option<(Allowance, ProtoVersion)>,
+        kept: Option<(Arc<Allowance>, ProtoVersion)>,
         /// Where to send their replies, in order, or why none of them has run.
         reply: oneshot::Sender<Result<Vec<Value>, Refusal>>,
     },
@@ -935,7 +935,7 @@ pub(crate) fn run_transaction(
     watched: &[WatchEntry],
     db: u32,
     commands: &[Request],
-    kept: Option<&(Allowance, ProtoVersion)>,
+    kept: Option<&(Arc<Allowance>, ProtoVersion)>,
     in_session: bool,
 ) -> Result<Vec<Value>, Refusal> {
     if !in_session {
@@ -1569,7 +1569,7 @@ pub async fn fan_out_save(
 /// path: it reads `now` from THIS shard's Env clock (the determinism seam, ADR-0003), runs
 /// the SAME [`dispatch_remote_keyed`] every remote shard runs (so the home shard's subset
 /// is byte-identical to a remote shard's), and FOLDS the produced [`CounterDeltas`] into
-/// THIS shard's counters (the data the sub-MGET/sub-MSET touched lives here, so its data
+/// THIS shard's counters (the data that the sub-MSET touched lives here, so its data
 /// counters live here too). The returned [`ShardReply`] carries a COPY of the deltas so a
 /// future observability pass could attribute the home subset (the merge layer ignores
 /// them, like every other home-core path). Every per-shard borrow is taken + released

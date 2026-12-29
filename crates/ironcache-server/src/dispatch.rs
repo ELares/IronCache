@@ -13,6 +13,7 @@ use crate::cmd_client::cmd_client;
 use crate::command_spec::{CommandSpec, check, spec_of};
 use crate::conn::ConnState;
 use crate::memory::{MemoryLimit, admit, room_needed};
+use crate::replies::Allowance;
 use crate::route::Layout;
 use crate::subcommands::name_of;
 use crate::{
@@ -892,12 +893,9 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // STRLEN) feed the keyspace hit/miss counters (PR-3b): a found live key is a
         // hit, an absent/expired key a miss. --
         b"GET" => keyspace_counted(deltas, cmd_string::cmd_get(store, db, now, req)),
-        // MGET / MSET are multi-key string commands (KeyedMulti). A co-located or
-        // single-key invocation runs here directly; a SHARD-SPANNING invocation is
-        // fanned out by the coordinator (crate::multikey) which runs per-shard sub-MGET/
-        // sub-MSET requests through this same arm on each owning shard (COORDINATOR.md
-        // #107). MGET is read-only; MSET is a denyoom write.
-        b"MGET" => cmd_string::cmd_mget(store, db, now, req),
+        // If the keys of an MGET or MSET are on several shards, that is up to the coordinator (COORDINATOR.md
+        // #107, `multikey.rs` of the binary). Each shard then gets an MSET of its own, which comes here.
+        b"MGET" => cmd_string::cmd_mget(store, db, now, req, &Allowance::of(ctx)),
         b"MSET" => cmd_string::cmd_mset(store, db, now, req),
         // MSETEX: atomic multi-key set with a shared expiration (Redis 8.4, #412).
         b"MSETEX" => cmd_string::cmd_msetex(store, db, now, req),
@@ -1021,7 +1019,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"HMSET" => cmd_hash::cmd_hmset(store, db, now, req),
         b"HSETNX" => cmd_hash::cmd_hsetnx(store, db, now, req),
         b"HGET" => cmd_hash::cmd_hget(store, db, now, req),
-        b"HMGET" => cmd_hash::cmd_hmget(store, db, now, req),
+        b"HMGET" => cmd_hash::cmd_hmget(store, db, now, req, &Allowance::of(ctx)),
         b"HDEL" => cmd_hash::cmd_hdel(store, db, now, req),
         b"HGETALL" => cmd_hash::cmd_hgetall(store, db, now, req),
         b"HKEYS" => cmd_hash::cmd_hkeys(store, db, now, req),
@@ -1041,7 +1039,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"HPEXPIRETIME" => cmd_hash::cmd_hpexpiretime(store, db, now, req),
         b"HPERSIST" => cmd_hash::cmd_hpersist(store, db, now, req),
         b"HGETDEL" => cmd_hash::cmd_hgetdel(store, db, now, req),
-        b"HGETEX" => cmd_hash::cmd_hgetex(store, db, now, req),
+        b"HGETEX" => cmd_hash::cmd_hgetex(store, db, now, req, &Allowance::of(ctx)),
         b"HSETEX" => cmd_hash::cmd_hsetex(store, db, now, req),
         b"HRANDFIELD" => {
             // HRANDFIELD's randomness enters through the Env RNG seam (ADR-0003,

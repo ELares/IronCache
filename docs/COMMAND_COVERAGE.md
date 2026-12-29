@@ -101,6 +101,7 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
 - **What a short command may take has a limit.** `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` with a
   negative count refuse replies over 512 MB, and `SORT` does the same with what its `BY` or its `GET`s
   find. (Each result counts as 128 bytes and its own length: that is about four million short ones.)
+  `MGET`, `HMGET` and `HGETEX` refuse values that are more than `output-buffer-limit` (1 GiB) together.
   Redis goes on until the memory is used up.
 - **`MGET`, `MSET`, `DEL` and commands that only read are atomic per shard.** Another client may see
   some keys of an `MSET` before the others, and `SINTER` may see one set before a change or a

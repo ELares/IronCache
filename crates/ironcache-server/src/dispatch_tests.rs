@@ -4353,6 +4353,51 @@ fn a_transaction_runs_to_its_end_however_long_the_replies_are() {
     assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"GET", b"n"]), bulk(b"2"));
 }
 
+/// The client can name the same key or field any number of times. So the values count before they are copied, and a command
+/// that changes something does not do it if the client can't have them.
+#[test]
+fn a_command_fails_if_its_values_are_too_much() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut st = test_store(c.databases);
+    let mut run = |command: &str| {
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        run_on(&c, &mut s, &mut st, UnixMillis(1_000), &words)
+    };
+    let value = "x".repeat(95);
+    assert_eq!(run(&format!("SET k {value}")), Value::ok());
+    let set = run(&format!("HSET h f {value}"));
+    assert_eq!(set, Value::Integer(1));
+
+    // `$95`, the value, and the ends of both lines; and `$-1` with its end.
+    let limit = 3 * 102 + 5;
+    c.runtime.set_output_buffer_limit(limit);
+    let too_much = Value::error(ErrorReply::values_too_long(limit));
+    let some = || bulk(value.as_bytes());
+    let all = Value::Array(Some(vec![some(), Value::Null, some(), some()]));
+    let ttl = |seconds| Value::Array(Some(vec![Value::Integer(seconds)]));
+    assert_eq!(run("MGET k none k k"), all);
+    assert_eq!(run("MGET k none k k none"), too_much);
+    assert_eq!(run("HMGET h f none f f"), all);
+    assert_eq!(run("HMGET h f none f f none"), too_much);
+    let expire = run("HGETEX h EX 10 FIELDS 5 f none f f none");
+    assert_eq!(expire, too_much);
+    assert_eq!(run("HTTL h FIELDS 1 f"), ttl(-1));
+    assert_eq!(run("HGETEX h EX 10 FIELDS 4 f none f f"), all);
+    assert_eq!(run("HTTL h FIELDS 1 f"), ttl(10));
+
+    // In a transaction that is an error like any other.
+    for command in ["MULTI", "MGET k k k k", "INCR n", "GET k"] {
+        let _ = run(command);
+    }
+    let replies = Value::Array(Some(vec![too_much, Value::Integer(1), some()]));
+    assert_eq!(run("EXEC"), replies);
+
+    c.runtime.set_output_buffer_limit(0);
+    let all = Value::Array(Some(vec![some(); 9]));
+    assert_eq!(run("MGET k k k k k k k k k"), all);
+}
+
 #[test]
 fn discard_drops_the_queue_and_exits_multi() {
     let c = ctx(None);

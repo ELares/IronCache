@@ -93,7 +93,7 @@ pub use dispatch::{
 };
 pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
 pub use replication::replication_info;
-pub use replies::{Allowance, Rest};
+pub use replies::{Allowance, Rest, Values};
 pub use route::{CommandClass, KeySpec, Layout, classify, command_keys, single_key};
 
 // Re-export the Raft control-plane handle (HA-4c) carried by `ServerContext::raft`, so the

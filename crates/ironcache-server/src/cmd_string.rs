@@ -13,6 +13,7 @@
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
 use crate::cmd_util::{ascii_upper, parse_f64, parse_i64};
+use crate::replies::{Allowance, Values};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
@@ -395,25 +396,37 @@ pub fn cmd_strlen<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// [`Value::Null`] (the RESP2 `$-1` / RESP3 `_` null). It is read-only (no admission,
 /// no write). Arity is -2 (the command token + at least one key).
 ///
-/// This is the SINGLE-SHARD handler: it returns the values in `req.args[1..]` order.
-/// The cross-shard SPANNING case is reassembled by [`crate::multikey`] from per-shard
-/// sub-MGETs (which each call this), preserving each key's ORIGINAL argument position.
-pub fn cmd_mget<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+/// This is for keys that are all on one shard. Otherwise each shard gets the [`strings`] that it has, and the client's
+/// shard puts them in order (`multikey.rs` of the binary).
+pub fn cmd_mget<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    req: &Request,
+    allowance: &Allowance,
+) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("mget"));
     }
-    let mut out: Vec<Value> = Vec::with_capacity(req.args.len() - 1);
-    for key in &req.args[1..] {
-        // A missing key OR a non-string key both yield Null: MGET never WRONGTYPEs.
-        let v = match store.read(db, key, now) {
-            Some(v) if v.data_type() == DataType::String => {
-                Value::BulkString(Some(Bytes::copy_from_slice(v.as_bytes())))
-            }
-            _ => Value::Null,
-        };
-        out.push(v);
+    strings(store, db, now, &req.args[1..], allowance).into_reply()
+}
+
+/// Copies of the strings at `keys`, in the same order. For a key that does not exist, or that is not a string, there is a
+/// nil. The client may name a key any number of times, so they count towards `allowance`.
+pub fn strings<'a, S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    keys: &[Bytes],
+    allowance: &'a Allowance,
+) -> Values<'a> {
+    let mut copies = Values::new(allowance, keys.len());
+    for key in keys {
+        let value = store.read(db, key, now);
+        let string = value.filter(|value| value.data_type() == DataType::String);
+        copies.add(string.map(|string| string.as_bytes()));
     }
-    Value::Array(Some(out))
+    copies
 }
 
 /// The parsed SET option set (COMMANDS.md cross-cutting flags). Conflicting

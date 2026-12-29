@@ -744,8 +744,9 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
 async fn a_shard_keeps_no_more_replies_than_the_client_may_have() {
     use crate::coordinator::run_transaction;
     use ironcache_server::Allowance;
+    use std::sync::Arc;
     let ctx = guardrail_ctx(0, 0);
-    let kept = (Allowance::new(10), ProtoVersion::Resp2);
+    let kept = (Arc::new(Allowance::new(10)), ProtoVersion::Resp2);
     let run = |commands: &[Request]| {
         let replies = run_transaction(&ctx, &[], 0, commands, Some(&kept), false);
         replies.unwrap()

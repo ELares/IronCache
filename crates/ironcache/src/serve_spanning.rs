@@ -277,6 +277,9 @@ pub(crate) async fn run_spanning(
             return run_whole_keyspace(shards, conn, cmd_upper, request, out).await;
         }
         Spanning::Slot(scan) => Ok(run_slot_scan(shards, scan).await),
+        Spanning::EachKey if cmd_upper == b"MGET" => {
+            crate::multikey::get_all(shards, request).await
+        }
         Spanning::EachKey => {
             return crate::multikey::fan_out_multikey(
                 inbox, home.ctx, cmd_upper, request, conn.db, home.id, out, conn.proto,

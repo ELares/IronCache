@@ -26,6 +26,7 @@ use ironcache_server::{
 use ironcache_storage::Store;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use tokio::sync::oneshot;
 
 /// The shards of this server, the way a command of one client gets at them.
@@ -141,7 +142,7 @@ impl Shards<'_> {
     pub(crate) async fn run_all(
         self,
         commands: Vec<(usize, Request)>,
-        kept: Option<&(Allowance, ProtoVersion)>,
+        kept: Option<&(Arc<Allowance>, ProtoVersion)>,
     ) -> Vec<Value> {
         let mut replies = vec![Value::Null; commands.len()];
         let mut batches: BTreeMap<usize, Batch> = BTreeMap::new();
