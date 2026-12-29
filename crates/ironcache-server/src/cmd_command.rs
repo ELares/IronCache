@@ -15,15 +15,17 @@ use crate::command_spec::{
     extract_keys,
 };
 use crate::glob::glob_match;
+use crate::replies::{Allowance, Values};
 use crate::route::KeySpec;
 use crate::subcommands::{
     SubcommandSpec, everything, full_name, help, no_such, split, subcommand_spec, subcommands_of,
 };
 use bytes::Bytes;
-use ironcache_protocol::{ErrorReply, Request, Value};
+use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value, encode_to_vec};
+use std::collections::HashMap;
 
-/// `COMMAND` and its subcommands.
-pub(crate) fn cmd_command(req: &Request) -> Value {
+/// `COMMAND` and its subcommands, for a client that has the protocol `proto`.
+pub(crate) fn cmd_command(req: &Request, allowance: &Allowance, proto: ProtoVersion) -> Value {
     if req.args.len() == 1 {
         return describe_all();
     }
@@ -35,7 +37,7 @@ pub(crate) fn cmd_command(req: &Request) -> Value {
         (b"GETKEYS", [name, ..]) => get_keys(name, args),
         (b"HELP", []) => command_help(),
         (b"INFO", []) => describe_all(),
-        (b"INFO", names) => Value::Array(Some(names.iter().map(|name| describe(name)).collect())),
+        (b"INFO", names) => describe_each(names, allowance, proto),
         (b"LIST", filter) => list(filter),
         _ => Value::error(no_such(req)),
     }
@@ -53,22 +55,47 @@ fn find(
     }
 }
 
-/// The reply to a bare `COMMAND`: all commands, and with each one its subcommands.
-fn describe_all() -> Value {
-    let all = CLIENT_COMMAND_NAMES.iter().map(|name| describe(name));
-    Value::Array(Some(all.collect()))
+/// The same for a whole name, which can be that of a subcommand: `config|get`.
+fn find_by_name(name: &[u8]) -> Option<(&'static CommandSpec, Option<&'static SubcommandSpec>)> {
+    let mut parts = name.splitn(2, |byte| *byte == b'|');
+    find(parts.next()?, parts.next())
 }
 
-/// What `COMMAND INFO` says about one name, which may be that of a subcommand (`config|get`).
-fn describe(name: &[u8]) -> Value {
-    let mut parts = name.splitn(2, |byte| *byte == b'|');
-    let command = parts.next().unwrap_or_default();
-    find(command, parts.next()).map_or(Value::Null, |(spec, sub)| entry(spec, sub))
+/// The reply to a bare `COMMAND`: all commands, and with each one its subcommands.
+fn describe_all() -> Value {
+    let all = CLIENT_COMMAND_NAMES
+        .iter()
+        .filter_map(|name| client_spec(name));
+    Value::Array(Some(all.map(|spec| describe(spec, None)).collect()))
+}
+
+/// `COMMAND INFO name [name ...]`: the same about each of these commands. The name may be that of a subcommand
+/// (`config|get`), and for one that does not exist there is a nil.
+///
+/// What there is to say about one command can take 24 KB, and a client can name it any number of times. So each one is only
+/// described once, and that is encoded, which is much shorter.
+fn describe_each(names: &[Bytes], allowance: &Allowance, proto: ProtoVersion) -> Value {
+    let mut descriptions = HashMap::new();
+    let mut reply = Values::new(allowance, names.len());
+    for name in names {
+        let Some((spec, sub)) = find_by_name(name) else {
+            reply.add(None);
+            continue;
+        };
+        let description = descriptions
+            .entry(full_name(spec.name, sub))
+            .or_insert_with(|| {
+                let description = encode_to_vec(&describe(spec, sub), proto);
+                Bytes::from(description.into_boxed_slice())
+            });
+        reply.add_encoded(description.clone());
+    }
+    reply.into_reply()
 }
 
 /// What a client needs to know about a command, or about one of its subcommands. Two lists are left empty:
 /// the tips, and the detailed places of the keys, of which the three numbers are the short form.
-fn entry(spec: &CommandSpec, sub: Option<&SubcommandSpec>) -> Value {
+fn describe(spec: &CommandSpec, sub: Option<&SubcommandSpec>) -> Value {
     let arity = match sub.map_or(spec.arity, |sub| sub.arity) {
         Arity::Exact(n) => n as i64,
         Arity::Min(n) => -(n as i64),
@@ -78,7 +105,7 @@ fn entry(spec: &CommandSpec, sub: Option<&SubcommandSpec>) -> Value {
         None => subcommands_of(spec.name),
         Some(_) => &[],
     };
-    let subcommands = subcommands.iter().map(|sub| entry(spec, Some(sub)));
+    let subcommands = subcommands.iter().map(|sub| describe(spec, Some(sub)));
     let subcommands: Vec<_> = subcommands.collect();
     // With RESP3 this is a set in Redis, even in the place of a list.
     let nothing = || Value::Set(Vec::new());
@@ -229,17 +256,31 @@ fn command_help() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ProtoVersion::{Resp2, Resp3};
 
-    /// The reply to `line`, written in short: a list as `[…]`, a set as `{…}`, an error as `-…`.
-    fn ask(line: &str) -> String {
+    /// The reply to `line` for a client with this protocol, if it may have so many bytes.
+    fn reply_to(line: &str, limit: u64, proto: ProtoVersion) -> Value {
         let args = line
             .split(' ')
             .map(|word| Bytes::copy_from_slice(word.as_bytes()));
-        show(&cmd_command(&Request {
+        let request = Request {
             args: args.collect(),
-        }))
+        };
+        cmd_command(&request, &Allowance::new(limit), proto)
     }
 
+    /// The reply to `line`, written in short ([`show`]).
+    fn ask(line: &str) -> String {
+        show(&reply_to(line, 0, Resp2))
+    }
+
+    /// What there is to say about a command.
+    fn description(name: &str) -> Value {
+        let (spec, sub) = find_by_name(name.as_bytes()).expect("there is such a command");
+        describe(spec, sub)
+    }
+
+    /// A list as `[…]`, a set as `{…}`, an error as `-…`, and what is encoded as it is.
     fn show(value: &Value) -> String {
         let all = |items: &[Value]| items.iter().map(show).collect::<Vec<_>>().join(" ");
         match value {
@@ -250,6 +291,7 @@ mod tests {
             Value::Set(items) => format!("{{{}}}", all(items)),
             Value::Map(entries) if entries.is_empty() => "(empty map)".to_owned(),
             Value::Null => "null".to_owned(),
+            Value::Encoded(reply) => String::from_utf8_lossy(reply).into_owned(),
             Value::Error(error) => error.line(),
             other => panic!("no other kind of value belongs here: {other:?}"),
         }
@@ -257,7 +299,7 @@ mod tests {
 
     #[test]
     fn a_command_is_described_as_in_redis() {
-        for (name, description) in [
+        for (name, expected) in [
             (
                 "get",
                 "[get 2 {readonly fast} 1 1 1 {@read @string @fast} {} {} {}]",
@@ -305,20 +347,56 @@ mod tests {
                 "[memory|usage -3 {readonly} 2 2 1 {@read @slow} {} {} {}]",
             ),
         ] {
-            assert_eq!(
-                ask(&format!("COMMAND INFO {name}")),
-                format!("[{description}]")
-            );
+            assert_eq!(show(&description(name)), expected);
         }
         // With its subcommands.
         assert_eq!(
-            ask("COMMAND INFO slowlog"),
-            "[[slowlog -2 {} 0 0 0 {@slow} {} {} [\
+            show(&description("slowlog")),
+            "[slowlog -2 {} 0 0 0 {@slow} {} {} [\
              [slowlog|get -2 {admin} 0 0 0 {@admin @slow @dangerous} {} {} {}] \
              [slowlog|help 2 {} 0 0 0 {@slow} {} {} {}] \
              [slowlog|len 2 {admin} 0 0 0 {@admin @slow @dangerous} {} {} {}] \
-             [slowlog|reset 2 {admin} 0 0 0 {@admin @slow @dangerous} {} {} {}]]]]"
+             [slowlog|reset 2 {admin} 0 0 0 {@admin @slow @dangerous} {} {} {}]]]"
         );
+    }
+
+    /// However often a client names it, and in whatever letters.
+    #[test]
+    fn a_command_is_described_once() {
+        let line = "COMMAND INFO get config GET nosuch config|get Config|GET get";
+        for proto in [Resp2, Resp3] {
+            let encoded = |name| Value::Encoded(encode_to_vec(&description(name), proto).into());
+            let [get, config, config_get] = ["get", "config", "config|get"].map(encoded);
+            let reply = reply_to(line, 0, proto);
+            let expected = [
+                &get,
+                &config,
+                &get,
+                &Value::Null,
+                &config_get,
+                &config_get,
+                &get,
+            ];
+            assert_eq!(reply, Value::Array(Some(expected.map(Value::clone).into())));
+
+            let Value::Array(Some(parts)) = reply else {
+                unreachable!()
+            };
+            let places = parts.iter().map(|part| match part {
+                Value::Encoded(description) => Some(description.as_ptr()),
+                _ => None,
+            });
+            let places: Vec<_> = places.collect();
+            assert!([2, 6].map(|again| places[again]) == [places[0]; 2]);
+            assert_eq!(places[5], places[4]);
+
+            // Each time counts, because the client gets it. A nil is `$-1` and the end of its line.
+            let length = |part: &Value| encode_to_vec(part, proto).len() as u64;
+            let length = 3 * length(&get) + length(&config) + 2 * length(&config_get) + 5;
+            assert!(matches!(reply_to(line, length, proto), Value::Array(_)));
+            let too_long = ErrorReply::reply_too_long(length - 1);
+            assert_eq!(reply_to(line, length - 1, proto), Value::error(too_long));
+        }
     }
 
     #[test]
@@ -335,7 +413,7 @@ mod tests {
         ] {
             assert_eq!(ask(&format!("COMMAND INFO {name}")), "[null]", "{name}");
         }
-        assert!(ask("COMMAND INFO nosuch get").starts_with("[null [get 2 "));
+        assert!(ask("COMMAND INFO nosuch get").starts_with("[null *10\r\n$3\r\nget\r\n:2\r\n"));
     }
 
     #[test]

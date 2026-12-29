@@ -749,32 +749,23 @@ fn run_pubsub_introspection(shards: usize) {
             "PUBSUB CHANNELS applies the glob filter"
         );
 
-        // PUBSUB NUMSUB news.tech news.sports absent : flat [ch, n, ...] in requested order;
-        // counts summed across shards; a channel with no subs -> 0.
-        let numsub = send_and_read(
-            &mut q,
-            &mut qb,
-            &[
-                b"PUBSUB",
-                b"NUMSUB",
-                b"news.tech",
-                b"news.sports",
-                b"absent",
-            ],
-        )
-        .await;
-        let items = agg_items(&numsub);
-        assert_eq!(
-            items.len(),
-            6,
-            "NUMSUB returns a flat [ch, n] pair per channel"
-        );
-        assert_eq!(items[0], Resp::Bulk(Some(b"news.tech".to_vec())));
-        assert_eq!(items[1], Resp::Integer(2), "news.tech has 2 subscribers");
-        assert_eq!(items[2], Resp::Bulk(Some(b"news.sports".to_vec())));
-        assert_eq!(items[3], Resp::Integer(1), "news.sports has 1 subscriber");
-        assert_eq!(items[4], Resp::Bulk(Some(b"absent".to_vec())));
-        assert_eq!(items[5], Resp::Integer(0), "an unsubscribed channel is 0");
+        // PUBSUB NUMSUB: each channel and the number of its subscribers, on all shards together. They
+        // come in the order of the request, and as often as they are in it.
+        let mut request = vec![b"PUBSUB".as_slice(), b"NUMSUB"];
+        let mut expected = Vec::new();
+        for (channel, count) in [
+            (b"news.tech".as_slice(), 2),
+            (b"absent", 0),
+            (b"news.tech", 2),
+            (b"news.sports", 1),
+            (b"absent", 0),
+        ] {
+            request.push(channel);
+            expected.push(Resp::Bulk(Some(channel.to_vec())));
+            expected.push(Resp::Integer(count));
+        }
+        let numsub = send_and_read(&mut q, &mut qb, &request).await;
+        assert_eq!(agg_items(&numsub), expected);
 
         // PUBSUB NUMPAT : distinct patterns globally. Two conns subscribed to the SAME pattern
         // news.* -> ONE distinct pattern, not two.

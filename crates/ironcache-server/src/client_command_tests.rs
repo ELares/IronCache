@@ -469,6 +469,18 @@ fn a_list_has_the_clients_that_were_asked_for() {
     assert_eq!(ids("CLIENT LIST ID 2 3"), "2");
 }
 
+/// There is a line for each time that a client is named, and all of them count.
+#[test]
+fn a_list_is_not_longer_than_a_reply_may_be() {
+    let mut server = Server::new();
+    let line = server.ask("CLIENT LIST ID 1");
+    let limit = 3 * line.len() as u64;
+    server.ctx.runtime.set_output_buffer_limit(limit);
+    assert_eq!(server.ask("CLIENT LIST ID 1 1 1"), line.repeat(3));
+    let too_long = ErrorReply::reply_too_long(limit).line();
+    assert_eq!(server.ask("CLIENT LIST ID 1 1 1 1"), too_long);
+}
+
 #[test]
 fn the_clients_that_fit_everything_are_killed() {
     // The arguments of CLIENT KILL, the clients that it kills, and what it answers.

@@ -3,6 +3,7 @@
 //! tier and the new string/keyspace modules). Kept in one place so the command
 //! modules do not each re-roll case-folding and integer parsing.
 
+use crate::replies::Allowance;
 use bytes::Bytes;
 use ironcache_protocol::ErrorReply;
 pub use ironcache_protocol::parse_i64;
@@ -40,36 +41,41 @@ pub(crate) fn look_at<'s, S: Store, T>(
 }
 
 /// The most memory a reply may take in which elements of a collection come up more than once
-/// (`SRANDMEMBER key -100`). How many the client gets has nothing to do with how much data there is, so
-/// without a limit one short command could use up all the memory.
-const MAX_REPEATED: usize = 512 * 1024 * 1024;
+/// (`SRANDMEMBER key -100`), even if `output-buffer-limit` allows more. How many the client gets has nothing
+/// to do with how much data there is, so without a limit one short command could use up all the memory.
+const MAX_REPEATED: u64 = 512 * 1024 * 1024;
 
 /// About what an element of such a reply takes besides its own bytes.
-const PER_ELEMENT: usize = 128;
+const PER_ELEMENT: u64 = 128;
 
 /// Pick `count` of `len` elements at random, by their numbers. The same one can come up again.
 ///
-/// `random` gives the random numbers, and `size` the length of an element. If the reply would get too
-/// large ([`MAX_REPEATED`]: four million small elements), there is none.
+/// `random` gives the random numbers, and `size` how many bytes an element is in the reply. If that would get
+/// too large ([`MAX_REPEATED`]: four million small elements), or longer than the `allowance`, there is none.
 pub(crate) fn pick_with_repeats(
     count: u64,
     len: usize,
     mut random: impl FnMut() -> u64,
-    size: impl Fn(usize) -> usize,
+    size: impl Fn(usize) -> u64,
+    allowance: &Allowance,
 ) -> Result<Vec<usize>, ErrorReply> {
     if len == 0 {
         return Ok(Vec::new());
     }
     // Too many, however short they are.
-    if count > (MAX_REPEATED / PER_ELEMENT) as u64 {
+    if count > MAX_REPEATED / PER_ELEMENT {
         return Err(ErrorReply::value_out_of_range());
     }
     let mut taken = 0;
     let picks = (0..count).map(|_| {
         let pick = (random() % len as u64) as usize;
-        taken += PER_ELEMENT + size(pick);
+        let size = size(pick);
+        taken += PER_ELEMENT + size;
         if taken > MAX_REPEATED {
             return Err(ErrorReply::value_out_of_range());
+        }
+        if !allowance.count(size) {
+            return Err(allowance.exceeded());
         }
         Ok(pick)
     });
@@ -113,16 +119,19 @@ pub(crate) fn random_numbers(mut seed: u64) -> impl FnMut() -> u64 {
 
 /// What `SRANDMEMBER`, `HRANDFIELD` and `ZRANDMEMBER` pick of `len` elements, by their numbers: one if
 /// there is no `count`, else so many different ones, and with a negative `count` so many that can be the
-/// same ones ([`pick_with_repeats`], which needs the `size`).
+/// same ones ([`pick_with_repeats`], which needs the `size` and the `allowance`).
 pub(crate) fn pick_random(
     count: Option<i64>,
     len: usize,
     seed: u64,
-    size: impl Fn(usize) -> usize,
+    size: impl Fn(usize) -> u64,
+    allowance: &Allowance,
 ) -> Result<Vec<usize>, ErrorReply> {
     let random = random_numbers(seed);
     match count {
-        Some(count) if count < 0 => pick_with_repeats(count.unsigned_abs(), len, random, size),
+        Some(count) if count < 0 => {
+            pick_with_repeats(count.unsigned_abs(), len, random, size, allowance)
+        }
         Some(count) => Ok(pick_distinct(count as usize, len, random)),
         None => Ok(pick_distinct(1, len, random)),
     }
@@ -351,33 +360,36 @@ mod tests {
             next += 1;
             next
         };
-        let picks = pick_with_repeats(5, 3, &mut count_up, |_| 1);
+        let any = &Allowance::new(0);
+        let picks = pick_with_repeats(5, 3, &mut count_up, |_| 1, any);
         assert_eq!(picks.unwrap(), [1, 2, 0, 1, 2]);
         // As many small ones as fit, and one more.
-        let most = (MAX_REPEATED / PER_ELEMENT) as u64;
-        assert_eq!(
-            pick_with_repeats(most, 3, || 0, |_| 0).unwrap().len() as u64,
-            most
-        );
+        let most = MAX_REPEATED / PER_ELEMENT;
+        let small = |count| pick_with_repeats(count, 3, || 0, |_| 0, any);
+        assert_eq!(small(most).unwrap().len() as u64, most);
         let too_large = ErrorReply::value_out_of_range();
-        assert_eq!(
-            pick_with_repeats(most + 1, 3, || 0, |_| 0),
-            Err(too_large.clone())
-        );
-        assert_eq!(
-            pick_with_repeats(u64::MAX, 3, || 0, |_| 0),
-            Err(too_large.clone())
-        );
+        assert_eq!(small(most + 1), Err(too_large.clone()));
+        assert_eq!(small(u64::MAX), Err(too_large.clone()));
         // Four of 128 MB would do, if there were nothing but their bytes.
-        let long = |_| MAX_REPEATED / 4;
-        assert_eq!(pick_with_repeats(3, 1, || 0, long).unwrap(), [0, 0, 0]);
-        assert!(pick_with_repeats(3, 0, || 0, long).unwrap().is_empty());
-        assert_eq!(pick_with_repeats(4, 1, || 0, long), Err(too_large));
+        let long = |count, len| pick_with_repeats(count, len, || 0, |_| MAX_REPEATED / 4, any);
+        assert_eq!(long(3, 1).unwrap(), [0, 0, 0]);
+        assert!(long(3, 0).unwrap().is_empty());
+        assert_eq!(long(4, 1), Err(too_large));
+    }
+
+    /// Different ones are never more than there is, so they do not count.
+    #[test]
+    fn picks_repeat_until_the_reply_is_longer_than_it_may_be() {
+        let of_ten = |count| pick_random(Some(count), 10, 1, |_| 7, &Allowance::new(21));
+        assert_eq!(of_ten(-3).unwrap().len(), 3);
+        assert_eq!(of_ten(-4), Err(ErrorReply::reply_too_long(21)));
+        assert_eq!(of_ten(10).unwrap().len(), 10);
     }
 
     #[test]
     fn every_element_comes_up_at_random() {
-        let pick = |count, seed| pick_random(count, 5, seed, |_| 1).unwrap();
+        let any = &Allowance::new(0);
+        let pick = |count, seed| pick_random(count, 5, seed, |_| 1, any).unwrap();
         // One command picks others from one pick to the next, and so do two commands.
         let mut picks = [
             pick(Some(-1_000), 1),

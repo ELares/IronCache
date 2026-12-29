@@ -59,6 +59,7 @@ use crate::cmd_util::{
     ascii_upper, look_at, parse_i64, parse_lex_bound, parse_score, parse_score_bound, pick_random,
 };
 use crate::names::Scored;
+use crate::replies::{Allowance, length_as_bulk};
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -1156,15 +1157,16 @@ pub(crate) fn pop_some_from_first<S: Store>(
 
 /// `ZRANDMEMBER key [count [WITHSCORES]]` -> one random member (no count: a bulk, nil if
 /// absent), or `count` members: a POSITIVE count returns up to `min(count, card)` DISTINCT
-/// members; a NEGATIVE count returns exactly `|count|` members WITH REPEATS. WITHSCORES
-/// interleaves each member with its score. WRONGTYPE on a non-zset. `seed` from the Env
-/// RNG (ADR-0003).
+/// members; a NEGATIVE count returns exactly `|count|` members WITH REPEATS, as long as the
+/// `allowance` is enough for them. WITHSCORES interleaves each member with its score.
+/// WRONGTYPE on a non-zset. `seed` from the Env RNG (ADR-0003).
 pub fn cmd_zrandmember<S: Store>(
     store: &mut S,
     db: u32,
     seed: u64,
     now: UnixMillis,
     req: &Request,
+    allowance: &Allowance,
 ) -> Value {
     if req.args.len() < 2 || req.args.len() > 4 {
         return Value::error(ErrorReply::wrong_arity("zrandmember"));
@@ -1189,7 +1191,7 @@ pub fn cmd_zrandmember<S: Store>(
     look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(
         Value::error,
         |zset| match (zset, count) {
-            (Some(zset), _) => zrandmember_reply(zset, count, with_scores, seed),
+            (Some(zset), _) => zrandmember_reply(zset, count, with_scores, seed, allowance),
             (None, None) => Value::Null,
             (None, Some(_)) => Value::Array(Some(Vec::new())),
         },
@@ -1202,9 +1204,16 @@ fn zrandmember_reply(
     count: Option<i64>,
     with_scores: bool,
     seed: u64,
+    allowance: &Allowance,
 ) -> Value {
-    let size = |place| zset.member_at(place).map_or(0, |(name, _)| name.len());
-    let picks = match pick_random(count, zset.len(), seed, size) {
+    let size = |place| match zset.member_at(place) {
+        Some((name, score)) if with_scores => {
+            length_as_bulk(name.len()) + length_as_bulk(format_double(score).len())
+        }
+        Some((name, _)) => length_as_bulk(name.len()),
+        None => 0,
+    };
+    let picks = match pick_random(count, zset.len(), seed, size, allowance) {
         Ok(picks) => picks,
         Err(error) => return Value::error(error),
     };
@@ -1429,6 +1438,17 @@ mod tests {
 
     const NOW: UnixMillis = UnixMillis(0);
     const SEED: u64 = 0xABCD_1234_5678_9EF0;
+
+    /// The reply may be as long as it gets.
+    fn cmd_zrandmember(
+        store: &mut TestStore,
+        db: u32,
+        seed: u64,
+        now: UnixMillis,
+        req: &Request,
+    ) -> Value {
+        super::cmd_zrandmember(store, db, seed, now, req, &Allowance::new(0))
+    }
 
     fn int(v: &Value) -> i64 {
         match v {

@@ -47,6 +47,7 @@ use crate::cmd_util::{
 };
 use crate::names::Names;
 use crate::parts::{Members, Most, Part};
+use crate::replies::{Allowance, length_as_bulk};
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -309,7 +310,8 @@ pub fn cmd_spop<S: Store>(
 
 /// `SRANDMEMBER key [count]` -> one random member (no count: a bulk, nil if absent), or
 /// `count` members: a POSITIVE count returns up to `min(count, card)` DISTINCT members; a
-/// NEGATIVE count returns exactly `|count|` members WITH REPEATS. Does NOT remove.
+/// NEGATIVE count returns exactly `|count|` members WITH REPEATS, as long as the `allowance`
+/// is enough for them. Does NOT remove.
 /// WRONGTYPE on a non-set. `seed` from the Env RNG (ADR-0003).
 pub fn cmd_srandmember<S: Store>(
     store: &mut S,
@@ -317,6 +319,7 @@ pub fn cmd_srandmember<S: Store>(
     seed: u64,
     now: UnixMillis,
     req: &Request,
+    allowance: &Allowance,
 ) -> Value {
     if req.args.len() < 2 || req.args.len() > 3 {
         return Value::error(ErrorReply::wrong_arity("srandmember"));
@@ -335,8 +338,11 @@ pub fn cmd_srandmember<S: Store>(
         Ok(None) => return count.map_or(Value::Null, |_| Value::Array(Some(Vec::new()))),
         Err(error) => return Value::error(error),
     };
-    let size = |place| set.member_at(place).map_or(0, |member| member.len());
-    let places = match pick_random(count, set.len(), seed, size) {
+    let size = |place| {
+        let member = set.member_at(place);
+        member.map_or(0, |member| length_as_bulk(member.len()))
+    };
+    let places = match pick_random(count, set.len(), seed, size, allowance) {
         Ok(places) => places,
         Err(error) => return Value::error(error),
     };
@@ -890,6 +896,17 @@ mod tests {
 
     const NOW: UnixMillis = UnixMillis(0);
     const SEED: u64 = 0xABCD_1234_5678_9EF0;
+
+    /// The reply may be as long as it gets.
+    fn cmd_srandmember(
+        store: &mut TestStore,
+        db: u32,
+        seed: u64,
+        now: UnixMillis,
+        req: &Request,
+    ) -> Value {
+        super::cmd_srandmember(store, db, seed, now, req, &Allowance::new(0))
+    }
 
     fn int(v: &Value) -> i64 {
         match v {

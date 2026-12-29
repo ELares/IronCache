@@ -50,16 +50,6 @@ pub const ICPUBLISH: &[u8] = b"__ICPUBLISH";
 /// [`spec_of`] registry (`AlwaysHome`, no routable key).
 pub const ICSPUBLISH: &[u8] = b"__ICSPUBLISH";
 
-/// The INTERNAL token the cross-shard coordinator uses to gather PUBSUB introspection from every
-/// shard's LOCAL subscription table (SERVER_PUSH.md #20 / COORDINATOR.md #107). NOT a
-/// client command: like for `__ICPUBLISH`, a client sending it
-/// gets `unknown command`; only the coordinator issues it (broadcasting
-/// `__ICPUBSUB <subcommand> [args]` to peer shards, each of which returns its LOCAL partial --
-/// channel names / per-channel counts / pattern names -- which the home core merges per
-/// subcommand). It is in the [`spec_of`] registry so `classify` returns `AlwaysHome` (it has no
-/// routable key; the coordinator dispatches it directly, never through the router's keyed branches).
-pub const ICPUBSUB: &[u8] = b"__ICPUBSUB";
-
 /// The INTERNAL token the cross-shard coordinator uses to ask the shard that OWNS a key whether
 /// that key is PRESENT and LIVE (HA-6 online slot migration on a MULTI-SHARD node, COORDINATOR.md
 /// #107). NOT a client command: like for `__ICPUBLISH`, a client
@@ -67,7 +57,7 @@ pub const ICPUBSUB: &[u8] = b"__ICPUBSUB";
 /// key's owner shard, which replies `:1` / `:0` from a pure
 /// [`crate::route`]-routed `contains_live` read -- never reaping, never folding a counter).
 ///
-/// Unlike `__ICPUBLISH` / `__ICPUBSUB`, this verb is DELIBERATELY ABSENT from the [`spec_of`]
+/// Unlike `__ICPUBLISH`, this verb is DELIBERATELY ABSENT from the [`spec_of`]
 /// registry: it is dispatched DIRECTLY by the coordinator's presence hop and is NEVER seen by
 /// `classify` or the dispatch-arm match (the migration source builds + sends it itself, and the
 /// owner shard's drain loop answers it in `run_remote` BEFORE any keyed dispatch). `spec_of`
@@ -2551,21 +2541,6 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: true,
         },
-        // -- INTERNAL cross-shard PUBSUB-introspection gather verb (SERVER_PUSH.md #20 /
-        // COORDINATOR.md #107). `__ICPUBSUB <subcommand> [args]` returns a shard's LOCAL
-        // introspection partial. AlwaysHome (no routable key); CLIENT-UNREACHABLE ([`check`] does
-        // not know it); only the coordinator issues it.
-        // Arity Min(2) (token + subcommand; NUMSUB carries channels after). It is handled by the
-        // coordinator's run_remote pub/sub branch, NOT a `dispatch_inner` arm. --
-        b"__ICPUBSUB" => &CommandSpec {
-            name: b"__ICPUBSUB",
-            arity: Min(2),
-            class: AlwaysHome,
-            key_spec: NoKeys,
-            denyoom: false,
-            control: false,
-            is_write: false,
-        },
         _ => return None,
     };
     Some(spec)
@@ -2581,7 +2556,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
 /// and refuse to route ANY keyed op. Surfacing the real table from this single-source registry
 /// fixes that without touching the data path.
 ///
-/// The internal cross-shard verbs (`__ICPUBLISH`, `__ICSPUBLISH`, `__ICPUBSUB`) are EXCLUDED: they
+/// The internal cross-shard verbs (`__ICPUBLISH`, `__ICSPUBLISH`) are EXCLUDED: they
 /// are client-unreachable ([`check`]), so they must
 /// not appear in the public command table a client builds its routing from. Every other registry
 /// entry is included. The list is asserted to match the registry (minus the internal verbs) by

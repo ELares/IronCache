@@ -30,7 +30,6 @@
 
 use crate::keyspace_events::{self, Feed};
 use crate::locks::{self, Held, LockSet};
-use crate::pubsub::Listeners;
 use crate::serve::{
     PORTION, ShardState, ShardStoreImpl, Turn, shard_env, shard_pubsub, shard_state, shard_store,
 };
@@ -996,18 +995,6 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     // hot cross-shard keyed / whole-keyspace path off the async state machine; only the save path is
     // async. A stray `__ICSAVE` reaching here would fall through to the keyed dispatcher, which
     // defensively refuses a mis-routed internal verb -- but `run_shard_work` intercepts it first.
-
-    // INTERNAL `__ICPUBSUB <subcommand> [args]` (SERVER_PUSH.md #20): the cross-shard
-    // PUBSUB-introspection gather. Like `__ICPUBLISH` it touches ONLY the per-shard SUBSCRIPTION
-    // table (read-only) and produces NO counter deltas (introspection is not a keyed write), so it
-    // is handled BEFORE any store borrow. It returns THIS shard's local partial (channels with a
-    // local sub / per-channel local counts / local patterns); the home core MERGES the partials.
-    if crate::serve::ascii_upper(request.command()) == ironcache_server::ICPUBSUB {
-        return ShardReply {
-            value: run_local_pubsub(request),
-            deltas: CounterDeltas::default(),
-        };
-    }
 
     // INTERNAL `__ICEXISTS <key>` (HA-6 online slot migration on a MULTI-SHARD node,
     // COORDINATOR.md #107): the cross-shard PRESENCE query. The migration SOURCE shard's ASK
@@ -2139,175 +2126,6 @@ fn publish_count(value: &Value) -> i64 {
         Value::Integer(n) => *n,
         _ => 0,
     }
-}
-
-/// Run an `__ICPUBSUB <subcommand> [args]` PUBSUB-introspection PARTIAL against THIS shard's
-/// LOCAL subscription table and return the shard's contribution as a [`Value`] (SERVER_PUSH.md
-/// #20). The home core MERGES the per-shard partials (see [`fan_out_pubsub`]); the wire
-/// shape of each partial is chosen so the merge is a simple union / sum / union-count:
-///
-/// - `CHANNELS [pat]` -> a [`Value::Array`] of this shard's channel names that have >= 1 LOCAL
-///   subscriber (glob-filtered by `pat` if present). Home UNIONS + dedups.
-/// - `NUMSUB [ch ...]` -> a FLAT [`Value::Array`] `[ch1, n1, ch2, n2, ...]` of this shard's LOCAL
-///   per-channel subscriber counts, in the REQUESTED order (a channel with no local sub -> 0).
-///   Home SUMS the counts per channel position.
-/// - `NUMPAT` -> a [`Value::Array`] of this shard's LOCAL pattern names (with >= 1 subscriber).
-///   Home UNIONS them and COUNTS the DISTINCT total (the same pattern on two shards is ONE).
-///
-/// It borrows the per-shard subscription table briefly (read-only) and returns before any
-/// `.await` (the drain loop's no-borrow-across-await contract). A malformed `__ICPUBSUB` (no
-/// subcommand) contributes an empty array (the home merge surfaces the client-side error; the
-/// coordinator only issues it well-formed, validated client-side).
-#[must_use]
-pub fn run_local_pubsub(request: &Request) -> Value {
-    let Some(sub) = request.args.get(1) else {
-        return Value::Array(Some(Vec::new()));
-    };
-    let words = &request.args[2..];
-    let names = |listeners: &Listeners, pattern: Option<&[u8]>| -> Vec<Value> {
-        let names = listeners.names(pattern);
-        names.into_iter().map(Value::bulk).collect()
-    };
-    // One [name, local count] pair per requested channel, in the requested order.
-    let counts = |listeners: &Listeners| -> Vec<Value> {
-        let of = |name: &bytes::Bytes| {
-            let count = Value::Integer(listeners.count(name));
-            [Value::bulk(name.clone()), count]
-        };
-        words.iter().flat_map(of).collect()
-    };
-    let pattern = words.first().map(bytes::Bytes::as_ref);
-    let table = shard_pubsub();
-    let table = table.borrow();
-    let part = match crate::serve::ascii_upper(sub.as_ref()).as_slice() {
-        b"CHANNELS" => names(&table.channels, pattern),
-        b"NUMSUB" => counts(&table.channels),
-        b"NUMPAT" => names(&table.patterns, None),
-        // The same for sharded channels (#410).
-        b"SHARDCHANNELS" => names(&table.shard_channels, pattern),
-        b"SHARDNUMSUB" => counts(&table.shard_channels),
-        // An unknown subcommand never reaches the coordinator (the serve layer validates it
-        // before fanning out); contribute an empty array defensively.
-        _ => Vec::new(),
-    };
-    Value::Array(Some(part))
-}
-
-/// Fan a `PUBSUB <subcommand> [args]` introspection request out to EVERY shard's LOCAL
-/// subscription table and MERGE the per-shard partials into the Redis-shaped reply
-/// (SERVER_PUSH.md #20 / COORDINATOR.md #107). Modeled on [`fan_out_all`]: subscription
-/// state is per-shard (a channel may have subscribers on several shards), so introspection must
-/// gather from every core. It broadcasts the SAME internal `__ICPUBSUB <subcommand> [args]`
-/// request (built from `request.args[1..]`) to every shard.
-///
-/// The HOME shard's partial runs LOCALLY + SYNCHRONOUSLY via [`run_local_pubsub`] (no
-/// self-channel hop, exactly like `fan_out_all`'s `local` closure); every OTHER shard runs it in
-/// its [`run_remote`] `__ICPUBSUB` branch. The home core then MERGES per subcommand:
-///
-/// - CHANNELS: UNION + dedup the per-shard channel-name arrays -> array of bulk strings.
-/// - NUMSUB: SUM the per-shard `[ch, n]` pairs per channel, preserving the REQUESTED order ->
-///   flat `[ch1, n1, ch2, n2, ...]` array.
-/// - NUMPAT: UNION the per-shard pattern-name arrays + COUNT the distinct total -> integer.
-///
-/// A shard whose drain loop is gone (send error / cancelled oneshot, only at shutdown / a shard
-/// panic) contributes an empty partial (it had no subscribers to report), so a degraded shard
-/// never hangs the introspection. The `local` closure returns before any `.await`, so NO RefCell
-/// borrow of the home shard's table is held across the awaits (the no-borrow-across-await
-/// contract).
-pub async fn fan_out_pubsub(
-    ctx: &ServerContext,
-    inbox: &Inbox,
-    request: &Request,
-    home: usize,
-) -> Value {
-    // The broadcast request: the internal verb + the original subcommand and its args.
-    let mut args: Vec<bytes::Bytes> = Vec::with_capacity(request.args.len());
-    args.push(bytes::Bytes::from_static(ironcache_server::ICPUBSUB));
-    args.extend(request.args[1..].iter().cloned());
-    let ic_request = Request { args };
-
-    // `db` is irrelevant to introspection (channels are a single cross-DB namespace this pass);
-    // pass 0 for envelope symmetry with the other fan-outs.
-    let replies = fan_out_all(ctx, inbox, &ic_request, 0, home, || ShardReply {
-        value: run_local_pubsub(&ic_request),
-        deltas: CounterDeltas::default(),
-    })
-    .await;
-
-    // The subcommand drives the merge (the serve layer already validated it is one of the three).
-    match crate::serve::ascii_upper(request.args.get(1).map_or(&b""[..], bytes::Bytes::as_ref))
-        .as_slice()
-    {
-        // NUMSUB and the sharded SHARDNUMSUB (#410) both SUM per channel across shards.
-        b"NUMSUB" | b"SHARDNUMSUB" => merge_pubsub_numsub(&request.args[2..], &replies),
-        b"NUMPAT" => merge_pubsub_numpat(replies),
-        // CHANNELS and the sharded SHARDCHANNELS (#410) both UNION+dedup across shards (the
-        // fall-through); any other token cannot reach here post-validation.
-        _ => merge_pubsub_channels(replies),
-    }
-}
-
-/// MERGE the per-shard `PUBSUB CHANNELS` partials: UNION + DEDUP the per-shard channel-name
-/// arrays into one array of bulk strings (a channel may have subscribers on more than one shard,
-/// so the same name can appear in two partials -> dedup). Order is irrelevant (Redis gives none).
-fn merge_pubsub_channels(replies: Vec<(usize, ShardReply)>) -> Value {
-    let mut seen: std::collections::HashSet<bytes::Bytes> = std::collections::HashSet::new();
-    let mut out: Vec<Value> = Vec::new();
-    for (_, r) in replies {
-        if let Value::Array(Some(items)) = r.value {
-            for item in items {
-                if let Value::BulkString(Some(name)) = item {
-                    if seen.insert(name.clone()) {
-                        out.push(Value::bulk(name));
-                    }
-                }
-            }
-        }
-    }
-    Value::Array(Some(out))
-}
-
-/// MERGE the per-shard `PUBSUB NUMSUB` partials: each partial is a flat `[ch, n, ch, n, ...]`
-/// array in the SAME requested order, so the home SUMS the counts position by position and emits
-/// the flat `[ch1, sum1, ch2, sum2, ...]` reply in the requested order. `requested` is the
-/// original channel list (the source of truth for order + names); a channel with no subscriber on
-/// any shard sums to 0. A shard-unavailable empty partial contributes 0 to every channel.
-fn merge_pubsub_numsub(requested: &[bytes::Bytes], replies: &[(usize, ShardReply)]) -> Value {
-    let mut totals: Vec<i64> = vec![0; requested.len()];
-    for (_, r) in replies {
-        if let Value::Array(Some(items)) = &r.value {
-            // The partial is [ch0, n0, ch1, n1, ...]; the counts sit at odd indices, aligned to
-            // `requested` by position (run_local_pubsub built it in the requested order).
-            for (pos, total) in totals.iter_mut().enumerate() {
-                if let Some(Value::Integer(n)) = items.get(pos * 2 + 1) {
-                    *total = total.saturating_add(*n);
-                }
-            }
-        }
-    }
-    let mut flat: Vec<Value> = Vec::with_capacity(requested.len() * 2);
-    for (ch, total) in requested.iter().zip(totals) {
-        flat.push(Value::bulk(ch.clone()));
-        flat.push(Value::Integer(total));
-    }
-    Value::Array(Some(flat))
-}
-
-/// MERGE the per-shard `PUBSUB NUMPAT` partials: UNION the per-shard pattern-name arrays and
-/// COUNT the DISTINCT total (the same pattern subscribed on two shards is ONE pattern, NOT two),
-/// returning a [`Value::Integer`]. A shard-unavailable empty partial contributes no pattern.
-fn merge_pubsub_numpat(replies: Vec<(usize, ShardReply)>) -> Value {
-    let mut seen: std::collections::HashSet<bytes::Bytes> = std::collections::HashSet::new();
-    for (_, r) in replies {
-        if let Value::Array(Some(items)) = r.value {
-            for item in items {
-                if let Value::BulkString(Some(name)) = item {
-                    seen.insert(name);
-                }
-            }
-        }
-    }
-    Value::Integer(i64::try_from(seen.len()).unwrap_or(i64::MAX))
 }
 
 /// A [`ShardReply`] carrying the cross-shard unavailable error (the owning shard's drain

@@ -24,7 +24,7 @@ use ironcache_server::{
     Allowance, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, tracking,
 };
 use ironcache_storage::Store;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -39,6 +39,38 @@ pub(crate) struct Shards<'a> {
     pub(crate) inbox: &'a Inbox,
     /// The database the client has selected.
     pub(crate) db: u32,
+}
+
+/// The keys that a command names, or the channels. A client can name the same one any number of times, but nothing has to
+/// be done more than once for it.
+pub(crate) struct Keys {
+    /// Each of them once, in the order in which they come up first.
+    pub(crate) different: Vec<Bytes>,
+    /// For each time that the command names one, where that is in `different`.
+    pub(crate) mentions: Vec<usize>,
+}
+
+impl Keys {
+    pub(crate) fn of(keys: &[Bytes]) -> Self {
+        let mut different = Vec::new();
+        let mut places = HashMap::new();
+        let mentions = keys.iter().map(|key| {
+            *places.entry(key).or_insert_with(|| {
+                different.push(key.clone());
+                different.len() - 1
+            })
+        });
+        let mentions = mentions.collect();
+        Keys {
+            different,
+            mentions,
+        }
+    }
+
+    /// `known` is what there is about each of the different ones. This is the same for each mention.
+    pub(crate) fn for_each_mention<'a, T>(&self, known: &'a [T]) -> impl Iterator<Item = &'a T> {
+        self.mentions.iter().map(|&place| &known[place])
+    }
 }
 
 /// What a shard has to work with.
@@ -337,5 +369,20 @@ pub(crate) fn command<'a>(
         args: std::iter::once(name.into())
             .chain(args.into_iter().cloned())
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_there_once_however_often_it_is_named() {
+        let of = |names: &[&'static str]| names.iter().map(|name| Bytes::from(*name)).collect();
+        let named: Vec<Bytes> = of(&["b", "a", "b", "", "a", "b"]);
+        let keys = Keys::of(&named);
+        assert_eq!(keys.different, <Vec<Bytes>>::from_iter(of(&["b", "a", ""])));
+        let known: Vec<&i32> = keys.for_each_mention(&[1, 2, 3]).collect();
+        assert_eq!(known, [&1, &2, &1, &3, &2, &1]);
     }
 }

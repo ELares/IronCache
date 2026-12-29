@@ -34,7 +34,7 @@
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
 use crate::cmd_util::{ascii_upper, count_distinct, look_at, parse_f64, parse_i64, pick_random};
-use crate::replies::{Allowance, Values};
+use crate::replies::{Allowance, Values, length_as_bulk};
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -650,13 +650,14 @@ pub fn cmd_hincrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: 
 /// `|count|`). WITHVALUES interleaves each field with its value. A missing key is nil
 /// (no count) or an empty array (with count). `seed` is the random seed the dispatch
 /// layer drew from the Env RNG (ADR-0003: the store/handler read no RNG; randomness
-/// enters through the determinism seam).
+/// enters through the determinism seam). `allowance` is for what comes up more than once.
 pub fn cmd_hrandfield<S: Store>(
     store: &mut S,
     db: u32,
     seed: u64,
     now: UnixMillis,
     req: &Request,
+    allowance: &Allowance,
 ) -> Value {
     // HRANDFIELD key | HRANDFIELD key count | HRANDFIELD key count WITHVALUES.
     if req.args.len() < 2 || req.args.len() > 4 {
@@ -685,7 +686,7 @@ pub fn cmd_hrandfield<S: Store>(
     // 4 args for WITHVALUES, so a count is always present here.
 
     read_hash(store, db, now, &req.args[1], |hash| {
-        hrandfield_reply(hash, count, with_values, seed)
+        hrandfield_reply(hash, count, with_values, seed, allowance)
     })
 }
 
@@ -698,6 +699,7 @@ fn hrandfield_reply(
     count: Option<i64>,
     with_values: bool,
     seed: u64,
+    allowance: &Allowance,
 ) -> Value {
     let places = hash.places();
     let len = places.as_ref().map_or(hash.len(), Vec::len);
@@ -705,12 +707,14 @@ fn hrandfield_reply(
         let place = places.as_ref().map_or(pick, |places| places[pick]);
         hash.hash?.field_at(place)
     };
-    let size = |pick| {
-        field_at(pick).map_or(0, |(field, value)| {
-            field.len() + if with_values { value.len() } else { 0 }
-        })
+    let size = |pick| match field_at(pick) {
+        Some((field, value)) if with_values => {
+            length_as_bulk(field.len()) + length_as_bulk(value.len())
+        }
+        Some((field, _)) => length_as_bulk(field.len()),
+        None => 0,
     };
-    let picks = match pick_random(count, len, seed, size) {
+    let picks = match pick_random(count, len, seed, size, allowance) {
         Ok(picks) => picks,
         Err(error) => return Value::error(error),
     };
@@ -1317,6 +1321,17 @@ mod tests {
 
     const NOW: UnixMillis = UnixMillis(0);
     const SEED: u64 = 0xABCD_1234_5678_9EF0;
+
+    /// The reply may be as long as it gets.
+    fn cmd_hrandfield(
+        store: &mut TestStore,
+        db: u32,
+        seed: u64,
+        now: UnixMillis,
+        req: &Request,
+    ) -> Value {
+        super::cmd_hrandfield(store, db, seed, now, req, &Allowance::new(0))
+    }
 
     fn err_line(v: &Value) -> String {
         match v {
