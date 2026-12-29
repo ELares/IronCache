@@ -2,12 +2,12 @@
 //! The commands that name several keys and do the same with each (COORDINATOR.md #107), when the keys are
 //! not all on one shard.
 //!
-//! For some of them every key is a matter of its own ([`fan_out_multikey`]). Each shard gets the command
-//! for the keys that it has, all of them at the same time, and the replies are put together here:
+//! For some of them every key is a matter of its own. All shards work at the same time, each on the keys that
+//! it has, and the replies are put together here:
 //!
-//! - `MGET`: the values, back in the order of the client's keys.
-//! - `MSET`: `+OK`.
-//! - `DEL`, `EXISTS`, `UNLINK` and `TOUCH`: the sum.
+//! - `MGET` ([`get_all`]): the values, back in the order of the client's keys.
+//! - The others ([`fan_out_multikey`]): each shard gets the same command for its keys. The reply to `MSET` is
+//!   `+OK`, and that to `DEL`, `EXISTS`, `UNLINK` and `TOUCH` the sum.
 //!
 //! If one of the shards answers with an error, so does the command: a value that could not be read must
 //! not look like a key that does not exist.
@@ -27,78 +27,24 @@ use ironcache_env::Clock;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_list::parse_mpop_args;
-use ironcache_server::cmd_string::{SetAll, set_pairs};
+use ironcache_server::cmd_string::{SetAll, set_pairs, strings};
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{Layout, ProtoVersion, Request, UnixMillis, Value, parse_block};
+use ironcache_server::{Allowance, Layout, ProtoVersion, Request, UnixMillis, Value, parse_block};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-/// One key's routing fact: its OWNER shard and its ORIGINAL position in the command's key
-/// list (the index used to place its reply back in the requested order, MGET's invariant).
-struct KeyAt {
-    /// The shard that owns this key.
-    shard: usize,
-    /// The key's 0-based position among the command's KEYS (not its arg index): for MGET
-    /// `MGET k0 k1 k2` these are 0,1,2, i.e. the output-array slot the value belongs in.
-    pos: usize,
-}
-
-/// Group a command's keys by OWNER shard, building one per-shard sub-[`Request`] of the
-/// keys that shard owns AND recording each key's ORIGINAL position so the caller can map
-/// each shard's reply back to the requested order (COORDINATOR.md #107, Stage 2a).
-///
-/// `verb` is the command token (`b"MGET"` / `b"DEL"` / ...); `keys` are the command's
-/// keys in their ORIGINAL order (already extracted by the caller, typically
-/// `req.args[1..]`). Returns:
-/// - `subreqs`: one `(shard, Request)` per shard that owns at least one key, each request
-///   being `[verb, that shard's keys in their original relative order...]`. A shard owning
-///   no key is absent (so [`coordinator::fan_out_split`] does not contact it).
-/// - `positions`: for each `(shard, _)` in `subreqs` (SAME order), the ORIGINAL positions
-///   of that shard's keys, in the SAME order they appear in the sub-request. So
-///   `positions[i][j]` is the original position of the j-th key in `subreqs[i]`'s request.
-///
-/// Determinism: the per-shard key order is preserved as the keys' original RELATIVE order
-/// (a stable bucketing), so the sub-request and its `positions` stay in lockstep.
-fn group_by_owner(
-    verb: &[u8],
-    keys: &[bytes::Bytes],
-    layout: Layout,
-) -> (Vec<(usize, Request)>, Vec<Vec<usize>>) {
-    // Bucket each key into its owner shard, preserving original position. Using a Vec of
-    // (shard, pos) then a stable partition keeps the per-shard key order = original order.
-    let placed: Vec<KeyAt> = keys
-        .iter()
-        .enumerate()
-        .map(|(pos, k)| KeyAt {
-            shard: layout.shard_of(k),
-            pos,
-        })
-        .collect();
-
-    // Collect the DISTINCT participating shards in first-seen order (deterministic).
-    let mut shard_order: Vec<usize> = Vec::new();
-    for p in &placed {
-        if !shard_order.contains(&p.shard) {
-            shard_order.push(p.shard);
-        }
+/// The command `verb` for each shard that has any of `keys`, with those that it has. They keep their order.
+fn group_by_owner(verb: &[u8], keys: &[Bytes], layout: Layout) -> Vec<(usize, Request)> {
+    let mut by_shard: BTreeMap<usize, Vec<Bytes>> = BTreeMap::new();
+    for key in keys {
+        let args = by_shard.entry(layout.shard_of(key));
+        let args = args.or_insert_with(|| vec![Bytes::copy_from_slice(verb)]);
+        args.push(key.clone());
     }
-
-    let mut subreqs: Vec<(usize, Request)> = Vec::with_capacity(shard_order.len());
-    let mut positions: Vec<Vec<usize>> = Vec::with_capacity(shard_order.len());
-    for &shard in &shard_order {
-        // The sub-request: the verb + this shard's keys, in original relative order.
-        let mut args: Vec<bytes::Bytes> = Vec::new();
-        args.push(bytes::Bytes::copy_from_slice(verb));
-        let mut pos_for_shard: Vec<usize> = Vec::new();
-        for p in &placed {
-            if p.shard == shard {
-                args.push(keys[p.pos].clone());
-                pos_for_shard.push(p.pos);
-            }
-        }
-        subreqs.push((shard, Request { args }));
-        positions.push(pos_for_shard);
-    }
-    (subreqs, positions)
+    let by_shard = by_shard.into_iter();
+    by_shard
+        .map(|(shard, args)| (shard, Request { args }))
+        .collect()
 }
 
 /// Group MSET's (key, value) PAIRS by `owner(key)`, building one per-shard sub-`MSET` of
@@ -134,47 +80,37 @@ fn group_pairs_by_owner(pairs: &[bytes::Bytes], layout: Layout) -> Vec<(usize, R
     subreqs
 }
 
-/// Reassemble per-shard sub-`MGET` array replies into ONE array of length `num_keys`,
-/// placing each returned value back at its key's ORIGINAL position (NOT shard order) --
-/// the order-preservation invariant the MGET fan-out exists to uphold (COORDINATOR.md
-/// #107, Stage 2a).
+/// `MGET`. Each shard copies the values that it has ([`strings`]), and here they get back into the order of the client's
+/// keys. All of them count together, so what the client gets is never more than it may, whatever shards that comes from.
 ///
-/// `replies` are the `(shard, ShardReply)` pairs from [`coordinator::fan_out_split`];
-/// `positions[i]` are the original positions of `subreqs[i]`'s keys (SAME order). The error
-/// of a shard is the answer: a Null would say that the key does not exist.
-#[must_use]
-fn reassemble_mget(
-    num_keys: usize,
-    subreqs: &[(usize, Request)],
-    positions: &[Vec<usize>],
-    replies: Vec<(usize, ShardReply)>,
-) -> Value {
-    if let Some(error) = coordinator::first_error(&replies) {
-        return Value::error(error);
+/// Without one of the shards this is an error: a nil would say that there is no such key.
+pub(crate) async fn get_all(shards: Shards<'_>, request: &Request) -> Result<Value, ErrorReply> {
+    let keys = &request.args[1..];
+    let mut by_shard: BTreeMap<usize, (Vec<usize>, Vec<Bytes>)> = BTreeMap::new();
+    for (place, key) in keys.iter().enumerate() {
+        let (places, keys) = by_shard.entry(shards.owner(key)).or_default();
+        places.push(place);
+        keys.push(key.clone());
     }
-    let mut out: Vec<Value> = vec![Value::Null; num_keys];
-
-    for (shard, reply) in replies {
-        // Find this shard's index in subreqs to recover its key positions. fan_out_split
-        // returns each shard at most once, so the first match is the one.
-        let Some(idx) = subreqs.iter().position(|(s, _)| *s == shard) else {
-            continue; // a shard not in subreqs cannot occur, but ignore defensively.
+    let allowance = Arc::new(Allowance::of(shards.ctx));
+    let mut places = Vec::with_capacity(by_shard.len());
+    let work = by_shard.into_iter().map(|(shard, (of_keys, keys))| {
+        places.push(of_keys);
+        let touches = LockSet::of_keys(&keys, Access::Read);
+        let allowance = Arc::clone(&allowance);
+        let copy = move |here: &mut Here<'_>| {
+            strings(here.store, here.db, here.now, &keys, &allowance).finish()
         };
-        let pos_list = &positions[idx];
-        if let Value::Array(Some(values)) = reply.value {
-            // Place each returned value back at its key's ORIGINAL position. The sub-reply
-            // is in the sub-request's key order, which equals pos_list's order, so the
-            // j-th value belongs at pos_list[j].
-            for (j, v) in values.into_iter().enumerate() {
-                if let Some(&orig) = pos_list.get(j) {
-                    if orig < out.len() {
-                        out[orig] = v;
-                    }
-                }
-            }
+        (shard, touches, copy)
+    });
+    let copies = shards.on_each(work).await?;
+    let mut values = vec![Value::Null; keys.len()];
+    for (places, copies) in places.into_iter().zip(copies) {
+        for (place, copy) in places.into_iter().zip(copies?) {
+            values[place] = copy;
         }
     }
-    Value::Array(Some(out))
+    Ok(Value::Array(Some(values)))
 }
 
 /// SUM per-shard Integer sub-replies into one Integer (DEL / EXISTS / UNLINK / TOUCH), or
@@ -207,9 +143,9 @@ fn merge_mset(replies: &[(usize, ShardReply)]) -> Value {
     coordinator::first_error(replies).map_or_else(Value::ok, Value::error)
 }
 
-/// The home-core SCATTER-GATHER for a SHARD-SPANNING multi-key command (one of the SIX:
-/// MGET / MSET / DEL / EXISTS / UNLINK / TOUCH), encoding the reassembled [`Value`] into
-/// `out` with the home connection's `proto` (COORDINATOR.md #107, Stage 2a).
+/// The home-core SCATTER-GATHER for a SHARD-SPANNING multi-key command (MSET / DEL / EXISTS /
+/// UNLINK / TOUCH), encoding the reassembled [`Value`] into `out` with the home connection's
+/// `proto` (COORDINATOR.md #107, Stage 2a).
 ///
 /// The home shard's subset runs LOCALLY + SYNCHRONOUSLY via [`coordinator::run_local_keyed`]
 /// (the `local` closure); every other participating shard runs its subset via its drain
@@ -217,7 +153,7 @@ fn merge_mset(replies: &[(usize, ShardReply)]) -> Value {
 /// [`coordinator::fan_out_split`] gathers the `(shard, reply)` pairs, then the per-command
 /// reassembly runs. The keys are extracted directly here (`req.args[1..]`, or the strided
 /// keys for MSET) -- the caller (the serve loop) has already classified this as a SPANNING
-/// KeyedMulti command, so the args are well-formed for these six.
+/// KeyedMulti command, so the args are well-formed for these five.
 ///
 /// `cmd_upper` is the uppercased command token (the serve loop computed it for routing).
 /// Each argument is a distinct orthogonal seam the fan-out threads through (mirroring the
@@ -237,17 +173,6 @@ pub async fn fan_out_multikey(
     let layout = ctx.layout();
 
     let merged = match cmd_upper {
-        b"MGET" => {
-            // Keys are args[1..]; one sub-MGET per owning shard, reassembled to original order.
-            let keys = &request.args[1..];
-            let (subreqs, positions) = group_by_owner(b"MGET", keys, layout);
-            let replies =
-                coordinator::fan_out_split(ctx, inbox, home, db, clone_subreqs(&subreqs), |r| {
-                    coordinator::run_local_keyed(inbox, ctx, r, db)
-                })
-                .await;
-            reassemble_mget(keys.len(), &subreqs, &positions, replies)
-        }
         b"MSET" => {
             // Pairs are args[1..]; group by owner(key), one sub-MSET per owning shard.
             let pairs = &request.args[1..];
@@ -261,15 +186,14 @@ pub async fn fan_out_multikey(
         // DEL / EXISTS / UNLINK / TOUCH: keys are args[1..]; one sub-CMD per owning shard,
         // SUM the integer replies.
         b"DEL" | b"EXISTS" | b"UNLINK" | b"TOUCH" => {
-            let keys = &request.args[1..];
-            let (subreqs, _positions) = group_by_owner(cmd_upper, keys, layout);
+            let subreqs = group_by_owner(cmd_upper, &request.args[1..], layout);
             let replies = coordinator::fan_out_split(ctx, inbox, home, db, subreqs, |r| {
                 coordinator::run_local_keyed(inbox, ctx, r, db)
             })
             .await;
             sum_integers(replies)
         }
-        // The serve loop only routes the six supported commands here; any other token is a
+        // The serve loop only routes the five supported commands here; any other token is a
         // routing bug. Reply a well-formed error rather than panicking.
         _ => Value::error(ironcache_protocol::ErrorReply::err(
             "non-fan-out multi-key command",
@@ -359,13 +283,6 @@ pub(crate) async fn pop_from_first(
     Ok(nothing)
 }
 
-/// Clone the per-shard sub-requests (cheap: `Request` is `Vec<Bytes>`, the `Bytes` are
-/// refcounted), so the MGET path can keep the originals for the reassembly position lookup
-/// while handing owned sub-requests to [`coordinator::fan_out_split`].
-fn clone_subreqs(subreqs: &[(usize, Request)]) -> Vec<(usize, Request)> {
-    subreqs.iter().map(|(s, r)| (*s, r.clone())).collect()
-}
-
 /// Encode `value` for `proto` and append to `out` (the home-core encode; mirrors the serve
 /// loop / coordinator / whole_keyspace encode). Encoding stays on the home core with the
 /// home proto.
@@ -393,108 +310,18 @@ mod tests {
             .collect()
     }
 
-    fn bulk(s: &str) -> Value {
-        Value::bulk(s.as_bytes().to_vec())
-    }
-
     #[test]
-    fn group_by_owner_partitions_keys_and_records_positions() {
-        // Over n shards, keys are bucketed to their owner and each sub-request carries the
-        // keys in original relative order with matching positions.
+    fn each_shard_gets_the_command_for_its_own_keys() {
         let layout = Layout::ranges(4);
-        let keys = bytes(&[b"a", b"b", b"c", b"d", b"e"]);
-        let (subreqs, positions) = group_by_owner(b"MGET", &keys, layout);
-        // Every original key appears exactly once across the sub-requests, and the verb
-        // leads each sub-request.
-        let mut seen_positions: Vec<usize> = Vec::new();
-        for ((shard, req), pos_list) in subreqs.iter().zip(positions.iter()) {
-            assert_eq!(req.args[0].as_ref(), b"MGET", "verb leads sub-request");
-            assert_eq!(req.args.len() - 1, pos_list.len(), "keys match positions");
-            for (j, &orig) in pos_list.iter().enumerate() {
-                // The j-th key in the sub-request is keys[orig], and orig's owner is shard.
-                assert_eq!(req.args[1 + j], keys[orig]);
-                assert_eq!(layout.shard_of(&keys[orig]), *shard);
-                seen_positions.push(orig);
-            }
+        let keys = bytes(&[b"a", b"b", b"c", b"a", b"{a}2", b"d"]);
+        let mut found = 0;
+        for (shard, request) in group_by_owner(b"DEL", &keys, layout) {
+            assert_eq!(request.args[0].as_ref(), b"DEL");
+            let of_the_shard = keys.iter().filter(|key| layout.shard_of(key) == shard);
+            assert!(request.args[1..].iter().eq(of_the_shard), "{shard}");
+            found += request.args.len() - 1;
         }
-        seen_positions.sort_unstable();
-        assert_eq!(seen_positions, vec![0, 1, 2, 3, 4], "every key placed once");
-    }
-
-    #[test]
-    fn reassemble_mget_restores_original_argument_order_not_shard_order() {
-        // Two shards, keys interleaved: k0->shard A, k1->shard B, k2->shard A. The shard
-        // replies arrive in arbitrary order; the reassembly must place each value at its
-        // ORIGINAL position (k0, k1, k2), NOT grouped by shard.
-        // Build subreqs/positions by hand to control the mapping precisely.
-        let subreqs = vec![
-            (
-                0usize,
-                Request {
-                    args: bytes(&[b"MGET", b"k0", b"k2"]),
-                },
-            ),
-            (
-                1usize,
-                Request {
-                    args: bytes(&[b"MGET", b"k1"]),
-                },
-            ),
-        ];
-        let positions = vec![vec![0usize, 2usize], vec![1usize]];
-        // Shard 0 returns [v0, v2] (its keys in order); shard 1 returns [v1]. Deliver them
-        // OUT of shard order (shard 1 first) to prove order comes from positions, not arrival.
-        let replies = vec![
-            (1usize, reply(Value::Array(Some(vec![bulk("v1")])))),
-            (
-                0usize,
-                reply(Value::Array(Some(vec![bulk("v0"), bulk("v2")]))),
-            ),
-        ];
-        let merged = reassemble_mget(3, &subreqs, &positions, replies);
-        let Value::Array(Some(items)) = merged else {
-            panic!("MGET reassembly must be an array");
-        };
-        assert_eq!(
-            items,
-            vec![bulk("v0"), bulk("v1"), bulk("v2")],
-            "original order"
-        );
-    }
-
-    #[test]
-    fn reassemble_mget_is_an_error_without_one_of_the_shards() {
-        // Shard 0 returns [v0, Null] (k2 absent). Shard 1 is gone, and nobody knows about k1.
-        let subreqs = vec![
-            (
-                0usize,
-                Request {
-                    args: bytes(&[b"MGET", b"k0", b"k2"]),
-                },
-            ),
-            (
-                1usize,
-                Request {
-                    args: bytes(&[b"MGET", b"k1"]),
-                },
-            ),
-        ];
-        let positions = vec![vec![0usize, 2usize], vec![1usize]];
-        let replies = vec![
-            (
-                0usize,
-                reply(Value::Array(Some(vec![bulk("v0"), Value::Null]))),
-            ),
-            (
-                1usize,
-                reply(Value::error(ErrorReply::err(
-                    coordinator::SHARD_UNAVAILABLE_MSG,
-                ))),
-            ),
-        ];
-        let merged = reassemble_mget(3, &subreqs, &positions, replies);
-        let error = ErrorReply::err(coordinator::SHARD_UNAVAILABLE_MSG);
-        assert_eq!(merged, Value::error(error));
+        assert_eq!(found, keys.len());
     }
 
     #[test]

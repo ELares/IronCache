@@ -34,6 +34,7 @@
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
 use crate::cmd_util::{ascii_upper, count_distinct, look_at, parse_f64, parse_i64, pick_random};
+use crate::replies::{Allowance, Values};
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -405,16 +406,24 @@ pub fn cmd_hget<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
 
 /// `HMGET key field [field ...]` -> an array with each field's value or nil per missing
 /// field (a missing KEY yields an array of nils, one per requested field); WRONGTYPE on
-/// a non-hash.
-pub fn cmd_hmget<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+/// a non-hash. The client may name a field any number of times, so the values count towards `allowance`.
+pub fn cmd_hmget<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    req: &Request,
+    allowance: &Allowance,
+) -> Value {
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("hmget"));
     }
+    let fields = &req.args[2..];
     read_hash(store, db, now, &req.args[1], |hash| {
-        let values = req.args[2..]
-            .iter()
-            .map(|field| bulk_or_nil(hash.get(field)));
-        Value::Array(Some(values.collect()))
+        let mut values = Values::new(allowance, fields.len());
+        for field in fields {
+            values.add(hash.get(field));
+        }
+        values.into_reply()
     })
 }
 
@@ -1164,8 +1173,15 @@ fn parse_time_option(
 /// `HGETEX key [EX sec | PX ms | EXAT unix-sec | PXAT unix-ms | PERSIST] FIELDS numfields
 /// field [field ...]` -> an array with each field's value (nil if absent), optionally
 /// adjusting the TTL of the present fields. A bare HGETEX is HMGET; with a TTL option it also
-/// sets/clears the field deadlines. A missing key replies an array of nils.
-pub fn cmd_hgetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+/// sets/clears the field deadlines. A missing key replies an array of nils. As for HMGET, the values count towards
+/// `allowance`, and if they are too much, no deadline changes.
+pub fn cmd_hgetex<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    req: &Request,
+    allowance: &Allowance,
+) -> Value {
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity("hgetex"));
     }
@@ -1190,6 +1206,9 @@ pub fn cmd_hgetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         &[ttl.event(now)],
         || keep(no_values(fields)),
         |hash, _| {
+            if let Err(error) = allowance.check(fields.iter().map(|field| hash.get(field))) {
+                return (Value::error(error), false);
+            }
             let mut changed = false;
             let values = fields.iter().map(|field| {
                 let value = bulk_or_nil(hash.get(field));
@@ -1701,6 +1720,7 @@ mod tests {
             0,
             NOW,
             &req(&[b"HGETEX", b"h", b"FIELDS", b"2", b"a", b"x"]),
+            &Allowance::new(0),
         ) {
             Value::Array(Some(items)) => {
                 assert_eq!(bulk_bytes(&items[0]), Some(b"1".to_vec()));
@@ -1723,6 +1743,7 @@ mod tests {
             0,
             NOW,
             &req(&[b"HGETEX", b"h", b"EX", b"100", b"FIELDS", b"1", b"a"]),
+            &Allowance::new(0),
         );
         assert_eq!(
             ints(&cmd_httl(
@@ -1739,6 +1760,7 @@ mod tests {
             0,
             NOW,
             &req(&[b"HGETEX", b"h", b"PERSIST", b"FIELDS", b"1", b"a"]),
+            &Allowance::new(0),
         );
         assert_eq!(
             ints(&cmd_httl(
@@ -1772,6 +1794,7 @@ mod tests {
             0,
             NOW,
             &req(&[b"HGETEX", b"h2", b"PXAT", b"0", b"FIELDS", b"1", b"b"]),
+            &Allowance::new(0),
         ) {
             Value::Array(Some(items)) => assert_eq!(bulk_bytes(&items[0]), Some(b"2".to_vec())),
             other => panic!("expected array, got {other:?}"),
@@ -1786,6 +1809,7 @@ mod tests {
             0,
             NOW,
             &req(&[b"HGETEX", b"h3", b"FIELDS", b"1", b"EX"]),
+            &Allowance::new(0),
         ) {
             Value::Array(Some(items)) => assert_eq!(bulk_bytes(&items[0]), Some(b"v".to_vec())),
             other => panic!("expected array, got {other:?}"),
@@ -2052,6 +2076,7 @@ mod tests {
             0,
             NOW,
             &req(&[b"HMGET", b"h", b"a", b"missing", b"b"]),
+            &Allowance::new(0),
         );
         match reply {
             Value::Array(Some(items)) => {
@@ -2062,7 +2087,13 @@ mod tests {
             other => panic!("HMGET not an array: {other:?}"),
         }
         // HMGET of a missing KEY -> a nil per requested field.
-        let reply = cmd_hmget(&mut s, 0, NOW, &req(&[b"HMGET", b"nope", b"a", b"b"]));
+        let reply = cmd_hmget(
+            &mut s,
+            0,
+            NOW,
+            &req(&[b"HMGET", b"nope", b"a", b"b"]),
+            &Allowance::new(0),
+        );
         assert_eq!(reply, Value::Array(Some(vec![Value::Null, Value::Null])));
     }
 

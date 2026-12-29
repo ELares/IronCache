@@ -200,7 +200,7 @@ pub(crate) fn exec_transaction<
     // relaxed load + compare as the router, so a transaction that ran with no concurrent ACL change
     // pays nothing here.
     let deauthed = !acl_resolve_if_stale(ctx, state);
-    let allowance = Allowance::new(ctx.runtime.output_buffer_limit());
+    let allowance = Allowance::of(ctx);
     let mut replies = Vec::with_capacity(queued.len());
     for q in &queued {
         // Re-derive the uppercased token per queued command (cheap; the request was

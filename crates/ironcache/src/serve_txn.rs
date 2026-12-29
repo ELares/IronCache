@@ -439,13 +439,13 @@ impl HomeShard<'_> {
             denied.push(error);
         }
         let watched = conn.watch_elsewhere.iter();
-        let allowance = self.allowance();
+        let allowance = Arc::new(Allowance::of(self.ctx));
         let (reply, transacted) = oneshot::channel();
         let work = ShardWork::Transaction {
             watched: watched.map(|(_, entry)| entry.clone()).collect(),
             db: conn.db,
             commands,
-            kept: Some((allowance.clone(), conn.proto)),
+            kept: Some((Arc::clone(&allowance), conn.proto)),
             reply,
         };
         // If the shard is gone, so is the sending end of the reply.
@@ -478,7 +478,7 @@ impl HomeShard<'_> {
         let mut session = Session::open(self.ctx, self.id, self.inbox, parts).await?;
         end_watches(self.store_rc, conn);
         let user_is_gone = !acl_resolve_if_stale(self.ctx, conn);
-        let allowance = self.allowance();
+        let allowance = Arc::new(Allowance::of(self.ctx));
         // They do not arrive in the order of the commands.
         let mut replies = vec![Value::Null; queued.len()];
         let mut collected = Collected::default();
@@ -530,11 +530,6 @@ impl HomeShard<'_> {
         Ok(())
     }
 
-    /// For the replies of a transaction that is about to run.
-    fn allowance(self) -> Allowance {
-        Allowance::new(self.ctx.runtime.output_buffer_limit())
-    }
-
     /// What a transaction needs from each shard: the keys of its commands, and the watched ones.
     fn parts(self, conn: &ConnState, queued: &[Queued]) -> BTreeMap<usize, Part> {
         let mut parts: BTreeMap<usize, Part> = BTreeMap::new();
@@ -565,7 +560,7 @@ impl HomeShard<'_> {
         session: &Session,
         conn: &ConnState,
         collected: &mut Collected,
-        allowance: &Allowance,
+        allowance: &Arc<Allowance>,
         replies: &mut [Value],
     ) {
         let Collected { commands, places } = std::mem::take(collected);
@@ -575,7 +570,7 @@ impl HomeShard<'_> {
             inbox: &session.inbox,
             db: conn.db,
         };
-        let kept = (allowance.clone(), conn.proto);
+        let kept = (Arc::clone(allowance), conn.proto);
         let done = shards.run_all(commands, Some(&kept)).await;
         for (place, reply) in places.into_iter().zip(done) {
             replies[place] = reply;

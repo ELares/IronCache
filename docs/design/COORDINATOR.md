@@ -104,6 +104,8 @@ test `spanning_commands.rs` holds a server with several shards against one with 
   256 KiB of replies, it answers with what it has, and the home core sends the others again
   later (PROTOCOL.md, "A client that sends more than it reads"). How many it sends at once
   depends on how far the shards got the last time, so there is little that is sent in vain.
+- The shards that copy values for one MGET count them together. So these are never more than
+  `output-buffer-limit` allows, on whichever shards the keys are (HARDENING.md).
 - The coordinator hop costs roughly one context switch (~5us) plus channel
   latency per remote shard, and a context switch is more expensive than an io_uring
   op (<4us) [glommio-context-switch-vs-io], so the hop is the dominant cost on

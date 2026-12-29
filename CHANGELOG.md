@@ -255,6 +255,8 @@ these three:
   the range) could stop the server. They are errors now, as in Redis. So could a `SORT` with many
   `GET`s, or one that finds the same large value again and again: what its patterns find may take
   512 MB now.
+- `MGET`, `HMGET` and `HGETEX` return an error if their values are more than `output-buffer-limit`
+  allows. They copied all of them first, and then the connection was closed.
 - The keyspace events of `notify-keyspace-events` are those of Redis for every command. 41 commands
   made none, and some made one although they had changed nothing. `expired` and `evicted` events are
   sent at once.

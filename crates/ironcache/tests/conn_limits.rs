@@ -47,6 +47,7 @@ ironcache::also_with_io_uring!(
     query_buffer_limit_is_config_settable_and_then_closes_a_dribble,
     output_buffer_limit_is_not_about_the_length_of_a_pipeline,
     output_buffer_limit_is_about_all_replies_to_a_transaction,
+    output_buffer_limit_makes_it_an_error_if_many_values_are_too_much,
     defaults_do_not_reject_or_close_legitimate_connections,
 );
 
@@ -411,24 +412,28 @@ fn output_buffer_limit_is_about_all_replies_to_a_transaction() {
         for key in ["a", "b"] {
             assert_eq!(cmd(&mut other, &["SET", key, &value]).await, b"+OK\r\n");
         }
+        let one = format!("${}\r\n{value}\r\n", value.len());
+        let (two, both) = (format!("{one}{one}"), format!("*2\r\n{one}{one}"));
         // The two keys are on two shards, and the client is on one of these. So everything is there, everything is on the
-        // other one, or there is something on each.
-        for (counter, keys) in [
-            ("{a}1", ["a", "a"]),
-            ("{b}2", ["b", "b"]),
-            ("{b}3", ["a", "b"]),
-        ] {
+        // other one, or there is something on each. In the last case each command is about both of them.
+        let cases: [(&str, &[&str], &str); 4] = [
+            ("{a}1", &["GET a", "GET a"], &two),
+            ("{b}2", &["GET b", "GET b"], &two),
+            ("{b}3", &["GET a", "GET b"], &two),
+            ("{b}4", &["MGET a b"], &both),
+        ];
+        for (counter, gets, replies) in cases {
+            let count = |pairs: usize| gets.len() * pairs + 1;
             let commands = |pairs: usize| {
                 let mut commands = encode_args(&["MULTI"]);
-                for _ in 0..pairs {
-                    for key in keys {
-                        commands.extend(encode_args(&["GET", key]));
-                    }
+                for get in gets.repeat(pairs) {
+                    let words: Vec<&str> = get.split(' ').collect();
+                    commands.extend(encode_args(&words));
                 }
                 commands.extend(encode_args(&["INCR", counter]));
                 commands
             };
-            let queued = |pairs: usize| format!("+OK\r\n{}", "+QUEUED\r\n".repeat(2 * pairs + 1));
+            let queued = |pairs: usize| format!("+OK\r\n{}", "+QUEUED\r\n".repeat(count(pairs)));
             for (pairs, is_too_much) in [(5, false), (6, true)] {
                 let mut c = connect_retry(port).await;
                 c.write_all(&commands(pairs)).await.unwrap();
@@ -438,17 +443,16 @@ fn output_buffer_limit_is_about_all_replies_to_a_transaction() {
                 assert_eq!(String::from_utf8(sent).unwrap(), queued);
                 c.write_all(&encode_args(&["EXEC"])).await.unwrap();
                 if is_too_much {
-                    assert_eq!(until_closed(&mut c).await, 0, "{keys:?}");
+                    assert_eq!(until_closed(&mut c).await, 0, "{gets:?}");
                     continue;
                 }
-                let one = format!("${}\r\n{value}\r\n", value.len());
-                let all = format!("*11\r\n{}:1\r\n", one.repeat(10));
+                let all = format!("*{}\r\n{}:1\r\n", count(pairs), replies.repeat(pairs));
                 let mut sent = vec![0; all.len()];
                 let end = tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut sent));
                 end.await.expect("nothing comes any more").unwrap();
                 assert!(
                     sent == all.as_bytes(),
-                    "{keys:?}: these are not the replies"
+                    "{gets:?}: these are not the replies"
                 );
             }
             // There cannot be too much for a client that wants no replies.
@@ -464,13 +468,100 @@ fn output_buffer_limit_is_about_all_replies_to_a_transaction() {
             assert_eq!(cmd(&mut c, &["PING"]).await, b"+PONG\r\n");
 
             let count = cmd(&mut other, &["GET", counter]).await;
-            assert_eq!(count, b"$1\r\n3\r\n", "{keys:?}: not all of them have run");
+            assert_eq!(count, b"$1\r\n3\r\n", "{gets:?}: not all of them have run");
         }
+        // What counts is the limit at its beginning. Nobody could give the client those replies any more.
+        let mut c = connect_retry(port).await;
+        let mut all = encode_args(&["MULTI"]);
+        all.extend(encode_args(&["GET", "a"]).repeat(12));
+        let change = ["CONFIG", "SET", "output-buffer-limit", "0"];
+        all.extend(encode_args(&change));
+        c.write_all(&all).await.unwrap();
+        let queued = format!("+OK\r\n{}", "+QUEUED\r\n".repeat(13));
+        let mut sent = vec![0; queued.len()];
+        c.read_exact(&mut sent).await.unwrap();
+        assert_eq!(String::from_utf8(sent).unwrap(), queued);
+        c.write_all(&encode_args(&["EXEC"])).await.unwrap();
+        assert_eq!(until_closed(&mut c).await, 0);
+
         let info = cmd(&mut other, &["INFO", "stats"]).await;
         let info = String::from_utf8(info).unwrap();
-        let closed = "client_output_buffer_limit_disconnections:3\r\n";
+        let closed = "client_output_buffer_limit_disconnections:5\r\n";
         assert!(info.contains(closed), "{info}");
         drop(other);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// A command can name the same key or field any number of times. If the values are more than the client may have, that is an
+/// error, whichever shards they are on. Nothing has happened then, so the client can go on.
+#[test]
+fn output_buffer_limit_makes_it_an_error_if_many_values_are_too_much() {
+    let (r, local) = rt();
+    local.block_on(&r, async {
+        let port = free_port();
+        let cap: u64 = 1024 * 1024;
+        let server = run_server_with_limits_for_test(port, 2, 0, 0, cap);
+        let mut c = connect_retry(port).await;
+        let value = "y".repeat(100_000);
+        // One of the two is on another shard than the connection.
+        for key in ["a", "b"] {
+            assert_eq!(cmd(&mut c, &["SET", key, &value]).await, b"+OK\r\n");
+            let hash = format!("{{{key}}}h");
+            let set = cmd(&mut c, &["HSET", &hash, "f", &value]).await;
+            assert_eq!(set, b":1\r\n");
+        }
+        let error = format!(
+            "-ERR The values that this command asks for are more than the {cap} bytes that output-buffer-limit allows\r\n"
+        );
+        let one = format!("${}\r\n{value}\r\n", value.len());
+        for (command, names) in [
+            ("MGET", ["a", "a"]),
+            ("MGET", ["b", "b"]),
+            ("MGET", ["a", "b"]),
+            ("HMGET {a}h", ["f", "f"]),
+            ("HMGET {b}h", ["f", "f"]),
+            ("HGETEX {a}h EX 100 FIELDS N", ["f", "f"]),
+            ("HGETEX {b}h EX 100 FIELDS N", ["f", "f"]),
+        ] {
+            let ask = |pairs: usize| {
+                let count = (2 * pairs).to_string();
+                let words = command.replace('N', &count);
+                let words: Vec<&str> = words.split(' ').chain(names.repeat(pairs)).collect();
+                encode_args(&words)
+            };
+            c.write_all(&ask(6)).await.unwrap();
+            let mut sent = vec![0; error.len()];
+            c.read_exact(&mut sent).await.unwrap();
+            assert_eq!(String::from_utf8_lossy(&sent), error, "{command} {names:?}");
+            if let Some(hash) = command.split(' ').nth(1) {
+                let ttl = cmd(&mut c, &["HTTL", hash, "FIELDS", "1", "f"]).await;
+                assert_eq!(ttl, b"*1\r\n:-1\r\n", "{command}");
+            }
+            c.write_all(&ask(5)).await.unwrap();
+            let all = format!("*10\r\n{}", one.repeat(10));
+            let mut sent = vec![0; all.len()];
+            c.read_exact(&mut sent).await.unwrap();
+            assert!(sent == all.as_bytes(), "{command} {names:?}: other values");
+        }
+        // It does not end a transaction either.
+        let get = [&["MGET", "b"][..], &["a"; 10]].concat();
+        let replies = format!("*2\r\n{error}:1\r\n");
+        let commands: [(&[&str], &str); 4] = [
+            (&["MULTI"], "+OK\r\n"),
+            (&get, "+QUEUED\r\n"),
+            (&["INCR", "n"], "+QUEUED\r\n"),
+            (&["EXEC"], &replies),
+        ];
+        for (command, reply) in commands {
+            let sent = cmd(&mut c, command).await;
+            assert_eq!(String::from_utf8_lossy(&sent), reply);
+        }
+        let info = cmd(&mut c, &["INFO", "stats"]).await;
+        let info = String::from_utf8(info).unwrap();
+        let closed = "client_output_buffer_limit_disconnections:0\r\n";
+        assert!(info.contains(closed), "{info}");
+        drop(c);
         server.shutdown_and_join().unwrap();
     });
 }

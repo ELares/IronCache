@@ -1,38 +1,66 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The replies to the commands of a transaction, until the client has got them (TRANSACTIONS.md).
+//! The replies of which a short command can ask for any amount, until the client has got them. While the server puts them
+//! together, they count ([`Allowance`]), so that they never take more memory than `output-buffer-limit` allows.
 //!
-//! Together they are the reply to its `EXEC`. So all commands have run before the client is sent the first one, and how
-//! much memory the replies take until then is up to the client: a short command can have a very long reply.
+//! **A command that returns values by their names**, such as `MGET`: the client can name the same key any number of times.
+//! If the values are too much, the command fails, before they are all copied ([`Values`]).
 //!
-//! - While the commands run, their replies are counted ([`Allowance`]). If they are more than `output-buffer-limit`
-//!   allows, no more of them is kept. All commands run nevertheless, because nothing of a transaction is taken back. Then
-//!   the connection is closed, like that of any client that there is too much for.
-//! - After that, the replies go out in portions ([`Rest`]). What is on its way to the client is not here any more, so that
-//!   they are in memory only once.
+//! **A transaction** (TRANSACTIONS.md): all replies together are the reply to its `EXEC`, so all commands have run before
+//! the client is sent the first one.
+//!
+//! - If the replies are too much, no more of them is kept. All commands run nevertheless, because nothing of a transaction
+//!   is taken back. Then the connection is closed, like that of any client that there is too much for.
+//! - Otherwise they go out in portions ([`Rest`]). What is on its way to the client is not here any more, so that they are
+//!   in memory only once.
 
 use crate::ConnState;
+use crate::dispatch::ServerContext;
 use bytes::Bytes;
 use ironcache_protocol::{
-    ErrorCode, ProtoVersion, Value, encode, encode_bulk_len_prefix, encode_to_vec,
+    ErrorCode, ErrorReply, ProtoVersion, Value, encode, encode_bulk_len_prefix, encode_to_vec,
 };
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// How much memory the replies to the commands of one transaction may take. Every shard that runs a part of it has a clone
-/// of this, and all of them count together.
-#[derive(Debug, Clone)]
+/// How much memory the reply to one command may take, or those to all commands of a transaction together. The shards that
+/// work for it at the same time all count here.
+#[derive(Debug)]
 pub struct Allowance {
     limit: u64,
-    taken: Arc<AtomicU64>,
+    taken: AtomicU64,
 }
 
 impl Allowance {
-    /// `limit` bytes, or as many as it takes if that is 0 (`output-buffer-limit`).
+    /// `limit` bytes, or as many as it takes if that is 0.
     #[must_use]
     pub fn new(limit: u64) -> Self {
         Allowance {
             limit: if limit == 0 { u64::MAX } else { limit },
-            taken: Arc::default(),
+            taken: AtomicU64::new(0),
+        }
+    }
+
+    /// What `output-buffer-limit` says now.
+    #[must_use]
+    pub fn of(ctx: &ServerContext) -> Self {
+        Allowance::new(ctx.runtime.output_buffer_limit())
+    }
+
+    /// Count `bytes` more. Returns whether all of it together is still allowed.
+    fn count(&self, bytes: u64) -> bool {
+        let before = self.taken.fetch_add(bytes, Ordering::Relaxed);
+        before.saturating_add(bytes) <= self.limit
+    }
+
+    /// Whether a command may have `values` in its reply (`None`: a nil). This is for one that has to know before it changes
+    /// anything. They count, but they are not copied.
+    pub(crate) fn check<'v>(
+        &self,
+        values: impl Iterator<Item = Option<&'v [u8]>>,
+    ) -> Result<(), ErrorReply> {
+        if self.count(values.map(length_of).sum()) {
+            Ok(())
+        } else {
+            Err(ErrorReply::values_too_long(self.limit))
         }
     }
 
@@ -52,12 +80,10 @@ impl Allowance {
             // A reply with many values in it takes much less memory like this.
             _ => Value::Encoded(encode_to_vec(&reply, proto).into_boxed_slice().into()),
         };
-        let bytes = size(&reply) as u64;
-        let before = self.taken.fetch_add(bytes, Ordering::Relaxed);
-        if before.saturating_add(bytes) > self.limit {
-            Value::Null
-        } else {
+        if self.count(size(&reply) as u64) {
             reply
+        } else {
+            Value::Null
         }
     }
 
@@ -87,6 +113,81 @@ fn size(reply: &Value) -> usize {
         Value::Encoded(data) | Value::BulkString(Some(data)) => data.len(),
         _ => 0,
     }
+}
+
+/// Values that a command copies for its reply. They count at the same time, and once there is too much, there are none any
+/// more.
+#[derive(Debug)]
+pub struct Values<'a> {
+    allowance: &'a Allowance,
+    copies: Vec<Value>,
+    /// How many bytes the allowance has not been told of yet.
+    untold: u64,
+    is_too_much: bool,
+}
+
+impl<'a> Values<'a> {
+    /// So many bytes are counted at once, because the values can be very many short ones. All shards together copy that
+    /// much more at most than is allowed.
+    const AT_ONCE: u64 = 64 * 1024;
+
+    /// There will be `count` of them.
+    #[must_use]
+    pub fn new(allowance: &'a Allowance, count: usize) -> Self {
+        Values {
+            allowance,
+            copies: Vec::with_capacity(count),
+            untold: 0,
+            is_too_much: false,
+        }
+    }
+
+    /// Add a copy of `value`, or a nil if there is none.
+    pub fn add(&mut self, value: Option<&[u8]>) {
+        self.untold += length_of(value);
+        if self.untold >= Self::AT_ONCE {
+            self.tell();
+        }
+        if !self.is_too_much {
+            let copy = value.map(Bytes::copy_from_slice);
+            self.copies.push(copy.map_or(Value::Null, Value::bulk));
+        }
+    }
+
+    fn tell(&mut self) {
+        if !self.allowance.count(std::mem::take(&mut self.untold)) {
+            self.is_too_much = true;
+            self.copies = Vec::new();
+        }
+    }
+
+    /// All of them, in the order in which they were added, or the error that the client gets if they are too much.
+    pub fn finish(mut self) -> Result<Vec<Value>, ErrorReply> {
+        self.tell();
+        if self.is_too_much {
+            Err(ErrorReply::values_too_long(self.allowance.limit))
+        } else {
+            Ok(self.copies)
+        }
+    }
+
+    /// The same as the reply to a command.
+    #[must_use]
+    pub fn into_reply(self) -> Value {
+        self.finish()
+            .map_or_else(Value::error, |values| Value::Array(Some(values)))
+    }
+}
+
+/// How many bytes `value` is in a reply, or a nil if there is none.
+fn length_of(value: Option<&[u8]>) -> u64 {
+    let Some(value) = value else {
+        return b"$-1\r\n".len() as u64;
+    };
+    let length = value.len() as u64;
+    let digits = length.checked_ilog10().unwrap_or(0) + 1;
+    // `$<length>`, the value itself, and the end of both lines.
+    1 + u64::from(digits) + 2 + length + 2
 }
 
 /// What a client has not been sent yet of the replies to its transaction.
@@ -188,7 +289,6 @@ impl Rest {
 mod tests {
     use super::*;
     use ProtoVersion::{Resp2, Resp3};
-    use ironcache_protocol::ErrorReply;
 
     fn text(length: usize) -> Value {
         Value::bulk(vec![b'x'; length])
@@ -241,8 +341,8 @@ mod tests {
     #[test]
     fn what_several_shards_keep_counts_together() {
         let mut conn = ConnState::new(1, Resp2, false, String::new(), String::new());
-        let here = Allowance::new(10);
-        let there = here.clone();
+        let allowance = Allowance::new(10);
+        let (here, there) = (&allowance, &allowance);
         assert_eq!(here.keep(text(6), Resp2), text(6));
         // One of these takes no more memory than its command has.
         assert_eq!(there.keep(Value::ok(), Resp2), Value::ok());
@@ -259,6 +359,68 @@ mod tests {
         assert_eq!(reply, Value::Encoded(Bytes::new()));
         assert!(conn.rest.is_too_much() && conn.rest.is_empty());
         assert_eq!(conn.rest.bytes(), 12);
+    }
+
+    /// `None` is a nil. What there is at the end is `Err` if it was too much.
+    fn copies_of(
+        allowance: &Allowance,
+        values: &[Option<&[u8]>],
+    ) -> Result<Vec<Value>, ErrorReply> {
+        let mut copies = Values::new(allowance, values.len());
+        for value in values {
+            copies.add(*value);
+        }
+        copies.finish()
+    }
+
+    /// What counts is what the client gets. One byte less, and there is no reply.
+    #[test]
+    fn values_count_as_much_as_they_are_in_the_reply() {
+        for length in [0, 1, 9, 10, 99, 100, 1000, 70_000] {
+            let value = vec![b'x'; length];
+            let values: [Option<&[u8]>; 4] = [Some(&value), None, Some(b"abc"), Some(&value)];
+            let expected = vec![
+                text(length),
+                Value::Null,
+                Value::bulk_str("abc"),
+                text(length),
+            ];
+            let each = expected
+                .iter()
+                .map(|value| encode_to_vec(value, Resp2).len());
+            let bytes = each.sum::<usize>() as u64;
+            for limit in [0, bytes, bytes + 1] {
+                let allowance = Allowance::new(limit);
+                assert_eq!(allowance.check(values.into_iter()), Ok(()));
+                let allowance = Allowance::new(limit);
+                let copies = copies_of(&allowance, &values);
+                assert!(copies == Ok(expected.clone()), "{length}, {limit}");
+            }
+            let too_much = ErrorReply::values_too_long(bytes - 1);
+            let allowance = || Allowance::new(bytes - 1);
+            assert_eq!(allowance().check(values.into_iter()), Err(too_much.clone()));
+            let copies = copies_of(&allowance(), &values);
+            assert!(copies == Err(too_much), "{length}");
+        }
+    }
+
+    /// Neither the ones that this shard has copied already, nor any more of them.
+    #[test]
+    fn once_there_is_too_much_no_values_are_kept() {
+        let value = vec![b'x'; 40_000];
+        let allowance = Allowance::new(100_000);
+        let mut shards = [Values::new(&allowance, 9), Values::new(&allowance, 9)];
+        for (shard, copied) in [(0, 1), (1, 1), (0, 2), (1, 0)] {
+            shards[shard].add(Some(&value));
+            assert_eq!(shards[shard].copies.len(), copied);
+        }
+        let [here, mut there] = shards;
+        there.add(None);
+        assert!(there.copies.is_empty());
+        // This one hears of it at the end.
+        let too_much = ErrorReply::values_too_long(100_000);
+        assert!(here.finish() == Err(too_much.clone()));
+        assert_eq!(there.into_reply(), Value::error(too_much));
     }
 
     #[test]

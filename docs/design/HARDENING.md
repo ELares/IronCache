@@ -52,9 +52,12 @@ Each limit is a config knob (#85) with a safe default and a defined failure mode
   which is less than a portion. The replies to the commands of a transaction are one
   reply: the client gets none of them before all have run. So they count together
   while it runs (TRANSACTIONS.md, "The replies").
-  Exceeding it CLOSES the connection with the oversized buffer dropped unsent. `0`
-  disables it. Runtime-settable via `CONFIG SET output-buffer-limit`. The messages of
-  channels are no replies and have a limit of their own (SERVER_PUSH.md).
+  `MGET`, `HMGET` and `HGETEX` count their values while they copy them. If these are
+  more than the cap allows, the reply is an error, and the connection stays open.
+  Exceeding it in any other way CLOSES the connection with the oversized buffer
+  dropped unsent. `0` disables it. Runtime-settable via `CONFIG SET
+  output-buffer-limit`. The messages of channels are no replies and have a limit of
+  their own (SERVER_PUSH.md).
 - **No nesting:** a request is one array of strings, in RESP3 as well. Anything else in it is
   an error, so there is nothing that could be nested too deeply.
 - **Line length cap:** 64 KiB, as in Redis, for a bare inline line and for the

@@ -8,9 +8,9 @@
 //! group-by-owner -> fan_out_split -> per-shard sub-request (home LOCAL + remote drain) ->
 //! reassemble -> home-core encode.
 //!
-//! Stage 2a fans out exactly SIX commands when their keys SPAN shards: MGET, MSET, DEL,
-//! EXISTS, UNLINK, TOUCH. The order-preservation regression guard for MGET (the reassembly
-//! restores ORIGINAL argument order, not shard order) is the headline test here.
+//! That is how MSET, DEL, EXISTS, UNLINK and TOUCH run when their keys SPAN shards. For an MGET
+//! each shard copies the values that it has. The order-preservation regression guard for MGET (the
+//! values come back in the ORIGINAL order of the keys, not in shard order) is the headline test here.
 
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::test_ports::free_port;
