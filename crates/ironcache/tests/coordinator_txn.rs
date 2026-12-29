@@ -207,6 +207,12 @@ fn watch_notices_a_change_on_any_shard() {
                     assert_eq!(client.transaction(&sets).await, "*-1");
                     assert_eq!(client.ask(format!("GET {key}")).await, "$theirs");
 
+                    // To watch it once more does not make that good.
+                    client.ask(format!("WATCH {all}")).await;
+                    other.ask(format!("SET {key} theirs")).await;
+                    assert_eq!(client.ask(format!("WATCH {key} {all}")).await, "+OK");
+                    assert_eq!(client.transaction(&sets).await, "*-1");
+
                     // The same if it is only about this one key, on whichever shard that is.
                     let set = [format!("SET {key} mine")];
                     for (touch, reply) in [(true, "*-1"), (false, "[+OK]")] {

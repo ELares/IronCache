@@ -13,15 +13,28 @@ use std::collections::{HashMap, HashSet};
 /// Each of `keys` once, in the order in which they come up first. No key is copied.
 #[must_use]
 pub fn each_once(keys: &[Bytes]) -> Vec<Bytes> {
+    each_new(keys, std::iter::empty())
+}
+
+/// [`each_once`] of those `keys` that are not `known` yet.
+#[must_use]
+pub fn each_new<'a>(
+    keys: &'a [Bytes],
+    known: impl Iterator<Item = &'a [u8]> + Clone,
+) -> Vec<Bytes> {
     // A few are quicker to compare than to hash.
     if keys.len() <= 8 {
-        let numbered = keys.iter().enumerate();
-        let different = numbered.filter(|&(place, key)| !keys[..place].contains(key));
-        return different.map(|(_, key)| key.clone()).collect();
+        let is_new = |&(place, key): &(usize, &Bytes)| {
+            !keys[..place].contains(key) && known.clone().all(|known| known != key)
+        };
+        let new = keys.iter().enumerate().filter(is_new);
+        return new.map(|(_, key)| key.clone()).collect();
     }
-    let mut known = HashSet::new();
-    let different = keys.iter().filter(|&key| known.insert(key));
-    different.cloned().collect()
+    let mut known: HashSet<&[u8]> = known.collect();
+    keys.iter()
+        .filter(|key| known.insert(key))
+        .cloned()
+        .collect()
 }
 
 /// What is at `key`, for a command that changes nothing. `kind` says what it has to be:
@@ -350,6 +363,20 @@ mod tests {
             assert_eq!(each_once(&keys), different);
             // The same with many.
             assert_eq!(each_once(&vec![keys; 9].concat()), different);
+        }
+    }
+
+    #[test]
+    fn what_is_known_is_not_new() {
+        let keys = [b"b", b"a", b"b", b"c"].map(|key| Bytes::from_static(key));
+        for (known, new) in [
+            ([].as_slice(), ["b", "a", "c"].as_slice()),
+            (&[b"a", b"x", b"a"], &["b", "c"]),
+            (&[b"c", b"a", b"b"], &[]),
+        ] {
+            let known = known.iter().map(|key: &&[u8; 1]| key.as_slice());
+            assert_eq!(each_new(&keys, known.clone()), new);
+            assert_eq!(each_new(&vec![keys.clone(); 3].concat(), known), new);
         }
     }
 

@@ -1978,9 +1978,8 @@ pub trait Watch {
     /// (the key's current version + whether it is present-and-live at `now`). A slot is
     /// created at the current version if the key was never watched; the watcher count is
     /// incremented so a later [`Self::unwatch`] can drop the slot when the last watcher
-    /// leaves. Idempotent per connection in the sense that re-watching the same key adds
-    /// another watcher (Redis allows duplicate WATCH of a key; each pushes its own
-    /// snapshot, and each must be unwatched).
+    /// leaves. Each call adds a watcher, and each needs its [`Self::unwatch`]: a client that
+    /// names a key again does not get here a second time.
     fn watch_snapshot(&mut self, db: u32, key: &[u8], now: UnixMillis) -> WatchEntry;
 
     /// Whether `entry`'s watched key has been MODIFIED since the snapshot (the EXEC

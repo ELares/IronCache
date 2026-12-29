@@ -331,11 +331,10 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// stamps the key's slot, so distinct writes get strictly-increasing versions and a
     /// stale snapshot's version never accidentally re-matches.
     version_clock: u64,
-    /// The FAST-PATH gate for the write-funnel notify: the number of `(db, key)` slots
-    /// currently watched (== `watch_versions.len()`, tracked alongside so the funnel can
-    /// branch on a plain integer with NO hash probe). When `0` (the overwhelming common
-    /// case, no WATCH active) the funnel notify does a single integer check and returns;
-    /// the non-watching hot path pays ~one branch.
+    /// The FAST-PATH gate for the write-funnel notify: how many watches there are (two of the
+    /// same key count twice), so that the funnel can branch on a plain integer with NO hash
+    /// probe. When `0` (the overwhelming common case, no WATCH active) the funnel notify does a
+    /// single integer check and returns; the non-watching hot path pays ~one branch.
     watched_count: usize,
     /// The table where the search for keys to evict goes on (see [`evict`]): table
     /// `hand % slots` of database `hand / slots`.
@@ -1887,10 +1886,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         std::mem::take(&mut self.lazy_expired)
     }
 
-    /// The number of `(db, key)` WATCH slots the store currently tracks (== the
-    /// fast-path `watched_count` flag, PR-10b). Zero when no connection is watching
-    /// anything, in which case the write-funnel notify ([`Self::touch_watch`]) does a
-    /// single integer check and returns with NO hash probe. Test/introspection helper:
+    /// How many watches there are (the fast-path flag `watched_count`): one for each client and
+    /// key. Zero when no connection is watching anything, in which case the write-funnel notify
+    /// ([`Self::touch_watch`]) does a single integer check and returns with NO hash probe.
+    /// Test/introspection helper:
     /// the HOT-PATH test asserts this stays `0` for a connection that never WATCHes, so
     /// the funnel notify provably does no work on the non-watching path. Not a waist
     /// method.

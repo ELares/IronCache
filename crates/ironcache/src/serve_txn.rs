@@ -140,9 +140,9 @@ pub(crate) async fn watch_across_shards(
 ) -> Value {
     let (db, layout) = (conn.db, ctx.layout());
     let mut by_shard: BTreeMap<usize, Vec<Bytes>> = BTreeMap::new();
-    for key in keys {
-        let owner = layout.shard_of(key);
-        by_shard.entry(owner).or_default().push(key.clone());
+    for key in conn.new_to_watch(keys) {
+        let owner = layout.shard_of(&key);
+        by_shard.entry(owner).or_default().push(key);
     }
     let here = by_shard.remove(&home.index).unwrap_or_default();
     let mut asked = Vec::with_capacity(by_shard.len());

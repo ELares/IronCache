@@ -650,9 +650,16 @@ async fn a_shard_hears_when_a_watch_of_its_keys_is_over() {
         }
         watched
     };
-    let watch = watch_across_shards(&ctx, home, &inbox, &mut conn, &keys);
+    let twice = [&keys[..], &keys].concat();
+    let watch = watch_across_shards(&ctx, home, &inbox, &mut conn, &twice);
     let (reply, watched) = tokio::join!(watch, others);
     assert_eq!(reply, ironcache_server::Value::ok());
+    assert_eq!(conn.watch.len() + conn.watch_elsewhere.len(), keys.len());
+
+    // There is nothing new in this one, so nobody is asked, and it does not wait.
+    let again = watch_across_shards(&ctx, home, &inbox, &mut conn, &twice);
+    let reply = tokio::time::timeout(Duration::ZERO, again).await;
+    assert_eq!(reply, Ok(ironcache_server::Value::ok()));
     assert_eq!(conn.watch.len() + conn.watch_elsewhere.len(), keys.len());
 
     end_watches(&shard_store(ctx.databases, "allkeys-lru"), &mut conn);
