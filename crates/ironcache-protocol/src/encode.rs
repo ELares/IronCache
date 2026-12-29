@@ -21,6 +21,7 @@
 //! - `Set` -> array.
 //! - `Push` -> array.
 //! - `BulkError` -> simple error line.
+//! - `Encoded` -> as it is, under both.
 //!
 //! ## Freeze point
 //!
@@ -193,6 +194,7 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
                 encode(out, item, proto);
             }
         }
+        Value::Encoded(bytes) => out.put_slice(bytes),
     }
 }
 
@@ -571,6 +573,18 @@ mod tests {
         assert_eq!(enc(&Value::Null, ProtoVersion::Resp3), b"_\r\n");
         // RESP2 null degrades to the null bulk.
         assert_eq!(enc(&Value::Null, ProtoVersion::Resp2), b"$-1\r\n");
+    }
+
+    #[test]
+    fn what_is_encoded_already_is_sent_as_it_is() {
+        for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+            let map = Value::Map(vec![(Value::bulk_str("a"), Value::Double(1.5))]);
+            let encoded = Value::Encoded(enc(&map, proto).into());
+            assert_eq!(enc(&encoded, proto), enc(&map, proto));
+            // The others around it are encoded as always.
+            let both = |map| Value::Array(Some(vec![Value::Null, map, Value::ok()]));
+            assert_eq!(enc(&both(encoded), proto), enc(&both(map), proto));
+        }
     }
 
     #[test]

@@ -237,6 +237,9 @@ these three:
   stored, the other clients of the shard had to wait meanwhile, and `output-buffer-limit` cut off
   clients that did read. Now they come in portions, and only a single very large reply can get over
   the limit.
+- **The replies to a transaction are in memory only once.** All of them were kept until the last
+  command had run, and then copied into one buffer. Only after that did `output-buffer-limit` count.
+  Now it counts while the transaction runs, on all shards, and the replies go out in portions.
 - `CLIENT KILL` closed the wrong clients: ids were given by each shard for itself, and `TYPE`,
   `USER` and `MAXAGE` were ignored. A killed client is gone at once, and what a `CLIENT PAUSE` had
   held up for it does not run any more. `CLIENT LIST` has all fields of Redis 7.4.

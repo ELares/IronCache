@@ -10,9 +10,12 @@
 //!   ([`HomeShard::run_on_one_shard`]).
 //! - Everything else runs in a [`Session`], which holds locks on the keys for as long as it takes
 //!   ([`HomeShard::run_in_session`]).
+//!
+//! In each of them the replies are kept within an [`Allowance`], until all commands have run. Then
+//! [`answer_exec`] begins to hand them out.
 
 use super::{
-    Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, comes_too_late,
+    PORTION, Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, comes_too_late,
     dispatch_at_home, encode_into, handle_acl_command, handle_publish, handle_pubsub,
     handle_request, info_reply_includes_keyspace, is_cluster_change, is_subscribe_command,
     node_keyspace, redirect_elsewhere, run_spanning, tell_shards, write_guardrail,
@@ -29,13 +32,12 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_util::UpperToken;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    ConnState, ICPUBLISH, ICSPUBLISH, ProtoVersion, Request, Value, acl_resolve_if_stale,
+    Allowance, ConnState, ICPUBLISH, ICSPUBLISH, Request, Rest, Value, acl_resolve_if_stale,
     exec_denies, is_blocking_pop, refuse, route,
 };
 use ironcache_storage::{Watch, WatchEntry};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -231,39 +233,23 @@ struct Collected {
     places: Vec<usize>,
 }
 
-/// The replies to the commands of a transaction. They do not arrive in the order of the commands.
-struct Replies {
-    encoded: Vec<u8>,
-    /// Where in `encoded` the reply to each command is.
-    of: Vec<Range<usize>>,
-}
-
-impl Replies {
-    fn new(commands: usize) -> Self {
-        Replies {
-            encoded: Vec::new(),
-            of: vec![0..0; commands],
-        }
+/// Answer an `EXEC` with `reply`. If that has the replies to the commands of a transaction ([`Allowance::reply_to_exec`]),
+/// only as many of them go into `out` as make a [`PORTION`]. The others stay with the connection ([`Rest`]).
+pub(crate) fn answer_exec(
+    conn: &mut ConnState,
+    state_rc: &RefCell<ShardState>,
+    reply: Value,
+    out: &mut Vec<u8>,
+) {
+    let Value::Array(Some(replies)) = reply else {
+        return encode_into(out, &reply, conn.proto);
+    };
+    conn.rest = Rest::begin(replies, out);
+    let state = state_rc.borrow();
+    for error in conn.rest.errors() {
+        state.counters.on_error(error as usize);
     }
-
-    /// The reply to the command at `place` is what has been added to `encoded` since it ended at `from`.
-    fn added(&mut self, place: usize, from: usize) {
-        self.of[place] = from..self.encoded.len();
-    }
-
-    fn add(&mut self, place: usize, reply: &Value, proto: ProtoVersion) {
-        let from = self.encoded.len();
-        encode_into(&mut self.encoded, reply, proto);
-        self.added(place, from);
-    }
-
-    /// The reply to `EXEC`: an array of them all.
-    fn write(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(format!("*{}\r\n", self.of.len()).as_bytes());
-        for reply in &self.of {
-            out.extend_from_slice(&self.encoded[reply.clone()]);
-        }
-    }
+    conn.rest.put_next(out, PORTION);
 }
 
 impl HomeShard<'_> {
@@ -453,11 +439,13 @@ impl HomeShard<'_> {
             denied.push(error);
         }
         let watched = conn.watch_elsewhere.iter();
+        let allowance = self.allowance();
         let (reply, transacted) = oneshot::channel();
         let work = ShardWork::Transaction {
             watched: watched.map(|(_, entry)| entry.clone()).collect(),
             db: conn.db,
             commands,
+            kept: Some((allowance.clone(), conn.proto)),
             reply,
         };
         // If the shard is gone, so is the sending end of the reply.
@@ -469,7 +457,8 @@ impl HomeShard<'_> {
             Some(error) => Some(Value::error(error)),
             None => replies.next(),
         });
-        encode_into(out, &Value::Array(Some(replies.collect())), conn.proto);
+        let reply = allowance.reply_to_exec(conn, replies.collect());
+        answer_exec(conn, self.state_rc, reply, out);
         Ok(())
     }
 
@@ -489,7 +478,9 @@ impl HomeShard<'_> {
         let mut session = Session::open(self.ctx, self.id, self.inbox, parts).await?;
         end_watches(self.store_rc, conn);
         let user_is_gone = !acl_resolve_if_stale(self.ctx, conn);
-        let mut replies = Replies::new(queued.len());
+        let allowance = self.allowance();
+        // They do not arrive in the order of the commands.
+        let mut replies = vec![Value::Null; queued.len()];
         let mut collected = Collected::default();
         for (place, command) in queued.into_iter().enumerate() {
             let shard = command.shard(self.id);
@@ -499,7 +490,7 @@ impl HomeShard<'_> {
                 place: runs_at,
             } = command;
             if let Some(error) = exec_denies(conn, user_is_gone, &cmd_upper, &request) {
-                replies.add(place, &Value::error(error), conn.proto);
+                replies[place] = Value::error(error);
                 continue;
             }
             if let Some(shard) = shard {
@@ -507,10 +498,10 @@ impl HomeShard<'_> {
                 collected.places.push(place);
                 continue;
             }
-            self.run_collected(&session, conn, &mut collected, &mut replies)
+            self.run_collected(&session, conn, &mut collected, &allowance, &mut replies)
                 .await;
-            let from = replies.encoded.len();
-            let to = &mut replies.encoded;
+            let mut reply = Vec::new();
+            let to = &mut reply;
             if let Place::Spanning(spanning) = runs_at {
                 // This one asks a shard something that no lock stands in the way of. The session only
                 // leads to those that it has locks on.
@@ -528,13 +519,20 @@ impl HomeShard<'_> {
                 }
                 session.inbox.work_for(conn.on_behalf());
             }
-            replies.added(place, from);
+            let reply = Value::Encoded(reply.into_boxed_slice().into());
+            replies[place] = allowance.keep(reply, conn.proto);
         }
-        self.run_collected(&session, conn, &mut collected, &mut replies)
+        self.run_collected(&session, conn, &mut collected, &allowance, &mut replies)
             .await;
         session.end(self.ctx, self.inbox, self.id);
-        replies.write(out);
+        let reply = allowance.reply_to_exec(conn, replies);
+        answer_exec(conn, self.state_rc, reply, out);
         Ok(())
+    }
+
+    /// For the replies of a transaction that is about to run.
+    fn allowance(self) -> Allowance {
+        Allowance::new(self.ctx.runtime.output_buffer_limit())
     }
 
     /// What a transaction needs from each shard: the keys of its commands, and the watched ones.
@@ -567,7 +565,8 @@ impl HomeShard<'_> {
         session: &Session,
         conn: &ConnState,
         collected: &mut Collected,
-        replies: &mut Replies,
+        allowance: &Allowance,
+        replies: &mut [Value],
     ) {
         let Collected { commands, places } = std::mem::take(collected);
         let shards = Shards {
@@ -576,9 +575,10 @@ impl HomeShard<'_> {
             inbox: &session.inbox,
             db: conn.db,
         };
-        let values = shards.run_all(commands).await;
-        for (place, value) in places.into_iter().zip(&values) {
-            replies.add(place, value, conn.proto);
+        let kept = (allowance.clone(), conn.proto);
+        let done = shards.run_all(commands, Some(&kept)).await;
+        for (place, reply) in places.into_iter().zip(done) {
+            replies[place] = reply;
         }
         keyspace_events::publish(self.ctx, self.inbox, self.id.index);
     }

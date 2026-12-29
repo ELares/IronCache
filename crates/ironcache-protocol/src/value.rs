@@ -79,6 +79,8 @@ pub enum Value {
     Set(Vec<Value>),
     /// RESP3 push (`>`); degrades to an array under RESP2.
     Push(Vec<Value>),
+    /// A value that has been encoded already, for the protocol of the client that gets it. It is sent as it is.
+    Encoded(Bytes),
 }
 
 impl Value {

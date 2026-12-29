@@ -78,9 +78,9 @@ single request, this bounds connections and buffers in aggregate.
   one that does not read cannot use up the memory of the node. There are two limits,
   because this can be about two things. Both are settings that `CONFIG SET` can change:
   `output-buffer-limit` (1 GiB) is for replies, which are made in portions, so that only
-  a single very large one can get over it (HARDENING.md), and
-  `pubsub-output-buffer-limit` (32 MiB) is for the messages of channels that the client
-  listens to (SERVER_PUSH.md). In Redis both are part of `client-output-buffer-limit`,
+  a single very large one can get over it, or all those to a transaction (HARDENING.md),
+  and `pubsub-output-buffer-limit` (32 MiB) is for the messages of channels that the
+  client listens to (SERVER_PUSH.md). In Redis both are part of `client-output-buffer-limit`,
   as the hard limits of the classes `normal` (which has none by default) and `pubsub`.
   There are no soft limits here. What a replica may lag behind is bounded in another way
   (REPLICATION.md).

@@ -9,7 +9,7 @@ use crate::command_spec::check;
 use crate::subcommands::{everything, full_name, subcommands_of};
 use core::fmt::Write;
 use ironcache_observe::CmdStat;
-use ironcache_protocol::{ErrorCode, Request, errors_in};
+use ironcache_protocol::{ErrorCode, Request};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -85,7 +85,7 @@ pub fn was_refused(cmd_upper: &[u8], request: &Request, error: &[u8]) -> bool {
         || error.starts_with(b"-ERR Command not allowed inside a transaction")
         || error.ends_with(b" is not allowed in transactions\r\n");
     has_text
-        || errors_in(error).next().is_some_and(means_refused)
+        || ErrorCode::of(error).is_some_and(means_refused)
         || check(cmd_upper, request).is_err()
 }
 

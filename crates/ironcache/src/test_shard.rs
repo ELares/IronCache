@@ -108,7 +108,7 @@ pub(crate) fn run(ctx: &ServerContext, db: u32, command: &str) -> Option<bool> {
     let request = Request {
         args: words.collect(),
     };
-    let replies = run_transaction(ctx, &[], db, &[request], false).ok()?;
+    let replies = run_transaction(ctx, &[], db, &[request], None, false).ok()?;
     Some(!matches!(replies[0], Value::Error(_)))
 }
 

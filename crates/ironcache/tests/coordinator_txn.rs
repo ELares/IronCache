@@ -134,6 +134,56 @@ fn the_replies_come_in_the_order_of_the_commands() {
     });
 }
 
+/// A command has the same reply as on its own, whichever shard it runs on, and whichever protocol the client has.
+#[test]
+fn a_transaction_does_not_change_the_replies() {
+    const COMMANDS: [&str; 14] = [
+        "SET *text some",
+        "GET *text",
+        "GET *nothing",
+        "INCR *text",
+        "HSET *hash a 1",
+        "HGETALL *hash",
+        "SADD *set a",
+        "SMEMBERS *set",
+        "ZADD *scores 1.5 a",
+        "ZSCORE *scores a",
+        "ZRANGE *scores 0 -1 WITHSCORES",
+        "RPUSH *list a b",
+        "LRANGE *list 0 -1",
+        "LMPOP 1 *nothing LEFT",
+    ];
+    run(async {
+        let (server, port) = boot(2);
+        let mut client = Client::connect(port).await;
+        let keys = keys_of_each_shard(2, 1);
+        let [one, other] = keys.as_slice() else {
+            unreachable!()
+        };
+        // The keys that have the same one of these in them are on the same shard.
+        let [one, other] = [one, other].map(|key| {
+            let tag = format!("{{{key}}}");
+            COMMANDS.map(|command| command.replace('*', &tag)).to_vec()
+        });
+        let both = [&one[..], &other[..]].concat();
+        for protocol in ["HELLO 2", "HELLO 3"] {
+            client.ask_well(protocol).await;
+            for commands in [&one, &other, &both] {
+                client.ask_well("FLUSHALL").await;
+                let mut expected = Vec::new();
+                for command in commands {
+                    expected.push(client.ask(command).await);
+                }
+                client.ask_well("FLUSHALL").await;
+                let replies = client.transaction(commands).await;
+                assert_eq!(replies, format!("[{}]", expected.join(" ")));
+            }
+        }
+        drop(client);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
 #[test]
 fn watch_notices_a_change_on_any_shard() {
     run(async {

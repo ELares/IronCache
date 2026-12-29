@@ -44,8 +44,9 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking::{self, OnBehalf, Tracking};
 use ironcache_server::{
-    CommandClass, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, admit, classify,
-    dispatch_remote_keyed, dispatch_remote_whole_keyspace, maybe_hot_swap_policy, room_needed,
+    Allowance, CommandClass, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, admit,
+    classify, dispatch_remote_keyed, dispatch_remote_whole_keyspace, maybe_hot_swap_policy,
+    room_needed,
 };
 use ironcache_storage::{Watch, WatchEntry};
 use ironcache_store::{BeginsWith, ChangedKeys, FollowerId};
@@ -113,6 +114,8 @@ pub enum ShardWork {
         db: u32,
         /// The commands, in order.
         commands: Vec<Request>,
+        /// How to keep their replies until the client gets them, which has this protocol. `None`: somebody needs the values.
+        kept: Option<(Allowance, ProtoVersion)>,
         /// Where to send their replies, in order, or why none of them has run.
         reply: oneshot::Sender<Result<Vec<Value>, Refusal>>,
     },
@@ -739,9 +742,10 @@ pub(crate) fn run_shard_work(
             watched,
             db,
             commands,
+            kept,
             reply,
         } => {
-            let done = run_transaction(ctx, &watched, db, &commands, in_session);
+            let done = run_transaction(ctx, &watched, db, &commands, kept.as_ref(), in_session);
             follow_up();
             let _ = reply.send(done);
             return;
@@ -923,6 +927,7 @@ pub(crate) fn make_room(ctx: &ServerContext, room: u64) -> bool {
 /// Run `commands`, a transaction or a part of one, on this shard, which owns all their keys, with nothing
 /// in between. They all see the same time, like the commands of a transaction that stays on the client's
 /// own shard. They run if they are [`let_in`], and in a session (`in_session`) they have been already.
+/// For `kept` see [`ShardWork::Transaction`].
 ///
 /// The caller has to follow this up ([`follow_up`]).
 pub(crate) fn run_transaction(
@@ -930,6 +935,7 @@ pub(crate) fn run_transaction(
     watched: &[WatchEntry],
     db: u32,
     commands: &[Request],
+    kept: Option<&(Allowance, ProtoVersion)>,
     in_session: bool,
 ) -> Result<Vec<Value>, Refusal> {
     if !in_session {
@@ -943,9 +949,13 @@ pub(crate) fn run_transaction(
         let_in(ctx, touches, room, watched)?;
     }
     let now = UnixMillis(shard_env().borrow().now_unix_millis());
-    let replies = commands
-        .iter()
-        .map(|request| run_keyed_at(ctx, request, db, now, true).value);
+    let replies = commands.iter().map(|request| {
+        let reply = run_keyed_at(ctx, request, db, now, true).value;
+        match kept {
+            Some((allowance, proto)) => allowance.keep(reply, *proto),
+            None => reply,
+        }
+    });
     Ok(replies.collect())
 }
 

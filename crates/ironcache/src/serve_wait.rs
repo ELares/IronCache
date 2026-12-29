@@ -186,6 +186,8 @@ impl<C: Connection> ClientSide<'_, C> {
     ///
     /// A client may send any number of commands before it reads the first reply. So what it sends in the
     /// meantime is taken in. If it does not read at all, `timeout` counts.
+    ///
+    /// The replies to a transaction may take several calls of this ([`ConnState::rest`]).
     pub(crate) async fn send(&mut self, large: LargeValues) -> bool {
         self.input.shrink();
         self.conn.publish();
@@ -198,7 +200,8 @@ impl<C: Connection> ClientSide<'_, C> {
         self.listener.are_sent();
         let (client, env) = (self.client, self.env);
         let bytes = self.out.len() + large.bytes();
-        client.sends(bytes);
+        let rest = self.conn.rest.bytes();
+        client.sends(bytes + rest);
         let touch = || client.touch(env.borrow().now().as_millis());
         // That can become a lot. Whoever looks for the client that takes up the memory has to find it.
         let arrived = Cell::new(0);
@@ -216,7 +219,11 @@ impl<C: Connection> ClientSide<'_, C> {
             arrived: &has_arrived,
         };
         let out = std::mem::take(self.out);
-        let (ctx, wrote_as) = (self.ctx, self.conn.wrote_as.take());
+        let (ctx, wrote_as) = (self.ctx, self.conn.wrote_as);
+        if self.conn.rest.is_empty() {
+            // Now the client hears of everything.
+            self.conn.wrote_as = None;
+        }
         let fate = || wrote_as.map_or(Fate::Kept, |role| ctx.fate_of(role));
         let sent = {
             let mut all = pin!(self.stream.send(out, large, meanwhile));
@@ -256,7 +263,7 @@ impl<C: Connection> ClientSide<'_, C> {
         };
         let Ok(out) = sent else { return false };
         *self.out = out;
-        client.sends(0);
+        client.sends(rest);
         // #527: net output, and net input.
         let counters = &self.state_rc.borrow().counters;
         counters.on_net_output(bytes as u64);

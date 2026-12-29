@@ -407,8 +407,9 @@ indexed below with the file that emits them. Message text is verbatim.
 ### Clients that do not read (`crates/ironcache/src/serve_wait.rs`)
 - WARN `closed a connection, because there was more for its client to read than the setting allows` (fields `client`:
   its address, `bytes`, `limit`, `setting`). `setting` says what this was about:
-  - `output-buffer-limit`: a single command has asked for about that much, or more. How many commands the client sends
-    together makes no difference. -> Ask for less at once (`HSCAN`, `GETRANGE`, or `LRANGE` in steps), or raise the setting.
+  - `output-buffer-limit`: a single command, or all commands of a transaction together, asked for about that much, or more.
+    Apart from that it makes no difference how many commands the client sends at once. What it has sent has run, although
+    it got no reply. -> Ask for less at once (`HSCAN`, `GETRANGE`, or `LRANGE` in steps), or raise the setting.
   - `pubsub-output-buffer-limit`: the messages of channels that the client listens to. -> The client hangs, or it takes
     longer for a message than it takes until the next one comes. It can connect again, but it has missed what was published
     in between. If it does keep up on average, and only large bursts are too much, raise the setting (`CONFIG SET`, it

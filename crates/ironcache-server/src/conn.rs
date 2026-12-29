@@ -8,6 +8,7 @@
 //! see of it is in its [`ClientHandle`].
 
 use crate::acl::{DEFAULT_USER, User};
+use crate::replies::Rest;
 use crate::tracking::{self, OnBehalf, Tracking};
 use bytes::Bytes;
 use ironcache_observe::ClientHandle;
@@ -130,6 +131,9 @@ pub struct ConnState {
     /// A `BGSAVE` in the transaction that is running has asked for a save. The serve loop looks here when
     /// the transaction is over.
     pub save_wanted: bool,
+    /// What the client has not been sent yet of the replies to its last transaction. The serve loop sends that before it
+    /// does anything else for the client.
+    pub rest: Rest,
     /// The channels that the client listens to (`SUBSCRIBE`, SERVER_PUSH.md). These are only the names, so that the
     /// connection knows what to give up in the end. Who has to be told of a message is in a table that each shard has in
     /// the serve layer.
@@ -217,6 +221,7 @@ impl ConnState {
             unwatch_elsewhere: Vec::new(),
             txn_leaves_home: false,
             save_wanted: false,
+            rest: Rest::default(),
             sub_channels: HashSet::new(),
             sub_patterns: HashSet::new(),
             sub_shard_channels: HashSet::new(),

@@ -4,7 +4,7 @@
 //! by-ref GET encoder, which also decides whether a value is sent right out of the store, #515), and
 //! the INFO-keyspace gate.
 
-use super::{ShardState, ShardStoreImpl, encode_into};
+use super::{ShardState, ShardStoreImpl, answer_exec, encode_into};
 use crate::connection::LargeValues;
 use crate::coordinator::Inbox;
 use ironcache_env::{Clock, SystemEnv};
@@ -218,7 +218,11 @@ pub(crate) fn dispatch_at_home(
             registry.reset_stats();
         }
     }
-    encode_into(out, &reply, conn.proto);
+    if cmd_upper == b"EXEC" {
+        answer_exec(conn, state_rc, reply, out);
+    } else {
+        encode_into(out, &reply, conn.proto);
+    }
     conn.should_close
 }
 

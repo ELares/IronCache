@@ -46,6 +46,7 @@ ironcache::also_with_io_uring!(
     query_buffer_limit_closes_a_slow_dribble_multibulk,
     query_buffer_limit_is_config_settable_and_then_closes_a_dribble,
     output_buffer_limit_is_not_about_the_length_of_a_pipeline,
+    output_buffer_limit_is_about_all_replies_to_a_transaction,
     defaults_do_not_reject_or_close_legitimate_connections,
 );
 
@@ -391,6 +392,85 @@ fn output_buffer_limit_is_not_about_the_length_of_a_pipeline() {
         }
         assert_eq!(cmd(&mut c, &["PING"]).await, b"+PONG\r\n");
         drop(c);
+        server.shutdown_and_join().unwrap();
+    });
+}
+
+/// Nobody gets the reply to one command of a transaction before all have run. So these replies count together, on whichever
+/// shards the commands run. If there is too much, all of them run nevertheless, because nothing is ever taken back. An error
+/// would tell the client the opposite, so it gets nothing, as if the server were gone.
+#[test]
+fn output_buffer_limit_is_about_all_replies_to_a_transaction() {
+    let (r, local) = rt();
+    local.block_on(&r, async {
+        let port = free_port();
+        let cap: u64 = 1024 * 1024;
+        let server = run_server_with_limits_for_test(port, 2, 0, 0, cap);
+        let mut other = connect_retry(port).await;
+        let value = "y".repeat(100_000);
+        for key in ["a", "b"] {
+            assert_eq!(cmd(&mut other, &["SET", key, &value]).await, b"+OK\r\n");
+        }
+        // The two keys are on two shards, and the client is on one of these. So everything is there, everything is on the
+        // other one, or there is something on each.
+        for (counter, keys) in [
+            ("{a}1", ["a", "a"]),
+            ("{b}2", ["b", "b"]),
+            ("{b}3", ["a", "b"]),
+        ] {
+            let commands = |pairs: usize| {
+                let mut commands = encode_args(&["MULTI"]);
+                for _ in 0..pairs {
+                    for key in keys {
+                        commands.extend(encode_args(&["GET", key]));
+                    }
+                }
+                commands.extend(encode_args(&["INCR", counter]));
+                commands
+            };
+            let queued = |pairs: usize| format!("+OK\r\n{}", "+QUEUED\r\n".repeat(2 * pairs + 1));
+            for (pairs, is_too_much) in [(5, false), (6, true)] {
+                let mut c = connect_retry(port).await;
+                c.write_all(&commands(pairs)).await.unwrap();
+                let queued = queued(pairs);
+                let mut sent = vec![0; queued.len()];
+                c.read_exact(&mut sent).await.unwrap();
+                assert_eq!(String::from_utf8(sent).unwrap(), queued);
+                c.write_all(&encode_args(&["EXEC"])).await.unwrap();
+                if is_too_much {
+                    assert_eq!(until_closed(&mut c).await, 0, "{keys:?}");
+                    continue;
+                }
+                let one = format!("${}\r\n{value}\r\n", value.len());
+                let all = format!("*11\r\n{}:1\r\n", one.repeat(10));
+                let mut sent = vec![0; all.len()];
+                let end = tokio::time::timeout(Duration::from_secs(20), c.read_exact(&mut sent));
+                end.await.expect("nothing comes any more").unwrap();
+                assert!(
+                    sent == all.as_bytes(),
+                    "{keys:?}: these are not the replies"
+                );
+            }
+            // There cannot be too much for a client that wants no replies.
+            let mut c = connect_retry(port).await;
+            let mut all = encode_args(&["CLIENT", "REPLY", "OFF"]);
+            all.extend(commands(6));
+            all.extend(encode_args(&["EXEC"]));
+            all.extend(encode_args(&["CLIENT", "REPLY", "ON"]));
+            c.write_all(&all).await.unwrap();
+            let mut sent = [0; 5];
+            c.read_exact(&mut sent).await.unwrap();
+            assert_eq!(&sent, b"+OK\r\n");
+            assert_eq!(cmd(&mut c, &["PING"]).await, b"+PONG\r\n");
+
+            let count = cmd(&mut other, &["GET", counter]).await;
+            assert_eq!(count, b"$1\r\n3\r\n", "{keys:?}: not all of them have run");
+        }
+        let info = cmd(&mut other, &["INFO", "stats"]).await;
+        let info = String::from_utf8(info).unwrap();
+        let closed = "client_output_buffer_limit_disconnections:3\r\n";
+        assert!(info.contains(closed), "{info}");
+        drop(other);
         server.shutdown_and_join().unwrap();
     });
 }
