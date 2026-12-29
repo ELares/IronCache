@@ -208,6 +208,8 @@ these three:
 - **Blocking commands notice what happens on other shards.** With 8 shards, 7 of 8 clients in a
   `BLPOP`, `BLMOVE` or `BZPOPMIN` waited for ever, `BLMOVE` lost elements, and some replies were
   sent twice. Whoever waits longest is served first, whichever command brings the element.
+- A client that waits in one of them only keeps its command in memory, with each key once. Before, it
+  kept everything that had come in with the command, and more for each time that it named a key.
 - **A client with `CLIENT TRACKING` hears of every change.** With 8 shards it heard of 8 of 64
   changes, and went on with its old values. Expired and evicted keys, transactions and moved slots
   were not told either.

@@ -418,15 +418,8 @@ async fn read_hlls(shards: Shards<'_>, keys: &[Bytes]) -> Result<Vec<Vec<u8>>, E
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coordinator::{ShardWork, build_inboxes, process_shard_work, run_transaction};
-    use crate::test_shard::on_a_shard;
-    use crate::test_support::context_of;
-    use ironcache_config::Config;
-    use ironcache_runtime::bootstrap::ShardId;
+    use crate::test_shard::{NO_CHANGE, on_a_shard, on_one_shard, on_two_shards, two_shards};
     use ironcache_server::dispatch::ServerContext;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-    use tokio::task::spawn_local;
 
     #[test]
     fn a_key_is_there_once_however_often_it_is_named() {
@@ -438,69 +431,17 @@ mod tests {
         assert_eq!(known, [&1, &2, &1, &3, &2, &1]);
     }
 
-    fn two_shards() -> ServerContext {
-        context_of(Config {
-            shards: 2,
-            ..Config::default()
-        })
-    }
-
-    fn request(command: &str) -> Request {
-        let words = command.split(' ');
-        Request {
-            args: words.map(|word| Bytes::from(word.to_owned())).collect(),
-        }
-    }
-
-    /// The reply to a command if all its keys are on the shard of the client.
-    fn on_one_shard(ctx: &ServerContext, command: &str) -> Value {
-        let replies = run_transaction(ctx, &[], 0, &[request(command)], None, false);
-        replies.unwrap().pop().unwrap()
-    }
-
-    /// The reply to a command if the client is on the first shard. All keys are on the second one, except
-    /// for `b`. (In truth both shards are this thread, and have the same data.) With the reply comes what
-    /// the second shard was asked: for each message, the keys that it was about.
-    ///
-    /// Before it gets message number `at` (they count from 0), somebody sends it the command `change`.
-    async fn on_two_shards(
+    /// The reply to such a command, and what the second shard was asked for it ([`on_two_shards`]).
+    async fn combined(
         ctx: &ServerContext,
         command: &str,
-        (at, change): (usize, &str),
+        change: (usize, &str),
     ) -> (Result<Value, ErrorReply>, Vec<String>) {
-        let (inbox, mut inboxes) = build_inboxes(2);
-        let asked = Rc::new(RefCell::new(Vec::new()));
-        let second_shard = {
-            let (ctx, inbox, asked) = (ctx.clone(), inbox.clone(), Rc::clone(&asked));
-            let (mut messages, change) = (inboxes.remove(1), change.to_owned());
-            spawn_local(async move {
-                while let Some(work) = messages.recv().await {
-                    if asked.borrow().len() == at {
-                        let reply = on_one_shard(&ctx, &change);
-                        assert!(!matches!(reply, Value::Error(_)), "{change}: {reply:?}");
-                    }
-                    let ShardWork::Step(step) = &work else {
-                        panic!("{work:?}");
-                    };
-                    let keys = step.touches.keys().map(String::from_utf8_lossy);
-                    asked.borrow_mut().push(keys.collect::<Vec<_>>().join(" "));
-                    process_shard_work(&ctx, &inbox, 1, work);
-                }
-            })
+        let run = async |shards: Shards<'_>, request: &Request| {
+            combine(shards, &request.args[0], request).await
         };
-        let shards = Shards {
-            ctx,
-            home: ShardId { index: 0, total: 2 },
-            inbox: &inbox,
-            db: 0,
-        };
-        let request = request(command);
-        let reply = combine(shards, &request.args[0], &request).await;
-        second_shard.abort();
-        (reply, asked.take())
+        on_two_shards(ctx, command, change, run).await
     }
-
-    const NO_CHANGE: (usize, &str) = (usize::MAX, "");
 
     /// `command` and then the numbers in this range, all with the score 1 if it is a `ZADD`.
     fn add(command: &str, numbers: std::ops::Range<usize>) -> String {
@@ -597,7 +538,7 @@ mod tests {
                     let looks = ["GET b", "SORT b ALPHA", "ZRANGE b 0 -1 WITHSCORES"];
                     looks.map(|look| on_one_shard(&ctx, look))
                 };
-                let (reply, asked) = on_two_shards(&ctx, command, NO_CHANGE).await;
+                let (reply, asked) = combined(&ctx, command, NO_CHANGE).await;
                 assert_eq!(asked.join(", "), expected, "{command}");
                 let result = (reply.map(sorted), stored());
                 let on_one_shard = sorted(on_one_shard(&ctx, command));
@@ -650,7 +591,7 @@ mod tests {
                 ] {
                     on_one_shard(&ctx, prepare);
                 }
-                let (reply, _) = on_two_shards(&ctx, command, change).await;
+                let (reply, _) = combined(&ctx, command, change).await;
                 assert_eq!(reply, expected.map(Value::Integer), "{command}, {change:?}");
             }
         });

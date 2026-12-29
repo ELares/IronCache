@@ -214,14 +214,13 @@ mod tests {
     use crate::locks::LockSet;
     use crate::shards::{Here, Shards};
     use crate::test_log::begin_log;
-    use crate::test_shard::{Client, on_a_shard, run};
+    use crate::test_shard::{Client, on_a_shard, request, run};
     use crate::test_support::context_of;
-    use bytes::Bytes;
     use ironcache_config::Config;
-    use ironcache_protocol::{ProtoVersion, Request};
+    use ironcache_protocol::ProtoVersion;
     use ironcache_runtime::bootstrap::ShardId;
     use ironcache_server::cmd_keyspace::record_rename;
-    use ironcache_server::{ConnState, ICPUBLISH, ICSPUBLISH, parse_block};
+    use ironcache_server::{ConnState, ICPUBLISH, ICSPUBLISH};
     use std::pin::{Pin, pin};
     use std::task::{Context, Wake, Waker};
     use std::time::Duration;
@@ -535,14 +534,6 @@ mod tests {
         assert!(reply.await.is_ok());
     }
 
-    fn request(command: &str) -> Request {
-        let words = command.split(' ');
-        let args = words.map(|word| Bytes::copy_from_slice(word.as_bytes()));
-        Request {
-            args: args.collect(),
-        }
-    }
-
     /// Whoever gets a reply may do something on another shard at once.
     #[test]
     fn the_events_are_there_before_the_reply() {
@@ -614,7 +605,6 @@ mod tests {
             let (reply, replied) = oneshot::channel();
             let wait = ShardWork::Wait(Box::new(Wait {
                 db: 0,
-                spec: parse_block(b"BLPOP", &pop).unwrap(),
                 client,
                 reply,
             }));

@@ -19,7 +19,7 @@
 //! That is why they all share its [`Status`]. Only who manages to change it goes ahead.
 
 use crate::coordinator::{self, Inbox, ShardWork};
-use crate::locks::{self, Held, LockSet};
+use crate::locks::{self, Access, Held, LockSet};
 use crate::replication;
 use crate::serve::{
     Place, Spanning, add_parts, ascii_upper, is_shard_closed, shard_env, shard_state,
@@ -37,7 +37,8 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking::{self, OnBehalf};
 use ironcache_server::{
     AclResolution, BlockOp, BlockSpec, CommandClass, ConnState, Layout, Request, UnixMillis, User,
-    Value, acl_enforce, block_timeout_reply, room_needed, try_block_op, with_its_own_memory,
+    Value, acl_enforce, block_timeout_reply, parse_block, room_needed, try_block_op,
+    with_its_own_memory,
 };
 use ironcache_storage::{DataType, Store};
 use ironcache_store::ready::{self, Created};
@@ -135,7 +136,7 @@ pub(crate) struct Client {
     status: Arc<Status>,
     /// Where the answer goes. There is room for one, and there is only one.
     answer: mpsc::Sender<Outcome>,
-    /// Its command.
+    /// Its command, in memory of its own.
     request: Request,
     /// Who it is, for those who have their keys tracked.
     on_behalf: OnBehalf,
@@ -146,9 +147,15 @@ pub(crate) struct Client {
 }
 
 impl Client {
+    /// What its command is about. The keys are parts of [`Self::request`], so whoever keeps this keeps
+    /// nothing else of what the client has sent.
+    fn spec(&self) -> Result<BlockSpec, ErrorReply> {
+        parse_block(&ascii_upper(self.request.command()), &self.request)
+    }
+
     /// The reply to a client that gets nothing after all, or why it is disconnected. This looks once more
-    /// at what may have changed since the client began to wait.
-    fn refused(&self, ctx: &ServerContext) -> Option<Outcome> {
+    /// at what may have changed since the client began to wait. `touches` is what its command touches here.
+    fn refused(&self, ctx: &ServerContext, touches: &LockSet) -> Option<Outcome> {
         let mut user = self.user.clone();
         if ctx.acl.generation() != self.user_generation {
             user = match ctx
@@ -160,13 +167,12 @@ impl Client {
             };
         }
         let (cmd_upper, request) = (ascii_upper(self.request.command()), &self.request);
-        let touches = || LockSet::of_all([request]);
         let has_moved = || match &ctx.raft {
             // It has waited, so its slot may be at another node since the router has looked. That one has got
             // what is here, too.
-            Some(_) => replication::check_slots(ctx, &touches()).err(),
+            Some(_) => replication::check_slots(ctx, touches).err(),
             // Slots only move by hand, and the router knows better who may use one meanwhile (`ASKING`).
-            None => replication::check(ctx, touches).err(),
+            None => replication::check(ctx, || touches.clone()).err(),
         };
         let refused = acl_enforce(user.as_deref(), &cmd_upper, request)
             .or_else(|| has_moved().map(Refusal::into_error))
@@ -274,7 +280,6 @@ impl Drop for Waiting {
 #[derive(Debug)]
 pub struct Wait {
     pub(crate) db: u32,
-    pub(crate) spec: BlockSpec,
     pub(crate) client: Arc<Client>,
     pub(crate) reply: oneshot::Sender<Result<Tried, ErrorReply>>,
 }
@@ -294,20 +299,15 @@ impl Wait {
 
     /// Do that on the shard `here`. What this returns sends the reply.
     pub(crate) fn run(self, ctx: &ServerContext, here: ShardId) -> impl FnOnce() + use<> {
-        let Wait {
-            db,
-            spec,
-            client,
-            reply,
-        } = self;
+        let Wait { db, client, reply } = self;
         shard_state().borrow().counters.on_hop_served();
         let tried = coordinator::may_run(ctx, || LockSet::of_all([&client.request]))
             .map_err(Refusal::into_error)
-            .and_then(|()| try_now(ctx, db, &client.request, &spec));
-        let tried = tried.map(|popped| match popped {
-            Some(popped) => Tried::Reply(popped),
-            None => Tried::InLine(line_up(ctx.layout(), here.index, db, &spec, client)),
-        });
+            .and_then(|()| try_now(ctx, db, &client.request, &client.spec()?))
+            .and_then(|popped| match popped {
+                Some(popped) => Ok(Tried::Reply(popped)),
+                None => line_up(ctx.layout(), here.index, db, client).map(Tried::InLine),
+            });
         move || {
             if let Err(Ok(Tried::InLine(place))) = reply.send(tried) {
                 // The connection is gone.
@@ -343,10 +343,8 @@ type Name = (u32, DataType, Bytes);
 
 /// A client in line at this shard.
 struct Waiter {
-    /// The keys it waits for here.
-    names: Vec<Name>,
     db: u32,
-    /// Its command. Of the keys there are only those of this shard, except for a move, which keeps both.
+    /// What its command is about ([`Client::spec`]). Of the keys there are only those of this shard.
     spec: BlockSpec,
     /// What the command touches here.
     touches: LockSet,
@@ -354,6 +352,13 @@ struct Waiter {
 }
 
 impl Waiter {
+    /// What it waits for here.
+    fn names(&self) -> impl Iterator<Item = Name> {
+        let data_type = self.spec.takes_from();
+        let keys = self.spec.keys.iter();
+        keys.map(move |key| (self.db, data_type, key.clone()))
+    }
+
     /// [`try_now`] for this client. Until now, the shard was at work for the one that has brought
     /// something.
     fn try_now(&self, ctx: &ServerContext) -> Result<Option<Value>, ErrorReply> {
@@ -365,7 +370,7 @@ impl Waiter {
 
     /// Whether the element goes to another shard than `here`.
     fn moves_away_from(&self, here: usize, layout: Layout) -> bool {
-        matches!(self.spec.op, BlockOp::Move { .. }) && layout.shard_of(&self.spec.keys[1]) != here
+        matches!(&self.spec.op, BlockOp::Move { to, .. } if layout.shard_of(to) != here)
     }
 }
 
@@ -392,8 +397,16 @@ struct Lines {
 impl Lines {
     fn join(&mut self, waiter: Waiter) -> u64 {
         self.latest += 1;
-        for name in &waiter.names {
-            let line = self.by_name.entry(name.clone()).or_default();
+        for name in waiter.names() {
+            let line = if let Some(line) = self.by_name.get_mut(&name) {
+                line
+            } else {
+                // There may still be a line when this client has left. So its name is not a part of the
+                // client's command: that would keep all of it.
+                let (db, data_type, key) = name;
+                let name = (db, data_type, Bytes::copy_from_slice(&key));
+                self.by_name.entry(name).or_default()
+            };
             line.places.insert(self.latest);
         }
         self.waiting.insert(self.latest, Rc::new(waiter));
@@ -404,11 +417,11 @@ impl Lines {
         let Some(waiter) = self.waiting.remove(&place) else {
             return;
         };
-        for name in &waiter.names {
-            if let Some(line) = self.by_name.get_mut(name) {
+        for name in waiter.names() {
+            if let Some(line) = self.by_name.get_mut(&name) {
                 line.places.remove(&place);
                 if line.places.is_empty() {
-                    self.by_name.remove(name);
+                    self.by_name.remove(&name);
                 }
             }
         }
@@ -480,33 +493,27 @@ pub(crate) fn line_up(
     layout: Layout,
     here: usize,
     db: u32,
-    spec: &BlockSpec,
     client: Arc<Client>,
-) -> u64 {
-    let is_here = |key: &[u8]| layout.shard_of(key) == here;
-    let mut touches = LockSet::default();
-    let cmd_upper = ascii_upper(client.request.command());
-    for (key, access) in locks::keys_of(&cmd_upper, &client.request) {
-        if is_here(key) {
-            touches.add_key(key.clone(), access);
+) -> Result<u64, ErrorReply> {
+    let is_here = |key: &Bytes| layout.shard_of(key) == here;
+    let mut spec = client.spec()?;
+    spec.keys.retain(is_here);
+    // The rest of the keys can be many, and their places would be kept as long as the client waits.
+    spec.keys.shrink_to_fit();
+    let mut touches = LockSet::of_keys(&spec.keys, Access::Write);
+    if let BlockOp::Move { to, .. } = &spec.op {
+        if is_here(to) {
+            touches.add_key(to.clone(), Access::Write);
         }
     }
-    let keys = spec.wait_keys().iter().filter(|key| is_here(key));
-    let names = keys.map(|key| (db, spec.takes_from(), Bytes::copy_from_slice(key)));
-    let names = names.collect();
-    let mut spec = spec.clone();
-    if !matches!(spec.op, BlockOp::Move { .. }) {
-        spec.keys.retain(|key| is_here(key));
-    }
     let waiter = Waiter {
-        names,
         db,
         spec,
         touches,
         client,
     };
     ready::listen(Some(appeared));
-    LINES.with_borrow_mut(|lines| lines.join(waiter))
+    Ok(LINES.with_borrow_mut(|lines| lines.join(waiter)))
 }
 
 /// Take a client out of all the lines of this shard. It may have been taken out already.
@@ -635,7 +642,7 @@ fn serve_line(
             // it keeps its place.
             Err(_) => return false,
         }
-        let outcome = match client.refused(ctx) {
+        let outcome = match client.refused(ctx, &waiter.touches) {
             Some(refused) => refused,
             None if waiter.moves_away_from(here.index, ctx.layout()) => {
                 start_move(ctx, inbox, here, place, waiter);
