@@ -83,6 +83,9 @@ fn sets_of_any_size_are_combined() {
             choices.extend((0..SETS.len()).map(|b| vec![a, b]));
             choices.push(vec![a, (a + 3) % 8, (a + 6) % 8, 6]);
             choices.push(vec![3, 6, a]);
+            // The same key more than once.
+            choices.push(vec![a, (a + 1) % 8, a]);
+            choices.push(vec![6, a, 2, a, 3]);
         }
         for choice in choices {
             let names: Vec<&str> = choice.iter().map(|&n| keys[n].as_str()).collect();
@@ -184,6 +187,9 @@ fn sorted_sets_of_any_size_are_combined() {
         for a in 0..SETS.len() {
             choices.extend((0..SETS.len()).map(|b| vec![a, b]));
             choices.push(vec![a, (a + 3) % 8, (a + 6) % 8, 6]);
+            // The same key more than once.
+            choices.push(vec![a, (a + 1) % 8, a]);
+            choices.push(vec![6, a, 2, a]);
         }
         for (number, choice) in choices.iter().enumerate() {
             let names: Vec<&str> = choice.iter().map(|&n| keys[n].as_str()).collect();
@@ -245,6 +251,70 @@ fn sorted_sets_of_any_size_are_combined() {
             assert!(reply.starts_with("-ERR"), "{command}: {reply}");
         }
         assert_eq!(same_answer(&mut clients, "GET to").await, "$text");
+        drop(clients);
+        for server in [alone, server] {
+            server.shutdown_and_join().unwrap();
+        }
+    });
+}
+
+/// A shard does not send much without having been asked for it, however few members that is. These sets
+/// have only a few, but some of the names are very long.
+#[test]
+fn sets_with_long_names_are_combined() {
+    run(async {
+        let (alone, alone_port) = boot(1);
+        let (server, port) = boot(SHARDS);
+        let mut clients = [
+            Client::connect(alone_port).await,
+            Client::connect(port).await,
+        ];
+        let [one, few, some, many] = &keys_of_each_shard(SHARDS, 1)[..] else {
+            panic!("there is a key for each shard");
+        };
+        let long = |numbers: &[usize]| {
+            let names = numbers.iter().map(|n| n.to_string().repeat(30_000));
+            names.collect::<Vec<_>>()
+        };
+        let numbers: Vec<String> = (0..600).map(|n| n.to_string()).collect();
+        for (kind, has_scores) in [("S", false), ("Z", true)] {
+            for (key, names) in [
+                (one, long(&[3])),
+                (few, long(&[1, 2, 3])),
+                (some, [long(&[2, 3, 4]), vec!["7".to_owned()]].concat()),
+                (many, [long(&[2, 3]), numbers.clone()].concat()),
+            ] {
+                let mut words = vec![format!("{kind}ADD"), key.clone()];
+                for (n, name) in names.iter().enumerate() {
+                    words.extend(has_scores.then(|| n.to_string()));
+                    words.push(name.clone());
+                }
+                let reply = same_answer(&mut clients, &words.join(" ")).await;
+                assert_eq!(reply, format!(":{}", names.len()));
+            }
+            for sources in [
+                format!("{few} {some}"),
+                format!("{some} {many} {few}"),
+                format!("{many} {some} {many}"),
+                format!("{many} {some} {one} {some}"),
+                format!("{one} {few} {some} {many}"),
+            ] {
+                let count = sources.split(' ').count();
+                let mut commands = vec![format!("{kind}INTERCARD {count} {sources}")];
+                for combine in ["INTER", "UNION", "DIFF"] {
+                    if has_scores {
+                        commands.push(format!("Z{combine} {count} {sources} WITHSCORES"));
+                    } else {
+                        commands.push(format!("S{combine}STORE to {sources}"));
+                        commands.push("SORT to ALPHA".to_owned());
+                    }
+                }
+                for command in &commands {
+                    same_answer(&mut clients, command).await;
+                }
+            }
+            same_answer(&mut clients, "FLUSHALL").await;
+        }
         drop(clients);
         for server in [alone, server] {
             server.shutdown_and_join().unwrap();

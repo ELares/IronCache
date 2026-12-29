@@ -683,6 +683,8 @@ fn corpus() -> Vec<Step> {
             "3 sum:most sum:more sum:few",
             "3 sum:set sum:none sum:most",
             "3 sum:few sum:set sum:most",
+            "3 sum:few sum:more sum:few",
+            "3 sum:more sum:few sum:few",
         ] {
             ask(&format!("{command} {sources} WITHSCORES"));
             ask(&format!("{command}STORE sum:to {sources}"));
@@ -703,6 +705,7 @@ fn corpus() -> Vec<Step> {
     }
     ask("ZINTERCARD 3 sum:few sum:set sum:most");
     ask("ZINTERCARD 3 sum:few sum:set sum:most LIMIT 1");
+    ask("ZINTERCARD 3 sum:few sum:most sum:few");
     // The types of the keys come before the options.
     ask("SET sum:text v");
     for wrong in [
@@ -736,6 +739,9 @@ fn corpus() -> Vec<Step> {
     v.push(s(&["GET", "bit:and"], Exact));
     v.push(s(&["BITOP", "XOR", "bit:xor", "bit:a", "bit:b"], Exact));
     v.push(s(&["GET", "bit:xor"], Exact));
+    let twice = ["BITOP", "XOR", "bit:xor", "bit:a", "bit:b", "bit:a"];
+    v.push(s(&twice, Exact));
+    v.push(s(&["GET", "bit:xor"], Exact));
 
     // ----- HYPERLOGLOG -----
     v.push(s(&["PFADD", "hll:1", "a", "b", "c", "d", "e"], Exact));
@@ -744,6 +750,7 @@ fn corpus() -> Vec<Step> {
     v.push(s(&["PFADD", "hll:2", "c", "d", "e", "f", "g"], Exact));
     v.push(s(&["PFMERGE", "hll:m", "hll:1", "hll:2"], Exact));
     v.push(s(&["PFCOUNT", "hll:m"], Exact));
+    v.push(s(&["PFCOUNT", "hll:1", "hll:2", "hll:1"], Exact));
 
     // ----- GENERIC / KEYSPACE -----
     v.push(s(&["SET", "g:1", "v"], Exact));

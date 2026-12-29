@@ -80,6 +80,9 @@ in the kvobj (#111); the bit commands are a view over the existing string bytes.
   a field past the current end grows and zero-fills exactly as SETBIT does
   (above). BITFIELD is an RMW verb (#34) and runs as one atomic command over the
   value.
+- What only reads (BITCOUNT, BITPOS, GETBIT, a BITFIELD with nothing but GETs, the
+  sources of a BITOP) looks at the stored bytes. The first SET or INCRBY of a
+  BITFIELD makes a copy, and that becomes the value if anything in it has changed.
 
 ### Size ceiling
 
@@ -100,11 +103,10 @@ in the kvobj (#111); the bit commands are a view over the existing string bytes.
 
 ## Open questions
 
-- Whether BITFIELD field reads/writes go through a borrowed `Read` view or a
-  scratch copy when the field straddles the SSO-to-raw boundary mid-command
-  (#111 borrow-lifetime contract), measured on the harness (#8).
-- Whether very large BITOP results stream the operation per chunk or materialize
-  both inputs first, decided on the #8 bench against the 512 MB ceiling.
+- Whether SETBIT and BITFIELD should change the stored bytes in place instead of
+  a copy of them (see "Compression interaction"), measured on the harness (#8).
+- Whether BITOP should go through its sources in blocks. If they are on several
+  shards, those send them as a whole at the moment (COORDINATOR.md).
 
 ## Acceptance and test hooks
 

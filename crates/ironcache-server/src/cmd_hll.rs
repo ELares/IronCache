@@ -972,16 +972,16 @@ pub fn cmd_pfdebug<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 /// The shared PFDEBUG lookup: read `key` and validate it is a real HLL. Returns the
 /// object bytes, or the matching error reply (`The specified key does not exist` for a missing
 /// key -- Redis wording; WRONGTYPE for a non-string; `hll_invalid_value` for a bad HLL string).
-fn pfdebug_read_hll<S: Store>(
-    store: &mut S,
+fn pfdebug_read_hll<'s, S: Store>(
+    store: &'s mut S,
     db: u32,
     now: UnixMillis,
     key: &[u8],
-) -> Result<Vec<u8>, Value> {
+) -> Result<&'s [u8], Value> {
     match store.read(db, key, now) {
         Some(v) if v.data_type() == DataType::String => {
             if is_valid_hll(v.as_bytes()) {
-                Ok(v.as_bytes().to_vec())
+                Ok(v.as_bytes())
             } else {
                 Err(Value::error(ErrorReply::hll_invalid_value()))
             }
@@ -1001,7 +1001,7 @@ fn pfdebug_read_hll<S: Store>(
 fn pfdebug_getreg<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
     match pfdebug_read_hll(store, db, now, key) {
         Ok(obj) => {
-            let regs = hll_all_registers(&obj);
+            let regs = hll_all_registers(obj);
             Value::Array(Some(
                 regs.into_iter()
                     .map(|v| Value::Integer(i64::from(v)))
@@ -1017,7 +1017,7 @@ fn pfdebug_getreg<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8])
 fn pfdebug_encoding<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
     match pfdebug_read_hll(store, db, now, key) {
         Ok(obj) => {
-            if is_sparse_encoded(&obj) {
+            if is_sparse_encoded(obj) {
                 Value::simple("sparse")
             } else {
                 Value::simple("dense")

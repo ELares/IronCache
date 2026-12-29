@@ -68,14 +68,18 @@ test `spanning_commands.rs` holds a server with several shards against one with 
   before anything is written. What it moves arrives at its new key before it leaves the old one, so
   it is not lost if it cannot get there. (A snapshot is another matter: every shard makes its own.
   See TRANSACTIONS.md, "What atomicity does not cover".)
-- Without locks, each shard does its part at one moment, but not all of them at the same one. So
-  `SINTER` can see one set before a change and another after it. In a `MULTI` it cannot.
+- Without locks, a shard does what it is asked for at one moment, but not all of them do it at the
+  same one. So `SINTER` can see one set before a change and another after it, and a set can change
+  before its shard is asked about it once more. In a `MULTI` it cannot.
+- A command can name a key any number of times. Its shard hears of it once, and sends it once.
 - Shards only send what can make a difference. All members of a small set go to the home core. Of a
-  large one (more than 512 members) `SINTER` and `SDIFF` first hear nothing but the size, and then
-  ask its shard about the members that are still in question. So a small set and a set of millions
-  on another shard cost one message more, and not a copy of the large one. The result of a union
+  large one (more than 512 members, or 64 KB of names) `SINTER` and `SDIFF` first hear nothing but
+  the size, and then ask its shard about the members that are still in question. So a small set and a
+  set of millions on another shard cost one message more, and not a copy of the large one. `SDIFF`
+  has a large one sent only if it has far fewer members than are in question. The result of a union
   has all members, so there they are all sent. With sorted sets (`ZINTER`, `ZDIFF`) it is the same,
-  and the answer has the scores.
+  and the answer for a `ZINTER` has the scores. No answer takes more memory than the key that it is
+  about.
 - The patterns of a `SORT` can lead to any key, on any shard. With `STORE` it locks all shards for
   reading. Like Redis, it takes no such pattern in cluster mode, unless that has the slot of the
   sorted key.

@@ -36,7 +36,7 @@
 //!
 //! The handlers here are for keys that are all on one shard. When they are not, the coordinator
 //! (COORDINATOR.md) has each shard read or write its own keys with the parts the handlers are made of:
-//! [`read_source`], [`which_are_in`], [`store_parts`].
+//! [`Members`], [`store_parts`].
 //!
 //! [`SetValue`]: ironcache_storage::SetValue
 //! [`OccupiedEntryMut::as_set_mut`]: ironcache_storage::OccupiedEntryMut::as_set_mut
@@ -46,6 +46,7 @@ use crate::cmd_util::{
     ascii_upper, count_distinct, look_at, parse_i64, pick_distinct, pick_random, random_numbers,
 };
 use crate::names::Names;
+use crate::parts::{Members, Most, Part};
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -731,40 +732,56 @@ fn store_result<S: Store>(
 // The parts of these commands for sources that are on several shards (COORDINATOR.md #107).
 // ---------------------------------------------------------------------------
 
-/// What another shard gets to know about a source at first.
-#[derive(Debug, PartialEq, Eq)]
-pub struct SetPart {
-    /// How many members it has.
-    pub count: usize,
-    /// These are the members, if they are not too many.
-    pub members: Option<Names>,
-}
+/// The members of a set.
+impl Members for Names {
+    fn names(&self) -> &Names {
+        self
+    }
 
-/// Look at the source at `key`, and take the members along if they are not more than `most`.
-pub fn read_source<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    key: &[u8],
-    most: usize,
-) -> Result<SetPart, ErrorReply> {
-    let source = look_at(store, db, now, key, ValueRef::as_set)?;
-    let count = source.map_or(0, SetValue::len);
-    let members = (count <= most).then(|| members_of::<S>(SetOp::Union, &[source]));
-    Ok(SetPart { count, members })
-}
+    fn retain(&mut self, mut stays: impl FnMut(&[u8]) -> bool) {
+        let left: Names = self.iter().filter(|name| stays(name)).collect();
+        if left.len() < self.len() {
+            *self = left;
+        }
+    }
 
-/// For each of `names`, whether the source at `key` has it.
-pub fn which_are_in<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    key: &[u8],
-    names: &Names,
-) -> Result<Vec<bool>, ErrorReply> {
-    let source = look_at(store, db, now, key, ValueRef::as_set)?;
-    let is_there = |name: &[u8]| source.is_some_and(|set| set.contains(name));
-    Ok(names.iter().map(is_there).collect())
+    fn read<S: Store>(
+        store: &mut S,
+        db: u32,
+        now: UnixMillis,
+        key: &[u8],
+        most: Most,
+    ) -> Result<Part<Self>, ErrorReply> {
+        let source = look_at(store, db, now, key, ValueRef::as_set)?;
+        let count = source.map_or(0, SetValue::len);
+        let mut members = (count <= most.members).then(|| Names::with_room_for(count));
+        if let (Some(set), Some(names)) = (source, &mut members) {
+            let visited = set.each(&mut |name| {
+                names.push(name);
+                if names.bytes() > most.bytes {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            });
+            if visited.is_break() {
+                members = None;
+            }
+        }
+        Ok(Part { count, members })
+    }
+
+    fn which_are_in<S: Store>(
+        store: &mut S,
+        db: u32,
+        now: UnixMillis,
+        key: &[u8],
+        names: &Names,
+    ) -> Result<Vec<bool>, ErrorReply> {
+        let source = look_at(store, db, now, key, ValueRef::as_set)?;
+        let is_there = |name: &[u8]| source.is_some_and(|set| set.contains(name));
+        Ok(names.iter().map(is_there).collect())
+    }
 }
 
 /// A set of the members in `parts`. One can be there several times.
@@ -1700,7 +1717,7 @@ mod tests {
                 });
                 let parts = keys.iter().map(|key| {
                     let key = key.to_string();
-                    let part = read_source(&mut store, 0, NOW, key.as_bytes(), usize::MAX);
+                    let part = Names::read(&mut store, 0, NOW, key.as_bytes(), Most::ALL);
                     part.unwrap().members.unwrap()
                 });
                 if op == SetOp::Union {
@@ -1751,19 +1768,23 @@ mod tests {
         assert_eq!(cmd_sadd(&mut store, 0, NOW, &request), Value::Integer(3));
         crate::cmd_string::cmd_set(&mut store, 0, NOW, &req(&[b"SET", b"text", b"a"]));
         let names = |names: &[&'static [u8]]| names.iter().copied().collect::<Names>();
-        let mut read = |key: &[u8], most| read_source(&mut store, 0, NOW, key, most);
+        let mut read = |key: &[u8], members, bytes| {
+            Names::read(&mut store, 0, NOW, key, Most { members, bytes })
+        };
         let abc = names(&[b"a", b"b", b"c"]);
-        for (key, most, count, members) in [
-            (&b"set"[..], 3, 3, Some(abc.clone())),
-            (b"set", 2, 3, None),
-            (b"none", 0, 0, Some(Names::default())),
+        for (key, most, bytes, count, members) in [
+            (&b"set"[..], 3, 3, 3, Some(abc.clone())),
+            (b"set", 2, 3, 3, None),
+            (b"set", 3, 2, 3, None),
+            (b"none", 0, 0, 0, Some(Names::default())),
         ] {
-            assert_eq!(read(key, most), Ok(SetPart { count, members }), "{most}");
+            let part = read(key, most, bytes);
+            assert_eq!(part, Ok(Part { count, members }), "{most} {bytes}");
         }
-        assert_eq!(read(b"text", 9), Err(ErrorReply::wrong_type()));
+        assert_eq!(read(b"text", 9, 9), Err(ErrorReply::wrong_type()));
 
         let asked = names(&[b"c", b"x", b"", b"a", b"c"]);
-        let mut which = |key: &[u8]| which_are_in(&mut store, 0, NOW, key, &asked);
+        let mut which = |key: &[u8]| Names::which_are_in(&mut store, 0, NOW, key, &asked);
         assert_eq!(which(b"set"), Ok(vec![true, false, false, true, true]));
         assert_eq!(which(b"none"), Ok(vec![false; 5]));
         assert_eq!(which(b"text"), Err(ErrorReply::wrong_type()));
