@@ -300,7 +300,7 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 | `--from-url` + `--sums-url` | -- | REMOTE tarball + its `SHA256SUMS` URL (#394) |
 | `--to <TAG\|latest>` `--repo <owner/repo>` | repo `ELares/IronCache` | fetch a GitHub release tag |
 | `--target` | `/usr/local/bin/ironcache` | the program to replace, which has to be the one that the unit runs: `systemctl show --property=ExecStart ironcache` says it. The command has to be able to write to its folder, for the `.new`, `.old` and `.lock` beside it. As long as the `.lock` is locked, a second upgrade of the same program is refused |
-| `--unit` | `ironcache` | systemd unit to restart |
+| `--unit` | `ironcache` | systemd unit to restart. The server at `--resp-addr` has to belong to it, or nothing happens: `systemctl status <process_id>` says which unit it has |
 | `--readyz-addr` | `127.0.0.1:9121` | where the server answers for `/readyz`: its `--metrics-addr` |
 | `--resp-addr` | `127.0.0.1:6379` | where the server serves its clients, for the SAVE, and to ask which version runs |
 | `--user` | `default` | the user to log in as, see LOGIN below |
@@ -451,7 +451,8 @@ A unit of your own needs `NotifyAccess=main` and `RuntimeDirectory=ironcache`.
    must not be written to.)
 
    ```sh
-   cp /usr/local/bin/ironcache /usr/local/bin/ironcache.old
+   # If you have to begin again, the old one is not there any more, and its copy has to stay.
+   cmp -s ./ironcache /usr/local/bin/ironcache || cp /usr/local/bin/ironcache /usr/local/bin/ironcache.old
    install -m0755 ./ironcache /usr/local/bin/ironcache.new
    mv /usr/local/bin/ironcache.new /usr/local/bin/ironcache
    ```
@@ -981,9 +982,9 @@ not count, up to ten times the `--save-timeout`: it depends on the data, and goi
 once more. If the server ends while it is loading, that time does count.
 
 The error says what has become of it. If the server was not restarted at all, because systemd has
-refused it or `--unit` is another server's, only the file is put back, and the old server goes on
-with its writes and its save policy. If the old version runs again after the restart, the unit runs
-another file than `--target`; that one is put back as well.
+refused it, only the file is put back, and the old server goes on with its writes and its save
+policy. If the old version runs again after the restart, the unit runs another file than `--target`;
+that one is put back as well.
 
 A node of a Raft cluster that comes from an older release must not go back alone. Opt out there:
 [From an older release](#from-an-older-release-all-nodes-at-once).
@@ -997,7 +998,8 @@ ironcache upgrade --binary /path/to/OLD-ironcache --sha256sums /path/to/SHA256SU
   --allow-same --yes
 ```
 
-or restore the `ironcache.old` slot beside the target and `systemctl restart ironcache`.
+or restore the `ironcache.old` slot beside the target and `systemctl restart ironcache`. That is the last
+program that was different: to install the same version once more leaves it as it is.
 For a persisted node, the working set reloads from the last committed snapshot.
 
 **From this version to one before 2026.1224:** copy the `data_dir` first, when the server is stopped.

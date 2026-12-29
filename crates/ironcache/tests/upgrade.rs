@@ -263,23 +263,19 @@ impl Saver for &Service {
     }
 }
 
+/// This server has the unit `ironcache`.
 impl ServiceManager for &Service {
-    /// This server has the unit `ironcache`, and there is one of another server, `other`.
+    fn has_process(&self, unit: &str, process_id: u32) -> Result<bool, ServiceError> {
+        let own = self.process.borrow().as_ref().map(Child::id);
+        Ok(unit == "ironcache" && own == Some(process_id))
+    }
+
     fn restart(&self, unit: &str) -> Result<(), ServiceError> {
-        match unit {
-            "ironcache" => {
-                self.step("restart");
-                self.stop();
-                self.start();
-                Ok(())
-            }
-            "other" => Ok(()),
-            _ => Err(ServiceError::CommandFailed {
-                tool: "systemctl".to_owned(),
-                status: "5".to_owned(),
-                stderr: format!("Unit {unit}.service not found."),
-            }),
-        }
+        assert_eq!(unit, "ironcache", "nobody wants this one to be restarted");
+        self.step("restart");
+        self.stop();
+        self.start();
+        Ok(())
     }
 }
 
@@ -417,25 +413,19 @@ fn a_signal_does_not_leave_the_server_half_way() {
     }
 }
 
+/// To restart it would stop another server, or start one that somebody has stopped.
 #[test]
-fn a_wrong_unit_does_not_look_like_a_new_version() {
+fn the_unit_of_another_server_is_left_alone() {
     let service = Service::new("unit");
     let new = service.write_version("new", "0.1.0", true);
     let process = service.process_id();
-    for (unit, why) in [
-        // Nothing is wrong with this one, except that the server is another one.
-        ("other", "the same process still answers"),
-        ("missing", "Unit missing.service not found."),
-    ] {
-        let failed = service.upgrade(&new, |args| unit.clone_into(&mut args.unit));
-        let failed = failed.unwrap_err().to_string();
-        assert!(failed.contains(why), "{failed}");
-        let goes_on = "the old server has been running all the time";
-        assert!(failed.contains(goes_on), "{failed}");
-        assert_eq!(service.process_id(), process);
-        assert_eq!(service.version_of("ironcache"), "1.0.0");
-        service.is_as_before();
-    }
+    let refused = service.upgrade(&new, |args| args.unit = "other".to_owned());
+    let refused = refused.unwrap_err().to_string();
+    let why = format!("`systemctl status {process}` says which one that is. Nothing was changed");
+    assert!(refused.ends_with(&why), "{refused}");
+    assert_eq!(service.process_id(), process);
+    assert_eq!(service.version_of("ironcache"), "1.0.0");
+    service.is_as_before();
 }
 
 #[test]

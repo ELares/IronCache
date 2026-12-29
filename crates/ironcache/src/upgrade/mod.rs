@@ -138,6 +138,29 @@ pub enum UpgradeError {
     /// The server does not say who it is, so nobody could say whether the new version runs.
     #[error("the running server does not answer `INFO server`. Nothing was changed: {0}")]
     NoInfo(AskError),
+    /// To restart this unit would not restart the server, but do something else that nobody wants.
+    #[error(
+        "the server at {address} does not belong to the unit {unit}. --unit has to be the one that \
+         runs it, and `systemctl status {process_id}` says which one that is. Nothing was changed"
+    )]
+    OtherUnit {
+        /// Where the server serves its clients.
+        address: String,
+        /// The number of its process.
+        process_id: u32,
+        /// The unit.
+        unit: String,
+    },
+    /// systemd can't be asked, so it could not restart the server either.
+    #[error(
+        "nobody can say whether the server belongs to the unit {unit}. Nothing was changed: {why}"
+    )]
+    NoSystemd {
+        /// The unit.
+        unit: String,
+        /// Why not.
+        why: ServiceError,
+    },
     /// The operator said no.
     #[error("upgrade aborted by the operator at the confirm prompt")]
     Aborted,
@@ -333,7 +356,7 @@ where
     );
     stop.begin([swap::new_path, swap::lock_path].map(|path| path(&args.target)));
     let (staged, versions) = check_programs(&verifier, &resolved, args)?;
-    let before = look_at_the_server(&probe, args)?;
+    let before = look_at_the_server(&probe, &service, args)?;
     ask_the_operator(args, &versions, &before, confirm)?;
 
     if !stop.may_hold_up() {
@@ -451,9 +474,10 @@ fn check_programs<V: Verifier>(
     Ok((staged, Versions { new, installed }))
 }
 
-/// Which server runs, and whether we could see that a new one is well.
-fn look_at_the_server<P: HealthProbe>(
+/// Which server runs, whether we could see that a new one is well, and whether we can restart it.
+fn look_at_the_server<P: HealthProbe, M: ServiceManager>(
     probe: &P,
+    service: &M,
     args: &UpgradeArgs,
 ) -> Result<Running, UpgradeError> {
     let no_readyz = |e: health::ProbeError| UpgradeError::ReadyzPreflight {
@@ -461,7 +485,17 @@ fn look_at_the_server<P: HealthProbe>(
         reason: e.to_string(),
     };
     probe.preflight(&args.readyz_addr).map_err(no_readyz)?;
-    probe.who_runs(&args.server).map_err(UpgradeError::NoInfo)
+    let runs = probe.who_runs(&args.server).map_err(UpgradeError::NoInfo)?;
+    let (unit, process_id) = (args.unit.clone(), runs.process_id());
+    match service.has_process(&unit, process_id) {
+        Ok(true) => Ok(runs),
+        Ok(false) => Err(UpgradeError::OtherUnit {
+            address: args.server.address.clone(),
+            process_id,
+            unit,
+        }),
+        Err(why) => Err(UpgradeError::NoSystemd { unit, why }),
+    }
 }
 
 /// Ask whether to go on, unless `--yes` was given.
@@ -997,6 +1031,17 @@ mod tests {
     }
 
     impl ServiceManager for &Machine {
+        fn has_process(&self, unit: &str, process_id: u32) -> Result<bool, ServiceError> {
+            let (tool, detail) = ("systemctl".to_owned(), "not found".to_owned());
+            if self.may("systemctl").is_err() {
+                return Err(ServiceError::Spawn { tool, detail });
+            }
+            let runs = self.process.borrow().as_ref().map(|(number, _)| *number);
+            assert_eq!(runs, Some(process_id));
+            // There may be another program with the name `systemctl`, which knows only how to restart something.
+            Ok(unit == "ironcache" || self.may("show").is_err())
+        }
+
         fn restart(&self, unit: &str) -> Result<(), ServiceError> {
             let (tool, status) = ("systemctl".to_owned(), "1".to_owned());
             if let Err(stderr) = self.step("restart") {
@@ -1164,6 +1209,10 @@ mod tests {
             ("checksum", "could not check"),
             ("readyz", "there is no /readyz at 127.0.0.1:1"),
             ("info", "does not answer `INFO server`"),
+            (
+                "systemctl",
+                "belongs to the unit ironcache. Nothing was changed: could not run systemctl: not found",
+            ),
             ("confirm", "aborted by the operator"),
         ] {
             let machine = Machine::new("start", fails);
@@ -1179,6 +1228,17 @@ mod tests {
             assert!(!machine.dir.join("ironcache.old").exists());
             assert!(!machine.dir.join("ironcache.new").exists());
         }
+
+        // This unit is another server's, or nobody's.
+        let machine = Machine::new("unit", "");
+        let refused = machine.upgrade(|args| args.unit = "other".to_owned());
+        assert_eq!(
+            refused.unwrap_err().to_string(),
+            "the server at 127.0.0.1:1 does not belong to the unit other. --unit has to be the one \
+             that runs it, and `systemctl status 1` says which one that is. Nothing was changed"
+        );
+        assert_eq!(machine.after(), ": 1.0.0 is installed, 1.0.0 runs");
+        assert_eq!(*machine.asked.borrow(), "", "there is nothing to ask");
 
         // No room for the new program, or no right to put it there.
         let machine = Machine::new("noroom", "");
@@ -1240,6 +1300,15 @@ mod tests {
         machine.asked.borrow_mut().clear();
         machine.upgrade(|args| args.yes = true).unwrap();
         assert_eq!(*machine.asked.borrow(), "", "--yes");
+
+        // If it does not run this time, the last version that was different comes back.
+        let machine = Machine::new("again", "");
+        machine.upgrade(|_| ()).unwrap();
+        machine.broken.set("2.0.0");
+        let failed = machine.upgrade(|args| args.allow_same = true).unwrap_err();
+        assert!(failed.to_string().contains("back and healthy"), "{failed}");
+        assert_eq!(machine.installed("ironcache"), "1.0.0");
+        assert_eq!(machine.installed("ironcache.old"), "1.0.0");
 
         // It may well be another version, but the program does not say so.
         let machine = Machine::new("noversion", "");
@@ -1337,8 +1406,8 @@ mod tests {
         assert!(failed.ends_with(&format!("{why} {gone_on}")), "{failed}");
         assert_eq!(machine.after(), format!("{HELD}, {SAME}"));
 
-        // This unit is another server's.
-        let machine = Machine::new("unit", "");
+        // This unit is another server's, and nobody could know that before.
+        let machine = Machine::new("unit", "show");
         let failed = machine.upgrade(|args| args.unit = "other".to_owned());
         let failed = failed.unwrap_err().to_string();
         assert!(

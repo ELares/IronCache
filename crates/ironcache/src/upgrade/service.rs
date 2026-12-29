@@ -4,6 +4,8 @@
 //!
 //! Whether the new version runs is another question ([`super::health`]): a unit of `Type=simple`, as ours is, counts as
 //! started as soon as there is a process.
+//!
+//! systemd restarts whatever it is told to, so it is asked first whether the server belongs to that unit.
 
 use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
@@ -50,6 +52,14 @@ pub enum ServiceError {
 
 /// How the server process is restarted onto the swapped-in binary.
 pub trait ServiceManager {
+    /// Whether this is a process of `unit`. If it is not, a restart is about another server, or starts one that somebody has
+    /// stopped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ServiceError`] when the manager can't say it.
+    fn has_process(&self, unit: &str, process_id: u32) -> Result<bool, ServiceError>;
+
     /// Restart `unit`, returning once the manager reports the restart was issued/completed.
     ///
     /// # Errors
@@ -73,17 +83,49 @@ impl Default for SystemdManager {
 }
 
 impl ServiceManager for SystemdManager {
+    fn has_process(&self, unit: &str, process_id: u32) -> Result<bool, ServiceError> {
+        let says = self.run(&["show", "--property=MainPID,ControlGroup", unit])?;
+        let property = |name: &str| {
+            let mut lines = says.lines();
+            lines.find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+        };
+        let Some(main) = property("MainPID") else {
+            tracing::warn!(
+                unit,
+                "upgrade: this systemctl does not say which process the unit has, so nobody knows \
+                 whether it is the unit of the server"
+            );
+            return Ok(true);
+        };
+        // The server may see other numbers than we do (`PrivatePIDs=`). It is the first one then.
+        if main == process_id.to_string() || process_id == 1 {
+            return Ok(true);
+        }
+        // The unit may run a script that runs the server.
+        let group = property("ControlGroup").filter(|group| !group.is_empty());
+        let groups = std::fs::read_to_string(format!("/proc/{process_id}/cgroup"));
+        Ok(group.is_some_and(|group| is_in(&groups.unwrap_or_default(), group)))
+    }
+
     fn restart(&self, unit: &str) -> Result<(), ServiceError> {
         // systemd starts a unit only so many times in a while (`StartLimitBurst=`). A new version that has crashed at every
         // start may have used them up, and the old one needs one more. If this fails, so does the next command, and says why.
         let _ = self.run(&["reset-failed", unit]);
-        self.run(&["restart", unit])
+        self.run(&["restart", unit]).map(|_says_nothing| ())
     }
 }
 
+/// Whether a process is in this control `group`, or in one below it. Each unit has a group of its own.
+///
+/// `groups` is what Linux says about the process: a line for each hierarchy, such as `0::/system.slice/cache.service`.
+fn is_in(groups: &str, group: &str) -> bool {
+    let mut paths = groups.lines().filter_map(|line| line.splitn(3, ':').nth(2));
+    paths.any(|path| format!("{path}/").contains(&format!("{group}/")))
+}
+
 impl SystemdManager {
-    /// Run `systemctl` with these words, for [`SYSTEMCTL_TIMEOUT`] at most.
-    fn run(&self, words: &[&str]) -> Result<(), ServiceError> {
+    /// Run `systemctl` with these words, for [`SYSTEMCTL_TIMEOUT`] at most. Returns what it says.
+    fn run(&self, words: &[&str]) -> Result<String, ServiceError> {
         let tool = "systemctl".to_owned();
         let mut command = Command::new(&self.systemctl);
         // Ctrl-C goes to all processes of a group. It is meant for this command, which goes on now ([`super::stop`]), and not
@@ -99,7 +141,7 @@ impl SystemdManager {
             }
         };
         if output.status.success() {
-            return Ok(());
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }
         let code = output.status.code();
         Err(ServiceError::CommandFailed {
@@ -116,21 +158,24 @@ mod tests {
     use std::fs::Permissions;
     use std::os::unix::fs::PermissionsExt as _;
 
-    #[test]
-    fn a_unit_is_restarted_even_if_it_has_crashed_too_often() {
-        let dir = std::env::temp_dir().join(format!("ic-upgrade-systemctl-{}", std::process::id()));
+    /// A folder with a `systemctl` in it that does what this script says. The script can write to the file `asked` there.
+    fn made_up(name: &str, script: &str) -> (PathBuf, SystemdManager) {
+        let dir = format!("ic-upgrade-systemctl-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let asked = dir.join("asked");
-        // It knows only one unit. Its group has the number of its first process.
-        let script = format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\n[ $(ps -o pgid= -p $$) = $$ ] || exit 7\n\
-             [ \"$2\" = cache ] && exit\necho \"Unit $2.service not found.\" >&2\nexit 5\n",
-            asked.display()
-        );
         let systemctl = dir.join("systemctl");
+        let script = format!("#!/bin/sh\nasked='{}/asked'\n{script}", dir.display());
         std::fs::write(&systemctl, script).unwrap();
         std::fs::set_permissions(&systemctl, Permissions::from_mode(0o755)).unwrap();
-        let systemd = SystemdManager { systemctl };
+        (dir, SystemdManager { systemctl })
+    }
+
+    #[test]
+    fn a_unit_is_restarted_even_if_it_has_crashed_too_often() {
+        // It knows only one unit. Its group has the number of its first process.
+        let script = "echo \"$@\" >> \"$asked\"\n[ $(ps -o pgid= -p $$) = $$ ] || exit 7\n\
+             [ \"$2\" = cache ] && exit\necho \"Unit $2.service not found.\" >&2\nexit 5\n";
+        let (dir, systemd) = made_up("restart", script);
         systemd.restart("cache").unwrap();
         let refused = systemd.restart("cash").unwrap_err().to_string();
         assert_eq!(
@@ -138,7 +183,7 @@ mod tests {
             "systemctl failed (status 5): Unit cash.service not found."
         );
         assert_eq!(
-            std::fs::read_to_string(asked).unwrap(),
+            std::fs::read_to_string(dir.join("asked")).unwrap(),
             "reset-failed cache\nrestart cache\nreset-failed cash\nrestart cash\n"
         );
         std::fs::remove_dir_all(&dir).unwrap();
@@ -146,5 +191,70 @@ mod tests {
         // On a machine without systemd.
         let refused = systemd.restart("cache").unwrap_err();
         assert!(matches!(refused, ServiceError::Spawn { .. }), "{refused}");
+    }
+
+    #[test]
+    fn a_process_belongs_to_the_unit_that_has_started_it() {
+        // Linux says in which group this process is, and there it is the group of `script`.
+        let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let own = groups
+            .lines()
+            .next()
+            .and_then(|line| line.splitn(3, ':').nth(2));
+        let script = format!(
+            "[ \"$1 $2\" = 'show --property=MainPID,ControlGroup' ] || exit 7\n\
+             case $3 in\n\
+             cache) echo MainPID=77; echo ControlGroup=/system.slice/cache.service;;\n\
+             script) printf '%s\\n' 'ControlGroup={}' MainPID=77;;\n\
+             stopped) echo MainPID=0; echo ControlGroup=;;\n\
+             other) echo 'no such option';;\n\
+             *) echo 'Access denied' >&2; exit 1;;\n\
+             esac\n",
+            own.unwrap_or_default()
+        );
+        let (dir, systemd) = made_up("show", &script);
+        let this = std::process::id();
+        for (unit, process_id, expected) in [
+            ("cache", 77, true),
+            ("cache", this, false),
+            ("script", this, own.is_some()),
+            // Somebody has started the server by hand.
+            ("stopped", this, false),
+            // It counts the processes itself.
+            ("cache", 1, true),
+            // This one is not from systemd. The server will show whether it was restarted.
+            ("other", 77, true),
+        ] {
+            let has = systemd.has_process(unit, process_id).unwrap();
+            assert_eq!(has, expected, "{unit} {process_id}");
+        }
+        let refused = systemd.has_process("secret", 77).unwrap_err().to_string();
+        assert_eq!(refused, "systemctl failed (status 1): Access denied");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_unit_has_a_group_of_its_own() {
+        for (groups, expected) in [
+            ("0::/system.slice/cache.service\n", true),
+            (
+                "12:pids:/\n1:name=systemd:/system.slice/cache.service\n0::/\n",
+                true,
+            ),
+            ("0::/system.slice/cache.service/below\n", true),
+            // The whole machine is a container.
+            ("0::/docker/ab/system.slice/cache.service\n", true),
+            ("0::/system.slice/cache.service2\n", false),
+            (
+                "0::/system.slice/system-cache.slice/cache@1.service\n",
+                false,
+            ),
+            ("0::/user.slice/user-0.slice/session-3.scope\n", false),
+            ("0::/\n", false),
+            ("", false),
+        ] {
+            let is_in = is_in(groups, "/system.slice/cache.service");
+            assert_eq!(is_in, expected, "{groups}");
+        }
     }
 }

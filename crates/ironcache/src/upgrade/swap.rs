@@ -5,11 +5,14 @@
 //! 1. The new one is copied to `<target>.new`, so that it is in the same folder ([`Staged`]). Whatever is checked is checked
 //!    there: what was checked is what is installed. Up to here, the server has not noticed anything.
 //! 2. `<target>.old` becomes a second name of the old program, or a copy of it where a file can't have two names. One
-//!    predecessor is kept, not all of them.
+//!    predecessor is kept, not all of them. If the new program is the one that is there already, `<target>.old` stays as it
+//!    is: it is the last one that was different, and so the only way back.
 //! 3. `<target>.new` is renamed to `<target>`. For the file system this is one step. So whatever happens, even if the machine
 //!    loses its power, there is one of the two programs at the place where systemd looks for it, and it is complete.
 //!
-//! Nobody writes to the old program, which Linux would not allow while it runs.
+//! Nobody writes to the old program, which Linux would not allow while it runs. To go back takes a copy of it, so that the
+//! next one who writes to the program does not change both. If there is no room for that, because the new version has filled
+//! the disk, the old program gets a second name instead.
 
 use std::ffi::OsString;
 use std::fs::{File, Permissions};
@@ -90,7 +93,7 @@ pub fn refuse_symlink(target: &Path) -> Result<(), SwapError> {
     }
 }
 
-/// A copy of a program, next to the one that it is to replace. It is removed again unless it gets there.
+/// A program next to the one that it is to replace. It is removed again unless it gets there.
 #[derive(Debug)]
 pub struct Staged {
     path: PathBuf,
@@ -103,16 +106,12 @@ impl Staged {
     /// # Errors
     /// [`SwapError::Copy`].
     pub fn new(program: &Path, target: &Path) -> Result<Self, SwapError> {
-        Self::copy(program, new_path(target), target)
-    }
-
-    fn copy(from: &Path, to: PathBuf, target: &Path) -> Result<Self, SwapError> {
         // From here on, half a file is removed as well.
         let copy = Self {
-            path: to,
+            path: new_path(target),
             target: target.to_owned(),
         };
-        write_copy(from, &copy.path).map_err(|why| copy.failed(from, why))?;
+        write_copy(program, &copy.path).map_err(|why| copy.failed(program, why))?;
         Ok(copy)
     }
 
@@ -138,12 +137,15 @@ impl Staged {
         }
     }
 
-    /// Keep the program at the target as [`old_path`], and put the copy in its place.
+    /// Keep the program at the target as [`old_path`], unless it is the same as this one, and put the copy in its place.
     ///
     /// # Errors
     /// The old program is still in its place then.
     pub fn put_in_place(self) -> Result<(), SwapError> {
         let old = old_path(&self.target);
+        if old.is_file() && are_the_same(&self.path, &self.target) {
+            return self.replace();
+        }
         // A link has to be new.
         let _ = std::fs::remove_file(&old);
         if std::fs::hard_link(&self.target, &old).is_err() {
@@ -180,9 +182,32 @@ impl Drop for Staged {
 /// # Errors
 /// The program at `target` is still in its place then.
 pub fn rollback(target: &Path) -> Result<(), SwapError> {
-    let copy = Staged::copy(&old_path(target), next_to(target, ".restore"), target)?;
-    copy.approve()?;
-    copy.replace()
+    let old = old_path(target);
+    // From here on, half a file is removed as well.
+    let program = Staged {
+        path: next_to(target, ".restore"),
+        target: target.to_owned(),
+    };
+    let copy = write_copy(&old, &program.path).and_then(|()| make_runnable(&program.path));
+    if let Err(why) = copy {
+        let _ = std::fs::remove_file(&program.path);
+        let link = std::fs::hard_link(&old, &program.path);
+        link.map_err(|_| program.failed(&old, why))?;
+        let _ = std::fs::set_permissions(&program.path, Permissions::from_mode(0o755));
+    }
+    program.replace()
+}
+
+/// Whether two programs are the same, byte by byte. If one of them can't be read, they are not.
+fn are_the_same(one: &Path, other: &Path) -> bool {
+    let length = |path: &Path| path.metadata().map(|file| file.len()).ok();
+    if length(one) != length(other) {
+        return false;
+    }
+    match (std::fs::read(one), std::fs::read(other)) {
+        (Ok(one), Ok(other)) => one == other,
+        _ => false,
+    }
 }
 
 /// Copy a file. Only its owner can do anything with the copy.
@@ -292,6 +317,63 @@ mod tests {
         assert_eq!(folder.has(), "ironcache 4, ironcache.old 2");
         let mode = folder.target().metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o755);
+    }
+
+    /// Whoever writes to a program that is not running does not change the other one. But without room for a copy it has to
+    /// be the same file.
+    #[test]
+    fn to_go_back_works_without_a_copy() {
+        let folder = Folder::new("nocopy");
+        folder.swap("2").unwrap();
+        let old = old_path(&folder.target());
+        let is_one_file = || {
+            let number = |path: &Path| path.metadata().unwrap().ino();
+            number(&folder.target()) == number(&old)
+        };
+        rollback(&folder.target()).unwrap();
+        assert!(!is_one_file());
+        // Nobody can read it, so nobody can copy it, except the administrator.
+        std::fs::set_permissions(&old, Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&old).is_ok() {
+            return;
+        }
+        folder.swap("3").unwrap();
+        std::fs::set_permissions(&old, Permissions::from_mode(0o000)).unwrap();
+        rollback(&folder.target()).unwrap();
+        assert!(is_one_file());
+        assert_eq!(folder.has(), "ironcache 1, ironcache.old 1");
+        let mode = folder.target().metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
+    }
+
+    /// Why there is no copy says more than why there is no link, either.
+    #[test]
+    fn who_cannot_go_back_hears_why() {
+        let folder = Folder::new("noway");
+        let old = old_path(&folder.target());
+        std::fs::create_dir(&old).unwrap();
+        let why = std::fs::read(&old).unwrap_err().to_string();
+        let failed = rollback(&folder.target()).unwrap_err().to_string();
+        assert!(failed.ends_with(&why), "{failed}");
+    }
+
+    /// Another server may share the program, or the last upgrade was ended by force before anybody knew whether the new
+    /// version runs.
+    #[test]
+    fn the_same_program_does_not_take_the_place_of_the_last_one() {
+        let folder = Folder::new("same");
+        // There has to be one to go back to.
+        folder.swap("1").unwrap();
+        assert_eq!(folder.has(), "ironcache 1, ironcache.old 1");
+        folder.swap("2").unwrap();
+        folder.swap("2").unwrap();
+        assert_eq!(folder.has(), "ironcache 2, ironcache.old 1");
+        rollback(&folder.target()).unwrap();
+        assert_eq!(folder.has(), "ironcache 1, ironcache.old 1");
+        // This one is as long as the other one.
+        folder.swap("3").unwrap();
+        folder.swap("4").unwrap();
+        assert_eq!(folder.has(), "ironcache 4, ironcache.old 3");
     }
 
     /// Nobody can run it before somebody has looked at it.

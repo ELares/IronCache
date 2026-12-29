@@ -10,6 +10,7 @@
 mod common;
 
 use common::{Client, DEADLINE, free_port, run};
+use ironcache::upgrade::service::{ServiceManager as _, SystemdManager};
 use std::path::Path;
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -198,6 +199,41 @@ fn the_server_gets_along_with_the_unit_that_we_ship() {
         service.says("raised the open-file soft limit").await;
         assert_eq!(service.property("Result"), "success");
         assert_eq!(service.property("NRestarts"), "0", "it has not ended");
+    });
+}
+
+/// `ironcache upgrade` asks for this before it touches anything.
+#[test]
+fn systemd_knows_whose_server_it_is() {
+    if !may_install() {
+        return;
+    }
+    run(async {
+        let service = Service::install();
+        let name = &service.name;
+        let from_a_script = format!(
+            "[Service]\nExecStart=\n\
+             ExecStart=/bin/sh -c '/usr/local/bin/{name} server --metrics-addr off & wait'\n"
+        );
+        for is_a_script in [false, true] {
+            if is_a_script {
+                service.write(".service.d/script.conf", &from_a_script);
+            }
+            service.systemctl("restart");
+            let mut client = Client::connect(service.port).await;
+            let process_id = client.figure("server", "process_id").await as u32;
+            let main = service.property("MainPID");
+            assert_eq!(main != process_id.to_string(), is_a_script);
+            for (unit, expected) in [
+                (name.as_str(), true),
+                (&format!("{name}.service"), true),
+                ("systemd-journald", false),
+                ("ironcache-nobody-has-this", false),
+            ] {
+                let has = SystemdManager::default().has_process(unit, process_id);
+                assert_eq!(has.unwrap(), expected, "{unit}");
+            }
+        }
     });
 }
 
