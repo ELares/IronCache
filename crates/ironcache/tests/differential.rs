@@ -349,10 +349,9 @@ fn label(args: &[&[u8]]) -> String {
     args.iter()
         .map(|a| {
             let s = String::from_utf8_lossy(a);
-            if s.len() > 40 {
-                format!("{}...", &s[..40])
-            } else {
-                s.into_owned()
+            match s.char_indices().nth(40) {
+                Some((end, _)) => format!("{}...", &s[..end]),
+                None => s.into_owned(),
             }
         })
         .collect::<Vec<_>>()
@@ -1000,6 +999,27 @@ fn corpus() -> Vec<Step> {
     v.push(s(&["EXEC"], ErrorPrefix)); // ERR EXEC without MULTI
     v.push(s(&["WATCH", "w:1"], Exact)); // +OK
     v.push(s(&["UNWATCH"], Exact)); // +OK
+
+    // ----- What a Redis before 7.0 DUMPs -----
+    // Its lists, small hashes and small sorted sets are ziplists.
+    let list = b"\x0a\x30\x30\0\0\0\x25\0\0\0\x08\0\0\xc0\x01\0\x04\xc0\x02\0\x04\xc0\x03\0\x04\x01a\x03\x01b\x03\x01c\
+        \x03\xd0\xa0\x86\x01\0\x06\xe0\0\xbc\xa0\x65\x01\0\0\0\xff\x09\0\xb2\x72\x24\x4e\xe4\x04\xc2\xec";
+    v.push(bstep(&["RESTORE", "old:list", "0"], list, Exact));
+    v.push(s(&["LRANGE", "old:list", "0", "-1"], Exact));
+    let quicklist =
+        b"\x0e\x01\x2e\x2e\0\0\0\x26\0\0\0\x05\0\0\x05xxxxx\x07\x05xxxxx\x07\x05xxxxx\x07\x05xxxxx\
+        \x07\x05xxxxx\xff\x09\0\x76\x33\x9f\xaf\xdd\x76\x48\xa7";
+    v.push(bstep(&["RESTORE", "old:quicklist", "0"], quicklist, Exact));
+    v.push(s(&["LRANGE", "old:quicklist", "0", "-1"], Exact));
+    let hash = b"\x0d\x20\x20\0\0\0\x1b\0\0\0\x06\0\0\x01a\x03\xc0\x01\0\x04\x01b\x03\xc0\x02\0\x04\x01c\x03\xc0\
+        \x03\0\xff\x09\0\xd8\xd4\x37\x72\x83\x8b\x02\x36";
+    v.push(bstep(&["RESTORE", "old:hash", "0"], hash, Exact));
+    v.push(s(&["HGETALL", "old:hash"], Exact));
+    let sorted_set =
+        b"\x0c\x20\x20\0\0\0\x1b\0\0\0\x06\0\0\x01a\x03\xc0\x01\0\x04\x01b\x03\xc0\x02\0\x04\x01c\
+        \x03\xc0\x03\0\xff\x09\0\x12\xa0\x5e\xf6\x73\x78\xfd\x4c";
+    v.push(bstep(&["RESTORE", "old:zset", "0"], sorted_set, Exact));
+    v.push(s(&["ZRANGE", "old:zset", "0", "-1", "WITHSCORES"], Exact));
 
     // ----- BINARY-SAFE keys / values -----
     // A binary VALUE under an ASCII key (NUL + high bytes must round-trip intact).

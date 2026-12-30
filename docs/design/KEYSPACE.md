@@ -139,7 +139,7 @@ ENCODING) have one blob format to target, validated against the oracle
 > (intset, listpack, and the plain length-prefixed set), **the HASH type in ALL of its encodings** (the
 > non-field-TTL listpack and plain length-prefixed hash, AND the four Redis 7.4+ field-TTL forms
 > `RDB_TYPE_HASH_METADATA` / `RDB_TYPE_HASH_LISTPACK_EX` plus their pre-GA variants, decoded WITH each
-> field's per-field expiry deadline), **the ZSET type in all three encodings** (`RDB_TYPE_ZSET_2`
+> field's per-field expiry deadline), **the ZSET type in all these encodings** (`RDB_TYPE_ZSET_2`
 > binary-double scores, the legacy `RDB_TYPE_ZSET` ASCII scores, and listpack), **and the LIST type in
 > the modern `RDB_TYPE_LIST_QUICKLIST_2` encoding** (the quicklist of listpack plus plain nodes that
 > Redis 7.x DUMPs, insertion order preserved across nodes) **plus the trivial legacy `RDB_TYPE_LIST`**,
@@ -148,9 +148,10 @@ ENCODING) have one blob format to target, validated against the oracle
 > refused, matching `ZADD`; +inf/-inf are preserved). All four core aggregate types therefore
 > round-trip BIDIRECTIONALLY with real Redis, and `RESTORE` now accepts EVERY hash form a Redis 7.4+ can
 > `DUMP` (#612 hash decode complete: the GA metadata form's delta-encoded ttl is undone against the
-> 8-byte `minExpire` header, the listpack_ex form stores each ttl absolute). What Redis before 7.0
-> `DUMP`s for a list, a small hash or a small sorted set is still refused as bad data: they are ziplists
-> (types 10, 12, 13 and 14), or zipmaps (9) from very old versions.
+> 8-byte `minExpire` header, the listpack_ex form stores each ttl absolute). It also accepts what Redis
+> before 7.0 `DUMP`s: there, lists, small hashes and small sorted sets are ziplists (types 10, 12, 13 and
+> 14). Only a zipmap (9) is refused as bad data. Redis 2.4 and older versions had these, and `DUMP` came
+> after them.
 
 ## Acceptance and test hooks
 
