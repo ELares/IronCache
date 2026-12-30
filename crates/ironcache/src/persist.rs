@@ -112,9 +112,11 @@ pub struct PersistState {
     snapshots: Arc<Mutex<SnapshotDir>>,
     /// The snapshot that this start loads, as soon as one is chosen ([`Self::boot_snapshot`]).
     boot: OnceLock<BootSnapshot>,
+    /// [`BootSnapshot::delete_after_save`], until there is a save here that has all of it. If the server ends before that,
+    /// the next one needs it again.
+    left: Mutex<Option<PathBuf>>,
     /// Countdown of shards that have NOT yet finished load-on-boot, initialized to the shard count.
-    /// Each shard decrements it after its load ([`Self::note_shard_loaded`]); the shard that drives
-    /// it to zero removes [`BootSnapshot::delete_after_load`], which no other shard needs any more then.
+    /// Each shard decrements it after its load ([`Self::note_shard_loaded`]).
     pub shards_pending_load: AtomicUsize,
     /// The LIVE node-level persistence stats (last-save time + dirty counter), shared by `Arc` with
     /// `ServerContext` (the INFO `# Persistence` path) and the `/metrics` gauges so all three read
@@ -173,6 +175,7 @@ impl PersistState {
         PersistState {
             snapshots: Arc::new(Mutex::new(SnapshotDir::open(&dir))),
             boot: OnceLock::new(),
+            left: Mutex::new(None),
             dir,
             shards_pending_load: AtomicUsize::new(1),
             stats: Arc::new(ironcache_observe::PersistRuntime::new()),
@@ -203,6 +206,7 @@ impl PersistState {
                 self.stats.set_load_incomplete();
             }
             self.count_set_aside(&snapshots);
+            lock(&self.left).clone_from(&boot.delete_after_save);
             boot.log();
             boot
         })
@@ -373,24 +377,30 @@ impl PersistState {
         }
     }
 
-    /// One more shard has its part of the snapshot. After the last one, nobody needs what an older build has
-    /// left for this start any more. Returns whether this was the last one.
+    /// One more shard has its part of the snapshot. Returns whether this was the last one. If an older build has left
+    /// something for this start, there is a save soon, because it is only in the memory of the machine.
     pub fn note_shard_loaded(&self) -> bool {
         // fetch_sub returns the PRE-decrement value; `== 1` means this call took it to 0 (last shard).
         let is_last = self.shards_pending_load.fetch_sub(1, Ordering::AcqRel) == 1;
-        let boot = self.boot.get().filter(|_| is_last);
-        let Some(folder) = boot.and_then(|boot| boot.delete_after_load.as_deref()) else {
-            return is_last;
+        if is_last && lock(&self.left).is_some() {
+            self.stats.schedule_save(true);
+        }
+        is_last
+    }
+
+    /// A save has everything. So nobody needs what an older build has left for this start any more.
+    fn delete_what_was_left(&self) {
+        let Some(folder) = lock(&self.left).take() else {
+            return;
         };
-        if let Err(error) = std::fs::remove_dir_all(folder) {
+        if let Err(error) = std::fs::remove_dir_all(&folder) {
             tracing::warn!(
                 folder = %folder.display(),
                 %error,
-                "ironcache: the snapshot that an older version has left here is loaded, but it cannot be \
+                "ironcache: the snapshot that an older version has left here is saved, but it cannot be \
                  deleted; it takes up memory"
             );
         }
-        is_last
     }
 }
 
@@ -721,8 +731,10 @@ async fn save_all_attempt(
                 return Err(why.to_owned());
             }
             // COMMIT: write the manifest LAST (the atomic commit point).
+            let this = Arc::clone(persist);
             let fingerprint = with_snapshots(ctx, snapshots, move |snapshots| {
                 snapshots.commit(save_id, save_unix_secs, point, entries, deltas)?;
+                this.delete_what_was_left();
                 Ok(snapshots.fingerprint().ok())
             })
             .await
@@ -1218,20 +1230,42 @@ mod tests {
     }
 
     #[test]
-    fn what_an_older_build_has_left_goes_when_all_shards_have_it() {
-        let left = std::env::temp_dir().join(format!("ic-left-{}", std::process::id()));
+    fn what_an_older_build_has_left_goes_when_it_is_saved() {
+        use crate::test_shard::on_a_shard;
+        let dir = std::env::temp_dir().join(format!("ic-left-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let left = dir.join("left");
         std::fs::create_dir_all(left.join("inside")).unwrap();
-        let mut state = latch_state();
-        Arc::get_mut(&mut state).unwrap().shards_pending_load = AtomicUsize::new(2);
-        let boot = BootSnapshot {
-            delete_after_load: Some(left.clone()),
-            ..BootSnapshot::default()
-        };
-        assert!(state.boot.set(boot).is_ok());
-        assert!(!state.note_shard_loaded());
-        assert!(state.is_loading() && left.exists());
-        assert!(state.note_shard_loaded());
-        assert!(!state.is_loading() && !left.exists());
+        let ctx = crate::test_support::context_of(Config {
+            shards: 1,
+            ..Config::default()
+        });
+        on_a_shard(ctx, move |ctx| async move {
+            let persist = Arc::new(PersistState {
+                shards_pending_load: AtomicUsize::new(2),
+                left: Mutex::new(Some(left.clone())),
+                ..PersistState::in_dir(dir.join("data"))
+            });
+            assert!(!persist.note_shard_loaded());
+            assert!(persist.is_loading() && !persist.stats.save_scheduled());
+            assert!(persist.note_shard_loaded());
+            assert!(!persist.is_loading() && persist.stats.save_scheduled());
+
+            let inbox = coordinator::build_inboxes(1).0;
+            let home = ShardId { index: 0, total: 1 };
+            let save = || do_save_all(&persist, &inbox, &ctx, home, 0, 1_700_000_000);
+            // Only the very last step of the save does not work.
+            lock(&persist.snapshots).begin(false).unwrap();
+            let in_the_way = persist.dir.join("dump.manifest.tmp");
+            std::fs::create_dir_all(in_the_way.join("x")).unwrap();
+            let error = save().await.unwrap_err();
+            assert!(error.contains("cannot commit"), "{error}");
+            assert!(left.exists(), "there is no other copy");
+            std::fs::remove_dir_all(&in_the_way).unwrap();
+            save().await.unwrap();
+            assert!(!left.exists());
+            std::fs::remove_dir_all(&dir).ok();
+        });
     }
 
     #[test]
