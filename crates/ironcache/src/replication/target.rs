@@ -37,7 +37,7 @@ use tokio::task::{JoinSet, yield_now};
 use tokio::time::sleep;
 
 use super::history::{self, History, Mark, Marks};
-use super::source::MOST_NAMES;
+use super::source::{self, MOST_NAMES};
 use super::{
     MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, copy_of, dial, in_time,
     read_block, unix_now, unknown,
@@ -552,8 +552,9 @@ impl Copying<'_> {
             let turn = self.turn().await?;
             link.begin();
             link.set_run(self.session.run);
-            self.mark(None);
+            self.unmark();
             history::with(|history| history.forget(&mut shard.store().borrow_mut()));
+            source::forget_all();
             drop(turn);
         }
         if !self.is_alone() {
@@ -589,8 +590,11 @@ impl Copying<'_> {
         let turn = self.turn().await?;
         // For slots that move, nobody asks for this.
         let link = self.link.as_ref().ok_or_else(unknown)?;
-        let store = self.stream.shard.store();
-        let changed = history::with(|history| history.go_on(&mut store.borrow_mut(), its));
+        let (shard, other) = (&self.stream.shard, (self.source, self.pairing.sources()));
+        // This node may have been the primary itself until now, and the other one lacks something of it.
+        let known = |store: &mut ShardStoreImpl| source::changed_since(shard, store, other, its);
+        let store = shard.store();
+        let changed = history::with(|history| history.go_on(&mut store.borrow_mut(), its, known));
         let changed = changed.ok_or(End::Forgotten)?;
         let names = || changed.iter().flat_map(|keys| keys.iter());
         let its_names = names().filter(|(_, key)| self.has(key));
@@ -603,7 +607,7 @@ impl Copying<'_> {
         // Until the first unit is there, this is no copy of the other shard.
         link.begin();
         link.set_run(self.session.run);
-        self.mark(None);
+        self.unmark();
         drop(turn);
         let (shard, node) = (self.stream.shard.index, self.stream.what.node());
         tracing::info!(
@@ -639,14 +643,9 @@ impl Copying<'_> {
         }
     }
 
-    /// This shard has exactly what the other one had at the change `position`. `None`: what it has is not from one moment.
-    fn mark(&self, position: Option<u64>) {
-        let mark = |position| Mark {
-            run: self.session.run,
-            source: self.source,
-            position,
-        };
-        self.stream.marks.set(self.stream.k, position.map(mark));
+    /// What this shard has got from the other one is not from one moment, until that has sent the rest.
+    fn unmark(&self) {
+        self.stream.marks.set(self.stream.k, None);
     }
 
     /// Make room for so many bytes, as before a command of a client. A replica needs none of this: it has what its primary
@@ -721,7 +720,7 @@ impl Copying<'_> {
             return Err(End::Full);
         }
         // This may rest in between, and then another stream may be done with a unit.
-        self.mark(None);
+        self.unmark();
         if let Some(link) = self.link.as_ref().filter(|_| !is_all) {
             // From now on until the end of the unit, this is not what the other shard had at any moment.
             if unit
@@ -772,10 +771,18 @@ impl Copying<'_> {
         } = &*self.stream;
         // If this node is a primary itself by now, clients may have changed something here already.
         if matches!(what, What::Everything { .. }) && what.is_wanted(&shard.map) {
-            self.mark(Some(position));
+            let mark = Mark {
+                run: self.session.run,
+                source: self.source,
+                position,
+            };
+            marks.set(self.stream.k, Some(mark));
             if let Some(has) = marks.all() {
                 let (store, now) = (shard.store(), self.now());
                 history::with(|history| history.complete(&mut store.borrow_mut(), now, &has));
+                source::forget_all();
+            } else {
+                history::with(|history| history.reach(mark));
             }
         }
         if let Some((_, its)) = &mut self.stream.session {
@@ -1139,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn a_shard_only_says_what_it_has_if_that_is_from_one_moment() {
+    fn no_round_begins_in_the_middle_of_a_unit() {
         with_a_primary(|shard, primary| async move {
             let (_stop, _copying) = begin(&shard);
             let mut source = primary.accept().await;
@@ -1149,6 +1156,17 @@ mod tests {
             let [first, second] = &mut sources;
             let has = || history::with(|history| history.has());
             let past = |first, second| Some(Past::new(RUN, vec![(0, first), (1, second)]));
+            // What another replica may have in another version, if it has so much.
+            let differs = |other: Option<Past>| {
+                let store = shard.store();
+                let mut store = store.borrow_mut();
+                let since = |history: &mut History| history.since(&mut store, &other.unwrap());
+                let (changed, _) = history::with(since).unwrap();
+                let keys = changed.iter().flat_map(|(_, keys)| keys.iter());
+                let mut keys: Vec<Vec<u8>> = keys.map(|(_, key)| key.to_vec()).collect();
+                keys.sort_unstable();
+                keys
+            };
             first.welcome(2, 7, false).await;
             second.welcome(2, 7, false).await;
             first.send(&[complete(5)]).await;
@@ -1164,12 +1182,16 @@ mod tests {
                 first.send(&[put(key, &large)]).await;
             }
             until(|| held(&shard).len() == 3).await;
+            // It would be time for the next round.
+            sleep(Duration::from_millis(300)).await;
             second.send(&[complete(8)]).await;
             second.arrives(8).await;
-            assert_eq!(has(), past(5, 7));
+            assert_eq!(has(), past(5, 8));
+            assert_eq!(differs(past(5, 8)), [b"b", b"d", b"f"]);
             first.send(&[complete(9)]).await;
             first.arrives(9).await;
             assert_eq!(has(), past(9, 8));
+            assert_eq!(differs(past(9, 8)), [b""; 0]);
 
             // From now on, clients may write here.
             shard.map.fail_over(PRIMARY, REPLICA, None).unwrap();

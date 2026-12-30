@@ -61,7 +61,7 @@ pub(super) async fn run(shard: Rc<Shard>) {
                     );
                 }
                 has_given_up = true;
-                source::end_all();
+                source::end_all(now);
                 blocking::give_up(&shard.ctx);
             }
         } else {

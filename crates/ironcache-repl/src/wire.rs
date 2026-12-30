@@ -228,8 +228,7 @@ pub struct Session {
     pub number: u64,
 }
 
-/// So much a shard has of the shards of another node: everything that had changed in each of them up to some change, and
-/// nothing that has changed later.
+/// So much a shard has of the shards of another node: everything that had changed in each of them up to some change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Past {
     /// The run of that node.
@@ -250,6 +249,15 @@ impl Past {
     #[must_use]
     pub fn bytes(&self) -> usize {
         size_of_val(&*self.shards)
+    }
+
+    /// By now, the shard also has everything up to the change `position` of this one, if it is one of them.
+    pub fn reach(&mut self, run: u64, shard: u32, position: u64) {
+        let at = self.shards.binary_search_by_key(&shard, |&(own, _)| own);
+        if let Some(at) = at.ok().filter(|_| self.run == run) {
+            let own = &mut self.shards[at].1;
+            *own = position.max(*own);
+        }
     }
 
     /// Whether `other` has everything that this one has. That is only about those shards that have keys for both.
@@ -1100,6 +1108,17 @@ mod tests {
         assert!(is_within(7, &[(1, 0), (2, 9)]));
         assert!(!is_within(7, &[(1, 100), (3, 100)]));
         assert!(!is_within(7, &[]));
+    }
+
+    #[test]
+    fn a_shard_can_get_more_of_one_shard_alone() {
+        let mut own = past(7, &[(0, 5), (2, 9)]);
+        own.reach(7, 2, 11);
+        assert_eq!(own, past(7, &[(0, 5), (2, 11)]));
+        own.reach(7, 0, 4);
+        own.reach(7, 1, 20);
+        own.reach(8, 2, 20);
+        assert_eq!(own, past(7, &[(0, 5), (2, 11)]));
     }
 
     #[test]

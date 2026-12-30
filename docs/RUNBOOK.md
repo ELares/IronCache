@@ -100,9 +100,9 @@ reflects the CURRENT leader state (a node can lose its leader after boot). See
 
 ### A `/readyz` stuck at `not ready: replication: this replica does not have everything from its primary yet`
 
-After every start, a replica copies everything from scratch. How long that takes depends on the data and on the network. So
-does an old primary that is back after a failover. When another replica has got the place of its primary, a replica mostly
-goes on with what it has. That only takes a second or two.
+After every start, a replica copies everything from scratch. How long that takes depends on the data and on the network. When
+it only gets another primary, it mostly goes on with what it has, and so does an old primary that was not started again. That
+only takes a second or two.
 
 - Check `INFO replication` on the replica. `master_link_status:down` with `master_sync_in_progress:1` means that it is
   copying. With `0` it has no connection with its primary: look whether that one is up, and whether the replication port

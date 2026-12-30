@@ -14,6 +14,7 @@ use ironcache_protocol::key_slot;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
+use std::iter::zip;
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -618,65 +619,82 @@ fn replicas_have_what_their_primary_has() {
 
 const LOADING: &str = "-LOADING server is loading the dataset in memory";
 
-/// A step of a `SCAN`: where it goes on, and which keys it has found. `None`: the node does not have all keys.
-async fn scan(client: &mut Client, cursor: &str) -> Option<(String, Vec<String>)> {
-    client.send([format!("SCAN {cursor} COUNT 10")]).await;
-    let step = client.value().await;
-    if step == Reply::One(LOADING.to_owned()) {
-        return None;
+/// All keys that a client gets from this node, step by step. `None`: once the node has said that it does not have all.
+async fn scan(client: &mut Client) -> Option<BTreeSet<String>> {
+    let mut found = BTreeSet::new();
+    let mut cursor = "0".to_owned();
+    loop {
+        client.send([format!("SCAN {cursor} COUNT 100")]).await;
+        let step = client.value().await;
+        if step == Reply::One(LOADING.to_owned()) {
+            return None;
+        }
+        let Reply::Array(parts) = &step else {
+            panic!("{step}");
+        };
+        let [Reply::One(next), Reply::Array(keys)] = &parts[..] else {
+            panic!("{step}");
+        };
+        found.extend(keys.iter().map(|key| key.to_string()[1..].to_owned()));
+        next[1..].clone_into(&mut cursor);
+        if cursor == "0" {
+            return Some(found);
+        }
     }
-    let Reply::Array(parts) = &step else {
-        panic!("{step}");
-    };
-    let [Reply::One(next), Reply::Array(keys)] = &parts[..] else {
-        panic!("{step}");
-    };
-    let keys = keys.iter().map(|key| key.to_string()[1..].to_owned());
-    Some((next[1..].to_owned(), keys.collect()))
 }
 
-/// A node that was the primary until now removes all of its keys, and copies the new one. Somebody goes through the keys
-/// again and again, once of it while that happens.
+/// A replica gets another primary, so it removes all of its keys, and copies that one. Meanwhile, somebody asks it for its
+/// keys again and again.
 #[test]
 fn nobody_takes_a_part_of_the_keys_for_all_of_them() {
     run(async {
-        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
-        let cluster = Cluster::start(&slots, with_shards(&[2, 2, 1])).await;
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 8191]], &[[8192, 16383]], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 1, 2])).await;
         let mut nodes = cluster.clients().await;
-        let keys: BTreeSet<String> = (0..5_000).map(|n| format!("key:{n}")).collect();
-        let writes = keys.iter().map(|key| format!("SET {key} 1"));
-        nodes[0].send(writes).await;
-        for _ in &keys {
-            assert_eq!(nodes[0].reply().await, "+OK");
+        let mut parts = [BTreeSet::new(), BTreeSet::new()];
+        for key in (0..10_000).map(|n| format!("key:{n}")) {
+            let part = usize::from(key_slot(key.as_bytes()) / 8192);
+            parts[part].insert(key);
         }
-        change(&mut nodes[1], format!("CLUSTER REPLICATE {}", id(0))).await;
+        assert_ne!(parts[0].len(), parts[1].len());
+        let value = "x".repeat(200);
+        for (node, keys) in zip(&mut nodes, &parts) {
+            let writes = keys.iter().map(|key| format!("SET {key} {value}"));
+            node.send(writes).await;
+            for _ in keys {
+                assert_eq!(node.reply().await, "+OK");
+            }
+        }
+        change(&mut nodes[2], format!("CLUSTER REPLICATE {}", id(0))).await;
         assert_eq!(nodes[0].ask("WAIT 1 15000").await, ":1");
-        take_over(&mut nodes[1]).await;
+        change(&mut nodes[2], format!("CLUSTER REPLICATE {}", id(1))).await;
 
-        let client = &mut nodes[0];
-        let (mut cursor, mut seen) = ("0".to_owned(), BTreeSet::new());
-        let (mut refused, mut is_over) = (0, false);
+        let client = &mut nodes[2];
+        // Whose keys it has. `None`: it says that it does not have all of them.
+        let has = async |client: &mut Client| {
+            let size = client.ask("DBSIZE").await;
+            let part = parts
+                .iter()
+                .position(|keys| size == format!(":{}", keys.len()));
+            assert!(part.is_some() || size == LOADING, "{size}");
+            part
+        };
+        let (mut refused, mut part) = (0, None);
         let looking = async {
-            while !is_over {
-                let size = client.ask("DBSIZE").await;
-                let is_complete = size != LOADING;
-                assert!(!is_complete || size == ":5000", "{size} of 5000");
-                let Some((next, found)) = scan(client, &cursor).await else {
-                    refused += 1;
-                    continue;
-                };
-                seen.extend(found);
-                if next == "0" {
-                    let missing = keys.difference(&seen).count();
-                    assert_eq!(missing, 0, "after {refused} refusals");
-                    seen.clear();
-                    is_over = refused > 0 && is_complete;
+            while part != Some(1) {
+                let before = has(client).await;
+                let found = scan(client).await;
+                refused += usize::from(found.is_none());
+                // If it has changed in the meantime, these can be keys of both.
+                let is_one = has(client).await == before;
+                part = before.filter(|_| is_one && found.is_some());
+                if let (Some(part), Some(found)) = (part, found) {
+                    assert!(found == parts[part], "{} of the part {part}", found.len());
                 }
-                cursor = next;
             }
         };
         let in_time = timeout(DEADLINE, looking).await.is_ok();
-        assert!(in_time, "refused {refused} times");
+        assert!(in_time && refused > 0, "refused {refused} times");
 
         drop(nodes);
         cluster.stop();
