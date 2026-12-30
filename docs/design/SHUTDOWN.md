@@ -52,10 +52,11 @@ and the binary swap choreography of self-upgrade (#83).
   the received signal; the running event loop observes that on its next turn and
   drives the stop sequence, which is how Redis turns a stop signal into a
   controlled `prepareForShutdown` plus `exit(0)` rather than an abrupt exit
-  [redis-sigterm-sigint-graceful-shutdown]. A second stop signal arriving during a
-  drain that is already in progress escalates to an immediate exit so an operator
-  can always force the issue (the second-signal escalation is an IronCache choice,
-  not a Redis-pinned behavior).
+  [redis-sigterm-sigint-graceful-shutdown]. A SIGINT during a stop that is already
+  under way ends the process at once, so whoever sits at the terminal can always insist
+  with one more Ctrl-C. Another SIGTERM changes nothing. It comes from somebody who does
+  not know of the first one, or from a wrapper that passes it on, and must not cost the
+  data. Redis makes the same difference.
 - The save decision a signal-triggered stop uses is the same default as a bare
   `SHUTDOWN`: save iff a save point is configured
   [redis-shutdown-save-nosave-default]. There is one stop sequence; the command
@@ -71,7 +72,7 @@ and the binary swap choreography of self-upgrade (#83).
   of the stop has begun. After that it stops as a replica.
 - From the moment when it is told to stop, a node confirms nothing any more that it copies as a replica, and does not take
   the place of its primary by itself (REPLICATION.md, "When a replica is stopped").
-- `SHUTDOWN NOW`, `shutdown_failover_timeout_secs = 0`, or a second signal while it tries leave this out.
+- `SHUTDOWN NOW`, `shutdown_failover_timeout_secs = 0`, or a SIGINT while it tries leave this out.
 - If no replica gets the place in time, the node stops as a primary, with a WARN in the log. That does not change the exit
   code: whatever it has confirmed is in its last snapshot, if there is a `data_dir`.
 - If a `SHUTDOWN` can't save after that, the server stays up as a replica, and copies the new primary.
@@ -126,7 +127,7 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
 ### Exit-code and grace-timeout contract for orchestrators
 
 - The process exits `0` only if the resolved save, if any, is durable. A save that
-  failed, ran out of time or was cut off by a second signal exits with `1` and an
+  failed, ran out of time or was cut off by a SIGINT exits with `1` and an
   error in the log, so a supervisor can distinguish a clean stop from one that lost
   data.
 - A stop during the boot, before every shard has loaded its part of the snapshot, has
@@ -168,15 +169,15 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
   both write a snapshot, with or without a save interval, and `SHUTDOWN NOSAVE` never
   does [redis-shutdown-save-nosave-default].
 - SIGTERM and SIGINT each drive the full graceful sequence (not an in-handler
-  exit), resolve the same save default as a bare `SHUTDOWN`, and a second stop
-  signal during an in-progress drain escalates to an immediate exit
+  exit), and resolve the same save default as a bare `SHUTDOWN`. During a stop, another
+  SIGTERM changes nothing, and a SIGINT ends the process at once
   [redis-sigterm-sigint-graceful-shutdown].
 - During drain: new connections are refused, new writes get the defined refusal
   error while reads still succeed, every write that was acknowledged is there after
   the restart, in-flight commands complete, and a client that is blocked in a BLPOP
   is disconnected at once rather than parked past the grace window.
 - Exit code is 0 iff any save is durable; a save that fails, hits
-  `shutdown_save_timeout_secs` or is cut off by a second signal exits non-zero.
+  `shutdown_save_timeout_secs` or is cut off by a SIGINT exits non-zero.
 - The default of that limit is below what the shipped Pod spec (with preStop), the
   compose files and the unit file grant.
 - If a primary with replicas is stopped while clients write to it, by a signal or by `SHUTDOWN`, one of the replicas has all

@@ -838,23 +838,54 @@ fn after_a_shutdown_that_takes_too_long_the_server_goes_on() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A second signal ends the server at once. That is not a clean exit if it cuts off the save.
+/// A server that has something to save, but can't begin with that for some seconds, because a shard is busy. It has got a
+/// SIGTERM. Also returns its log.
 #[cfg(unix)]
-#[test]
-fn a_second_signal_during_the_save_is_not_a_clean_exit() {
-    let dir = temp_data_dir("second-signal");
+fn stopping(dir: &std::path::Path, seconds: u32) -> (Child, impl std::io::BufRead) {
     let port = free_port();
-    let mut child = spawn_binary(port, Some(&dir), 3600);
+    let mut child = binary(port, Some(dir), 3600)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = std::io::BufReader::new(child.stderr.take().unwrap());
     let mut on_shard_0 = connect_blocking(port);
     let mut on_shard_1 = connect_blocking(port);
     assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k", "v"]), b"+OK\r\n");
     assert_eq!(send_cmd(&mut on_shard_1, &["PING"]), b"+PONG\r\n");
-    send_only(&mut on_shard_1, "DEBUG SLEEP 20");
+    send_only(&mut on_shard_1, &format!("DEBUG SLEEP {seconds}"));
     std::thread::sleep(Duration::from_millis(100));
     send_signal(&child, libc::SIGTERM);
-    // The watcher for the second signal takes a moment to start.
+    read_log_until(&mut log, "ironcache: shutting down");
+    // It takes a moment until it waits for the next signal.
     std::thread::sleep(Duration::from_millis(500));
-    send_signal(&child, libc::SIGTERM);
+    (child, log)
+}
+
+/// Somebody else stops the server as well, or a wrapper passes on a signal that the server has got already.
+#[cfg(unix)]
+#[test]
+fn more_than_one_sigterm_does_not_cut_off_the_save() {
+    let dir = temp_data_dir("sigterms");
+    let (mut child, mut log) = stopping(&dir, 2);
+    for _ in 0..2 {
+        send_signal(&child, libc::SIGTERM);
+        read_log_until(&mut log, "SIGTERM while the server is stopping already");
+    }
+    read_log_until(&mut log, "ironcache: everything is saved");
+    let status = wait_for_exit(&mut child);
+    assert!(status.success(), "{status:?}");
+    assert_eq!(ask_after_restart(&dir, &["GET", "k"]), "$1\r\nv\r\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Whoever presses Ctrl-C while the server is stopping does not want to wait. But then it is no clean exit.
+#[cfg(unix)]
+#[test]
+fn an_interrupt_during_the_save_is_not_a_clean_exit() {
+    let dir = temp_data_dir("interrupt");
+    let (mut child, mut log) = stopping(&dir, 20);
+    send_signal(&child, libc::SIGINT);
+    read_log_until(&mut log, "SIGINT while the server is stopping");
     let status = wait_for_exit(&mut child);
     assert_eq!(status.code(), Some(1));
     std::fs::remove_dir_all(&dir).ok();

@@ -43,6 +43,9 @@ these three:
 - **A graceful stop (SIGTERM, SIGINT, `SHUTDOWN`) no longer loses data.** All shards stay until the
   final save is done, and no write is taken once it has begun. If the save fails or takes too long,
   the log says `STOPPED WITHOUT SAVING`, and the exit code is 1.
+- A second SIGTERM ended the server at once, without its save: two people had stopped it, or a
+  wrapper had passed on a signal. Now only SIGINT (Ctrl-C) ends a server that is stopping already,
+  as in Redis.
 - **A failed save no longer damages the snapshot before it**, and neither does a crash during one.
   Every save writes files of its own, and the snapshot changes in one step. A data dir needs room
   for two of them.
