@@ -6,7 +6,8 @@
 //! 1. It waits until the replica has everything up to now. So what is missing after that is not much.
 //! 2. It holds up all writes. As soon as those that have begun are done, it has everything that there will be, and waits
 //!    until the replica has that, too.
-//! 3. It holds up all other commands as well. Then it has the nodes agree that the replica has its place now.
+//! 3. It holds up all other commands as well, and does nothing with its keys any more. It tells clients that keep copies of
+//!    them to forget them. Then it has the nodes agree that the replica has its place now.
 //! 4. When the replica knows that, it closes the connection. The primary, which is a replica now, lets its clients go on,
 //!    and tells them where the slots are.
 //!
@@ -31,7 +32,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::time::{sleep, timeout};
 
 use super::source::say;
-use super::{LOOK, PATIENCE, SIGN_OF_LIFE, dial, in_time, read_block};
+use super::{LOOK, PATIENCE, SIGN_OF_LIFE, copies, dial, in_time, read_block};
 use crate::coordinator::Inbox;
 use crate::raft_boot::build_cluster_security;
 use crate::serve::just_changed;
@@ -90,6 +91,8 @@ pub(super) async fn hand_over(
 /// The replica `to` of this node has everything, and nobody can change anything until this is gone.
 pub(super) struct Ready<'a> {
     ctx: &'a ServerContext,
+    inbox: &'a Inbox,
+    home: ShardId,
     to: String,
     hold: Hold<'a>,
     /// The number of the role in which this is so.
@@ -102,7 +105,7 @@ impl<'a> Ready<'a> {
     /// This and everything else here that says why is for the logs of both nodes.
     pub(super) async fn for_replica(
         ctx: &'a ServerContext,
-        inbox: &Inbox,
+        inbox: &'a Inbox,
         home: ShardId,
         to: &str,
     ) -> Result<Self, String> {
@@ -136,6 +139,8 @@ impl<'a> Ready<'a> {
         check(ctx, to)?;
         Ok(Ready {
             ctx,
+            inbox,
+            home,
             to: to.to_owned(),
             hold,
             role,
@@ -147,6 +152,8 @@ impl<'a> Ready<'a> {
     pub(super) async fn hand_over(self, it_serves: impl Future<Output = ()>) -> Result<(), String> {
         let Ready {
             ctx,
+            inbox,
+            home,
             to,
             hold,
             role,
@@ -161,6 +168,9 @@ impl<'a> Ready<'a> {
         };
         // From here on, this node may have been replaced at any moment, until it is certain that nothing has come of it.
         replication.hand_over(role, &to);
+        if map.role_number() == role {
+            copies::forget(ctx, home, inbox, None).await;
+        }
         let mut is_certain = pin!(async {
             while map.role_number() == role {
                 // If this is not decided, or if nobody says so, it may still happen. So it has to be decided.
@@ -496,6 +506,18 @@ pub(super) mod tests {
             assert_eq!(reader.ask("EXISTS a").await, MOVED);
             assert_eq!(pair.is_holding_up(), None);
             assert_eq!(pair.asked.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    /// Nobody has agreed yet. As soon as they have, somebody can change the keys there.
+    #[test]
+    fn clients_forget_their_copies_before_the_replica_has_the_place() {
+        with_a_replica(Others::Silent, async |pair| {
+            let mut keeps = Client::with_copies(&pair.ctx, &pair.inbox).await;
+            assert_eq!(keeps.ask("EXISTS a").await, ":0");
+            let _stream = wants_the_place(&pair.ctx, REPLICA).await;
+            until(|| pair.asked.load(Ordering::Relaxed) > 0).await;
+            assert_eq!(keeps.has_to_forget().await, "*");
         });
     }
 

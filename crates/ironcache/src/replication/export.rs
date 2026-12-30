@@ -8,7 +8,8 @@
 //! 1. It waits until the other node has everything up to now. So what is missing after that is not much.
 //! 2. It holds up all writes. As soon as those that have begun are done, there is nothing new any more, and it waits until
 //!    the other node has the rest. Then it holds up all other commands as well.
-//! 3. It has the nodes agree that these slots belong to the other node now ([`ConfigCmd::HandOverSlots`]).
+//! 3. It does nothing with these slots any more, and tells clients that keep copies of their keys to forget them. Then it
+//!    has the nodes agree that the slots belong to the other node now ([`ConfigCmd::HandOverSlots`]).
 //! 4. When the other node has heard of that, the clients go on. Whoever wants something of these slots is sent there.
 //!
 //! Until the third step nothing has happened, and this node goes on if something is wrong. After that, the other node may
@@ -32,7 +33,7 @@ use ironcache_server::{ProposeOutcome, View};
 use tokio::time::{sleep, timeout};
 
 use super::hand_over::{AGREEMENT, CATCH_UP};
-use super::{LOOK, SIGN_OF_LIFE, Shard};
+use super::{LOOK, SIGN_OF_LIFE, Shard, copies};
 use crate::session::wait_for_all;
 
 /// At every switch all clients of this node have to wait for a moment. So as soon as one slot could go, it waits for so
@@ -197,6 +198,8 @@ impl Switch<'_> {
             return Err(why.to_owned());
         }
         drop(changes);
+        let slots = self.slots.keys().copied().collect();
+        copies::forget(ctx, self.home(), &self.shard.inbox, Some(slots)).await;
 
         let mut hold = Some(hold);
         let mut is_certain = pin!(self.agree());
@@ -232,14 +235,18 @@ impl Switch<'_> {
         Ok(())
     }
 
+    /// The shard that does all this.
+    fn home(&self) -> ShardId {
+        ShardId {
+            index: self.shard.index as usize,
+            total: self.shard.ctx.shards,
+        }
+    }
+
     /// Wait until all commands that have begun are done.
     async fn wait_for_all(&self) {
         let Shard { ctx, inbox, .. } = self.shard;
-        let home = ShardId {
-            index: self.shard.index as usize,
-            total: ctx.shards,
-        };
-        wait_for_all(ctx, home, inbox).await;
+        wait_for_all(ctx, self.home(), inbox).await;
     }
 
     /// Wait until the other node has all of this in its copy of the slots.
@@ -528,6 +535,24 @@ mod tests {
             assert_eq!(switched.unwrap(), Ok(()));
             assert_eq!(node.client.ask("SET a 1").await, A_MOVED);
             assert_eq!(node.client.ask("SET c 1").await, "+OK");
+        });
+    }
+
+    /// Nobody has agreed yet. As soon as they have, somebody can change the keys there.
+    #[test]
+    fn clients_forget_their_copies_before_the_slots_go() {
+        with_slots_that_move(Others::Silent, async |node| {
+            let mut target = node.target(&[A, B]).await;
+            let (ctx, inbox) = (&node.shard.ctx, &node.shard.inbox);
+            let mut keeps = Client::with_copies(ctx, inbox).await;
+            for key in ["a", "c"] {
+                assert_eq!(keeps.ask(&format!("EXISTS {key}")).await, ":0");
+            }
+            let _switch = node.switches();
+            target.go_on_until(|| node.has_asked() > 0).await;
+            assert_eq!(keeps.has_to_forget().await, "a");
+            // The slot of the other key stays.
+            assert!(keeps.has_to_wait().await);
         });
     }
 

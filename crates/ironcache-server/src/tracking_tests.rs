@@ -203,6 +203,37 @@ fn if_there_are_too_many_keys_one_is_given_up() {
 }
 
 #[test]
+fn whoever_has_read_something_in_a_slot_that_goes_has_to_read_it_again() {
+    let options = [Tracking::default(), no_loop(), listening_for(&["x"])];
+    let (mut table, [one, two, listener]) = table_with(options);
+    for (id, key) in [(1, "a"), (1, "b"), (2, "a"), (2, "{a}b"), (2, "c")] {
+        table.remember(id, key.as_bytes(), 10);
+    }
+    let goes = key_slot(b"a");
+    table.slots_go(|slot| slot == goes);
+    assert_eq!([heard(&one), heard(&two)], ["a", "a {a}b"]);
+    assert_eq!(heard(&listener), "*", "nobody knows what it has read");
+    assert_in_order(&table);
+    assert_eq!(table.items, 2);
+}
+
+/// The clients of the node have to wait while a shard looks for them.
+#[test]
+fn if_there_are_very_many_keys_no_shard_looks_for_those_that_go() {
+    let (mut table, [one, two]) = table_with([Tracking::default(), Tracking::default()]);
+    for n in 0..MOST_SEARCHED {
+        table.remember(1, n.to_string().as_bytes(), usize::MAX);
+    }
+    table.slots_go(|_| false);
+    assert_eq!([heard(&one), heard(&two)], ["", ""]);
+    table.remember(2, b"a", usize::MAX);
+    table.slots_go(|_| false);
+    assert_eq!([heard(&one), heard(&two)], ["*", "*"]);
+    assert_in_order(&table);
+    assert_eq!(table.items, 0);
+}
+
+#[test]
 fn every_key_stays_at_its_place() {
     let options = [Tracking::default(), Tracking::default()];
     let (mut table, [one, two]) = table_with(options);

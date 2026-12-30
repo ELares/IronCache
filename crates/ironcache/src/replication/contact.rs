@@ -13,13 +13,16 @@
 //! shard says all the time that it is.
 //!
 //! Clients in a blocking command also have to know it if the slots of their keys have moved to another node. So every shard
-//! looks at that, too, whenever the nodes have agreed on something.
+//! looks at that, too, whenever the nodes have agreed on something. The same goes for clients that keep copies of keys
+//! ([`super::copies`]). These hear at once that this node is cut off, because in a moment somebody else may change the keys.
 
 use std::rc::Rc;
 use std::time::Duration;
 
+use ironcache_server::tracking;
 use tokio::time::sleep;
 
+use super::copies::Seen;
 use super::{LOOK, Shard, source};
 use crate::blocking;
 
@@ -33,6 +36,7 @@ pub(super) async fn run(shard: Rc<Shard>) {
     let is_first = shard.index == 0;
     let (mut since, mut has_given_up) = (None, false);
     let (mut epoch, mut is_new) = (map.current_epoch(), false);
+    let mut seen = Seen::now(map);
     loop {
         let now = replication.now();
         replication.beat(now);
@@ -42,9 +46,13 @@ pub(super) async fn run(shard: Rc<Shard>) {
         is_new = epoch != before;
         if is_new || was_new {
             blocking::send_away(&shard.ctx);
+            seen.look_again(map);
         }
         if shard.ctx.is_cut_off() && !map.is_replica() {
-            let began = *since.get_or_insert(now);
+            let began = *since.get_or_insert_with(|| {
+                tracking::everything_goes();
+                now
+            });
             if now.saturating_duration_since(began) >= CERTAIN {
                 if is_first && !has_given_up {
                     tracing::warn!(
@@ -74,7 +82,9 @@ mod tests {
     use super::super::made_up::shard_of;
     use super::*;
     use crate::test_shard::{Client, on_a_shard};
-    use crate::test_support::{PRIMARY, REPLICA, one_of_two_with_raft};
+    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two_with_raft};
+    use ironcache_cluster::NodeEntry;
+    use ironcache_server::RaftHandle;
     use tokio::task::spawn_local;
 
     /// Mostly it is clear in a moment. If not, nothing is going to come for them.
@@ -115,6 +125,93 @@ mod tests {
             sleep(LOOK).await;
             map.fail_over(PRIMARY, REPLICA, None).unwrap();
             assert_eq!(client.reply().await, "-MOVED 15495 10.0.0.5:7005");
+        });
+    }
+
+    /// Run `test` on the only shard of the node `me`. The client keeps copies of the keys `a` and `b`.
+    fn with_copies(
+        me: &'static str,
+        test: impl AsyncFnOnce(&Shard, &RaftHandle, &mut Client) + Send + 'static,
+    ) {
+        let (ctx, raft) = one_of_two_with_raft(me);
+        on_a_shard(ctx, move |ctx| async move {
+            let shard = Rc::new(shard_of(ctx));
+            let mut client = Client::with_copies(&shard.ctx, &shard.inbox).await;
+            let link = (me == REPLICA).then(|| link_to_primary(&shard.ctx));
+            if let Some(link) = &link {
+                link.complete(7, shard.replication.now());
+                assert_eq!(client.ask("READONLY").await, "+OK");
+            }
+            for key in ["a", "b"] {
+                assert_eq!(client.ask(&format!("EXISTS {key}")).await, ":0");
+            }
+            spawn_local(run(Rc::clone(&shard)));
+            // It has looked at everything once.
+            sleep(LOOK / 2).await;
+            test(&shard, &raft, &mut client).await;
+        });
+    }
+
+    /// Soon after that, a replica can have its place.
+    #[test]
+    fn clients_forget_their_copies_as_soon_as_their_node_is_cut_off() {
+        with_copies(PRIMARY, async |shard, raft, client| {
+            raft.cut_off_for_test(true);
+            let began = shard.replication.now();
+            assert_eq!(client.has_to_forget().await, "*");
+            let took = shard.replication.now().saturating_duration_since(began);
+            assert!(took < CERTAIN / 2, "{took:?}");
+            // Once is enough.
+            sleep(2 * CERTAIN).await;
+            assert!(client.has_to_wait().await);
+        });
+    }
+
+    /// The nodes have agreed on it, and this one was not asked, or it is only a replica of the one that was.
+    #[test]
+    fn clients_forget_their_copies_of_a_slot_that_has_gone() {
+        for me in [PRIMARY, REPLICA] {
+            with_copies(me, async |shard, _, client| {
+                let another = "cccccccccccccccccccccccccccccccccccccccc";
+                shard.map.meet(NodeEntry {
+                    id: another.into(),
+                    host: "10.0.0.6".into(),
+                    port: 7006,
+                });
+                // The number of the change is there before the change itself.
+                shard.map.set_committed_epoch(5);
+                sleep(LOOK).await;
+                shard.map.give_slots(&[15495], another).unwrap();
+                assert_eq!(client.has_to_forget().await, "a");
+                sleep(2 * LOOK).await;
+                assert!(client.has_to_wait().await);
+            });
+        }
+    }
+
+    #[test]
+    fn clients_forget_their_copies_if_the_data_comes_from_another_node_now() {
+        let fail_over = |shard: &Shard| {
+            shard.map.set_committed_epoch(5);
+            shard.map.fail_over(PRIMARY, REPLICA, None).unwrap();
+        };
+        with_copies(PRIMARY, async move |shard, _, client| {
+            let mut waiting = Client::connect(&shard.ctx, &shard.inbox).await;
+            waiting.send("BLPOP list 0").await;
+            assert!(waiting.has_to_wait().await);
+            fail_over(shard);
+            // Everybody hears of it at the first look.
+            assert!(waiting.reply().await.starts_with("-MOVED"));
+            let began = shard.replication.now();
+            assert_eq!(client.has_to_forget().await, "*");
+            let took = shard.replication.now().saturating_duration_since(began);
+            assert!(took < LOOK / 2, "{took:?}");
+        });
+        // Whoever gets the place goes on with what it has, and hears of every change.
+        with_copies(REPLICA, async move |shard, _, client| {
+            fail_over(shard);
+            sleep(3 * LOOK).await;
+            assert!(client.has_to_wait().await);
         });
     }
 }
