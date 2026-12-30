@@ -1245,8 +1245,8 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
 
         match step.action {
             // The value stays; the TTL may change. This arm hands out nothing that could be edited, so
-            // `Mutated` says the same as `Keep` here.
-            RmwAction::Keep | RmwAction::Mutated => {
+            // `Mutated` and `Tidied` say the same as `Keep` here.
+            RmwAction::Keep | RmwAction::Mutated | RmwAction::Tidied => {
                 if live.is_some() {
                     self.keep_value(place, key, step.expire, old_deadline);
                 }
@@ -1386,7 +1386,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             // The in-place edit already happened on the borrowed handle, and its size
             // has been taken in. The store now removes the key if the edit EMPTIED
             // the collection (empty-collection-deletes-key backstop), or applies any TTL effect.
-            RmwAction::Mutated => {
+            action @ (RmwAction::Mutated | RmwAction::Tidied) => {
                 if live.is_some() {
                     if emptied {
                         // This also tells those who WATCH or track the key.
@@ -1397,11 +1397,14 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                         // value before, but SADD of a member that is there does not: that is a `Keep`.
                         self.has_changed(place, key);
                         let new_deadline = resolve_expire(step.expire, old_deadline);
-                        if new_deadline != old_deadline {
+                        let is_new = new_deadline != old_deadline;
+                        if is_new {
                             self.set_entry_expire(place, key, new_deadline);
                         }
                         // An edit in place does not come through `put_object`.
-                        self.tell_followers(place, key);
+                        if is_new || matches!(action, RmwAction::Mutated) {
+                            self.tell_followers(place, key);
+                        }
                     }
                 }
             }
