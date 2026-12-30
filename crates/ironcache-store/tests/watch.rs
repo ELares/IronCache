@@ -120,8 +120,8 @@ fn persist(store: &mut ShardStore, key: &[u8]) -> bool {
 }
 
 /// Bare GETEX (no TTL option) through the read-only `rmw` Keep arm: a pure read that
-/// leaves the deadline UNCHANGED (mirrors the GetexTtl::Unchanged path,
-/// `RmwAction::Keep` + `ExpireWrite::Unchanged`). This must NOT dirty a watched key.
+/// leaves the deadline UNCHANGED (`RmwAction::Keep` + `ExpireWrite::Unchanged`, as in
+/// `cmd_getex`). This must NOT dirty a watched key.
 fn getex_noop(store: &mut ShardStore, key: &[u8]) -> bool {
     store.rmw(0, key, NOW, |entry| match entry {
         RmwEntry::Occupied(_) => RmwStep {

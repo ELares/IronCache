@@ -12,8 +12,9 @@
 //! enters only as the `now` deadline basis (ADR-0003); the command layer converts
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
-use crate::cmd_util::{ascii_upper, parse_f64, parse_i64};
+use crate::cmd_util::{parse_f64, parse_i64};
 use crate::replies::{Allowance, Values};
+use crate::string_options::{Condition, Of, StringOptions};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
@@ -285,46 +286,26 @@ impl<'a> SetAll<'a> {
         if req.args.len() < 4 {
             return Err(ErrorReply::wrong_arity("msetex"));
         }
-        // numkeys: a positive integer (the count of key/value pairs).
-        let numkeys = parse_i64(&req.args[1]).ok_or_else(ErrorReply::not_an_integer)?;
-        if numkeys <= 0 {
-            return Err(ErrorReply::numkeys_should_be_positive());
-        }
-        // Too few arguments for that many pairs are a wrong number of arguments.
-        let Some((pairs, mut options)) = usize::try_from(numkeys)
-            .ok()
-            .and_then(|numkeys| numkeys.checked_mul(2))
-            .and_then(|end| req.args[2..].split_at_checked(end))
+        // The texts are those of Redis 8.4 (src/t_string.c, `msetexCommand`).
+        let numkeys = parse_i64(&req.args[1])
+            .and_then(|numkeys| i32::try_from(numkeys).ok())
+            .and_then(|numkeys| usize::try_from(numkeys).ok())
+            .filter(|&numkeys| numkeys > 0)
+            .ok_or_else(|| ErrorReply::err("invalid numkeys value"))?;
+        let Some((pairs, options)) = req.args[2..].split_at_checked(numkeys.saturating_mul(2))
         else {
-            return Err(ErrorReply::wrong_arity("msetex"));
+            return Err(ErrorReply::err("wrong number of key-value pairs"));
         };
-        // NX|XX (mutually exclusive) and at most one expiration option. GET is NOT an MSETEX option
-        // (unlike SET).
-        let mut only_if = OnlyIf::Anyway;
-        let mut expire = None;
-        while let [option, rest @ ..] = options {
-            options = rest;
-            match ascii_upper(option).as_slice() {
-                b"NX" if only_if == OnlyIf::Anyway => only_if = OnlyIf::NoneExists,
-                b"XX" if only_if == OnlyIf::Anyway => only_if = OnlyIf::AllExist,
-                b"KEEPTTL" if expire.is_none() => expire = Some(ExpireWrite::Keep),
-                unit @ (b"EX" | b"PX" | b"EXAT" | b"PXAT") if expire.is_none() => {
-                    let [number, rest @ ..] = options else {
-                        return Err(ErrorReply::syntax_error());
-                    };
-                    options = rest;
-                    let number = parse_i64(number).ok_or_else(ErrorReply::not_an_integer)?;
-                    let at = resolve_ttl(unit, number, now)
-                        .map_err(|_| ErrorReply::invalid_expire_time("msetex"))?;
-                    expire = Some(ExpireWrite::Set(at));
-                }
-                _ => return Err(ErrorReply::syntax_error()),
-            }
-        }
+        let options = StringOptions::parse(Of::Msetex, options)?;
         Ok(SetAll {
             pairs,
-            only_if,
-            expire: expire.unwrap_or(ExpireWrite::Clear),
+            only_if: match options.condition {
+                Condition::Missing => OnlyIf::NoneExists,
+                Condition::Exists => OnlyIf::AllExist,
+                // MSETEX has no others.
+                _ => OnlyIf::Anyway,
+            },
+            expire: options.ttl.of_a_new_value(now, "msetex")?,
         })
     }
 
@@ -429,184 +410,6 @@ pub fn strings<'a, S: Store>(
     copies
 }
 
-/// The parsed SET option set (COMMANDS.md cross-cutting flags). Conflicting
-/// options (`NX`+`XX`, more than one of `EX`/`PX`/`EXAT`/`PXAT`/`KEEPTTL`) are a
-/// syntax error.
-///
-/// The condition options (`NX`, `XX`, `IFEQ`, `IFNE`) are MUTUALLY EXCLUSIVE (Redis
-/// 8.4 compare-and-set, #412): at most one may appear. `IFEQ`/`IFNE` each carry their
-/// comparison value (the arg after the keyword). The digest variants `IFDEQ`/`IFDNE`
-/// are NOT implemented (they hash the value with Redis's internal digest, which we do
-/// not reproduce byte-for-byte; left as a documented follow-up).
-#[derive(Debug, Default)]
-struct SetOptions {
-    nx: bool,
-    xx: bool,
-    /// `IFEQ value`: write ONLY if the current value equals this. A missing key fails
-    /// the condition (Redis: "if the key doesn't exist, it won't be created").
-    ifeq: Option<Bytes>,
-    /// `IFNE value`: write ONLY if the current value does NOT equal this. A missing key
-    /// SATISFIES the condition (Redis: the key "will be created").
-    ifne: Option<Bytes>,
-    get: bool,
-    ttl: TtlOption,
-}
-
-impl SetOptions {
-    /// Whether any mutually-exclusive write condition (`NX`/`XX`/`IFEQ`/`IFNE`) is set.
-    /// A second condition keyword is a syntax error (Redis 8.4: the condition options are
-    /// mutually exclusive).
-    fn has_condition(&self) -> bool {
-        self.nx || self.xx || self.ifeq.is_some() || self.ifne.is_some()
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-enum TtlOption {
-    /// No TTL option: a default SET clears any existing TTL.
-    #[default]
-    None,
-    /// KEEPTTL: preserve the existing deadline.
-    Keep,
-    /// EX/PX/EXAT/PXAT resolved to an absolute deadline against `now`.
-    Set(UnixMillis),
-}
-
-/// Why parsing the SET option tail failed. Redis distinguishes THREE error
-/// classes here (do not collapse them):
-///
-/// - [`SetParseError::Syntax`] - conflicting flags (`NX`+`XX`), more than one
-///   expire option, or an unknown token. Emits `-ERR syntax error`.
-/// - [`SetParseError::NotInteger`] - a non-integer EX/PX/EXAT/PXAT argument
-///   (thrown BEFORE the `<= 0` check, matching Redis's `getLongLongFromObjectOrReply`
-///   ordering). Emits `-ERR value is not an integer or out of range`.
-/// - [`SetParseError::InvalidExpire`] - an expire value `<= 0` or one that
-///   overflows the millisecond computation. Emits
-///   `-ERR invalid expire time in 'set' command`.
-#[derive(Debug, PartialEq, Eq)]
-enum SetParseError {
-    /// Conflicting/duplicate/unknown options.
-    Syntax,
-    /// A non-integer (or out-of-i64-range) expire argument.
-    NotInteger,
-    /// An expire value `<= 0` or one that overflows the ms computation.
-    InvalidExpire,
-}
-
-/// Parse the SET option tail (args after key and value) into a [`SetOptions`], or
-/// the specific [`SetParseError`] class so the caller can emit the right Redis
-/// error (Redis maps these to three DISTINCT replies; see [`SetParseError`]).
-fn parse_set_options(args: &[Bytes], now: UnixMillis) -> Result<SetOptions, SetParseError> {
-    let mut opts = SetOptions::default();
-    let mut ttl_seen = false;
-    let mut i = 0;
-    while i < args.len() {
-        let up = ascii_upper(&args[i]);
-        match up.as_slice() {
-            b"NX" => {
-                if opts.has_condition() {
-                    return Err(SetParseError::Syntax);
-                }
-                opts.nx = true;
-                i += 1;
-            }
-            b"XX" => {
-                if opts.has_condition() {
-                    return Err(SetParseError::Syntax);
-                }
-                opts.xx = true;
-                i += 1;
-            }
-            // IFEQ/IFNE (Redis 8.4 compare-and-set, #412): each consumes the NEXT arg as
-            // its comparison value POSITIONALLY, so a comparison value that looks like an
-            // option (e.g. `IFEQ NX`) is taken literally, never re-parsed. A second
-            // condition keyword or a missing value is a syntax error.
-            b"IFEQ" => {
-                if opts.has_condition() || i + 1 >= args.len() {
-                    return Err(SetParseError::Syntax);
-                }
-                opts.ifeq = Some(args[i + 1].clone());
-                i += 2;
-            }
-            b"IFNE" => {
-                if opts.has_condition() || i + 1 >= args.len() {
-                    return Err(SetParseError::Syntax);
-                }
-                opts.ifne = Some(args[i + 1].clone());
-                i += 2;
-            }
-            b"GET" => {
-                if opts.get {
-                    return Err(SetParseError::Syntax);
-                }
-                opts.get = true;
-                i += 1;
-            }
-            b"KEEPTTL" => {
-                if ttl_seen {
-                    return Err(SetParseError::Syntax);
-                }
-                ttl_seen = true;
-                opts.ttl = TtlOption::Keep;
-                i += 1;
-            }
-            kw @ (b"EX" | b"PX" | b"EXAT" | b"PXAT") => {
-                // A duplicate expire option or a missing argument is a syntax error.
-                if ttl_seen || i + 1 >= args.len() {
-                    return Err(SetParseError::Syntax);
-                }
-                ttl_seen = true;
-                // Redis parses the expire arg as an integer FIRST: a non-integer
-                // (or out-of-i64-range) value is the not-an-integer error, thrown
-                // before the <= 0 / overflow checks below.
-                let n = parse_i64(&args[i + 1]).ok_or(SetParseError::NotInteger)?;
-                // A <= 0 value or an overflowing ms computation is invalid expire.
-                opts.ttl = TtlOption::Set(resolve_ttl(kw, n, now)?);
-                i += 2;
-            }
-            _ => return Err(SetParseError::Syntax),
-        }
-    }
-    Ok(opts)
-}
-
-/// Resolve a TTL keyword + integer argument into an absolute deadline. EX/PX are
-/// relative to `now`; EXAT/PXAT are absolute. A non-positive relative TTL, a
-/// non-positive resolved deadline, or an out-of-range/overflowing value is
-/// [`SetParseError::InvalidExpire`] (Redis's "invalid expire time", rejected
-/// before any write). The argument is already known to be a valid i64.
-fn resolve_ttl(kw: &[u8], n: i64, now: UnixMillis) -> Result<UnixMillis, SetParseError> {
-    let abs_millis: i64 = match kw {
-        b"EX" => now_plus(now, mul_1000(n)?)?,
-        b"PX" => now_plus(now, n)?,
-        b"EXAT" => mul_1000(n)?,
-        b"PXAT" => n,
-        // Unreachable: parse_set_options only calls this for the four keywords.
-        _ => return Err(SetParseError::Syntax),
-    };
-    if abs_millis <= 0 {
-        return Err(SetParseError::InvalidExpire);
-    }
-    Ok(UnixMillis(abs_millis as u64))
-}
-
-/// `n * 1000`, mapping overflow to an invalid-expire error.
-fn mul_1000(n: i64) -> Result<i64, SetParseError> {
-    n.checked_mul(1_000).ok_or(SetParseError::InvalidExpire)
-}
-
-/// `now + delta_millis` as an i64, rejecting a non-positive delta (Redis rejects a
-/// non-positive EX/PX as an invalid expire time) and overflow.
-fn now_plus(now: UnixMillis, delta_millis: i64) -> Result<i64, SetParseError> {
-    if delta_millis <= 0 {
-        return Err(SetParseError::InvalidExpire);
-    }
-    i64::try_from(now.0)
-        .ok()
-        .and_then(|t| t.checked_add(delta_millis))
-        .ok_or(SetParseError::InvalidExpire)
-}
-
 /// A no-write rmw step returning `reply` (value and TTL untouched): the SET abort path
 /// (a WRONGTYPE old value, or a write condition that did not fire).
 fn keep_reply(reply: Value) -> RmwStep<Value> {
@@ -614,26 +417,6 @@ fn keep_reply(reply: Value) -> RmwStep<Value> {
         action: RmwAction::Keep,
         expire: ExpireWrite::Unchanged,
         reply,
-    }
-}
-
-/// Evaluate the SET write condition against the observed old value. `old` is the current
-/// STRING value (`Some`) for an occupied string key, or `None` for a vacant key OR a plain
-/// NX/XX SET that did not observe the value (there `occupied` carries presence). The
-/// condition options are mutually exclusive (the parser enforces it), so at most one branch
-/// applies; a SET with no condition (the fast path) never reaches here.
-///
-/// - **IFEQ** (Redis 8.4): write only if present AND equal; a missing key FAILS (never
-///   created).
-/// - **IFNE**: write only if absent OR (present AND not equal); a missing key is created.
-/// - **NX** (only if absent) / **XX** (only if present).
-fn write_condition(opts: &SetOptions, old: Option<&[u8]>, occupied: bool) -> bool {
-    if let Some(expected) = &opts.ifeq {
-        old == Some(expected.as_ref())
-    } else if let Some(expected) = &opts.ifne {
-        old != Some(expected.as_ref())
-    } else {
-        (!opts.nx || !occupied) && (!opts.xx || occupied)
     }
 }
 
@@ -650,23 +433,17 @@ pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request)
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("set"));
     }
-    let opts = match parse_set_options(&req.args[3..], now) {
-        Ok(opts) => opts,
-        Err(SetParseError::Syntax) => return Value::error(ErrorReply::syntax_error()),
-        Err(SetParseError::NotInteger) => return Value::error(ErrorReply::not_an_integer()),
-        Err(SetParseError::InvalidExpire) => {
-            return Value::error(ErrorReply::invalid_expire_time("set"));
-        }
+    let options = match StringOptions::parse(Of::Set, &req.args[3..]) {
+        Ok(options) => options,
+        Err(error) => return Value::error(error),
     };
-
-    let expire = match opts.ttl {
-        TtlOption::None => ExpireWrite::Clear,
-        TtlOption::Keep => ExpireWrite::Keep,
-        TtlOption::Set(at) => ExpireWrite::Set(at),
+    let expire = match options.ttl.of_a_new_value(now, "set") {
+        Ok(expire) => expire,
+        Err(error) => return Value::error(error),
     };
 
     // The fast path: plain SET with no NX/XX/IFEQ/IFNE/GET is a blind upsert.
-    if !opts.has_condition() && !opts.get {
+    if options.condition == Condition::Anyway && !options.get {
         store.upsert(db, &req.args[1], NewValue::Bytes(&req.args[2]), expire, now);
         record_set(&req.args[1], db, expire);
         return Value::ok();
@@ -679,7 +456,7 @@ pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request)
         let occupied = matches!(entry, RmwEntry::Occupied(_));
         // We must observe the old value only when GET returns it or IFEQ/IFNE compares it.
         // A plain NX/XX SET skips the read (presence alone gates it).
-        let need_old = opts.get || opts.ifeq.is_some() || opts.ifne.is_some();
+        let need_old = options.get || options.condition.is_about_the_value();
 
         // Observe ONCE: compute the write condition and GET's reply together. A non-string
         // old value is WRONGTYPE for GET or an IFEQ/IFNE compare (aborts with no write).
@@ -690,8 +467,9 @@ pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request)
                 RmwEntry::Occupied(o) if o.data_type() == DataType::String => {
                     let cur = o.as_bytes();
                     (
-                        write_condition(&opts, Some(cur), occupied),
-                        opts.get
+                        options.condition.allows(occupied, Some(cur)),
+                        options
+                            .get
                             .then(|| Value::BulkString(Some(Bytes::copy_from_slice(cur)))),
                     )
                 }
@@ -700,15 +478,15 @@ pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request)
                     return keep_reply(Value::error(ErrorReply::wrong_type()));
                 }
                 RmwEntry::Vacant => (
-                    write_condition(&opts, None, occupied),
-                    opts.get.then_some(Value::Null),
+                    options.condition.allows(occupied, None),
+                    options.get.then_some(Value::Null),
                 ),
                 // The read-only `rmw` primitive never yields the in-place-mutation
                 // arm (that comes only from `rmw_mut`); this is unreachable here.
                 RmwEntry::OccupiedMut(_) => unreachable!("cmd_set uses rmw, not rmw_mut"),
             }
         } else {
-            (write_condition(&opts, None, occupied), None)
+            (options.condition.allows(occupied, None), None)
         };
 
         if !allowed {
@@ -1225,10 +1003,10 @@ mod tests {
     fn set_write_conditions_are_mutually_exclusive() {
         // Class of bug: a competitor's SET parser accepted invalid syntax that MIXED the
         // compare-and-set conditions (IFEQ/IFNE) with the presence conditions (NX/XX), which
-        // are mutually exclusive. Our defense: `parse_set_options` gates every one of
-        // NX/XX/IFEQ/IFNE behind `has_condition()`, so a second write condition is a syntax
-        // error. (IFEQ/IFNE consume their comparison value POSITIONALLY, so `IFEQ hello`
-        // reads `hello` as the value and a trailing `NX` is the illegal second condition.)
+        // are mutually exclusive. Here `StringOptions::parse` takes only one of NX/XX/IFEQ/IFNE,
+        // so another one is a syntax error. (IFEQ/IFNE consume their comparison value
+        // POSITIONALLY, so `IFEQ hello` reads `hello` as the value and a trailing `NX` is the
+        // illegal second condition.)
         let mut store = test_store();
 
         // Each of these combines two write conditions and must be `-ERR syntax error`.
