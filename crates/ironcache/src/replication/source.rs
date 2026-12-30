@@ -14,6 +14,9 @@
 //! **If the connection breaks,** this shard remembers for a while how far the other one is ([`Session`]). When it
 //! comes back, it gets what it has missed, and not everything from scratch.
 //!
+//! **If this node has the place of its primary,** those who were replicas of the same one do not begin from scratch either
+//! ([`super::history`]).
+//!
 //! The answers to the questions of other nodes ([`Question`]) come from here, too, but for what their clients publish see
 //! [`messages`].
 
@@ -36,7 +39,8 @@ use ironcache_protocol::key_slot;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication, SlotLink};
 use ironcache_repl::wire::{
-    self, Ack, Answer, Hello, Preamble, Question, Refusal, VERSION, Wants, Welcome,
+    self, Ack, Answer, Change, Decoder, Hello, Message, Preamble, Question, Refusal, Sends,
+    VERSION, Wants, Welcome,
 };
 use ironcache_runtime::{SecureStream, ShardId};
 use ironcache_server::View;
@@ -44,15 +48,15 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_store::{BeginsWith, ChangedKeys, Entry, FollowerId, FrozenSlot, News, Wanted};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 
 use super::hand_over::hand_over;
 use super::listener::Connection;
 use super::{
-    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, closed, copy_of, in_time, messages, read_block,
-    unix_now, unknown,
+    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, closed, copy_of, history, in_time, messages, read,
+    read_block, unix_now, unknown,
 };
 use crate::coordinator::{Inbox, this_shards_store};
 use crate::locks::{self, Access, Held, LockSet};
@@ -67,14 +71,15 @@ const PIECES: usize = 2;
 /// enough either, clients may well change more than can be sent in the same time. Then the unit ends with frozen tables.
 const MOST_AT_ONCE: usize = 16 * 1024 * 1024;
 
-/// So many bytes of names may be on their way to be sent again if the connection breaks.
-const MOST_NAMES: usize = 64 * 1024 * 1024;
+/// So many bytes of names may be on their way to be sent again if the connection breaks. And the other shard may name so
+/// many keys that are different there.
+pub(super) const MOST_NAMES: usize = 64 * 1024 * 1024;
 
 /// If the other shard has not said anything for so long, it is not there any more.
 const SILENCE: Duration = Duration::from_secs(30);
 
 /// This shard remembers for so long how far somebody is who has no connection.
-const MEMORY: Duration = Duration::from_secs(300);
+pub(super) const MEMORY: Duration = Duration::from_secs(300);
 
 thread_local! {
     /// The sessions of this shard.
@@ -113,7 +118,7 @@ struct OnItsWay {
 }
 
 impl Session {
-    /// The session for `hello`, and whether it goes on with an earlier one. If the same shard has another
+    /// The session for `hello`, which may be an earlier one, and what it sends first. If the same shard has another
     /// connection for the same, that one ends: when this is over, nothing is sent there any more. The new one ends with
     /// the receiver. `leaving`: the slots that are about to move to its node, and since which change.
     fn take_up(
@@ -122,7 +127,7 @@ impl Session {
         hello: &Hello,
         leaving: &BTreeMap<u16, u64>,
         wanted: impl FnOnce() -> Option<Wanted>,
-    ) -> (Rc<Self>, bool, oneshot::Receiver<()>) {
+    ) -> (Rc<Self>, Sends, oneshot::Receiver<()>) {
         let (connection, stopped) = oneshot::channel();
         let mut earlier: Vec<Rc<Session>> = Vec::new();
         SESSIONS.with_borrow_mut(|sessions| {
@@ -133,25 +138,51 @@ impl Session {
             session.connection.take();
         }
         let mut earlier = earlier.into_iter();
-        let before = earlier.find(|session| session.can_go_on(run, hello));
-        let goes_on = before.is_some();
-        let session = before.unwrap_or_else(|| {
-            let store = this_shards_store(ctx);
-            Rc::new(Session::new(store, hello.clone(), wanted()))
-        });
+        let (session, sends) = match earlier.find(|session| session.can_go_on(run, hello)) {
+            Some(session) => (session, Sends::Rest),
+            None => Session::begin(this_shards_store(ctx), hello, wanted()),
+        };
         session.send_again();
         session.connection.replace(Some(connection));
         session.alone_since.set(None);
         SESSIONS.with_borrow_mut(|sessions| sessions.push(Rc::clone(&session)));
-        (session, goes_on, stopped)
+        (session, sends, stopped)
     }
 
-    fn new(store: Rc<RefCell<ShardStoreImpl>>, hello: Hello, wanted: Option<Wanted>) -> Self {
+    /// A new session, and what it sends first.
+    fn begin(
+        store: Rc<RefCell<ShardStoreImpl>>,
+        hello: &Hello,
+        wanted: Option<Wanted>,
+    ) -> (Rc<Self>, Sends) {
+        let past = hello.past.as_ref();
+        let past = past.filter(|_| hello.wants == Wants::Everything);
+        let since = past
+            .and_then(|past| history::with(|history| history.since(&mut store.borrow_mut(), past)));
+        let Some((changed, has)) = since else {
+            let session = Session::new(store, hello.clone(), wanted, BeginsWith::Nothing);
+            return (Rc::new(session), Sends::Everything);
+        };
+        let session = Session::new(store, hello.clone(), wanted, BeginsWith::Everything);
+        // All of this is new for the other shard ([`Self::send_again`]).
+        session.on_its_way.borrow_mut().rounds = changed;
+        (Rc::new(session), Sends::Difference(has))
+    }
+
+    fn new(
+        store: Rc<RefCell<ShardStoreImpl>>,
+        hello: Hello,
+        wanted: Option<Wanted>,
+        begins_with: BeginsWith,
+    ) -> Self {
         static NUMBERS: AtomicU64 = AtomicU64::new(1);
         let changes = store.borrow().changes();
         let follower = match &wanted {
-            Some(wanted) => store.borrow_mut().follow_some(wanted.clone()),
-            None => store.borrow_mut().follow(BeginsWith::Nothing),
+            Some(wanted) => {
+                let mut store = store.borrow_mut();
+                store.follow_some(begins_with, wanted.clone())
+            }
+            None => store.borrow_mut().follow(begins_with),
         };
         Session {
             number: NUMBERS.fetch_add(1, Ordering::Relaxed),
@@ -300,28 +331,8 @@ impl Source {
         };
         let hello = in_time(PATIENCE, read_block(&mut stream)).await?;
         if connection.preamble.targets == 0 {
-            return match Question::from_bytes(&hello).ok_or_else(unknown)? {
-                Question::CopyOf { asked, of } => {
-                    let has = copy_of(&self.map, &self.replication, &of).to_bytes();
-                    let is_me = self.map.is_self(&asked);
-                    let answer: &[u8] = if is_me { &has } else { &wire::NOT_ME };
-                    in_time(PATIENCE, say(&mut stream, answer)).await
-                }
-                Question::HandOver(replica) => {
-                    drop(connection.beginning);
-                    let home = ShardId {
-                        index: self.index as usize,
-                        total: self.ctx.shards,
-                    };
-                    hand_over(&self.ctx, &self.inbox, home, &replica, stream).await
-                }
-                Question::Messages { asked, from } => {
-                    drop(connection.beginning);
-                    let home = self.index as usize;
-                    let who = (&*asked, from);
-                    messages::receive(&self.map, &self.inbox, home, who, stream).await
-                }
-            };
+            let question = Question::from_bytes(&hello).ok_or_else(unknown)?;
+            return self.reply(question, stream, connection.beginning).await;
         }
         let hello = Hello::from_bytes(&hello)
             .filter(|hello| hello.preamble == connection.preamble)
@@ -343,10 +354,10 @@ impl Source {
         let run = self.replication.run();
         let leaving = self.map.departures_to(&hello.node);
         let wanted = || wanted_by(&hello, pairing);
-        let (session, goes_on, mut stopped) =
+        let (session, sends, mut stopped) =
             Session::take_up(&self.ctx, run, &hello, &leaving, wanted);
         let progress = Progress::of(&self.replication, &hello, pairing, self.index);
-        match session.done.get().filter(|_| goes_on) {
+        match session.done.get().filter(|_| sends == Sends::Rest) {
             Some((position, at)) => progress.complete(position, at),
             None => progress.begin(),
         }
@@ -355,7 +366,7 @@ impl Source {
                 run,
                 number: session.number,
             },
-            goes_on,
+            sends: sends.clone(),
         };
         let service = Service {
             source: self,
@@ -366,7 +377,7 @@ impl Source {
         };
         // Everybody can see already that this connection is there, so the one who makes the switch does, too, unless it has
         // said before that it has begun with that.
-        if !goes_on && service.source.may_have_moved(&hello) {
+        if sends != Sends::Rest && service.source.may_have_moved(&hello) {
             service.leave();
             let why = "this node is about to hand over some of these slots, and nobody gets them from scratch now";
             let refusal = Err(Refusal {
@@ -379,19 +390,57 @@ impl Source {
             )
             .await;
         }
-        let answer = service.source.answer(&mut stream, &hello, Ok(welcome));
-        let answered = tokio::select! {
+        let agree = async {
+            let answer = service.source.answer(&mut stream, &hello, Ok(welcome));
+            in_time(PATIENCE, answer).await?;
+            drop(connection.beginning);
+            match sends {
+                Sends::Difference(_) => service.read_names(&mut stream).await,
+                Sends::Everything | Sends::Rest => Ok(()),
+            }
+        };
+        let agreed = tokio::select! {
             biased;
             _ = &mut stopped => return Ok(()),
-            answered = in_time(PATIENCE, answer) => answered,
+            agreed = agree => agreed,
         };
-        if let Err(e) = answered {
+        if let Err(e) = agreed {
             service.leave();
             return Err(e);
         }
-        drop(connection.beginning);
         service.run(stream, stopped).await;
         Ok(())
+    }
+
+    /// The other node does not want any data, but something else.
+    async fn reply(
+        &self,
+        question: Question,
+        mut stream: SecureStream,
+        beginning: OwnedSemaphorePermit,
+    ) -> io::Result<()> {
+        match question {
+            Question::CopyOf { asked, of } => {
+                let has = copy_of(&self.map, &self.replication, &of).to_bytes();
+                let is_me = self.map.is_self(&asked);
+                let answer: &[u8] = if is_me { &has } else { &wire::NOT_ME };
+                in_time(PATIENCE, say(&mut stream, answer)).await
+            }
+            Question::HandOver(replica) => {
+                drop(beginning);
+                let home = ShardId {
+                    index: self.index as usize,
+                    total: self.ctx.shards,
+                };
+                hand_over(&self.ctx, &self.inbox, home, &replica, stream).await
+            }
+            Question::Messages { asked, from } => {
+                drop(beginning);
+                let home = self.index as usize;
+                let who = (&*asked, from);
+                messages::receive(&self.map, &self.inbox, home, who, stream).await
+            }
+        }
     }
 
     fn shards(&self) -> u32 {
@@ -624,6 +673,36 @@ impl Service {
         };
         self.leave();
         tracing::info!(shard, node, %why, "ironcache: another node does not copy from this one any more");
+    }
+
+    /// The other shard says which keys have changed there since it had a little less of the node that both were replicas of.
+    /// So what is here at these keys is new for it.
+    async fn read_names(&self, stream: &mut SecureStream) -> io::Result<()> {
+        let mut len = [0; 8];
+        in_time(PATIENCE, read(stream, &mut len)).await?;
+        let len = u64::from_le_bytes(len);
+        if len > MOST_NAMES as u64 {
+            return Err(unknown());
+        }
+        let databases = self.source.ctx.databases;
+        // What comes after that is something else.
+        let (mut names, mut decoder) = (stream.take(len), Decoder::default());
+        while decoder.taken() < len {
+            match decoder.message()? {
+                Some(Message::Change(Change::Gone(db, key))) if db < databases => {
+                    let mut store = self.session.store.borrow_mut();
+                    store.note_for(self.session.follower, db, &key);
+                }
+                Some(_) => return Err(unknown()),
+                None => {
+                    let read = in_time(PATIENCE, names.read_buf(decoder.room())).await?;
+                    if read == 0 {
+                        return Err(closed());
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The connection is over, and there is no other one. If the other shard still gets this, it may come back.
@@ -1065,6 +1144,7 @@ pub(super) mod tests {
     use super::super::{Shard, contact};
     use super::*;
     use crate::coordinator::build_inboxes;
+    use crate::test_log::begin_log;
     use crate::test_shard::{
         Clients, Contents, LONG, busy_clients, contents, differences, item, on_a_shard, run, until,
     };
@@ -1073,7 +1153,7 @@ pub(super) mod tests {
     };
     use ironcache_raft::NodeId;
     use ironcache_repl::status::Point;
-    use ironcache_repl::wire::{Change, Decoder, Has, Message};
+    use ironcache_repl::wire::{Has, Past};
     use ironcache_server::RaftHandle;
     use ironcache_storage::Keyspace as _;
     use std::sync::atomic::AtomicUsize;
@@ -1099,6 +1179,8 @@ pub(super) mod tests {
         pub(crate) left: u32,
         /// Whether its node has contact with the majority of the cluster.
         pub(crate) is_in_contact: bool,
+        /// This has changed there since it had a little less of the node that both were replicas of.
+        changed: Vec<&'static str>,
     }
 
     /// Connect with the only shard of this node, and begin with these words.
@@ -1161,6 +1243,7 @@ pub(super) mod tests {
                     copy: None,
                     is_leaving: false,
                 },
+                past: None,
             };
             Target {
                 ctx: ctx.clone(),
@@ -1173,6 +1256,7 @@ pub(super) mod tests {
                 time: Monotonic::ZERO,
                 left: 0,
                 is_in_contact: true,
+                changed: Vec::new(),
             }
         }
 
@@ -1185,21 +1269,37 @@ pub(super) mod tests {
 
         /// Connect with the shard. It says whether it goes on with the session, or why there is nothing to get.
         pub(crate) async fn connect(&mut self) -> Result<bool, String> {
+            Ok(self.agree().await? == Sends::Rest)
+        }
+
+        /// The same, but the answer is what it sends first.
+        async fn agree(&mut self) -> Result<Sends, String> {
             let hello = self.hello.to_bytes();
             let (stream, answer) = begin(&self.ctx, self.hello.preamble, &hello).await;
             let answer = Answer::from_bytes(&answer).unwrap();
             assert_eq!((answer.version, answer.sources), (VERSION, 1));
-            let Welcome { session, goes_on } = answer.outcome.map_err(|refusal| refusal.why)?;
-            if !goes_on {
+            let Welcome { session, sends } = answer.outcome.map_err(|refusal| refusal.why)?;
+            if sends == Sends::Everything {
                 self.contents.clear();
+            }
+            if sends != Sends::Rest {
                 self.position = 0;
             }
             self.news.clear();
             self.time = Monotonic::ZERO;
             self.hello.session = Some(session);
             self.decoder = Decoder::default();
-            self.stream = Some(stream);
-            Ok(goes_on)
+            let stream = self.stream.insert(stream);
+            if matches!(sends, Sends::Difference(_)) {
+                let mut names = Vec::new();
+                for key in &self.changed {
+                    wire::gone(&mut names, 0, key.as_bytes());
+                }
+                let len = (names.len() as u64).to_le_bytes();
+                stream.write_all(&len).await.unwrap();
+                stream.write_all(&names).await.unwrap();
+            }
+            Ok(sends)
         }
 
         /// What comes next. `None`: the connection is closed.
@@ -1379,6 +1479,106 @@ pub(super) mod tests {
                 target.hello.session = session;
                 assert_eq!(target.connect().await, Ok(false));
                 assert_eq!(target.unit().await.len(), 2_999);
+            }
+        });
+    }
+
+    /// This node was a replica of another one with one shard until now, and had so much of it.
+    fn has(ctx: &ServerContext, position: u64) {
+        let (store, has) = (this_shards_store(ctx), past(9, position));
+        // The first time it begins to take notes, and after that it goes on with them.
+        history::with(|history| {
+            history.complete(&mut store.borrow_mut(), Monotonic::ZERO, &has);
+        });
+    }
+
+    fn past(run: u64, position: u64) -> Past {
+        Past::new(run, vec![(0, position)])
+    }
+
+    #[test]
+    fn whoever_was_a_replica_of_the_same_node_only_gets_what_can_be_different() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            for command in ["SET a 1", "SET b 1", "SET c 1", "SET d 1"] {
+                send(&ctx, command);
+            }
+            has(&ctx, 5);
+            send(&ctx, "SET b 2");
+            has(&ctx, 8);
+            send(&ctx, "DEL c");
+
+            let mut target = Target::new(&ctx, 0, 1);
+            target.changed = vec!["a", "e"];
+            // It had less than this one when that began to take notes, or it is from somewhere else.
+            for past in [past(9, 4), past(8, 100)] {
+                target.hello.session = None;
+                target.hello.past = Some(past);
+                assert_eq!(target.agree().await, Ok(Sends::Everything));
+                assert_eq!(target.unit().await, ["0 a", "0 b", "0 d"]);
+            }
+            target.hello.session = None;
+            target.hello.past = Some(past(9, 6));
+            assert_eq!(target.agree().await, Ok(Sends::Difference(past(9, 8))));
+            let different = ["0 a", "0 b", "0 c is gone", "0 e is gone"];
+            assert_eq!(target.unit().await, different);
+            assert_eq!(target.differences(), [""; 0]);
+
+            // From now on this is like any other copy.
+            send(&ctx, "SET f 1");
+            assert_eq!(target.changes().await, ["0 f"]);
+            assert_eq!(target.connect().await, Ok(true));
+
+            // One of two shards only gets its own keys. The slots of `a` and `e` are odd.
+            let mut target = Target::new(&ctx, 1, 2);
+            target.changed = vec!["a", "b"];
+            target.hello.past = Some(past(9, 6));
+            assert_eq!(target.agree().await, Ok(Sends::Difference(past(9, 8))));
+            assert_eq!(target.unit().await, ["0 a", "0 c is gone"]);
+
+            // Slots that move always come as a whole.
+            let map = ctx.cluster.clone().unwrap();
+            map.give_slots(&[0], REPLICA).unwrap();
+            map.set_committed_epoch(5);
+            map.move_slots(&[(&[15495], None, REPLICA)]).unwrap();
+            let mut target = Target::new(&ctx, 0, 1).wants(&[15495], 5);
+            target.hello.past = Some(past(9, 6));
+            assert_eq!(target.agree().await, Ok(Sends::Everything));
+            assert_eq!(target.unit().await, ["0 a"]);
+        });
+    }
+
+    #[test]
+    fn a_shard_takes_nothing_but_the_names_of_keys() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let (_guard, log) = begin_log();
+            has(&ctx, 5);
+            let mut target = Target::new(&ctx, 0, 1);
+            target.hello.past = Some(past(9, 5));
+            let name = |db| {
+                let mut name = Vec::new();
+                wire::gone(&mut name, db, b"a");
+                name
+            };
+            let block = |len: usize, words: &[u8]| [&(len as u64).to_le_bytes(), words].concat();
+            let mut emptied = Vec::new();
+            wire::emptied(&mut emptied, 0);
+            let wrong = [
+                block(MOST_NAMES + 1, &name(0)),
+                block(name(0).len(), &name(ctx.databases)),
+                block(emptied.len(), &emptied),
+                block(2, b"\x02\x00"),
+            ];
+            for (refused, words) in (1..).zip(wrong) {
+                let (hello, preamble) = (target.hello.to_bytes(), target.hello.preamble);
+                let (mut stream, _) = begin(&ctx, preamble, &hello).await;
+                stream.write_all(&words).await.unwrap();
+                // It does not wait for more of this.
+                let read = timeout(PATIENCE / 2, stream.read(&mut [0; 1])).await;
+                let read = read.expect("it goes on").unwrap_or(0);
+                assert_eq!(read, 0, "{words:?}");
+                let log = log.text();
+                let warnings = log.matches("is over before it has begun").count();
+                assert_eq!(warnings, refused, "{log}");
             }
         });
     }

@@ -17,7 +17,7 @@ use tokio::task::{JoinHandle, spawn_local};
 use tokio::time::sleep;
 
 use super::target::{self, What};
-use super::{LOOK, Shard, source};
+use super::{LOOK, Shard, history, source};
 
 /// Slots that are about to move here, and since which change that is so.
 type Slots = BTreeMap<u16, u64>;
@@ -89,6 +89,8 @@ pub(super) async fn run(shard: &Rc<Shard>, role: u64) {
     let map = &shard.map;
     let mut running: Vec<Running> = Vec::new();
     let mut patience = Patience::default();
+    // If this node has just taken the place of its primary, the other replicas of that one come soon.
+    let everybody_is_here = shard.replication.now().saturating_add(source::MEMORY);
     while map.role_number() == role {
         let since = |slot: u16| Some((slot, map.arriving_since(slot)?));
         let arriving: Slots = shard.slots().filter_map(since).collect();
@@ -109,7 +111,11 @@ pub(super) async fn run(shard: &Rc<Shard>, role: u64) {
                 }
             }
         }
-        source::tidy(shard.replication.now());
+        let now = shard.replication.now();
+        source::tidy(now);
+        if now >= everybody_is_here {
+            history::with(|history| history.forget(&mut shard.store().borrow_mut()));
+        }
         sleep(LOOK).await;
     }
     for copy in running {

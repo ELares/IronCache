@@ -10,6 +10,7 @@
 //! | both | with `cluster_tls` the TLS handshake, and with a `cluster_secret` the proofs that both know it |
 //! | target | a [`Hello`]: who it is, from whom it wants what, and what it has already |
 //! | source | an [`Answer`] |
+//! | target | only after [`Sends::Difference`]: `[length u64]`, and so many bytes of `[2]` `[db u32]` `[key]`: a changed key |
 //! | source | `[1]` `[db u32]` `[length u64]` `[record]`: a key with its value |
 //! | source | `[2]` `[db u32]` `[key]`: a key that is gone |
 //! | source | `[3]` `[db u32]`: all keys of this database are gone |
@@ -85,6 +86,11 @@ const PING: u8 = 5;
 
 // What the target sends.
 const ACK: u8 = 1;
+
+// What the source sends first (`Sends`).
+const EVERYTHING: u8 = 0;
+const REST: u8 = 1;
+const DIFFERENCE: u8 = 2;
 
 // The kinds of questions.
 const COPY_OF: u8 = 1;
@@ -222,6 +228,49 @@ pub struct Session {
     pub number: u64,
 }
 
+/// So much a shard has of the shards of another node: everything that had changed in each of them up to some change, and
+/// nothing that has changed later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Past {
+    /// The run of that node.
+    run: u64,
+    /// The numbers of the shards in ascending order, each with that change.
+    shards: Vec<(u32, u64)>,
+}
+
+impl Past {
+    /// `shards` are the numbers of all shards of the other node that have keys for this one, each with that change.
+    #[must_use]
+    pub fn new(run: u64, mut shards: Vec<(u32, u64)>) -> Self {
+        shards.sort_unstable();
+        Past { run, shards }
+    }
+
+    /// So much memory the shards take.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        size_of_val(&*self.shards)
+    }
+
+    /// Whether `other` has everything that this one has. That is only about those shards that have keys for both.
+    #[must_use]
+    pub fn is_within(&self, other: &Self) -> bool {
+        let its = |shard| {
+            let at = other.shards.binary_search_by_key(&shard, |&(its, _)| its);
+            at.ok().map(|at| other.shards[at].1)
+        };
+        let both = self.shards.iter();
+        let mut both = both.filter_map(|&(shard, own)| Some((own, its(shard)?)));
+        let mut is_any = false;
+        self.run == other.run
+            && both.all(|(own, its)| {
+                is_any = true;
+                own <= its
+            })
+            && is_any
+    }
+}
+
 /// Who the target is, and what it wants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hello {
@@ -241,6 +290,9 @@ pub struct Hello {
     pub session: Option<Session>,
     /// How much it has of the source. If that one was started again, it may have less itself.
     pub has: Has,
+    /// How much it has of the node that it was a replica of before, or still is. The source may have been one of the same
+    /// node ([`Sends::Difference`]).
+    pub past: Option<Past>,
 }
 
 impl Hello {
@@ -264,6 +316,10 @@ impl Hello {
                 put_session(out, session);
             }
             put_has(out, self.has);
+            out.push(u8::from(self.past.is_some()));
+            if let Some(past) = &self.past {
+                put_past(out, past);
+            }
         })
     }
 
@@ -292,6 +348,10 @@ impl Hello {
                 _ => Some(take_session(source)?),
             },
             has: take_has(source)?,
+            past: match source.take_u8()? {
+                0 => None,
+                _ => Some(take_past(source)?),
+            },
         })
     }
 }
@@ -312,8 +372,20 @@ pub struct Answer {
 pub struct Welcome {
     /// The target can go on with this if the connection breaks.
     pub session: Session,
-    /// It goes on with the session that the target has asked for. Otherwise it sends everything from scratch.
-    pub goes_on: bool,
+    /// What comes first. After that comes what is new, again and again.
+    pub sends: Sends,
+}
+
+/// What the source sends first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sends {
+    /// Everything. The target begins from scratch.
+    Everything,
+    /// What the target does not have yet. This goes on with the session that it has asked for.
+    Rest,
+    /// What the two may have in different versions. Both were replicas of the same node ([`Hello::past`]), and the source had
+    /// so much of it. For this, the target first sends the names of the keys that have changed there since.
+    Difference(Past),
 }
 
 /// The source sends nothing.
@@ -337,7 +409,14 @@ impl Answer {
             match &self.outcome {
                 Ok(welcome) => {
                     put_session(out, &welcome.session);
-                    out.push(u8::from(welcome.goes_on));
+                    match &welcome.sends {
+                        Sends::Everything => out.push(EVERYTHING),
+                        Sends::Rest => out.push(REST),
+                        Sends::Difference(past) => {
+                            out.push(DIFFERENCE);
+                            put_past(out, past);
+                        }
+                    }
                 }
                 Err(refusal) => {
                     put_string(out, refusal.why.as_bytes());
@@ -361,7 +440,12 @@ impl Answer {
                 }),
                 _ => Ok(Welcome {
                     session: take_session(source)?,
-                    goes_on: source.take_u8()? != 0,
+                    sends: match source.take_u8()? {
+                        EVERYTHING => Sends::Everything,
+                        REST => Sends::Rest,
+                        DIFFERENCE => Sends::Difference(take_past(source)?),
+                        _ => return None,
+                    },
                 }),
             },
         })
@@ -593,6 +677,22 @@ fn put_session(out: &mut Vec<u8>, session: &Session) {
     out.extend_from_slice(&session.number.to_le_bytes());
 }
 
+fn put_past(out: &mut Vec<u8>, past: &Past) {
+    out.extend_from_slice(&past.run.to_le_bytes());
+    out.extend_from_slice(&(past.shards.len() as u32).to_le_bytes());
+    for (shard, position) in &past.shards {
+        out.extend_from_slice(&shard.to_le_bytes());
+        out.extend_from_slice(&position.to_le_bytes());
+    }
+}
+
+fn take_past(source: &mut &[u8]) -> Option<Past> {
+    let run = source.take_u64()?;
+    let count = source.take_u32()?;
+    let shards = (0..count).map(|_| Some((source.take_u32()?, source.take_u64()?)));
+    Some(Past::new(run, shards.collect::<Option<_>>()?))
+}
+
 fn take_u16(source: &mut &[u8]) -> Option<u16> {
     let bytes = source.take_bytes(2)?.try_into().ok()?;
     Some(u16::from_le_bytes(bytes))
@@ -627,6 +727,12 @@ pub fn put(out: &mut impl Write, db: u32, entry: &Entry) -> io::Result<()> {
 pub fn gone(out: &mut Vec<u8>, db: u32, key: &[u8]) {
     begin(out, GONE, db);
     put_string(out, key);
+}
+
+/// The length of what [`gone`] adds.
+#[must_use]
+pub fn gone_len(key: &[u8]) -> usize {
+    size_of::<u8>() + 2 * size_of::<u32>() + key.len()
 }
 
 /// Add to `out` that there is nothing in the database `db`.
@@ -871,7 +977,12 @@ mod tests {
             wants,
             session,
             has: NOTHING,
+            past: None,
         }
+    }
+
+    fn past(run: u64, shards: &[(u32, u64)]) -> Past {
+        Past::new(run, shards.to_vec())
     }
 
     const NOTHING: Has = Has {
@@ -920,6 +1031,10 @@ mod tests {
                 has,
                 ..hello(Wants::Everything, Some(session()))
             },
+            Hello {
+                past: Some(past(1 << 60, &[(3, 7), (1, u64::MAX)])),
+                ..hello(Wants::Everything, None)
+            },
             hello(Wants::Slots { slots, as_of }, Some(session())),
         ];
         for hello in hellos {
@@ -935,16 +1050,17 @@ mod tests {
                 assert_eq!(Hello::from_bytes(&block[..len]), None, "{len}");
             }
         }
-        let welcome = |goes_on| Welcome {
-            session: session(),
-            goes_on,
+        let welcome = |sends| {
+            let session = session();
+            Ok(Welcome { session, sends })
         };
+        let its = past(5, &[(0, 1 << 40)]);
+        let welcomed = [Sends::Everything, Sends::Rest, Sends::Difference(its)].map(welcome);
         let refusal = |is_up| Refusal {
             why: "no".to_owned(),
             is_up,
         };
         let refused = [true, false].map(|is_up| Err(refusal(is_up)));
-        let welcomed = [true, false].map(|goes_on| Ok(welcome(goes_on)));
         for outcome in welcomed.into_iter().chain(refused) {
             let answer = Answer {
                 version: VERSION,
@@ -958,6 +1074,32 @@ mod tests {
                 assert_eq!(Answer::from_bytes(&block[..len]), None, "{len}");
             }
         }
+        // The last byte says what comes first, and nobody knows this.
+        let welcome = welcome(Sends::Rest);
+        let (version, sources, outcome) = (VERSION, 4, welcome);
+        let answer = Answer {
+            version,
+            sources,
+            outcome,
+        };
+        let mut unknown = answer.to_bytes()[4..].to_vec();
+        *unknown.last_mut().unwrap() = 9;
+        assert_eq!(Answer::from_bytes(&unknown), None);
+    }
+
+    #[test]
+    fn a_past_is_within_another_one_that_has_all_of_it() {
+        let own = past(7, &[(2, 9), (0, 5)]);
+        let is_within = |run, shards: &[(u32, u64)]| own.is_within(&past(run, shards));
+        assert!(is_within(7, &[(0, 5), (2, 9)]));
+        assert!(is_within(7, &[(2, 10), (0, 6)]));
+        assert!(!is_within(7, &[(0, 4), (2, 10)]));
+        assert!(!is_within(7, &[(0, 5), (2, 8)]));
+        assert!(!is_within(8, &[(0, 5), (2, 9)]), "that is another node");
+        // It does not matter what only one of them has keys of.
+        assert!(is_within(7, &[(1, 0), (2, 9)]));
+        assert!(!is_within(7, &[(1, 100), (3, 100)]));
+        assert!(!is_within(7, &[]));
     }
 
     #[test]

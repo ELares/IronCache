@@ -9,6 +9,7 @@
 //! - [`listener`] takes these connections, and gives each of them to the shard that it is for.
 //! - [`source`] is what this shard does then: it sends everything, and after that what has changed, again and again.
 //! - [`target`] is the other end. It applies what comes, so that its shard has what the source had at one moment.
+//! - [`history`] is why the replicas of a primary that is gone can go on with the next one, and do not begin from scratch.
 //! - [`control`] finds out what this node has to copy, and from which one. That is what the slot map says, and so
 //!   what the nodes have agreed on. It also notices that a primary is gone.
 //! - [`import`] does the same for slots that are about to move to this node.
@@ -32,6 +33,7 @@ mod control;
 mod copies;
 mod export;
 mod hand_over;
+mod history;
 mod import;
 mod leave;
 mod leftovers;

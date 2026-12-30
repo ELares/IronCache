@@ -151,6 +151,31 @@ then everything that has changed since.
 It begins from scratch if one of the two was started again, if it has another number of shards
 now, or if more was on its way than names: a whole table, or more than 64 MB of them.
 
+### When the primary is another one
+
+After a failover, the other replicas have nearly everything already that the new primary has: all of them were copies of the
+same node. So they keep it, and only get what can be different (ADR-0049, `replication/history.rs`).
+
+1. As soon as its copy is complete, every shard of a replica notes which keys change. These notes form rounds of at least a
+   quarter of a second. At the beginning of each round, the shard notes how much it has of its primary: the run, and for
+   each shard of the primary the number of the last change.
+2. When a replica connects to its new primary, it says how much it has of the old one. The shard there looks for its last
+   round that began with no more than that. It answers how much of the old primary it had itself, and will send what it has at
+   all keys that have changed since the beginning of this round.
+3. The replica looks for its own last round that began with no more than what the new primary had, and names all keys that
+   have changed here since then. It gets what is at these keys, too. Otherwise it would keep what it has got in the last
+   moment, and the new primary has not.
+4. From here on it is as after a broken connection. Clients can't read from the replica until the first unit is there.
+
+If neither of the two shards has noted a key, both have there what the old primary had at the last change that both have got.
+For this to be true, a shard also notes the names of keys that its primary says are gone, if they have never been here: the
+other replica may have them.
+
+The replica begins from scratch if nobody has these notes any more: the names take up to 1/64 of the memory that the shard
+uses (at least 256 KB, at most 8 MB, and four times as much for the last three rounds), and the new primary forgets them after
+five minutes. So it does if the replica has emptied a database since its round began, because nobody knows then which keys the
+new primary may still have there. The old primary has no such notes.
+
 ### How far a replica is
 
 Every shard counts its changes, and a replica says up to which one it has everything. All
@@ -271,7 +296,8 @@ over.
 
 **The old primary** becomes a replica as soon as it hears of that, removes its data and copies the new
 one. A node that was cut off hears of all changes in a row, and may have been a replica for a moment
-only. So it waits for a second before it removes anything because of its role.
+only. So it waits for a second before it removes anything because of its role. **The other replicas** go on with what they
+have (see "When the primary is another one").
 
 ### When a primary is cut off
 
@@ -469,8 +495,8 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
   same slot cannot, as long as the primary lives.
 - A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that
   change all the time, this is a lot.
-- After a failover, all replicas of the new primary make a new copy. So does a replica whose primary was
-  started again.
+- After a failover, the old primary makes a new copy when it is back. So does a replica whose primary was started again.
+  Until that is complete, a node can't take over from another one.
 - If a primary fails for good before the first copy was complete, the replica cannot take its place, and
   has only its last snapshot. A start brings that back.
 - Both nodes need the same number of databases.
@@ -484,6 +510,8 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 | Part of a unit that a replica keeps in memory | 8 MB |
 | Names of changed keys for one connection | 1/8 of the memory of the shard, 1 to 64 MB |
 | Names that are on their way and could be sent again | 64 MB |
+| Names of changed keys that a shard of a replica keeps for the time after a failover | 1/64 of the memory of the shard, 256 KB to 8 MB, and four times as much for the last three rounds |
+| How long a new primary keeps these names | 300 s |
 | Signs of life | every second |
 | Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
 | How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
@@ -500,7 +528,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 ## Open questions
 
 - Large collections: which changes can be sent as such, instead of the whole value.
-- Going on without a new copy after a failover or a restart, if a replica had everything.
+- Going on without a new copy after a restart, and as the old primary after a planned failover.
 
 ## Acceptance and test hooks
 
@@ -512,6 +540,8 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
   others that agree, say nothing, or have decided something else in the meantime.
 - `tests/replicas.rs`: whole nodes with different numbers of shards, each of which is the primary once. Readers
   never see half of a transaction, and no value goes back.
+- `replication/history.rs`: made-up nodes with stores of their own write, fail, come back, and take each other's place in any
+  order. Whenever a replica has got everything from its primary, both have the same.
 - `replication/comeback.rs`: which data is the newest after a start.
 - `replication/asking.rs`: nodes are asked how much they have of a primary.
 - `replication/hand_over.rs`: what a primary does with its clients when a replica is to have its place, also if the replica
@@ -524,6 +554,6 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 
 ## References
 
-- ADR-0002, ADR-0026, ADR-0036, ADR-0037, ADR-0038, ADR-0044; issues #77, #365, #147, #73, #75, #78; specs REPLICA_READ.md,
+- ADR-0002, ADR-0026, ADR-0036, ADR-0037, ADR-0038, ADR-0044, ADR-0049; issues #77, #365, #147, #73, #75, #78; specs REPLICA_READ.md,
   CONTROL_PLANE.md, MIGRATION.md, LIVE_UPGRADE.md.
 - Claims: [redis-cluster-async-replication].

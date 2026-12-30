@@ -7,6 +7,9 @@
 //! unit with which a copy begins, and one that is too large to be kept in memory. Clients can't read from the copy
 //! until it is over ([`ironcache_repl::status::Replication::may_read`]).
 //!
+//! A copy does not have to begin from scratch if this shard was a replica of the same node as the other one before
+//! ([`super::history`]).
+//!
 //! What a node has to copy can change at any moment, for example if it is a primary now. So whatever changes the data
 //! of the shard first looks at the slot map. That happens under a lock on the whole shard, which no client gets past.
 
@@ -22,17 +25,19 @@ use ironcache_protocol::key_slot;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::Link;
 use ironcache_repl::wire::{
-    Ack, Answer, Change, Decoder, Hello, Message, Preamble, Refusal, Session, SlotSet, VERSION,
-    Wants, Welcome,
+    self, Ack, Answer, Change, Decoder, Hello, Message, Past, Preamble, Refusal, Sends, Session,
+    SlotSet, VERSION, Wants, Welcome,
 };
 use ironcache_runtime::SecureStream;
 use ironcache_server::RaftHandle;
-use ironcache_storage::{Keyspace as _, Store as _, UnixMillis};
+use ironcache_storage::{Keyspace as _, UnixMillis};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, ReadHalf, WriteHalf};
 use tokio::sync::watch;
 use tokio::task::{JoinSet, yield_now};
 use tokio::time::sleep;
 
+use super::history::{self, History, Mark, Marks};
+use super::source::MOST_NAMES;
 use super::{
     MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, TURN, closed, copy_of, dial, in_time,
     read_block, unix_now, unknown,
@@ -146,6 +151,7 @@ pub(super) async fn copy(shard: Rc<Shard>, what: What, mut stop: watch::Receiver
         let pairing = Pairing::new(sources, shard.count());
         let streams = pairing.map_or(1, Pairing::sources_of_each);
         let stop_these = watch::Sender::new(false);
+        let marks = Marks::new(streams);
         let mut running = JoinSet::new();
         for k in 0..streams {
             let stream = Stream {
@@ -155,6 +161,7 @@ pub(super) async fn copy(shard: Rc<Shard>, what: What, mut stop: watch::Receiver
                 sources,
                 stop: stop_these.subscribe(),
                 session: None,
+                marks: marks.clone(),
                 has_begun: false,
                 is_full: false,
                 pause_when_full: SHORTEST_PAUSE_WHEN_FULL,
@@ -203,6 +210,8 @@ struct Stream {
     stop: watch::Receiver<bool>,
     /// This is what the other shard has sent with this session, up to that change.
     session: Option<(Session, u64)>,
+    /// If this shard has all of it, others can go on with that later ([`history`]).
+    marks: Marks,
     /// Whether anything of this copy may be here.
     has_begun: bool,
     /// This node has no room for all of it. A part of it is good for nothing, and as long as it is here, the clients of this
@@ -225,6 +234,8 @@ enum End {
     Full,
     /// So it has removed what it had.
     GaveUp,
+    /// The other shard was a copy of the same node, but nobody knows any more what this one has done since.
+    Forgotten,
 }
 
 impl From<io::Error> for End {
@@ -286,6 +297,12 @@ impl Stream {
                     self.session = None;
                     continue;
                 }
+                End::Forgotten => {
+                    // So it does not ask for that again, and gets everything from scratch.
+                    let store = self.shard.store();
+                    history::with(|history| history.forget(&mut store.borrow_mut()));
+                    continue;
+                }
                 End::GaveUp => {
                     let pause = self.pause_when_full;
                     tracing::warn!(
@@ -332,6 +349,10 @@ impl Stream {
             wants: self.what.wants(map),
             session: self.session.as_ref().map(|(session, _)| session.clone()),
             has: copy_of(map, &self.shard.replication, self.what.node()),
+            past: match self.what {
+                What::Everything { .. } => history::with(|history| history.has()),
+                What::Slots { .. } => None,
+            },
         };
         let asked_after = self.shard.replication.now();
         stream.write_all(&hello.to_bytes()).await?;
@@ -407,7 +428,7 @@ impl Stream {
             link,
         } = agreement;
         self.sources = pairing.sources();
-        if !welcome.goes_on {
+        if welcome.sends != Sends::Rest {
             self.session = None;
         }
         let (reader, writer) = tokio::io::split(stream);
@@ -424,7 +445,7 @@ impl Stream {
             applied: 0,
             share: Share::new(),
         };
-        let Err(end) = copying.run(reader, welcome.goes_on).await;
+        let Err(end) = copying.run(reader, welcome.sends).await;
         end
     }
 }
@@ -453,10 +474,12 @@ impl Copying<'_> {
     async fn run(
         mut self,
         mut reader: ReadHalf<SecureStream>,
-        goes_on: bool,
+        sends: Sends,
     ) -> Result<Infallible, End> {
-        if !goes_on {
-            self.begin().await?;
+        match sends {
+            Sends::Everything => self.begin().await?,
+            Sends::Rest => {}
+            Sends::Difference(its) => self.go_on(&its).await?,
         }
         if take(&mut self.stream.is_full) {
             return Err(End::GaveUp);
@@ -529,6 +552,8 @@ impl Copying<'_> {
             let turn = self.turn().await?;
             link.begin();
             link.set_run(self.session.run);
+            self.mark(None);
+            history::with(|history| history.forget(&mut shard.store().borrow_mut()));
             drop(turn);
         }
         if !self.is_alone() {
@@ -555,6 +580,73 @@ impl Copying<'_> {
             yield_now().await;
         }
         Ok(())
+    }
+
+    /// The other shard was a copy of the same node, and has had so much of it (`its`). So this one keeps what it has, and
+    /// only gets what can be different. That is what has changed there, and what has changed here. So this has to say which
+    /// keys that are.
+    async fn go_on(&mut self, its: &Past) -> Result<(), End> {
+        let turn = self.turn().await?;
+        // For slots that move, nobody asks for this.
+        let link = self.link.as_ref().ok_or_else(unknown)?;
+        let store = self.stream.shard.store();
+        let changed = history::with(|history| history.go_on(&mut store.borrow_mut(), its));
+        let changed = changed.ok_or(End::Forgotten)?;
+        let names = || changed.iter().flat_map(|keys| keys.iter());
+        let its_names = names().filter(|(_, key)| self.has(key));
+        let (count, len) = its_names.fold((0_u64, 0), |(count, len), (_, key)| {
+            (count + 1, len + wire::gone_len(key))
+        });
+        if len > MOST_NAMES {
+            return Err(End::Forgotten);
+        }
+        // Until the first unit is there, this is no copy of the other shard.
+        link.begin();
+        link.set_run(self.session.run);
+        self.mark(None);
+        drop(turn);
+        let (shard, node) = (self.stream.shard.index, self.stream.what.node());
+        tracing::info!(
+            shard,
+            node,
+            keys = count,
+            "ironcache: this shard goes on with the copy that it has, because the other node was a replica of the same one"
+        );
+        let mut piece = (len as u64).to_le_bytes().to_vec();
+        for (db, key) in names() {
+            if self.has(key) {
+                wire::gone(&mut piece, db, key);
+            }
+            if piece.len() >= STEP {
+                self.say(&piece).await?;
+                piece.clear();
+            }
+        }
+        self.say(&piece).await
+    }
+
+    /// Send this, unless the other shard is gone, or this is over.
+    async fn say(&mut self, bytes: &[u8]) -> Result<(), End> {
+        let writer = &mut self.writer;
+        let work = async {
+            writer.write_all(bytes).await?;
+            writer.flush().await
+        };
+        tokio::select! {
+            biased;
+            () = until(&mut self.stream.stop) => Err(End::Stopped),
+            said = in_time(PATIENCE, work) => Ok(said?),
+        }
+    }
+
+    /// This shard has exactly what the other one had at the change `position`. `None`: what it has is not from one moment.
+    fn mark(&self, position: Option<u64>) {
+        let mark = |position| Mark {
+            run: self.session.run,
+            source: self.source,
+            position,
+        };
+        self.stream.marks.set(self.stream.k, position.map(mark));
     }
 
     /// Make room for so many bytes, as before a command of a client. A replica needs none of this: it has what its primary
@@ -628,6 +720,8 @@ impl Copying<'_> {
             self.stream.shard.follow_up(&turn);
             return Err(End::Full);
         }
+        // This may rest in between, and then another stream may be done with a unit.
+        self.mark(None);
         if let Some(link) = self.link.as_ref().filter(|_| !is_all) {
             // From now on until the end of the unit, this is not what the other shard had at any moment.
             if unit
@@ -658,24 +752,13 @@ impl Copying<'_> {
     }
 
     fn apply_one(&self, store: &mut ShardStoreImpl, change: Change, now: UnixMillis) {
-        match change {
-            Change::Put(db, object) => {
-                if self.has(&object.key) {
-                    store.insert_object(db, object);
-                }
+        let (its, is_alone) = (|key: &[u8]| self.has(key), self.is_alone());
+        match self.stream.what {
+            What::Everything { .. } => {
+                history::with(|history| history.apply(store, change, now, its, is_alone));
             }
-            Change::Gone(db, key) => {
-                if self.has(&key) {
-                    store.delete(db, &key, now);
-                }
-            }
-            Change::Emptied(db) => {
-                if self.is_alone() {
-                    store.flush_db(db);
-                    return;
-                }
-                store.remove_where(db, |key| self.has(key));
-            }
+            // Nobody goes on with these later, so there is nothing to note.
+            What::Slots { .. } => History::default().apply(store, change, now, its, is_alone),
         }
     }
 
@@ -683,6 +766,17 @@ impl Copying<'_> {
     fn complete(&mut self, position: u64, at: Monotonic) {
         if let Some(link) = &self.link {
             link.complete(position, at);
+        }
+        let Stream {
+            shard, what, marks, ..
+        } = &*self.stream;
+        // If this node is a primary itself by now, clients may have changed something here already.
+        if matches!(what, What::Everything { .. }) && what.is_wanted(&shard.map) {
+            self.mark(Some(position));
+            if let Some(has) = marks.all() {
+                let (store, now) = (shard.store(), self.now());
+                history::with(|history| history.complete(&mut store.borrow_mut(), now, &has));
+            }
         }
         if let Some((_, its)) = &mut self.stream.session {
             *its = position;
@@ -931,6 +1025,157 @@ mod tests {
             drop(source);
             let source = primary.accept().await;
             assert_eq!(source.hello.session, Some(session(1)));
+        });
+    }
+
+    /// So much of a primary with one shard.
+    fn past(run: u64, position: u64) -> Past {
+        Past::new(run, vec![(0, position)])
+    }
+
+    #[test]
+    fn a_shard_keeps_what_it_has_if_the_next_primary_was_a_replica_of_the_same_one() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            assert_eq!(source.hello.past, None);
+            source.welcome(1, 7, false).await;
+            let unit = [put("a", "1"), put("b", "1"), put("c", "1"), complete(5)];
+            source.send(&unit).await;
+            source.arrives(5).await;
+            // `d` was there for a moment.
+            let unit = [gone("b"), gone("d"), put("c", "2"), complete(9)];
+            source.send(&unit).await;
+            source.arrives(9).await;
+            source.send(&[put("e", "1")]).await;
+            drop(source);
+
+            let mut source = primary.accept().await;
+            assert_eq!(source.hello.past, Some(past(RUN, 9)));
+            let session = Session {
+                run: 2 * RUN,
+                number: 1,
+            };
+            let names = source.has_had(1, past(RUN, 7), session.clone()).await;
+            assert_eq!(names.unwrap(), ["0 b", "0 c", "0 d"]);
+            assert_eq!(held(&shard), ["a=1", "c=2"]);
+            assert!(is_incomplete(&shard.ctx));
+            // The numbers have nothing to do with those of the one before.
+            let unit = [put("b", "1"), put("c", "1"), gone("d"), complete(3)];
+            source.send(&unit).await;
+            source.arrives(3).await;
+            assert_eq!(held(&shard), ["a=1", "b=1", "c=1"]);
+            assert!(!is_incomplete(&shard.ctx));
+            let point = Point {
+                run: session.run,
+                position: 3,
+            };
+            assert_eq!(own(&shard).point(), Some(point));
+
+            // The connection breaks. Then it has two ways to say what it has.
+            drop(source);
+            let source = primary.accept().await;
+            assert_eq!(source.hello.past, Some(past(session.run, 3)));
+            assert_eq!(source.hello.session, Some(session));
+        });
+    }
+
+    #[test]
+    fn a_shard_of_the_next_primary_only_hears_of_its_own_keys() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            source
+                .send(&[put("a", "1"), put("b", "1"), complete(5)])
+                .await;
+            source.arrives(5).await;
+            source.send(&[gone("a"), gone("b"), complete(9)]).await;
+            source.arrives(9).await;
+            drop(source);
+
+            let mut source = primary.accept().await;
+            source.refuse(2, "this node has 2 shards").await;
+            for _ in 0..2 {
+                let mut source = primary.accept().await;
+                let names = source.has_had(2, past(RUN, 7), session(8)).await;
+                // The slot of `a` is odd.
+                let own = ["0 b", "0 a"][source.hello.preamble.k as usize];
+                assert_eq!(names.unwrap(), [own]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_shard_begins_from_scratch_if_nobody_knows_what_has_changed_here() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            let has_had = [
+                // It has less than this one had when it began to take notes.
+                past(RUN, 4),
+                // That was another node.
+                past(RUN + 1, 9),
+                // It has enough, but here a database was emptied since.
+                past(RUN, 9),
+            ];
+            for has_had in has_had {
+                source.welcome(1, 7, false).await;
+                until(|| held(&shard).is_empty()).await;
+                source.send(&[put("a", "1"), complete(5)]).await;
+                source.arrives(5).await;
+                source.send(&[emptied(0), put("b", "1"), complete(9)]).await;
+                source.arrives(9).await;
+                drop(source);
+
+                let mut other = primary.accept().await;
+                assert_eq!(other.hello.past, Some(past(RUN, 9)));
+                assert_eq!(other.has_had(1, has_had, session(8)).await, None);
+                assert_eq!(held(&shard), ["b=1"], "nobody has agreed yet");
+                source = primary.accept().await;
+                assert_eq!((&source.hello.past, &source.hello.session), (&None, &None));
+            }
+        });
+    }
+
+    #[test]
+    fn a_shard_only_says_what_it_has_if_that_is_from_one_moment() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.refuse(2, "this node has 2 shards").await;
+            let mut sources = [primary.accept().await, primary.accept().await];
+            sources.sort_unstable_by_key(|source| source.hello.preamble.k);
+            let [first, second] = &mut sources;
+            let has = || history::with(|history| history.has());
+            let past = |first, second| Some(Past::new(RUN, vec![(0, first), (1, second)]));
+            first.welcome(2, 7, false).await;
+            second.welcome(2, 7, false).await;
+            first.send(&[complete(5)]).await;
+            first.arrives(5).await;
+            assert_eq!(has(), None);
+            second.send(&[complete(7)]).await;
+            second.arrives(7).await;
+            assert_eq!(has(), past(5, 7));
+
+            // Together, these are too large to wait for the end of the unit.
+            let large = "x".repeat(3_000_000);
+            for key in ["b", "d", "f"] {
+                first.send(&[put(key, &large)]).await;
+            }
+            until(|| held(&shard).len() == 3).await;
+            second.send(&[complete(8)]).await;
+            second.arrives(8).await;
+            assert_eq!(has(), past(5, 7));
+            first.send(&[complete(9)]).await;
+            first.arrives(9).await;
+            assert_eq!(has(), past(9, 8));
+
+            // From now on, clients may write here.
+            shard.map.fail_over(PRIMARY, REPLICA, None).unwrap();
+            second.send(&[complete(10)]).await;
+            second.arrives(10).await;
+            assert_eq!(has(), past(9, 8));
         });
     }
 
