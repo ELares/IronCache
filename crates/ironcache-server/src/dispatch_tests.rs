@@ -1315,10 +1315,17 @@ fn incrbyfloat_absent_format_and_storage() {
         run_on(&c, &mut s, &mut st, t, &[b"GET", b"f"]),
         bulk(b"10.5")
     );
-    // Add 0.1 -> "10.6" (shortest round-trip, no trailing zeros).
+    // Add 0.1 -> "10.6" (no trailing zeros).
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"INCRBYFLOAT", b"f", b"0.1"]),
         bulk(b"10.6")
+    );
+    // Whoever adds nothing changes nothing, also if an f64 does not have that number.
+    let large = b"9223372036854775806.7";
+    run_on(&c, &mut s, &mut st, t, &[b"SET", b"f", large]);
+    assert_eq!(
+        run_on(&c, &mut s, &mut st, t, &[b"INCRBYFLOAT", b"f", b"0"]),
+        bulk(large)
     );
 }
 

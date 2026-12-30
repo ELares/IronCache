@@ -295,6 +295,8 @@ these three:
 - Numbers are read and written as in Redis. Whole scores that end in eight zeros or more came back
   in exponent form (`1735300000000` as `1.7353e+12`), and a score that does not fit was stored as
   infinity or 0.
+- `INCRBYFLOAT` and `HINCRBYFLOAT` add decimal numbers exactly, with 17 places. 0.1 and 0.2 were
+  0.30000000000000004, and a number with more than 15 digits could change although 0 was added to it.
 - Under RESP3, `ZPOPMIN` without a count, `SPOP` with one, `INFO` and others have the types of
   Redis. Errors for unknown subcommands, wrong numbers of words, wrong options and wrong types have
   the texts of Redis, and if several things are wrong with a command, the same one is named.

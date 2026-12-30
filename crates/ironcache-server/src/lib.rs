@@ -39,6 +39,7 @@ pub mod cmd_zset_combine;
 pub mod command_spec;
 pub mod command_stats;
 pub mod conn;
+mod decimal;
 pub mod dispatch;
 pub mod glob;
 pub mod memory;

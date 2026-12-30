@@ -332,9 +332,8 @@ pub fn ascii_lower(b: &[u8]) -> Vec<u8> {
 /// Parse a float argument the way Redis `string2ld` (src/util.c) does for
 /// INCRBYFLOAT, returning `None` on any input Redis rejects as not-a-valid-float.
 ///
-/// IronCache uses `f64`, a documented precision divergence from Redis's 80-bit
-/// long double (ENCODINGS.md "the integer/float fast path"); the validation rules
-/// match `string2ld` as closely as `f64::from_str` allows:
+/// Redis has a long double here, so for the sum itself an `f64` is not enough (`decimal.rs`). The validation
+/// rules match `string2ld` as closely as `f64::from_str` allows:
 ///
 /// - empty string -> `None` (Redis `slen == 0`).
 /// - any leading OR trailing ASCII whitespace -> `None` (Redis rejects

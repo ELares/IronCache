@@ -467,17 +467,16 @@ fn emit_digits(digits: &str, k: i32, neg: bool) -> String {
 /// different spellings: fpconv emits scientific notation for large/small magnitudes
 /// (`1e+100`, `1e-7`) and is the shortest-round-trip score format, whereas
 /// `ld2string` HUMAN uses `%.17Lf` (fixed-point) then strips trailing zeros and a
-/// trailing dot, so it never goes scientific. INCRBYFLOAT must use THIS spelling.
+/// trailing dot, so it never goes scientific.
 ///
-/// IronCache stores the value as f64, a documented precision divergence from
-/// Redis's 80-bit long double (ENCODINGS.md "the integer/float fast path";
-/// INCRBYFLOAT result is stored as a STRING, not the int encoding). We obtain the
+/// INCRBYFLOAT and HINCRBYFLOAT only need this for sums that are too large to be added
+/// exactly (`decimal.rs` of the server crate). Redis has a long double there, which is
+/// exact for some more digits than an f64. We obtain the
 /// HUMAN spelling from Rust's `Display`, which is the shortest round-trip decimal
 /// and (unlike `%g`) NEVER emits an exponent: it prints the full decimal expansion,
 /// which is exactly the no-scientific-notation property `ld2string` HUMAN has. For
 /// an integer-valued f64 it prints no decimal point (`5.0 -> "5"`), and it carries
-/// no trailing zeros, matching the post-strip Redis output as closely as f64
-/// precision allows. The only normalization we add is the `-0 -> 0` special case
+/// no trailing zeros. The only normalization we add is the `-0 -> 0` special case
 /// Redis applies explicitly.
 ///
 /// NaN/Infinity never reach this function: the INCRBYFLOAT command path rejects a

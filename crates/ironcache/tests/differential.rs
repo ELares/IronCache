@@ -657,6 +657,24 @@ fn corpus() -> Vec<Step> {
         }
     }
     v.push(s(&["HINCRBYFLOAT", "num:none", "f", "inf"], Exact));
+    // On a Mac, the largest floats that Redis can have are no better than an f64.
+    if !cfg!(target_os = "macos") {
+        for (number, more) in [
+            ("0.1", "0.2"),
+            ("-1.1", "2.2"),
+            ("9223372036854775807", "0"),
+            ("1e18", "1"),
+            ("0.12345678901234567", "1e-17"),
+            ("3.14159265358979323846", "0"),
+            ("1e-18", "2e-18"),
+        ] {
+            v.push(s(&["SET", "num:f", number], Exact));
+            v.push(s(&["INCRBYFLOAT", "num:f", more], Exact));
+            v.push(s(&["GET", "num:f"], Exact));
+            v.push(s(&["HSET", "num:h", "f", number], Exact));
+            v.push(s(&["HINCRBYFLOAT", "num:h", "f", more], Exact));
+        }
+    }
     // What does not fit is no score and no weight, but it can be the bound of a range.
     v.push(s(&["ZINCRBY", "num:z", "1e400", "1e16"], Exact));
     v.push(s(&["ZUNION", "1", "num:z", "WEIGHTS", "1e400"], Exact));
