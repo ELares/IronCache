@@ -558,9 +558,7 @@ pub async fn run_drain_loop(
     if let Some(ready) = ready.as_ref() {
         ready.signal_shard_loaded();
     }
-    // Mark this shard's data complete: a stop before that has nothing to save. The last shard also deletes the
-    // snapshot that an older build has left for this start, if there was one. Shard 0 has read the time of the last
-    // save from it before (above).
+    // Mark this shard's data complete: a stop before that has nothing to save.
     if persist.as_ref().is_some_and(|its| its.note_shard_loaded()) {
         let now = shard_env().borrow().now_unix_millis();
         ctx.process_memory.has_loaded(now);

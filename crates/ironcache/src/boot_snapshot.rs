@@ -53,8 +53,9 @@ pub struct BootSnapshot {
     pub dir: PathBuf,
     /// What is in there.
     pub snapshot: Checked,
-    /// What an older build has left for this start ([`left_for_this_start`]), if it is not needed any more after that.
-    pub delete_after_load: Option<PathBuf>,
+    /// What an older build has left for this start ([`left_for_this_start`]), if it is not needed any more once this
+    /// process has saved.
+    pub delete_after_save: Option<PathBuf>,
     /// What cannot be loaded, here or in the snapshot that was not chosen.
     pub problems: Vec<Problem>,
 }
@@ -93,7 +94,7 @@ impl BootSnapshot {
                 return Ok(BootSnapshot {
                     dir: staging.clone(),
                     snapshot: staged,
-                    delete_after_load: Some(staging.clone()),
+                    delete_after_save: Some(staging.clone()),
                     problems: Vec::new(),
                 });
             }
@@ -117,7 +118,7 @@ impl BootSnapshot {
             durable.usable > staged.usable || (durable.usable > 0 && durable.problems.is_empty());
         let mut problems = staged.problems.clone();
         let is_kept = |staging: &PathBuf| keep_damaged_handoff(staging, &data_dir, &problems);
-        let delete_after_load = staging.clone().filter(is_kept);
+        let delete_after_save = staging.clone().filter(is_kept);
         problems.extend(durable.problems.iter().cloned());
         let (dir, snapshot) = match staging {
             Some(staging) if !durable_is_better => (staging, staged),
@@ -126,7 +127,7 @@ impl BootSnapshot {
         Ok(BootSnapshot {
             dir,
             snapshot,
-            delete_after_load,
+            delete_after_save,
             problems,
         })
     }
@@ -283,7 +284,7 @@ mod tests {
     #[test]
     fn the_newer_snapshot_is_loaded_unless_it_is_worse() {
         // What is in the data dir and in the staging dir. Then whether the handoff is loaded, whether it is
-        // deleted afterwards, how many problems there are, and how many snapshots are set aside.
+        // deleted in the end, how many problems there are, and how many snapshots are set aside.
         let cases = [
             (None, None, false, false, 0, 0),
             (Some(Whole(5)), None, false, false, 0, 0),
@@ -317,7 +318,7 @@ mod tests {
                 "{case}"
             );
             assert_eq!(
-                boot.delete_after_load,
+                boot.delete_after_save,
                 is_deleted.then_some(staging),
                 "{case}"
             );
@@ -363,7 +364,7 @@ mod tests {
         std::fs::remove_dir(&data).unwrap();
         std::fs::write(&data, b"").unwrap();
         let boot = choose(&Config::default(), &data, &staging).unwrap();
-        assert_eq!((boot.dir, boot.delete_after_load), (staging, None));
+        assert_eq!((boot.dir, boot.delete_after_save), (staging, None));
     }
 
     #[test]
