@@ -67,3 +67,23 @@ Until then it serves its clients as always, and it stops as a replica.
   slots until it is back.
 - If most of the nodes with a vote are gone, nobody can decide that a replica gets the place. Then the primary
   tries it for the whole time, and stops as a primary.
+
+## Amendment (2026-12-29): after a second, all writes wait
+
+At first every attempt was the same as after a `CLUSTER FAILOVER`: the replica had 5 seconds to get near while the
+clients went on, and after that 5 seconds for the rest. But a value is always sent as a whole. If a large one changes
+all the time, the replica gets it again and again. When that takes longer than 5 seconds, it is never near, and no
+attempt could work. Then the primary stopped as a primary after all: nobody had its slots until the failover, and whatever
+it had confirmed since the last time that the replica had everything was gone.
+
+So a primary that is about to stop gives a replica only one second to get near. After that it holds up all writes, and
+goes on doing so until a replica has everything, or the time is over. Then only the last state of such a value is still to
+be sent. Its clients have to wait for that, but they would have to wait for a failover otherwise, and lose something.
+While a replica takes in such a value, it answers no question. So the writers also wait for one that does not answer, as
+long as it is connected.
+After a `CLUSTER FAILOVER` this stays as it was: the primary can just go on there if it does not work.
+
+- **It holds up all writes from the beginning.** Then the clients would also have to wait in the usual case, in which the
+  replica lacks something for some milliseconds only because so much is written.
+- **It only holds up whoever changes the large value.** Nobody can tell beforehand who that is, and other values can be
+  just as large.

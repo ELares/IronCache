@@ -68,8 +68,9 @@ and the binary swap choreography of self-upgrade (#83).
 
 - A primary with replicas gives its place to one of them before anything else happens (ADR-0043; REPLICATION.md,
   "When a primary is stopped"). It tries that for `shutdown_failover_timeout_secs`, 10 seconds by default, and mostly
-  it takes some milliseconds. Until then it serves its clients as always, `/readyz` says that it is ready, and no phase
-  of the stop has begun. After that it stops as a replica.
+  it takes some milliseconds. Until then it serves its clients, `/readyz` says that it is ready, and no phase
+  of the stop has begun. After that it stops as a replica. Only if no replica gets near within a second, because a large
+  value changes all the time, whoever writes has to wait until one has everything.
 - From the moment when it is told to stop, a node confirms nothing any more that it copies as a replica, and does not take
   the place of its primary by itself (REPLICATION.md, "When a replica is stopped").
 - `SHUTDOWN NOW`, `shutdown_failover_timeout_secs = 0`, or a SIGINT while it tries leave this out.

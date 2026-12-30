@@ -100,7 +100,8 @@ pub(super) struct Ready<'a> {
 }
 
 impl<'a> Ready<'a> {
-    /// Hold up the clients of this node, and wait until its replica `to` has everything. Or say why that is not possible.
+    /// Wait until the replica `to` of this node has nearly everything. Then hold up the clients, and wait until it has the
+    /// rest. Or say why that is not possible.
     ///
     /// This and everything else here that says why is for the logs of both nodes.
     pub(super) async fn for_replica(
@@ -109,21 +110,30 @@ impl<'a> Ready<'a> {
         home: ShardId,
         to: &str,
     ) -> Result<Self, String> {
+        // If it takes nothing at the moment, nobody has to wait for that.
+        if !catches_up(ctx, to, CATCH_UP).await? {
+            return Err(format!("the replica has not caught up within {CATCH_UP:?}"));
+        }
+        let hold = hold_writes(ctx, to)?;
+        let ready = Self::while_nobody_writes(hold, ctx, inbox, home, to, CATCH_UP).await?;
+        ready.map_err(|_| {
+            format!("the replica still lacked something after {CATCH_UP:?} without new writes")
+        })
+    }
+
+    /// Wait until the replica `to` of this node has everything. Nobody can write anything meanwhile, because of `hold`. If
+    /// this takes longer than `limit`, the caller gets that back, and can go on with it. Or say why it is not possible.
+    pub(super) async fn while_nobody_writes(
+        hold: Hold<'a>,
+        ctx: &'a ServerContext,
+        inbox: &'a Inbox,
+        home: ShardId,
+        to: &str,
+        limit: Duration,
+    ) -> Result<Result<Self, Hold<'a>>, String> {
         let (map, _, replication) = parts(ctx)?;
         let role = map.role_number();
         check(ctx, to)?;
-        // If it takes nothing at the moment, nobody has to wait for that.
-        let is_not_far = has_everything(replication, to);
-        if timeout(CATCH_UP, is_not_far).await.is_err() {
-            return Err(format!("the replica has not caught up within {CATCH_UP:?}"));
-        }
-
-        let hold = ctx.clients.hold_writes();
-        let hold = hold.ok_or("the primary holds up its clients for something else already")?;
-        tracing::info!(
-            replica = to,
-            "ironcache: a replica is to have the place of this node, which holds up its clients until then"
-        );
         let has_the_rest = async {
             wait_for_all(ctx, home, inbox).await;
             has_everything(replication, to).await;
@@ -131,20 +141,19 @@ impl<'a> Ready<'a> {
             hold.hold_all();
             wait_for_all(ctx, home, inbox).await;
         };
-        if timeout(CATCH_UP, has_the_rest).await.is_err() {
-            return Err(format!(
-                "the replica still lacked something after {CATCH_UP:?} without new writes"
-            ));
+        if timeout(limit, has_the_rest).await.is_err() {
+            hold.hold_only_writes();
+            return Ok(Err(hold));
         }
         check(ctx, to)?;
-        Ok(Ready {
+        Ok(Ok(Ready {
             ctx,
             inbox,
             home,
             to: to.to_owned(),
             hold,
             role,
-        })
+        }))
     }
 
     /// The replica gets the place of this node, unless the cluster is not the same any more. When `it_serves` its clients,
@@ -216,8 +225,32 @@ pub(super) fn parts(ctx: &ServerContext) -> Result<(&SlotMap, &RaftHandle, &Repl
     Ok((map, raft, replication))
 }
 
+/// The replica `to` of this node gets what it lacks at the moment, while the clients go on. Whether it has that within
+/// `limit`, or why it can not have the place of this node.
+pub(super) async fn catches_up(
+    ctx: &ServerContext,
+    to: &str,
+    limit: Duration,
+) -> Result<bool, String> {
+    let (_, _, replication) = parts(ctx)?;
+    check(ctx, to)?;
+    let is_not_far = has_everything(replication, to);
+    Ok(timeout(limit, is_not_far).await.is_ok())
+}
+
+/// From now on nobody can write anything until the result is gone, so that the replica `to` gets the rest.
+pub(super) fn hold_writes<'a>(ctx: &'a ServerContext, to: &str) -> Result<Hold<'a>, String> {
+    let hold = ctx.clients.hold_writes();
+    let hold = hold.ok_or("the primary holds up its clients for something else already")?;
+    tracing::info!(
+        replica = to,
+        "ironcache: a replica is to have the place of this node, which holds up its clients until then"
+    );
+    Ok(hold)
+}
+
 /// Whether the replica `to` can get the place of this node, or why not.
-fn check(ctx: &ServerContext, to: &str) -> Result<(), String> {
+pub(super) fn check(ctx: &ServerContext, to: &str) -> Result<(), String> {
     let (map, raft, replication) = parts(ctx)?;
     let why = if raft.status().view != View::Shown {
         "the primary was started a moment ago, and does not serve anybody yet"
@@ -461,7 +494,7 @@ pub(super) mod tests {
         }
 
         /// Whether the primary holds up its clients. Those who only read may still go on.
-        fn is_holding_up(&self) -> Option<&'static str> {
+        pub(crate) fn is_holding_up(&self) -> Option<&'static str> {
             let pause = self.ctx.clients.paused(|| 0)?;
             Some(if pause.writes_only { "writes" } else { "all" })
         }

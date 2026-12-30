@@ -767,7 +767,9 @@ hang in this path.
    stopping -> forcing immediate exit` WARN. Nothing after `shutting down` means that the
    supervisor killed it.
 2. A primary with replicas gives its place to one of them first. If the log says `a replica can not have the place of this
-   node yet`, it has tried that for up to `shutdown_failover_timeout_secs` (default 10). `SHUTDOWN NOW` does not try it.
+   node yet`, it has tried that for up to `shutdown_failover_timeout_secs` (default 10). `SHUTDOWN NOW` does not try it. If
+   the reasons are that the replica `still lacks something` and that it `has said nothing for 1s`, one after the other, a
+   large value takes too long on its way: raise that limit, and what the supervisor grants.
 3. Otherwise a slow stop is almost always the SAVE that every stop makes if a `data_dir` is
    configured and something has changed since the last save. It may take
    `shutdown_save_timeout_secs` (default 45), with the wait for a save that is already running.

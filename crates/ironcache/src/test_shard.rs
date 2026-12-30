@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
@@ -25,7 +26,7 @@ use tokio::time::{sleep, timeout};
 use crate::coordinator::{
     Inbox, ShardWork, build_inboxes, process_shard_work, run_transaction, this_shards_store,
 };
-use crate::locks;
+use crate::locks::{self, Access, LockSet};
 use crate::serve::{ShardStoreImpl, is_shard_closed, serve_connection};
 use crate::shards::Shards;
 use crate::test_support::context_of;
@@ -75,6 +76,12 @@ pub(crate) async fn until(mut is_so: impl FnMut() -> bool) {
     };
     let in_time = timeout(LONG, looking).await;
     in_time.expect("it does not get any further");
+}
+
+/// A lock on this key, as somebody has it who is about to change it.
+pub(crate) async fn is_writing(key: &'static str) -> locks::Held {
+    let key = Bytes::from_static(key.as_bytes());
+    locks::take(LockSet::of_keys([&key], Access::Write)).await
 }
 
 /// What is in a store: every key with its deadline, and all that a snapshot has of it.
