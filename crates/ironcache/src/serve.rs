@@ -86,8 +86,8 @@ pub(crate) use serve_conn_loop::serve_connection;
 // #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch), the
 // transactions and the clients that wait (redirect_elsewhere, write_guardrail) resolve them unchanged.
 pub(crate) use serve_routing::{
-    RoutePlan, comes_too_late, moved_if_unowned, redirect_elsewhere, route_and_dispatch,
-    shard_owner_announce_host, write_guardrail,
+    RoutePlan, comes_too_late, moved_if_unowned, redirect_channels, redirect_elsewhere,
+    route_and_dispatch, shard_owner_announce_host, write_guardrail,
 };
 // These router helpers are referenced ONLY by the routing unit tests in `serve_tests.rs` (via
 // `use super::*`), so their re-exports are `#[cfg(test)]`.
@@ -157,8 +157,8 @@ pub(crate) use serve_shard_state::{
 use ironcache_server::{EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, TIMERS_PER_CYCLE};
 #[cfg(test)]
 pub(crate) use serve_shard_state::{
-    evict_cycle_tick, expire_cycle_tick, fresh_shard_store, housekeeping_tick, make_way_tick,
-    spawn_expire_task,
+    SlotsLost, evict_cycle_tick, expire_cycle_tick, fresh_shard_store, housekeeping_tick,
+    make_way_tick, spawn_expire_task,
 };
 // #625: `encode_into` (reply-encoder shim, ~28 call sites) + `ascii_upper` (routing-token
 // uppercaser, also used by `crate::coordinator` as `crate::serve::ascii_upper`). `pub(crate)` so the

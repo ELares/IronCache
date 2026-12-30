@@ -15,16 +15,25 @@ use bytes::Bytes;
 use ironcache_config::RuntimeConfig;
 use ironcache_observe::clients::Messages;
 use ironcache_observe::{ClientHandle, ShardCounters};
-use ironcache_protocol::{ProtoVersion, encode_push_ref, push_marker};
+use ironcache_protocol::{ProtoVersion, Value, encode, encode_push_ref, key_slot, push_marker};
+use ironcache_server::ConnState;
 use ironcache_server::glob::glob_match;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// A message, in the form in which a client without RESP3 gets it. Everybody whom it is for shares it.
+/// Something for clients that listen. Everybody whom it is for shares it.
 #[derive(Debug, Clone)]
-struct Message(Rc<Vec<u8>>);
+struct Message(Rc<Content>);
+
+#[derive(Debug)]
+enum Content {
+    /// What somebody has published, in the form in which a client without RESP3 gets it.
+    Published(Vec<u8>),
+    /// The client does not listen to this sharded channel any more ([`ShardPubSub::let_go`]).
+    Gone(Box<[u8]>),
+}
 
 impl Message {
     fn new(words: &[&[u8]]) -> Self {
@@ -33,21 +42,39 @@ impl Message {
         let of_words: usize = words.iter().map(of_word).sum();
         let mut bytes = Vec::with_capacity(b"*\r\n".len() + digits(words.len()) + of_words);
         encode_push_ref(&mut bytes, words, ProtoVersion::Resp2);
-        Message(Rc::new(bytes))
+        Message(Rc::new(Content::Published(bytes)))
     }
 
     /// How much memory it takes, also in a queue.
     fn size(&self) -> usize {
         const COUNTS_OF_RC: usize = 2 * size_of::<usize>();
-        size_of::<Self>() + COUNTS_OF_RC + size_of::<Vec<u8>>() + self.0.capacity()
+        let bytes = match &*self.0 {
+            Content::Published(bytes) => bytes.capacity(),
+            Content::Gone(name) => name.len(),
+        };
+        size_of::<Self>() + COUNTS_OF_RC + size_of::<Content>() + bytes
     }
 
-    /// Put it behind what is in `out`.
-    fn add_to(&self, out: &mut Vec<u8>, proto: ProtoVersion) {
-        let begin = out.len();
-        out.extend_from_slice(&self.0);
-        // Nothing else about it is different.
-        out[begin] = push_marker(proto);
+    /// Put it behind what is in `out`, which is for the client of `conn`.
+    fn add_to(&self, out: &mut Vec<u8>, conn: &mut ConnState) {
+        match &*self.0 {
+            Content::Published(bytes) => {
+                let begin = out.len();
+                out.extend_from_slice(bytes);
+                // Nothing else about it is different.
+                out[begin] = push_marker(conn.proto);
+            }
+            Content::Gone(name) => {
+                conn.sub_shard_channels.remove(&name[..]);
+                let left = conn.sub_shard_channels.len();
+                let words = vec![
+                    Value::bulk_str("sunsubscribe"),
+                    Value::bulk(Bytes::copy_from_slice(name)),
+                    Value::Integer(left as i64),
+                ];
+                encode(out, &Value::Push(words), conn.proto);
+            }
+        }
     }
 }
 
@@ -102,13 +129,13 @@ impl Listener {
     }
 
     /// Put the next messages behind what is in `out`: the first `due` of them, but no more once there are `enough`
-    /// bytes in `out`. Returns how many of those are left.
+    /// bytes in `out`. Returns how many of those are left. `conn` is the connection of this client.
     pub(crate) fn pass_on(
         &self,
         due: usize,
         out: &mut Vec<u8>,
         enough: usize,
-        proto: ProtoVersion,
+        conn: &mut ConnState,
     ) -> usize {
         /// A queue with room for more than this is given back when it is empty.
         const FEW: usize = 64;
@@ -121,7 +148,7 @@ impl Listener {
                 break;
             };
             waiting.bytes -= message.size();
-            message.add_to(out, proto);
+            message.add_to(out, conn);
             due -= 1;
         }
         waiting.on_the_way += out.len() - before;
@@ -276,6 +303,22 @@ impl ShardPubSub {
         }
     }
 
+    /// Another node, or none, has the slots now of which `is_here` does not say that they are here. So nobody publishes
+    /// anything here any more for the sharded channels in these slots. Whoever has listened to one does not any more, and
+    /// hears of that as in Redis, after everything that has been published before.
+    pub(crate) fn let_go(&mut self, is_here: impl Fn(u16) -> bool) {
+        self.shard_channels.0.retain(|name, listeners| {
+            let stays = is_here(key_slot(name));
+            if !stays {
+                let message = Message(Rc::new(Content::Gone(name[..].into())));
+                for listener in listeners.values() {
+                    listener.leave(&message);
+                }
+            }
+            stays
+        });
+    }
+
     /// `SPUBLISH`: a message for all who listen to the sharded channel `channel`. Returns how many get it.
     pub(crate) fn publish_sharded(&self, channel: &[u8], payload: &[u8]) -> i64 {
         match self.shard_channels.0.get(channel) {
@@ -311,10 +354,19 @@ mod tests {
         Listener::new(client, Arc::clone(runtime), ShardCounters::default())
     }
 
+    /// A connection that does not know of anything that its client listens to.
+    fn conn(proto: ProtoVersion) -> ConnState {
+        ConnState::new(1, proto, false, String::new(), String::new())
+    }
+
     /// What the client is sent next.
     fn all(listener: &Listener) -> String {
+        all_on(&mut conn(ProtoVersion::Resp2), listener)
+    }
+
+    fn all_on(conn: &mut ConnState, listener: &Listener) -> String {
         let mut out = Vec::new();
-        let left = listener.pass_on(usize::MAX, &mut out, usize::MAX, ProtoVersion::Resp2);
+        let left = listener.pass_on(usize::MAX, &mut out, usize::MAX, conn);
         assert_eq!(left, 0);
         listener.are_sent();
         String::from_utf8(out).unwrap()
@@ -332,9 +384,12 @@ mod tests {
             for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
                 let words = ["pmessage", "n*", "news", payload];
                 let message = Message::new(&words.map(str::as_bytes));
-                assert_eq!(message.0.len(), message.0.capacity());
+                let Content::Published(bytes) = &*message.0 else {
+                    unreachable!()
+                };
+                assert_eq!(bytes.len(), bytes.capacity());
                 let mut out = b"+OK\r\n".to_vec();
-                message.add_to(&mut out, proto);
+                message.add_to(&mut out, &mut conn(proto));
                 let expected = Value::Push(words.map(Value::bulk_str).to_vec());
                 assert_eq!(out[5..], encode_to_vec(&expected, proto));
                 assert!(out.starts_with(b"+OK\r\n"));
@@ -383,6 +438,63 @@ mod tests {
         }
         assert_eq!(of_b.matches("message\r\n").count(), 5);
         assert_eq!(all(&c), message(&["smessage", "news", "two"]));
+    }
+
+    /// Another node has its slot. The client hears of that after everything that was published before.
+    #[test]
+    fn a_client_hears_that_a_sharded_channel_is_gone() {
+        for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+            let push = |word: &str, name: &str, last: Value| {
+                let words = vec![Value::bulk_str(word), Value::bulk_str(name), last];
+                String::from_utf8(encode_to_vec(&Value::Push(words), proto)).unwrap()
+            };
+            let message = |name: &str, text| push("smessage", name, Value::bulk_str(text));
+            let gone = |name: &str, left| push("sunsubscribe", name, Value::Integer(left));
+
+            let runtime = runtime(MEGABYTE);
+            let [a, b] = [1, 2].map(|id| listener(id, &runtime));
+            let [mut conn_a, mut conn_b] = [conn(proto), conn(proto)];
+            let mut table = ShardPubSub::default();
+            for name in ["a", "{a}2", "b"] {
+                table.shard_channels.add(name.into(), a.clone());
+                conn_a.sub_shard_channels.insert(name.into());
+            }
+            // This is another channel, although it has the same name.
+            table.channels.add("a".into(), a.clone());
+            conn_a.sub_channels.insert("a".into());
+            table.shard_channels.add("b".into(), b.clone());
+            conn_b.sub_shard_channels.insert("b".into());
+
+            assert_eq!(table.publish_sharded(b"a", b"one"), 1);
+            table.let_go(|slot| slot != key_slot(b"a"));
+            assert_eq!(table.publish_sharded(b"a", b"two"), 0);
+            assert_eq!(table.publish_sharded(b"b", b"three"), 2);
+            let heard = all_on(&mut conn_a, &a);
+            // They go in any order.
+            let gone_first = |[first, second]: [&str; 2]| gone(first, 2) + &gone(second, 1);
+            let expected = [["a", "{a}2"], ["{a}2", "a"]]
+                .map(|names| message("a", "one") + &gone_first(names) + &message("b", "three"));
+            assert!(expected.contains(&heard), "{heard}");
+            assert_eq!(conn_a.sub_shard_channels.len(), 1);
+
+            table.let_go(|_| true);
+            assert!(table.has_shard_listeners());
+            table.let_go(|_| false);
+            assert!(!table.has_shard_listeners());
+            assert_eq!(all_on(&mut conn_a, &a), gone("b", 0));
+            assert!(conn_b.is_subscriber());
+            assert_eq!(
+                all_on(&mut conn_b, &b),
+                message("b", "three") + &gone("b", 0)
+            );
+            assert!(!conn_b.is_subscriber());
+
+            assert_eq!(table.publish(b"a", b"four"), 1);
+            assert!(conn_a.is_subscriber());
+            let words = ["message", "a", "four"].map(Value::bulk_str).to_vec();
+            let expected = encode_to_vec(&Value::Push(words), proto);
+            assert_eq!(all_on(&mut conn_a, &a).as_bytes(), expected);
+        }
     }
 
     #[test]
@@ -440,10 +552,9 @@ mod tests {
         }
         let room = || a.0.waiting.borrow().messages.capacity();
         assert!(room() >= 1_000);
-        assert_eq!(
-            a.pass_on(999, &mut Vec::new(), usize::MAX, ProtoVersion::Resp2),
-            0
-        );
+        let mut conn = conn(ProtoVersion::Resp2);
+        let left = a.pass_on(999, &mut Vec::new(), usize::MAX, &mut conn);
+        assert_eq!(left, 0);
         assert!(room() >= 1_000);
         all(&a);
         assert_eq!(room(), 0);
@@ -494,7 +605,8 @@ mod tests {
         assert_eq!(figures(), (4, 4 * size, 0));
 
         let mut out = b"+OK\r\n".to_vec();
-        let mut take = |due, enough| client.pass_on(due, &mut out, enough, ProtoVersion::Resp2);
+        let mut conn = conn(ProtoVersion::Resp2);
+        let mut take = |due, enough| client.pass_on(due, &mut out, enough, &mut conn);
         // There is enough already.
         assert_eq!(take(3, 5), 3);
         assert_eq!(figures(), (4, 4 * size, 0));

@@ -857,6 +857,53 @@ fn slots_go_on_moving_after_a_failover() {
     });
 }
 
+/// Whoever listens to a sharded channel hears that it has gone, and finds the others where its slot is now.
+#[test]
+fn clients_follow_a_sharded_channel() {
+    run(async {
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 3, 1])).await;
+        let mut nodes = cluster.clients().await;
+        change(&mut nodes[2], format!("CLUSTER REPLICATE {}", id(1))).await;
+        let listen = async |node: usize| {
+            let mut client = Client::connect(cluster.ports[node]).await;
+            // The node may be the last one that hears of it.
+            until(&mut client, "SSUBSCRIBE news", "[$ssubscribe $news :1]").await;
+            client
+        };
+        let mut listeners = Vec::new();
+        for _ in 0..8 {
+            listeners.push(listen(0).await);
+        }
+
+        let slot = key_slot(b"news");
+        for (from, to) in [(0, 1), (1, 2)] {
+            assert_eq!(nodes[from].ask("SPUBLISH news before").await, ":8");
+            if to == 1 {
+                let gives = format!("CLUSTER SETSLOT {slot} NODE {}", id(to));
+                change(&mut nodes[from], gives).await;
+            } else {
+                take_over(&mut nodes[to]).await;
+            }
+            let moved = format!("-MOVED {slot} 127.0.0.1:{}", cluster.ports[to]);
+            for listener in &mut listeners {
+                assert_eq!(listener.reply().await, "[$smessage $news $before]");
+                assert_eq!(listener.reply().await, "[$sunsubscribe $news :0]");
+                assert_eq!(listener.ask("SSUBSCRIBE news").await, moved);
+                *listener = listen(to).await;
+            }
+            assert_eq!(nodes[from].ask("SPUBLISH news x").await, moved);
+            assert_eq!(nodes[to].ask("SPUBLISH news after").await, ":8");
+            for listener in &mut listeners {
+                assert_eq!(listener.reply().await, "[$smessage $news $after]");
+            }
+        }
+
+        drop((nodes, listeners));
+        cluster.stop();
+    });
+}
+
 /// All nodes know the same secret.
 fn with_a_secret(config: &mut Config) {
     config.cluster_secret = Some("only the nodes know this".to_owned());

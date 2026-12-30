@@ -21,6 +21,8 @@
 //! two connections on different shards agree on where a key lives. A `DefaultHasher` would not do: it has
 //! another seed at every start.
 
+use crate::command_spec::KeySpecKind;
+use bytes::Bytes;
 use ironcache_protocol::Request;
 
 /// Which shard of a node has which slots, and with them which keys (ADR-0025). This does not change while a
@@ -217,10 +219,21 @@ pub fn command_keys<'a>(cmd_upper: &[u8], req: &'a Request) -> KeySpec<'a> {
     }
 }
 
+/// The sharded channels that `req` names (`SSUBSCRIBE`, `SUNSUBSCRIBE`, `SPUBLISH`). They are no keys. But in a cluster each
+/// of them has a slot, as if it were one, and belongs to the node that has this slot.
+#[must_use]
+pub fn shard_channels<'a>(cmd_upper: &[u8], req: &'a Request) -> &'a [Bytes] {
+    let places = match crate::command_spec::spec_of(cmd_upper).map(|s| s.key_spec) {
+        Some(KeySpecKind::ShardChannel) => 1..2,
+        Some(KeySpecKind::ShardChannels) => 1..req.args.len(),
+        _ => return &[],
+    };
+    req.args.get(places).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
 
     fn req(parts: &[&[u8]]) -> Request {
         Request {

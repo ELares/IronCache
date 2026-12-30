@@ -262,6 +262,18 @@ impl Client {
         self.reply().await
     }
 
+    /// The next `count` words of a reply with several lines, or of messages. The lengths in between are left out.
+    pub(crate) async fn words(&mut self, count: usize) -> String {
+        let mut words = Vec::new();
+        while words.len() < count {
+            let line = self.reply().await;
+            if !line.starts_with(['*', '>', '$']) {
+                words.push(line);
+            }
+        }
+        words.join(" ")
+    }
+
     /// Whether the server closes the connection, and does not send anything before that.
     pub(crate) async fn is_closed(&mut self) -> bool {
         let next = timeout(LONG, self.0.read_u8()).await;

@@ -5,6 +5,10 @@
 //! (ADR-0002): each item is core-local and never crosses threads.
 
 use super::{ShardState, ShardStoreImpl};
+use crate::blocking;
+use crate::coordinator::Inbox;
+use crate::keyspace_events::change_listeners;
+use ironcache_config::ClusterMode;
 use ironcache_env::{Clock, Env, Rng, SystemEnv};
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_observe::ShardCounters;
@@ -155,11 +159,7 @@ pub(crate) fn shard_pubsub() -> Rc<RefCell<crate::pubsub::ShardPubSub>> {
 ///
 /// The [`TokioRuntime`] backend is zero-sized (it carries no state; the shard's tasks
 /// live on the LocalSet), so it is constructed here rather than threaded in.
-pub(crate) fn ensure_shard_started(
-    ctx: &ServerContext,
-    inbox: &crate::coordinator::Inbox,
-    shard: usize,
-) {
+pub(crate) fn ensure_shard_started(ctx: &ServerContext, inbox: &Inbox, shard: usize) {
     let env = shard_env();
     let store_rc = shard_store(ctx.databases, ctx.info.maxmemory_policy);
     let state_rc = shard_state();
@@ -178,8 +178,9 @@ pub(crate) fn ensure_shard_started(
 /// Spawn the task that does what a shard has to do also when no command comes (PR-3c, ADR-0034): it
 /// removes expired keys, it evicts keys when the node is over `maxmemory`, it tells those who listen
 /// for that, and it keeps the figures up to date that others go by. It also serves the clients that wait
-/// for an element and could not get it when it came, because writes were stopped at that moment. Only the
-/// first call on a shard does anything ([`EXPIRE_TASK_SPAWNED`]).
+/// for an element and could not get it when it came, because writes were stopped at that moment, and tells
+/// clients that another node has their slots. Only the first call on a shard does anything
+/// ([`EXPIRE_TASK_SPAWNED`]).
 ///
 /// The task sleeps for [`EXPIRE_CYCLE_INTERVAL`], or for [`SHORT_PAUSE`] while there is more to
 /// remove, through the Runtime timer SEAM (NOT `tokio::time` directly, ADR-0003). What it does then
@@ -199,7 +200,7 @@ pub(crate) fn spawn_expire_task(
     store_rc: Rc<RefCell<ShardStoreImpl>>,
     state_rc: Rc<RefCell<ShardState>>,
     ctx: ServerContext,
-    inbox: crate::coordinator::Inbox,
+    inbox: Inbox,
     shard: usize,
 ) {
     if EXPIRE_TASK_SPAWNED.with(std::cell::Cell::get) {
@@ -211,6 +212,7 @@ pub(crate) fn spawn_expire_task(
     rt.spawn_on_shard(async move {
         let mut wait = EXPIRE_CYCLE_INTERVAL;
         let mut waited = Duration::ZERO;
+        let mut slots_lost = SlotsLost::default();
         loop {
             // Await the cycle interval through the Runtime timer seam (NOT tokio::time
             // directly). No RefCell borrow is held across this await.
@@ -220,6 +222,7 @@ pub(crate) fn spawn_expire_task(
                 waited = Duration::ZERO;
                 housekeeping_tick(&env, &store_rc);
                 tracking_tick(&ctx);
+                slots_tick(&ctx, &inbox, shard, &mut slots_lost);
             }
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
             ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
@@ -270,6 +273,42 @@ fn tracking_tick(ctx: &ServerContext) {
             cell.set_tracking(counts.keys, counts.items);
         }
     });
+}
+
+/// How many slots this node had lost when a shard looked the last two times.
+#[derive(Default)]
+pub(crate) struct SlotsLost([u64; 2]);
+
+impl SlotsLost {
+    /// Now it is `lost`. Whether the shard has something to do about it: another slot has gone since the last look, or
+    /// shortly before that. A command for the shard may have been on its way at that time, so it looks twice.
+    pub(crate) fn is_new(&mut self, lost: u64) -> bool {
+        let [newer, older] = self.0;
+        self.0 = [lost, newer];
+        lost != older
+    }
+}
+
+/// Tell the clients of this shard, `home`, what they have to know if this node has lost some slots, to another node or to
+/// none.
+///
+/// - Nobody publishes anything here any more for the sharded channels in these slots. So whoever listens to one has to go to
+///   another node.
+/// - Whoever waits for one of these keys has to go there as well, and those who keep copies of them have to forget them. If
+///   the nodes decide together, this is not all that such clients have to know, and `replication::contact` looks after them.
+fn slots_tick(ctx: &ServerContext, inbox: &Inbox, home: usize, seen: &mut SlotsLost) {
+    let Some(map) = ctx.cluster.as_deref() else {
+        return;
+    };
+    // If each shard has a port of its own, the slots always stay where they are, whatever the map says.
+    if !seen.is_new(map.slots_lost()) || ctx.cluster_mode() == ClusterMode::ShardOwners {
+        return;
+    }
+    change_listeners(inbox, home, |table| table.let_go(|slot| map.owns(slot)));
+    if ctx.raft.is_none() {
+        blocking::send_away(ctx);
+        tracking::slots_go(|slot| !map.owns(slot));
+    }
 }
 
 /// Remove what is there for too long, and what there is no room for ([`expire_cycle_tick`] and

@@ -269,21 +269,9 @@ mod tests {
         news.events.iter().map(bundle).collect()
     }
 
-    /// The next lines that a client gets, without the lengths of the words.
-    async fn next(client: &mut Client, words: usize) -> String {
-        let mut got = Vec::new();
-        while got.len() < words {
-            let line = client.reply().await;
-            if !line.starts_with(['*', '$']) {
-                got.push(line);
-            }
-        }
-        got.join(" ")
-    }
-
     async fn listen(client: &mut Client, command: &str) {
         client.send(command).await;
-        assert!(next(client, 3).await.ends_with(" :1"));
+        assert!(client.words(3).await.ends_with(" :1"));
     }
 
     #[test]
@@ -335,7 +323,7 @@ mod tests {
             let mut client = Client::connect(&ctx, &inbox).await;
             listen(&mut client, "SUBSCRIBE news").await;
             client.send("SSUBSCRIBE news").await;
-            assert_eq!(next(&mut client, 3).await, "ssubscribe news :1");
+            assert_eq!(client.words(3).await, "ssubscribe news :1");
             assert_eq!([ICPUBLISH, ICSPUBLISH].map(&mut asked), [[0; 0], []]);
 
             inbox.feeds()[1]
@@ -391,25 +379,25 @@ mod tests {
 
             elsewhere(&inbox, "b");
             listen(&mut new, "SUBSCRIBE __keyevent@0__:set").await;
-            assert_eq!(next(&mut old, 3).await, "message __keyevent@0__:set b");
+            assert_eq!(old.words(3).await, "message __keyevent@0__:set b");
 
             // The next command of the client is not too early either.
             elsewhere(&inbox, "c");
             new.send("PING").await;
-            assert_eq!(next(&mut new, 3).await, "message __keyevent@0__:set c");
-            assert_eq!(next(&mut new, 2).await, "pong ");
-            assert_eq!(next(&mut old, 3).await, "message __keyevent@0__:set c");
+            assert_eq!(new.words(3).await, "message __keyevent@0__:set c");
+            assert_eq!(new.words(2).await, "pong ");
+            assert_eq!(old.words(3).await, "message __keyevent@0__:set c");
 
             elsewhere(&inbox, "d");
             old.send("UNSUBSCRIBE").await;
-            assert_eq!(next(&mut old, 3).await, "message __keyevent@0__:set d");
+            assert_eq!(old.words(3).await, "message __keyevent@0__:set d");
             let end = "unsubscribe __keyevent@0__:set :0";
-            assert_eq!(next(&mut old, 3).await, end);
-            assert_eq!(next(&mut new, 3).await, "message __keyevent@0__:set d");
+            assert_eq!(old.words(3).await, end);
+            assert_eq!(new.words(3).await, "message __keyevent@0__:set d");
 
             elsewhere(&inbox, "e");
             new.send("RESET").await;
-            assert_eq!(next(&mut new, 3).await, "message __keyevent@0__:set e");
+            assert_eq!(new.words(3).await, "message __keyevent@0__:set e");
             assert_eq!(new.reply().await, "+RESET");
 
             // Nobody listens any more.
@@ -427,9 +415,9 @@ mod tests {
             let mut listener = Client::connect(&ctx, &inbox).await;
             listen(&mut listener, "SUBSCRIBE __keyevent@0__:set").await;
             listener.send("SUBSCRIBE news").await;
-            assert_eq!(next(&mut listener, 3).await, "subscribe news :2");
+            assert_eq!(listener.words(3).await, "subscribe news :2");
             listener.send("SSUBSCRIBE news").await;
-            assert_eq!(next(&mut listener, 3).await, "ssubscribe news :1");
+            assert_eq!(listener.words(3).await, "ssubscribe news :1");
             let mut other = Client::connect(&ctx, &inbox).await;
             for (command, reply, message) in [
                 ("PUBLISH news x", ":1", "message news x"),
@@ -438,9 +426,9 @@ mod tests {
             ] {
                 elsewhere(&inbox, "a");
                 assert_eq!(other.ask(command).await, reply);
-                let first = next(&mut listener, 3).await;
+                let first = listener.words(3).await;
                 assert_eq!(first, "message __keyevent@0__:set a", "{command}");
-                assert_eq!(next(&mut listener, 3).await, message);
+                assert_eq!(listener.words(3).await, message);
             }
         });
     }
@@ -456,7 +444,7 @@ mod tests {
             elsewhere(&inbox, "a");
             let work = queue.try_recv().unwrap();
             process_shard_work(&ctx, &inbox, 0, work);
-            assert_eq!(next(&mut listener, 3).await, "message __keyevent@0__:set a");
+            assert_eq!(listener.words(3).await, "message __keyevent@0__:set a");
 
             // Now there is room for a call.
             elsewhere(&inbox, "b");
@@ -511,8 +499,8 @@ mod tests {
             elsewhere(&inbox, "c");
             let mut third = Client::connect(&ctx, &inbox).await;
             assert_eq!(third.ask("PUBLISH news x").await, ":1");
-            assert_eq!(next(&mut other, 3).await, "message news x");
-            let event = next(&mut listener, 3).await;
+            assert_eq!(other.words(3).await, "message news x");
+            let event = listener.words(3).await;
             assert_eq!(event, "message __keyevent@0__:set c");
         });
     }
