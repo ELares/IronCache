@@ -333,7 +333,7 @@ mod tests {
     use super::super::source::tests::Target;
     use super::*;
     use crate::locks::{self, Access, LockSet};
-    use crate::test_shard::{self, Client, on_a_shard, until};
+    use crate::test_shard::{self, Client, is_writing, on_a_shard, until};
     use crate::test_support::{PRIMARY, REPLICA, one_of_two};
     use bytes::Bytes;
     use ironcache_raft::{EntryPayload, NodeId};
@@ -554,12 +554,6 @@ mod tests {
             // The slot of the other key stays.
             assert!(keeps.has_to_wait().await);
         });
-    }
-
-    /// A lock on this key, as somebody has it who is about to change it.
-    async fn is_writing(key: &'static str) -> locks::Held {
-        let key = Bytes::from_static(key.as_bytes());
-        locks::take(LockSet::of_keys([&key], Access::Write)).await
     }
 
     #[test]

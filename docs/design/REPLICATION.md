@@ -334,8 +334,16 @@ move" below).
 A primary that is told to stop gives its place to one of its replicas first (ADR-0043,
 `crates/ironcache/src/replication/leave.rs`). That goes as after a `CLUSTER FAILOVER` ("When somebody wants a replica to
 take over" above), only that the primary chooses the replica itself: it asks them how much they have, the one that lacks the
-least first. One that does not have a complete copy yet is asked again later. One that is about to stop itself, or does not
-answer within a second, does not get it.
+least first. One that does not have a complete copy yet, or does not answer within a second, is asked again later. One that
+is about to stop itself does not get it.
+
+Nobody has to wait while the replica gets what it lacks at this moment, and mostly that is very little. But the primary waits
+only one second for that. Then it holds up all writes until a replica has everything. If a large value changes all the time,
+a replica gets the whole value again and again, and would never have everything otherwise. If there are several replicas, each
+of them has a second in turn, and nobody can write anything in between. A replica that takes in a large value has no time for
+questions, so one that is connected but does not answer keeps the writers waiting as well. (If it hangs, that lasts until the
+time below is over, but its connection is closed after 30 seconds in any case.) Should it turn out that none of them can
+have the place at the moment, for example because the primary is cut off, the clients go on until that changes.
 
 It tries this for `shutdown_failover_timeout_secs`, but it does not wait if no replica is connected, or if all of them
 are about to stop. Everything else that belongs to a stop comes after that, so its clients notice nothing before it is a
@@ -470,7 +478,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 | How long the leader has not heard from a primary before it agrees that a replica takes its place | 0.5 s less than `failover_timeout_secs`; if another one has a newer copy, `failover_timeout_secs` and 2 s more than that |
 | For how long a primary may have gone on without a replica that takes its place on its own | `failover_max_age_secs` (60 s) |
 | How long the clients of a primary may have to wait while it hands over its place | 5 s for the replica, 2 s for the other nodes, 1 s until the replica serves them |
-| How long a primary that is stopped tries to give its place away | `shutdown_failover_timeout_secs` (10 s) |
+| How long a primary that is stopped tries to give its place away | `shutdown_failover_timeout_secs` (10 s). After the first second whoever writes may have to wait |
 | How long the clients of a node may have to wait when some of its slots move | 1 s for the new node, twice as long each time that this is not enough, but at most 5 s; 2 s for the other nodes; 1 s until the new node has heard of it |
 | How long slots that are ready to move wait for others that move to the same node | 5 s |
 | How long a primary remembers a shard that is away | 300 s |

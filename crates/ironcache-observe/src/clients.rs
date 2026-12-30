@@ -696,6 +696,12 @@ impl Hold<'_> {
     pub fn hold_all(&self) {
         self.clients.pause.fetch_or(HOLDS_ALL, Ordering::Relaxed);
     }
+
+    /// From now on it holds up only writes again.
+    pub fn hold_only_writes(&self) {
+        self.clients.pause.fetch_and(!HOLDS_ALL, Ordering::Release);
+        self.clients.nudge_all();
+    }
 }
 
 impl Drop for Hold<'_> {
@@ -1033,6 +1039,11 @@ mod tests {
         assert_eq!(at(2100), Some((FOR_NOW, true)));
         hold.hold_all();
         assert_eq!(at(2100), Some((FOR_NOW, false)));
+        assert!(!was_nudged());
+        hold.hold_only_writes();
+        assert!(was_nudged(), "whoever only reads can go on");
+        assert_eq!(at(2100), Some((FOR_NOW, true)));
+        hold.hold_all();
         registry.unpause();
         assert!(was_nudged());
         assert_eq!(at(2100), Some((FOR_NOW, false)));
