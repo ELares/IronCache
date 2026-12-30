@@ -17,6 +17,7 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{Keyspace as _, Store as _, UnixMillis};
 use tokio::sync::watch;
 
+use super::oom;
 use super::save::{ShardSave, TakeoverSave};
 use super::wire::{Answer, Message, Reader, Setting, introduction};
 use crate::persist::PersistState;
@@ -51,6 +52,8 @@ pub struct Arrival {
     /// Closed until this process serves.
     gate: AcceptGate,
     save: Option<TakeoverSave>,
+    /// What [`oom::goes_first`] has returned.
+    oom_before: Option<String>,
     state: watch::Sender<State>,
 }
 
@@ -77,6 +80,7 @@ impl Arrival {
             meeting: Barrier::new(config.shards.max(1)),
             gate: gate.clone(),
             save,
+            oom_before: oom::goes_first(),
             state: watch::channel(State::Arriving).0,
         })))
     }
@@ -113,6 +117,9 @@ impl Arrival {
             }
             if let Some(save) = &self.save {
                 save.commit(UnixMillis(SystemEnv::new().now_unix_millis()));
+            }
+            if let Some(before) = &self.oom_before {
+                oom::is_needed(before);
             }
         }
         self.meeting.wait();

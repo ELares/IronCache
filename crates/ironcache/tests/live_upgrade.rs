@@ -266,6 +266,12 @@ fn upgrade(pid: u32) {
     signal(pid, libc::SIGUSR1);
 }
 
+/// Linux ends the process with the highest sum of this and its size if the memory runs out. Other systems do not say it.
+fn oom_score_adj(pid: u32) -> Option<String> {
+    let number = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj"));
+    number.ok().map(|number| number.trim_end().to_owned())
+}
+
 /// Count `key` up, one command at a time, until it is time to `stop`. The next number is the only right reply,
 /// whichever process it comes from: nothing is lost, and nothing is done twice. Returns how far this has come, and
 /// the longest time without another number.
@@ -492,6 +498,38 @@ fn a_signal_for_all_processes_does_not_end_the_new_one() {
             assert_eq!(server.connect().await.ask("INCR key").await, expected);
             server.until_only(&[pid]).await;
         }
+    });
+}
+
+/// If there is not enough memory for two processes, the one that serves has to stay.
+#[test]
+fn a_new_process_is_the_first_to_go_until_it_serves() {
+    run(async {
+        let mut server = Server::new("first");
+        server.start().await;
+        let old = server.pid();
+        let before = oom_score_adj(old);
+        // The old one stands still until this has looked at the new one.
+        server.install_script(&format!("sleep 1; exec {PROGRAM} \"$@\""));
+        upgrade(old);
+        let line = server.next_line("started the new process").await;
+        signal(old, libc::SIGSTOP);
+        let pid = line.trim_end().rsplit(|c: char| !c.is_ascii_digit()).next();
+        let new = pid.unwrap().parse().unwrap();
+        let looking = async {
+            while oom_score_adj(new).is_some_and(|number| number != "1000") {
+                sleep(LOOK).await;
+            }
+        };
+        let in_time = timeout(DEADLINE, looking).await.is_ok();
+        assert!(in_time, "it is {:?}", oom_score_adj(new));
+        assert_eq!(oom_score_adj(new).is_some(), cfg!(target_os = "linux"));
+        assert_eq!(oom_score_adj(old), before);
+
+        signal(old, libc::SIGCONT);
+        assert!(server.end().await.success(), "{}", server.log());
+        assert_eq!(server.successor_of(old).await, new);
+        assert_eq!(oom_score_adj(new), before);
     });
 }
 

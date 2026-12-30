@@ -433,8 +433,9 @@ works is in [design/LIVE_UPGRADE.md](design/LIVE_UPGRADE.md).
 
 - Both versions are 2026.1224 or later. Restart the server once to get there from an older one.
 - Free memory for the data once more, and a quarter on top. The server refuses if there is less, but with the
-  packaged systemd unit it cannot see that, so look yourself (`free -m`). With a `data_dir`, there also has to be room
-  on the disk for a second snapshot.
+  packaged systemd unit it cannot see that, so look yourself (`free -m`). If the memory runs out all the same, Linux
+  ends the new process first. Most of the time the old one goes on, but it can be ended as well, right after it. With
+  a `data_dir`, there also has to be room on the disk for a second snapshot.
 - `handoff_socket` in the configuration of the running server. This is the path of a unix socket, through which the
   new process gets the data. Every server needs its own. It has to be in a folder where only the user of the server
   can create files, because the new process trusts whoever is there.
@@ -451,7 +452,8 @@ ironcache`, then restart the server once):
 Environment=IRONCACHE_HANDOFF_SOCKET=/run/ironcache/upgrade.sock
 ```
 
-A unit of your own needs `NotifyAccess=main` and `RuntimeDirectory=ironcache`.
+A unit of your own needs `NotifyAccess=main` and `RuntimeDirectory=ironcache`, and it should have
+`OOMPolicy=continue`: without that systemd stops the server if there was not enough memory for the new process.
 
 **How to do it**
 
