@@ -391,7 +391,8 @@ indexed below with the file that emits them. Message text is verbatim.
   is 503.
 - `ironcache: there is no snapshot here, so this server starts empty` with `dir`. That is right
   for a new server. If there should be one, look whether the volume of the `data_dir` is mounted:
-  what clients write from now on is saved in the wrong place.
+  what clients write from now on is saved in the wrong place. (With `RequiresMountsFor=` in its unit the
+  server does not start then, see DEPLOY.md.)
 - `ironcache: ready (PING -> +PONG). Ctrl-C to stop.` -- everything is loaded, and clients are
   served.
 - `metrics: serving /metrics, /livez, /readyz` with `addr` (`metrics_http.rs`) -- the ops

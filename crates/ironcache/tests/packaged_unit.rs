@@ -38,6 +38,16 @@ fn sudo_well(words: &[&str]) -> String {
     said
 }
 
+/// Write a file for systemd.
+fn write_unit(name: &str, text: &str) {
+    let file = std::env::temp_dir().join(name.replace('/', "-"));
+    std::fs::write(&file, text).unwrap();
+    let unit = format!("/run/systemd/system/{name}");
+    sudo_well(&["install", "-D", "-m0644", file.to_str().unwrap(), &unit]);
+    std::fs::remove_file(file).unwrap();
+    sudo_well(&["systemctl", "daemon-reload"]);
+}
+
 /// Whether this machine is there for nothing else.
 fn may_install() -> bool {
     let is_throw_away = std::env::var_os("GITHUB_ACTIONS").is_some();
@@ -105,12 +115,7 @@ impl Service {
 
     /// Write a unit, or an addition to it (`.service.d/...`), for systemd.
     fn write(&self, part: &str, text: &str) {
-        let file = std::env::temp_dir().join(&self.name);
-        std::fs::write(&file, text).unwrap();
-        let unit = format!("/run/systemd/system/{}{part}", self.name);
-        sudo_well(&["install", "-D", "-m0644", file.to_str().unwrap(), &unit]);
-        std::fs::remove_file(file).unwrap();
-        sudo_well(&["systemctl", "daemon-reload"]);
+        write_unit(&format!("{}{part}", self.name), text);
     }
 
     fn systemctl(&self, words: &str) {
@@ -223,6 +228,84 @@ fn the_server_gets_along_with_the_unit_that_we_ship() {
         assert_eq!(client.ask("GET key").await, "$2");
         assert_eq!(service.property("Result"), "success");
         assert_eq!(service.property("NRestarts"), "0", "it has not ended");
+    });
+}
+
+/// A volume for the data of a service. systemd knows it, but it is not there yet.
+struct Volume {
+    disk: String,
+    unit: String,
+}
+
+impl Volume {
+    fn new(service: &str) -> Self {
+        let place = format!("/var/lib/private/{service}");
+        let name = sudo_well(&["systemd-escape", "--path", "--suffix=mount", &place]);
+        let volume = Volume {
+            disk: format!("/var/tmp/{service}.disk"),
+            unit: name.trim().to_owned(),
+        };
+        let disk = &volume.disk;
+        let unit = format!("[Mount]\nWhat={disk}\nWhere={place}\nType=ext4\nOptions=loop\n");
+        write_unit(&volume.unit, &unit);
+        volume
+    }
+
+    /// From now on it can be mounted. There is nothing on it.
+    fn comes(&self) {
+        sudo_well(&["truncate", "-s", "64M", &self.disk]);
+        sudo_well(&["mkfs.ext4", "-q", "-F", &self.disk]);
+    }
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        sudo(&["systemctl", "stop", &self.unit]);
+        sudo(&["systemctl", "reset-failed", &self.unit]);
+        let unit = format!("/run/systemd/system/{}", self.unit);
+        sudo(&["rm", "-f", &unit, &self.disk]);
+        sudo(&["systemctl", "daemon-reload"]);
+    }
+}
+
+/// Unless its unit names the volume, it starts without its data, and saves to the disk below.
+#[test]
+fn a_server_does_not_start_without_the_volume_of_its_data() {
+    if !may_install() {
+        return;
+    }
+    run(async {
+        let service = Service::install();
+        let volume = Volume::new(&service.name);
+        service.systemctl("start");
+        let mut client = Client::connect(service.port).await;
+        client.ask_well("SET key below").await;
+        drop(client);
+        service.systemctl("stop");
+        service.says("everything is saved -> exit 0").await;
+
+        let line = "RequiresMountsFor=/var/lib/private/ironcache\n";
+        assert!(SERVICE.contains(&format!("\n# {line}")), "{line}");
+        let line = line.replace("ironcache", &service.name);
+        service.write(".service.d/volume.conf", &format!("[Unit]\n{line}"));
+        let started = sudo(&["systemctl", "start", &service.name]);
+        assert!(!started.status.success());
+        assert_eq!(service.property("ActiveState"), "inactive");
+
+        volume.comes();
+        service.systemctl("start");
+        let mut client = Client::connect(service.port).await;
+        assert_eq!(client.ask("GET key").await, "$-1", "it does not use it");
+        client.ask_well("SET key 1").await;
+
+        // If the volume goes, the server ends before that, and saves.
+        sudo_well(&["systemctl", "stop", &volume.unit]);
+        assert!(client.is_closed().await);
+        assert_eq!(service.property("ActiveState"), "inactive");
+        assert_eq!(service.property("Result"), "success");
+        service.systemctl("start");
+        let mut client = Client::connect(service.port).await;
+        assert_eq!(client.ask("GET key").await, "$1");
     });
 }
 

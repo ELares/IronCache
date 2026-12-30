@@ -111,7 +111,9 @@ Every path verifies a SHA256 before it trusts a byte.
   - `CapabilityBoundingSet=` drops the capability bounding set to empty so the
     process can hold no privileged capability [systemd-capabilityboundingset-limits-caps].
   Persisted-data services set `ReadWritePaths=` for the state directory under
-  the strict read-only filesystem; the in-memory default ships with none.
+  the strict read-only filesystem; the in-memory default ships with none. If that
+  directory is on a volume of its own, `RequiresMountsFor=` keeps the server from
+  starting without its data.
 
 ### Per-release SBOM export and attestation (#123)
 
