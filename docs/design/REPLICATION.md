@@ -119,7 +119,8 @@ frozen, as for a snapshot, and the unit gets what they have at this moment. Unti
 a write to one of them copies the table first.
 
 A replica keeps up to 8 MB of a unit in memory until it is complete. If there is more, it
-applies the unit piece by piece, and nobody can read from it until that is over.
+applies the unit piece by piece, and nobody can read from it until that is over. If its primary
+fails in this moment, it takes its place with what it has (see "What can be lost").
 
 If there is nothing new, there is an empty unit every second. A replica that has heard nothing
 for 10 seconds connects again. A primary that has heard nothing for 30 seconds closes the
@@ -189,8 +190,9 @@ that they would get for the same command now. The same goes for a primary that i
 `replication/hand_over.rs`). It has to have all of its connections, and a copy that is at most three seconds old. Then it
 asks the primary, on the port from which it copies, and that one does the rest:
 
-1. It waits until the replica has everything that has changed by now. Clients do not notice that. If this takes longer than
-   5 seconds, the replica takes nothing at the moment, and the primary refuses.
+1. If nobody leads the cluster, it waits for that, but for 3 seconds at most. After that it refuses, because nobody could
+   agree to it. Then it waits until the replica has everything that has changed by now. Clients do not notice either of the
+   two. If this takes longer than 5 seconds, the replica takes nothing at the moment, and the primary refuses.
 2. It holds up all commands that write, waits until those are done that have begun, and until the replica has the rest. If
    it still lacks something after 5 seconds, everybody goes on. Otherwise the primary holds up all other commands, too.
 3. From now on it does nothing with its keys: it counts as cut off (see below). Clients that keep copies of keys have to
@@ -286,8 +288,9 @@ already, unless it was only for a moment. It may have stopped right after a writ
 a write, the primary looks once more, and again before each part of a long reply (`LPOP` with a count, for example). If a
 replica may have its place by then, it closes the connection instead, as if it had crashed. Then the client knows that it
 does not know. (If it is just giving its place away itself, nothing is lost. So the reply waits until that is decided, but
-not longer than 2 seconds.) A primary whose shards hang is replaced, too. It says to the others that it is not well, and
-does not serve any more when its shards go on.
+not longer than 2 seconds.) A primary whose shards all hang is replaced, too. It says to the others that it is not well, and
+does not serve any more when its shards go on. If only some of them hang, it keeps its place, because a replica can only take
+all of it: nobody gets at the keys of these shards until they go on, or until somebody ends the server.
 
 A primary without replicas has nobody who could take its place, so it goes on whatever happens. So does one in a cluster
 with only two nodes that vote: neither of them can decide anything without the other one.
@@ -449,11 +452,15 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
   more. A replica may have saved a newer snapshot, but it does not load that to take over.
 - **Parts of a transaction over several shards.** A replica gets every shard for itself. After a failover,
   what the transaction did on one shard may be there, and what it did on another one may not.
+- **Parts of what has changed together, if the primary fails while a unit of more than 8 MB is on its way,** for example
+  after the connection was broken for a while. The replica has a part of this unit then: some keys as they were at the last
+  moment, others as they were before. If an `LMOVE` has moved an element between two lists, it can be in neither of them or
+  in both. The same goes for the keys of a transaction.
 - **The keys of a slot that has just moved, if its new node crashes** before its next snapshot. It has copied them into its
   memory. The old node does not serve them any more, and has begun to remove them. A replica of the new node copies them,
   too, but it may still lack some after a large move, or be busy with a copy from scratch.
 - **Two slots of a replica can show different moments,** if they are on different shards. Two keys of the
-  same slot cannot.
+  same slot cannot, as long as the primary lives.
 - A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that
   change all the time, this is a lot.
 - After a failover, all replicas of the new primary make a new copy. So does a replica whose primary was

@@ -1337,7 +1337,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     }
 
     /// Whether `node` has given this leader an answer within the minimum election timeout of `now`.
-    fn is_in_contact(&self, node: NodeId, now: Monotonic) -> bool {
+    #[must_use]
+    pub fn is_in_contact(&self, node: NodeId, now: Monotonic) -> bool {
         let last = self.quorum_contact.get(&node);
         last.is_some_and(|&last| now.saturating_duration_since(last) < self.min_election_timeout())
     }

@@ -32,7 +32,7 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::{ProposeOutcome, View};
 use tokio::time::{sleep, timeout};
 
-use super::hand_over::{AGREEMENT, CATCH_UP};
+use super::hand_over::{AGREEMENT, CATCH_UP, NO_LEADER};
 use super::{LOOK, SIGN_OF_LIFE, Shard, copies};
 use crate::session::wait_for_all;
 
@@ -82,6 +82,9 @@ fn check(shard: &Shard) -> Result<(), &'static str> {
     // Without replicas it goes on serving its clients then, but there is nobody who could agree on anything.
     if raft.is_cut_off() || ctx.is_cut_off() {
         return Err("this node has no contact with the majority of the cluster");
+    }
+    if raft.leader_id().is_none() {
+        return Err(NO_LEADER);
     }
     if replication.is_leaving() {
         return Err("this node is about to stop");
@@ -808,6 +811,9 @@ mod tests {
                 assert_eq!(check(&shard_of(ctx)), Err(why));
             }
             assert_eq!(check(&node.shard), Ok(()));
+            let mut ctx = node.shard.ctx.clone();
+            ctx.raft = ctx.raft.map(|raft| raft.without_a_leader().0);
+            assert_eq!(check(&shard_of(ctx)), Err(NO_LEADER));
         });
     }
 
