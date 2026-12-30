@@ -14,7 +14,7 @@
 //! | source | `[1]` `[db u32]` `[length u64]` `[record]`: a key with its value |
 //! | source | `[2]` `[db u32]` `[key]`: a key that is gone |
 //! | source | `[3]` `[db u32]`: all keys of this database are gone |
-//! | source | `[4]` `[position u64]` `[time u64]`: with this the target has everything up to that change |
+//! | source | `[4]` `[position u64]` `[time u64]` `[deadline u64]`: with this the target has everything up to that change |
 //! | source | `[5]` `[position u64]`: there is more to come, and the source is at that change |
 //! | target | `[1]` `[position u64]` `[time u64]` `[left u32]` `[contact u8]`: it has everything up to that change |
 //!
@@ -27,6 +27,11 @@
 //! tells it how long that was on its way. So it says with every `[1]` what time it is, by its own clock, and the source
 //! sends the last such time back with `[4]` (0: there was none on this connection). The change was the last one at some later
 //! time than that.
+//!
+//! **Keys whose time is up.** When the source removes one, it says so, like with any other key. But when it was started again, it
+//! does not know which ones it has left out of what it has loaded. So with every `[4]` it also says up to which deadline
+//! (in milliseconds since 1970) it has no key any more, and the target removes those that it still has. 0: it does not know
+//! that at the moment.
 //!
 //! **Slots that move.** A node that copies slots because they are about to move to it also says with every `[1]` how many of
 //! them still are. So the source knows whether the other node has heard of it when some have moved, and serves them. And it
@@ -60,6 +65,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use ironcache_env::Monotonic;
+use ironcache_storage::UnixMillis;
 use ironcache_store::{Entry, KvObj};
 
 use crate::kvcodec::{RecordSource, decode_kvobj, record_len, write_entry};
@@ -749,11 +755,18 @@ pub fn emptied(out: &mut Vec<u8>, db: u32) {
 }
 
 /// Add to `out` that the target has everything up to the change `position` with this. It has said last that it is `after`
-/// ([`Ack::time`]).
-pub fn complete(out: &mut Vec<u8>, position: u64, after: Monotonic) {
+/// ([`Ack::time`]). There is no key here with an earlier deadline than `gone_before`.
+pub fn complete(
+    out: &mut Vec<u8>,
+    position: u64,
+    after: Monotonic,
+    gone_before: Option<UnixMillis>,
+) {
     out.push(COMPLETE);
     out.extend_from_slice(&position.to_le_bytes());
     out.extend_from_slice(&nanos(after).to_le_bytes());
+    let gone_before = gone_before.map_or(0, |UnixMillis(before)| before);
+    out.extend_from_slice(&gone_before.to_le_bytes());
 }
 
 /// Add to `out` that there is more to come, and that the source is at the change `position`.
@@ -839,6 +852,8 @@ pub enum Message {
         position: u64,
         /// That was the last change at some later time than this, by the clock of the target ([`Ack::time`]).
         after: Monotonic,
+        /// There is no key with an earlier deadline at the source.
+        gone_before: Option<UnixMillis>,
     },
     /// It is not over yet ([`ping`]).
     Ping(u64),
@@ -933,15 +948,19 @@ fn take_message(rest: &mut &[u8]) -> io::Result<Option<Message>> {
             let db = rest.take_u32();
             db.map(|db| Message::Change(Change::Emptied(db)))
         }
-        COMPLETE => {
-            let numbers = rest.take_u64().zip(rest.take_u64());
-            numbers.map(|(position, after)| Message::Complete {
-                position,
-                after: time(after),
-            })
-        }
+        COMPLETE => take_complete(rest),
         PING => rest.take_u64().map(Message::Ping),
         _ => return Err(unknown()),
+    })
+}
+
+fn take_complete(rest: &mut &[u8]) -> Option<Message> {
+    let (position, after) = (rest.take_u64()?, rest.take_u64()?);
+    let gone_before = rest.take_u64()?;
+    Some(Message::Complete {
+        position,
+        after: time(after),
+        gone_before: (gone_before > 0).then_some(UnixMillis(gone_before)),
     })
 }
 
@@ -967,7 +986,7 @@ fn unknown() -> io::Error {
 mod tests {
     use super::*;
     use crate::kvcodec::encode_kvobj;
-    use ironcache_storage::{EncodingThresholds, NewValueOwned, UnixMillis};
+    use ironcache_storage::{EncodingThresholds, NewValueOwned};
     use ironcache_store::ShardStore;
 
     fn hello(wants: Wants, session: Option<Session>) -> Hello {
@@ -1237,13 +1256,15 @@ mod tests {
         gone(&mut out, 8, b"");
         emptied(&mut out, 9);
         ping(&mut out, 1 << 33);
-        complete(&mut out, u64::MAX, time(12));
+        complete(&mut out, u64::MAX, time(12), Some(UnixMillis(34)));
+        complete(&mut out, 1, time(2), None);
         let others = [
             "gone 7 a key",
             "gone 8 ",
             "emptied 9",
             "ping 8589934592",
-            "complete 18446744073709551615 after 12",
+            "complete 18446744073709551615 after 12, nothing before Some(UnixMillis(34))",
+            "complete 1 after 2, nothing before None",
         ];
         expected.extend(others.map(str::to_owned));
         (out, expected)
@@ -1259,8 +1280,13 @@ mod tests {
                     Change::Emptied(_) => format!("emptied {db}"),
                 }
             }
-            Message::Complete { position, after } => {
-                format!("complete {position} after {}", nanos(*after))
+            Message::Complete {
+                position,
+                after,
+                gone_before,
+            } => {
+                let after = nanos(*after);
+                format!("complete {position} after {after}, nothing before {gone_before:?}")
             }
             Message::Ping(position) => format!("ping {position}"),
         }
@@ -1292,10 +1318,11 @@ mod tests {
         wrong.extend_from_slice(b"???");
         for bytes in [&[6][..], &[0][..], &wrong[..]] {
             let mut decoder = Decoder::default();
-            complete(decoder.room(), 1, time(2));
+            complete(decoder.room(), 1, time(2), Some(UnixMillis(3)));
             decoder.room().extend_from_slice(bytes);
             let first = decoder.message().unwrap().unwrap();
-            assert_eq!(text(&first), "complete 1 after 2");
+            let expected = "complete 1 after 2, nothing before Some(UnixMillis(3))";
+            assert_eq!(text(&first), expected);
             let error = decoder.message().unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         }

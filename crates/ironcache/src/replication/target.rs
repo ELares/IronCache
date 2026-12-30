@@ -645,7 +645,16 @@ impl Copying<'_> {
 
     /// What this shard has got from the other one is not from one moment, until that has sent the rest.
     fn unmark(&self) {
-        self.stream.marks.set(self.stream.k, None);
+        self.mark(None);
+    }
+
+    fn mark(&self, mark: Option<Mark>) {
+        let Stream {
+            shard, marks, k, ..
+        } = &*self.stream;
+        marks.set(*k, mark);
+        let store = shard.store();
+        store.borrow_mut().set_gone_there(marks.gone_before());
     }
 
     /// Make room for so many bytes, as before a command of a client. A replica needs none of this: it has what its primary
@@ -681,10 +690,14 @@ impl Copying<'_> {
                     return Err(unknown().into());
                 }
                 Message::Change(change) => self.unit.push(change),
-                Message::Complete { position, after } => {
+                Message::Complete {
+                    position,
+                    after,
+                    gone_before,
+                } => {
                     self.apply(true, decoder.taken()).await?;
                     // If this node stood still, that may be long ago.
-                    self.complete(position, after.clamp(self.asked_after, now));
+                    self.complete(position, after.clamp(self.asked_after, now), gone_before);
                     self.say_position().await?;
                 }
                 Message::Ping(position) => {
@@ -761,8 +774,9 @@ impl Copying<'_> {
         }
     }
 
-    /// The copy has everything up to the change `position`, which was the last one at the time `at` or later.
-    fn complete(&mut self, position: u64, at: Monotonic) {
+    /// The copy has everything up to the change `position`, which was the last one at the time `at` or later. The other shard had
+    /// no key with an earlier deadline than `gone_before` then.
+    fn complete(&mut self, position: u64, at: Monotonic, gone_before: Option<UnixMillis>) {
         if let Some(link) = &self.link {
             link.complete(position, at);
         }
@@ -775,8 +789,9 @@ impl Copying<'_> {
                 run: self.session.run,
                 source: self.source,
                 position,
+                gone_before,
             };
-            marks.set(self.stream.k, Some(mark));
+            self.mark(Some(mark));
             if let Some(has) = marks.all() {
                 let (store, now) = (shard.store(), self.now());
                 history::with(|history| history.complete(&mut store.borrow_mut(), now, &has));
@@ -819,8 +834,8 @@ impl Copying<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::made_up::{
-        RUN, Source, complete, complete_after, emptied, gone, held, ping, put, session,
-        with_a_primary, write,
+        RUN, Source, complete, complete_after, complete_without, emptied, gone, held, ping, put,
+        put_until, session, with_a_primary, write,
     };
     use super::super::{is_current, is_incomplete, may_read};
     use super::*;
@@ -830,6 +845,7 @@ mod tests {
     use ironcache_protocol::ErrorReply;
     use ironcache_raft::NodeId;
     use ironcache_repl::status::{NodeCopy, Point};
+    use ironcache_storage::ActiveExpiry as _;
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use tokio::task::{JoinHandle, spawn_local};
@@ -1198,6 +1214,74 @@ mod tests {
             second.send(&[complete(10)]).await;
             second.arrives(10).await;
             assert_eq!(has(), past(9, 8));
+        });
+    }
+
+    /// A primary that was started again does not know which keys it has left out because their time was up.
+    #[test]
+    fn what_is_over_at_the_primary_goes_here_as_well() {
+        with_a_primary(|shard, primary| async move {
+            shard.store().borrow_mut().set_passive(true);
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.refuse(2, "this node has 2 shards").await;
+            let mut sources = [primary.accept().await, primary.accept().await];
+            sources.sort_unstable_by_key(|source| source.hello.preamble.k);
+            let [first, second] = &mut sources;
+            first.welcome(2, 7, false).await;
+            second.welcome(2, 7, false).await;
+            // The clock of this node does not matter: all of that is still to come here.
+            let now = unix_now();
+            let after = |seconds: u64| UnixMillis(now.0 + 1000 * seconds);
+            let left = || {
+                assert_eq!(shard.store().borrow_mut().expire_due(now, 10), 0);
+                held(&shard)
+            };
+
+            first
+                .send(&[
+                    put_until("b", "1", Some(after(10))),
+                    complete_without(1, after(20)),
+                ])
+                .await;
+            first.arrives(1).await;
+            assert_eq!(left(), ["b=1"], "the other shard has not said anything");
+            second
+                .send(&[
+                    put_until("a", "1", Some(after(10))),
+                    put_until("c", "1", Some(after(30))),
+                    complete_without(1, after(5)),
+                ])
+                .await;
+            second.arrives(1).await;
+            assert_eq!(left(), ["a=1", "b=1", "c=1"]);
+            second.send(&[complete_without(2, after(20))]).await;
+            second.arrives(2).await;
+            assert_eq!(left(), ["c=1"]);
+
+            // The clock of the primary is set back after that. So in the middle of a unit, nobody knows what is over there.
+            for source in [&mut *first, &mut *second] {
+                source.send(&[complete_without(3, after(25))]).await;
+                source.arrives(3).await;
+            }
+            let large = "x".repeat(MOST_KEPT as usize);
+            second
+                .send(&[put_until("e", "1", Some(after(22))), put("a", &large)])
+                .await;
+            until(|| held(&shard).len() == 3).await;
+            let all = ["a=xxxxx", "c=1", "e=1"];
+            assert_eq!(left(), all);
+            second.send(&[complete_without(4, after(21))]).await;
+            second.arrives(4).await;
+            assert_eq!(left(), all);
+
+            // From now on, this node decides itself.
+            shard.map.fail_over(PRIMARY, REPLICA, None).unwrap();
+            for source in [first, second] {
+                source.send(&[complete_without(5, after(40))]).await;
+                source.arrives(5).await;
+            }
+            assert_eq!(left(), all);
         });
     }
 

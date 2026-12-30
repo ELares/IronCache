@@ -162,6 +162,25 @@ fn an_idle_shard_leaves_expired_keys_alone_when_it_is_told_to() {
 }
 
 #[test]
+fn a_replica_does_not_keep_what_its_primary_has_lost() {
+    let (env, store, state) = timer_fixtures();
+    for i in 0..250 {
+        plant_expired(&store, format!("k{i}").as_bytes());
+    }
+    let now = UnixMillis(env.borrow().now_unix_millis());
+    store.borrow_mut().set_passive(true);
+    store.borrow_mut().set_gone_there(Some(now));
+    let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
+    let tick = || expire_cycle_tick(&env, &store, &state, &rt_cfg);
+    assert!(tick(), "it has to come back soon");
+    assert_eq!(store.borrow().len(), 250 - MAX_RECLAIM_PER_CYCLE);
+    while tick() {}
+    assert_eq!(store.borrow().len(), 0);
+    let counted = state.borrow().counters.snapshot().expired_keys;
+    assert_eq!(counted, 0, "the primary has counted them");
+}
+
+#[test]
 fn nothing_goes_on_its_own_during_a_pause() {
     let ctx = context_of(ironcache_config::Config::default());
     adopt_process_memory_gauge(&ctx.process_memory);

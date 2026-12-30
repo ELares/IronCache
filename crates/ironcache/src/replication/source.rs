@@ -901,13 +901,14 @@ impl Service {
                 let is_all = self.look_up(&mut piece, &mut keys, None, is_enough)?;
                 if is_all || at_once >= MOST_AT_ONCE {
                     let (position, at) = (self.position(), self.now());
+                    let gone_before = self.session.store.borrow().gone_before();
                     let asked_after = acks.borrow().time;
                     // If there is a rest, it is sent as it is now, whatever clients do to it meanwhile.
                     let rest = self.session.store.borrow_mut().freeze_for(keys.clone());
                     drop(turn);
                     self.add_all(&mut piece, &mut keys, &mut out, Some(&rest))
                         .await?;
-                    wire::complete(&mut piece, position, asked_after);
+                    wire::complete(&mut piece, position, asked_after, gone_before);
                     acks.mark_unchanged();
                     out.send(piece).await?;
                     return Ok((position, at));
@@ -1218,7 +1219,9 @@ pub(super) mod tests {
     use ironcache_repl::status::Point;
     use ironcache_repl::wire::Has;
     use ironcache_server::RaftHandle;
-    use ironcache_storage::Keyspace as _;
+    use ironcache_storage::{
+        ActiveExpiry as _, ExpireWrite, Keyspace as _, NewValue, Store as _, UnixMillis,
+    };
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
     use tokio::sync::Semaphore;
@@ -1236,6 +1239,8 @@ pub(super) mod tests {
         news: Vec<String>,
         /// The last unit ended with this change.
         position: u64,
+        /// There is no key with an earlier deadline at the shard, as it has said with the last unit.
+        gone_before: Option<UnixMillis>,
         /// What time it is, as it has said on this connection.
         time: Monotonic,
         /// How many slots are still about to move to its node, as far as that one knows.
@@ -1316,6 +1321,7 @@ pub(super) mod tests {
                 contents: Contents::new(),
                 news: Vec::new(),
                 position: 0,
+                gone_before: None,
                 time: Monotonic::ZERO,
                 left: 0,
                 is_in_contact: true,
@@ -1399,9 +1405,13 @@ pub(super) mod tests {
                     self.change(change);
                     false
                 }
-                Message::Complete { position, after } => {
+                Message::Complete {
+                    position,
+                    after,
+                    gone_before,
+                } => {
                     assert_eq!(after, self.time);
-                    self.position = position;
+                    (self.position, self.gone_before) = (position, gone_before);
                     true
                 }
                 Message::Ping(_) => false,
@@ -1549,6 +1559,37 @@ pub(super) mod tests {
                 assert_eq!(target.connect().await, Ok(false));
                 assert_eq!(target.unit().await.len(), 2_999);
             }
+        });
+    }
+
+    /// A replica removes what it still has of these keys, so the shard must not say it too early.
+    #[test]
+    fn a_unit_says_which_keys_are_gone_because_their_time_was_up() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let store = this_shards_store(&ctx);
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            let (began, now) = (target.gone_before.unwrap(), unix_now());
+            assert!(began <= now && now.0 < began.0 + 10_000, "{began:?}");
+
+            let deadline = UnixMillis(now.0 + 100);
+            let expire = ExpireWrite::Set(deadline);
+            let value = NewValue::Bytes(b"1");
+            store.borrow_mut().upsert(0, b"a", value, expire, now);
+            target.changes().await;
+            sleep(Duration::from_millis(300)).await;
+            target.unit().await;
+            assert_eq!(target.gone_before, Some(began), "it is still there");
+            store.borrow_mut().expire_due(unix_now(), 10);
+            assert_eq!(target.changes().await, ["0 a is gone"]);
+            let (gone_before, now) = (target.gone_before.unwrap(), unix_now());
+            assert!(deadline < gone_before && gone_before <= now);
+
+            // This one is late, so nobody can say that until it is gone.
+            store.borrow_mut().upsert(0, b"b", value, expire, now);
+            target.changes().await;
+            assert_eq!(target.gone_before, None);
         });
     }
 
