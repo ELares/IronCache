@@ -12,7 +12,7 @@
 //! enters only as the `now` deadline basis (ADR-0003); the command layer converts
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
-use crate::cmd_util::{parse_f64, parse_i64};
+use crate::cmd_util::{clamp_range, is_backwards, parse_f64, parse_i64};
 use crate::replies::{Allowance, Values};
 use crate::string_options::{Condition, Of, StringOptions};
 use bytes::Bytes;
@@ -28,39 +28,6 @@ pub(crate) fn record_set(key: &[u8], db: u32, expire: ExpireWrite) {
     if matches!(expire, ExpireWrite::Set(_)) {
         record(EventClass::Generic, "expire", key, db);
     }
-}
-
-/// Normalize a Redis-style signed range `[start, end]` against a string of `len` bytes
-/// into a HALF-OPEN `[lo, hi)` byte range (GETRANGE / SUBSTR semantics, src/t_string.c
-/// `getrangeCommand`). A negative index counts from the end (`-1` is the last byte);
-/// out-of-range ends are clamped to the string bounds. Returns `None` when the range is
-/// empty (start past end after clamping, or an empty string), which the caller maps to the
-/// empty bulk string. The arithmetic is done in `i64` so a huge negative index cannot
-/// underflow.
-fn clamp_range(start: i64, end: i64, len: usize) -> Option<(usize, usize)> {
-    if len == 0 {
-        return None;
-    }
-    let len_i = len as i64;
-    // A negative index is relative to the end; then clamp to [0, len-1] for start and
-    // [0, len-1] for end (Redis clamps both ends into the string before comparing).
-    let mut s = if start < 0 { len_i + start } else { start };
-    let mut e = if end < 0 { len_i + end } else { end };
-    if s < 0 {
-        s = 0;
-    }
-    if e < 0 {
-        e = 0;
-    }
-    if e >= len_i {
-        e = len_i - 1;
-    }
-    // An empty result: start clamped past the (clamped) end, or start beyond the string.
-    if s > e || s >= len_i {
-        return None;
-    }
-    // s..=e is non-empty and in-bounds; return the half-open [s, e+1).
-    Some((s as usize, (e + 1) as usize))
 }
 
 /// `GETRANGE key start end` (and its deprecated alias `SUBSTR`) -> the substring of the
@@ -86,10 +53,12 @@ fn getrange_generic<S: Store>(
         Some(v) if v.data_type() == DataType::String => {
             let bytes = v.as_bytes();
             match clamp_range(start, end, bytes.len()) {
-                Some((lo, hi)) => Value::bulk(Bytes::copy_from_slice(&bytes[lo..hi])),
+                Some((first, last)) if !is_backwards(start, end) => {
+                    Value::bulk(Bytes::copy_from_slice(&bytes[first..=last]))
+                }
                 // An empty range / empty value -> the EMPTY bulk string (NOT nil), matching
                 // Redis (`getrangeCommand` replies an empty bulk for an empty result).
-                None => Value::bulk(Bytes::new()),
+                _ => Value::bulk(Bytes::new()),
             }
         }
         Some(_) => Value::error(ErrorReply::wrong_type()),

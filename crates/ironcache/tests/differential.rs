@@ -811,6 +811,68 @@ fn corpus() -> Vec<Step> {
         }
     }
 
+    // ----- PARTS OF STRINGS -----
+    // From the beginning, from the end, and from beyond both.
+    let mut ask = |command: &str| {
+        let words: Vec<&str> = command.split(' ').collect();
+        v.push(s(&words, Exact));
+    };
+    ask("SET part:some hello");
+    ask("SET part:one a");
+    ask("SET part:number 1234567");
+    ask("SET part:none ");
+    ask("RPUSH part:list a");
+    let places = [
+        -100, -41, -40, -9, -8, -6, -5, -4, -1, 0, 1, 4, 5, 39, 40, 100,
+    ];
+    for key in [
+        "part:some",
+        "part:one",
+        "part:number",
+        "part:none",
+        "part:no",
+    ] {
+        for start in places {
+            for bit in ["0", "1"] {
+                ask(&format!("BITPOS {key} {bit} {start}"));
+            }
+            for end in places {
+                ask(&format!("GETRANGE {key} {start} {end}"));
+                for unit in ["", " BYTE", " BIT"] {
+                    ask(&format!("BITCOUNT {key} {start} {end}{unit}"));
+                    ask(&format!("BITPOS {key} 0 {start} {end}{unit}"));
+                    ask(&format!("BITPOS {key} 1 {start} {end}{unit}"));
+                }
+            }
+        }
+        ask(&format!("BITCOUNT {key}"));
+        ask(&format!("BITPOS {key} 0"));
+        ask(&format!("BITPOS {key} 1"));
+    }
+    for key in ["part:some", "part:list", "part:no"] {
+        for wrong in [
+            "BITCOUNT KEY 0",
+            "BITCOUNT KEY x 0",
+            "BITCOUNT KEY 0 x",
+            "BITCOUNT KEY 0 x NO",
+            "BITCOUNT KEY 0 1 NO",
+            "BITCOUNT KEY 0 1 BIT 1",
+            "BITPOS KEY 2",
+            "BITPOS KEY x 1 2 BIT 3",
+            "BITPOS KEY 2 1 2 BIT 3",
+            "BITPOS KEY 1 1 2 BIT 3",
+            "BITPOS KEY 1 x x NO",
+            "BITPOS KEY 1 0 x NO",
+            "BITPOS KEY 1 0 x BIT",
+            "BITPOS KEY 1 x",
+            "GETRANGE KEY x 1",
+            "GETRANGE KEY 1 x",
+            "GETRANGE KEY 1 2",
+        ] {
+            ask(&wrong.replace("KEY", key));
+        }
+    }
+
     // ----- BITMAPS -----
     v.push(s(&["SETBIT", "bit:1", "7", "1"], Exact));
     v.push(s(&["GETBIT", "bit:1", "7"], Exact));

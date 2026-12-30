@@ -28,7 +28,8 @@ use crate::serve::ShardStoreImpl;
 use crate::shards::{Here, Keys, Shards};
 use bytes::Bytes;
 use ironcache_protocol::ErrorReply;
-use ironcache_server::cmd_bitmap::{bitop_compute, parse_bitop, store_bits};
+use ironcache_server::bits;
+use ironcache_server::cmd_bitmap::{parse_bitop, store_bits};
 use ironcache_server::cmd_hll::{count_union, merge_objects, read_hll, store_merged};
 use ironcache_server::cmd_set::{SetOp, parse_limit, parse_sintercard, reply_parts, store_parts};
 use ironcache_server::cmd_string::read_string;
@@ -80,14 +81,14 @@ pub(crate) async fn combine(
             store_sorted(shards, &args[1], "zrangestore", pairs).await
         }
         b"BITOP" => {
-            let op = parse_bitop(request)?;
+            let operation = parse_bitop(request)?;
             let keys = Keys::of(&args[3..]);
             let strings = read_sources(shards, &keys.different, |here, key| {
                 read_string(here.store, here.db, here.now, key).map(Option::unwrap_or_default)
             });
             let strings = strings.await?;
             let sources = keys.for_each_mention(&strings).map(Vec::as_slice);
-            let result = bitop_compute(op.as_slice(), &sources.collect::<Vec<_>>());
+            let result = bits::combine(operation, &sources.collect::<Vec<_>>());
             let store = shards.write(&args[2], move |here, key| {
                 store_bits(here.store, here.db, here.now, key, result)
             });

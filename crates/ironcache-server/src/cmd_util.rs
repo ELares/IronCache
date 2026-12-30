@@ -37,6 +37,31 @@ pub fn each_new<'a>(
         .collect()
 }
 
+/// The first and the last one that `start` and `end` mean of the `len` bytes or bits of a string, if any. A
+/// negative number counts from the end.
+///
+/// This is how `GETRANGE`, `BITCOUNT` and `BITPOS` read them. What is before the beginning of the string means
+/// the first one here, also for `end`: `GETRANGE key 0 -100` is the first byte of a short string. For the
+/// elements of a list (`LRANGE`) that is nothing.
+pub(crate) fn clamp_range(start: i64, end: i64, len: usize) -> Option<(usize, usize)> {
+    let len = i64::try_from(len).ok()?;
+    let place = |number: i64| {
+        if number < 0 {
+            (number + len).max(0)
+        } else {
+            number
+        }
+    };
+    let (first, last) = (place(start), place(end).min(len - 1));
+    (first <= last).then_some((first as usize, last as usize))
+}
+
+/// Whether both count from the end, in the wrong order. `GETRANGE` and `BITCOUNT` find nothing then, also in a
+/// string that is so short that both would mean its first byte.
+pub(crate) fn is_backwards(start: i64, end: i64) -> bool {
+    end < start && start < 0
+}
+
 /// What is at `key`, for a command that changes nothing. `kind` says what it has to be:
 /// [`ValueRef::as_set`], for example. This is `None` if there is nothing, and WRONGTYPE if it is
 /// something else.
