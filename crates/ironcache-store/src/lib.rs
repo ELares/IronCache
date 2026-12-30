@@ -372,6 +372,9 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// Whether this is the copy of another node's data. Then keys go only when they are gone there, as in Redis.
     /// One whose time is up is not shown any more, but it stays until then.
     passive: bool,
+    /// Only for such a copy, and only once the other node has said it: there is no key with an earlier deadline there
+    /// ([`Self::set_gone_there`]).
+    gone_there: Option<UnixMillis>,
     /// The LIVE collection-encoding thresholds snapshot (#40, the runtime `*-max-listpack-*` /
     /// `set-max-intset-entries`). The store reads these at the encoding-transition decision (via the
     /// typed `OccupiedEntryMut` it hands the closure, and when materializing a `RmwAction::Insert`
@@ -472,6 +475,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             inflight_zc: 0,
             zc_drain_callback: None,
             passive: false,
+            gone_there: None,
             // The collection-encoding thresholds default to the compiled Redis defaults (#40), so a
             // store built without an explicit snapshot is byte-identical to the pre-runtime-threshold
             // behavior. The boot/serve path installs the live snapshot via `set_encoding_thresholds`.
@@ -1909,11 +1913,12 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.version_clock
     }
 
-    /// Whether this is the copy of another node's data from now on. Then a key only goes when somebody deletes it.
-    /// One whose time is up is not shown any more, but it stays. (The timers and the eviction leave such a store
-    /// alone, too.)
+    /// Whether this is the copy of another node's data from now on. Then a key only goes when somebody deletes it, or when that
+    /// node does not have it any more ([`Self::set_gone_there`]). Until then, one whose time is up is not shown, but it stays.
+    /// (The eviction leaves such a store alone, too.)
     pub fn set_passive(&mut self, passive: bool) {
         self.passive = passive;
+        self.gone_there = None;
     }
 
     /// Whether this is the copy of another node's data ([`Self::set_passive`]).

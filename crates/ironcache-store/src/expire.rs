@@ -202,6 +202,29 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self
     }
 
+    /// There is no key with an earlier deadline than this. `None`: nobody knows that at the moment.
+    #[must_use]
+    pub fn gone_before(&self) -> Option<UnixMillis> {
+        self.timers.wheel.done_before()
+    }
+
+    /// For the copy of another node's data ([`Self::set_passive`]): there, this is the answer of [`Self::gone_before`]. If there
+    /// are still such keys here, they go with the next calls of [`ActiveExpiry::expire_due`]. Before anything new comes from
+    /// there, this has to be `None` again: if its clock was set back, that can be a key with an earlier deadline.
+    pub fn set_gone_there(&mut self, before: Option<UnixMillis>) {
+        self.gone_there = before;
+    }
+
+    /// Up to which time the deadlines of the keys count, if it is `now`. On a replica a key goes when it is gone at the primary.
+    #[inline]
+    fn due_at(&self, now: UnixMillis) -> Option<UnixMillis> {
+        if self.passive {
+            self.gone_there
+        } else {
+            Some(now)
+        }
+    }
+
     /// Start a timer for the new deadline of the key with this `hash` in the table `slot`. The
     /// object must have its `number` ([`Entry::set_timer`]) already.
     #[inline]
@@ -237,6 +260,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             let hasher = self.hasher.clone();
             let is_it = |entry: &Entry| is_for(timer, entry, &hasher);
             if let Some(entry) = self.remove_entry(place, timer.hash, is_it, Removal::Due) {
+                // Its primary has counted it, and told those who want to hear of it.
+                if self.passive {
+                    continue;
+                }
                 removed += 1;
                 // Costs one flag test unless keyspace notifications are on (PROD-8).
                 notify::record(EventClass::Expired, "expired", entry.key(), place.0 as u32);
@@ -289,17 +316,16 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 impl<E: EvictionHook, A: AccountingHook> ActiveExpiry for ShardStore<E, A> {
     #[inline]
     fn expire_due(&mut self, now: UnixMillis, max: usize) -> u64 {
-        if self.has_overdue(now) {
-            self.remove_due(now, max)
-        } else {
-            0
+        match self.due_at(now) {
+            Some(at) if self.timers.wheel.is_behind(at) => self.remove_due(at, max),
+            _ => 0,
         }
     }
 
     #[inline]
     fn has_overdue(&self, now: UnixMillis) -> bool {
-        // On a replica a key goes when the primary says so.
-        !self.passive && self.timers.wheel.is_behind(now)
+        let at = self.due_at(now);
+        at.is_some_and(|at| self.timers.wheel.is_behind(at))
     }
 
     #[inline]

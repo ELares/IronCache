@@ -110,8 +110,11 @@ pub struct TimingWheel {
     falling: Vec<Queue<Entry>>,
     /// The tick, counted from 1970, that ticks are counted from in here.
     origin: u64,
-    /// The tick that the wheel is at. All timers before it have been handed out.
+    /// The tick that the wheel is at. All timers before it have been handed out, except for the `late` ones.
     current: u32,
+    /// Whether there may be timers whose deadline had passed already when they went in. They come out at the end of the current
+    /// tick.
+    late: bool,
     len: usize,
     bytes: usize,
     /// The slot that [`Self::sweep`] is at.
@@ -136,6 +139,7 @@ impl TimingWheel {
             falling: Vec::new(),
             origin: 0,
             current: 0,
+            late: false,
             len: 0,
             bytes: 0,
             hand: 0,
@@ -162,6 +166,14 @@ impl TimingWheel {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// All timers for deadlines before this time have been handed out. `None`: there may be some whose deadline had passed already
+    /// when they went in. This can last if the clock was set back, and the wheel waits for it.
+    #[must_use]
+    pub fn done_before(&self) -> Option<UnixMillis> {
+        let tick = self.origin + u64::from(self.current);
+        (!self.late).then(|| UnixMillis(tick.saturating_mul(TICK_MS)))
     }
 
     /// Hand `timer` out when `deadline` has passed.
@@ -281,6 +293,7 @@ impl TimingWheel {
         }
         self.falling.clear();
         self.filled = [0; LEVELS];
+        self.late = false;
         self.len = 0;
         self.bytes = 0;
         self.unseen = 0;
@@ -321,6 +334,7 @@ impl TimingWheel {
         let old_origin = self.origin;
         self.origin = (now.0 / TICK_MS).saturating_sub(START.into());
         self.current = self.tick_of(now);
+        self.late = false;
         for at in 0..self.slots.len() {
             self.release(at);
         }
@@ -333,6 +347,7 @@ impl TimingWheel {
                     u32::try_from(tick).unwrap_or(FAR)
                 }
             };
+            self.late |= entry.tick < self.current;
         }
     }
 
@@ -349,6 +364,7 @@ impl TimingWheel {
 
     #[inline]
     fn enqueue(&mut self, entry: Entry) {
+        self.late |= entry.tick < self.current;
         let at = self.slot_for(entry.tick);
         let queue = &mut self.slots[at];
         let before = queue.bytes();
@@ -414,6 +430,7 @@ impl TimingWheel {
     /// The current tick is over, and nothing happens before `tick`.
     fn turn_to(&mut self, tick: u32) {
         self.current = tick;
+        self.late = false;
         for level in 1..LEVELS {
             let bits = SLOT_BITS * level as u32;
             if tick.trailing_zeros() < bits {
@@ -523,11 +540,13 @@ mod tests {
             let mut w = TimingWheel::new(ms(TODAY));
             let mut now = TODAY;
             let mut model: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+            let mut deadlines = Vec::new();
             for i in 0..5_000 {
                 // Up to three years ahead, but mostly not, and sometimes in the past.
                 let reach = 10u64.pow(2 + number(10) as u32);
                 let deadline = now - 1_000 + number(reach);
                 w.register(ms(deadline), timer(i));
+                deadlines.push(deadline);
                 // One in the past comes out at the end of the tick that the wheel is at.
                 let tick = (deadline / TICK_MS).max(w.origin + u64::from(w.current));
                 model.entry(tick).or_default().push(i);
@@ -537,7 +556,16 @@ mod tests {
                 let reach = 10u64.pow(1 + number(8) as u32);
                 now += number(reach);
                 // Sometimes a step or two only, as when there is a lot to do.
-                if number(3) == 0 {
+                let is_all = number(3) > 0;
+                if is_all {
+                    let mut due = all_due(&mut w, now, 1 + number(30) as usize);
+                    let left = model.split_off(&(now / TICK_MS));
+                    let mut expected: Vec<u64> = model.into_values().flatten().collect();
+                    model = left;
+                    due.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(due, expected, "at {now}");
+                } else {
                     for t in w.advance(ms(now), number(5) as usize) {
                         let due = model.range_mut(..now / TICK_MS);
                         let found = due.map(|(_, all)| all).find_map(|all| {
@@ -546,23 +574,26 @@ mod tests {
                         });
                         assert!(found.is_some(), "{} came out at {now}", t.hash);
                     }
-                } else {
-                    let mut due = all_due(&mut w, now, 1 + number(30) as usize);
-                    let left = model.split_off(&(now / TICK_MS));
-                    let mut expected: Vec<u64> = model.into_values().flatten().collect();
-                    model = left;
-                    due.sort_unstable();
-                    expected.sort_unstable();
-                    assert_eq!(due, expected, "at {now}");
                 }
                 check(&w);
+                let time = ms((w.origin + u64::from(w.current)) * TICK_MS);
+                let mut left = model.values().flatten();
+                let is_late = left.any(|&i| deadlines[i as usize] < time.0);
+                match w.done_before() {
+                    Some(before) => assert_eq!((before, is_late), (time, false), "at {now}"),
+                    None => assert!(is_late || !is_all, "at {now}"),
+                }
             }
             let left = model.values().map(Vec::len).sum::<usize>();
             assert_eq!(w.len(), left);
             now += 4 * 365 * DAY;
-            // The wheel has started anew. What was due comes out at the end of the first tick.
+            // The wheel starts anew, and knows at once that there is something whose time was up before.
+            assert!(w.advance(ms(now), 0).is_empty());
+            assert_eq!(w.done_before(), None);
+            // That comes out at the end of the first tick.
             assert_eq!(all_due(&mut w, now, 100), []);
             assert_eq!(all_due(&mut w, now + TICK_MS, 100).len(), left);
+            assert!(w.done_before() > Some(ms(now)));
             check(&w);
             assert_eq!((w.len(), w.bytes()), (0, 0));
         }

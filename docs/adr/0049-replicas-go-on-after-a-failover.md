@@ -77,3 +77,9 @@ An old primary that still runs goes on with what it has as well, after a planned
 everything up to its own last change, and says so. The new primary can lack the last changes. The old one needs no rounds to
 know which keys these are: it keeps the names of what each replica has not confirmed yet, and until now, it forgot them when
 it was not a primary any more. So this costs nothing while it is one. Only a node that was started again begins from scratch.
+
+## Amendment (2026-12-30): keys whose time is up
+
+They do not stay at a replica any more. With every unit, a primary also says up to which deadline it has no key any more. That
+is how far its timing wheel has come (EXPIRATION.md), and the wheel of the replica goes on to the same time. So nobody has to
+know the names of these keys, and it does not matter whether the clocks of the two nodes agree.

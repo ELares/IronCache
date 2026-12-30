@@ -13,7 +13,9 @@ use ironcache_repl::wire::{
 use ironcache_runtime::SecureStream;
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_storage::{EncodingThresholds, ExpireWrite, NewValue, NewValueOwned, Store as _};
+use ironcache_storage::{
+    EncodingThresholds, ExpireWrite, NewValue, NewValueOwned, Store as _, UnixMillis,
+};
 use ironcache_store::{KvObj, ShardStore};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -275,9 +277,14 @@ pub(super) fn session(number: u64) -> Session {
 
 /// This is at a key now.
 pub(super) fn put(key: &str, value: &str) -> Vec<u8> {
+    put_until(key, value, None)
+}
+
+/// This is at a key now, up to this time.
+pub(super) fn put_until(key: &str, value: &str, deadline: Option<UnixMillis>) -> Vec<u8> {
     let limits = EncodingThresholds::defaults();
     let value = NewValueOwned::Bytes(value.to_owned().into());
-    let object = KvObj::from_new_owned(key.as_bytes(), value, None, &limits);
+    let object = KvObj::from_new_owned(key.as_bytes(), value, deadline, &limits);
     let mut store = ShardStore::new(1);
     store.insert_object(0, object);
     let mut out = Vec::new();
@@ -308,7 +315,14 @@ pub(super) fn complete(position: u64) -> Vec<u8> {
 /// The unit is over. The shard has said last that it is `time`.
 pub(super) fn complete_after(position: u64, time: Monotonic) -> Vec<u8> {
     let mut out = Vec::new();
-    wire::complete(&mut out, position, time);
+    wire::complete(&mut out, position, time, None);
+    out
+}
+
+/// The unit is over, and there is no key with an earlier deadline than `gone_before`.
+pub(super) fn complete_without(position: u64, gone_before: UnixMillis) -> Vec<u8> {
+    let mut out = Vec::new();
+    wire::complete(&mut out, position, Monotonic::ZERO, Some(gone_before));
     out
 }
 

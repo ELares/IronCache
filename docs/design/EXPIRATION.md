@@ -86,6 +86,13 @@ expiries exactly per shard instead.
   (the master is authoritative for the expiry `DEL`, #60), so a replica never
   removes a key the master still holds, avoiding the master/replica logical-memory
   drift Redis has. It does not show an expired key to its clients.
+- A master that was started again has left the expired keys out when it loaded its
+  data, so it cannot name them. But with every unit that it sends (REPLICATION.md), it
+  says up to which time its wheel has come. All keys with an earlier deadline are gone
+  there. The wheel of the replica goes on to the same time and finds those that are
+  still here. This is not counted in `expired_keys`, and makes no event. After the clock
+  of the master was set back, a key can get a deadline that the wheel has passed
+  already. Until such keys are gone, the master says nothing.
 - A shard that is being handed over to a new process removes nothing either: its data
   must not change any more.
 - After `DEBUG SET-ACTIVE-EXPIRE 0`, for tests, only the lazy backstop works.

@@ -1872,7 +1872,8 @@ pub trait Admit {
 pub trait ActiveExpiry {
     /// Remove up to `max` keys whose deadline has passed at `now`, and return how many it were. Each
     /// removal is a write like any other: replicas are told of it, for example. A replica itself
-    /// ([`Store::is_passive`]) removes nothing here, since its primary decides when a key goes.
+    /// ([`Store::is_passive`]) only removes what its primary does not have any more. That has counted
+    /// those keys, so here it is always 0.
     ///
     /// The work that one call does is in proportion to `max`. As long as [`Self::has_overdue`]
     /// says so, there may be more to do, even if this has returned less than `max`.

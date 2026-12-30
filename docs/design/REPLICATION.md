@@ -82,9 +82,12 @@ is at a key is looked up when it is sent.
 - If the names take more than an eighth of the memory that the shard uses (at least 1 MB, at
   most 64 MB), the shard forgets them and sends this database from scratch.
 - `FLUSHALL` is one message for each database.
-- A replica removes no key on its own. When the time of a key is up, the replica does not show
-  it any more, and the primary removes it and says so. Only the primary evicts keys, so a
-  replica needs as much memory as its primary.
+- A replica never decides on its own that a key goes. When the time of a key is up, the replica
+  does not show it any more, and the primary removes it and says so. A primary that was started
+  again cannot name the keys that it has left out when it loaded its data. So with every unit it
+  also says up to which deadline it has no key any more, and the replica removes those that it
+  still has. The clock of the replica does not matter for that.
+- Only the primary evicts keys, so a replica needs as much memory as its primary.
 
 A key is sent in the format that it has in a snapshot, with its encoding and its deadline.
 

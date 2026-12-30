@@ -85,6 +85,8 @@ pub(super) struct Mark {
     /// The number of its shard.
     pub(super) source: u32,
     pub(super) position: u64,
+    /// There was no key with an earlier deadline. `None`: nobody knows that.
+    pub(super) gone_before: Option<UnixMillis>,
 }
 
 impl Marks {
@@ -98,6 +100,13 @@ impl Marks {
         if let Some(own) = self.0.get(k as usize) {
             own.set(mark);
         }
+    }
+
+    /// The primary has no key for this shard with an earlier deadline. `None`: nobody knows that at the moment.
+    pub(super) fn gone_before(&self) -> Option<UnixMillis> {
+        let all = self.0.iter().map(|mark| mark.get()?.gone_before);
+        // `None` is less than any time.
+        all.min().flatten()
     }
 
     /// What this shard has of its primary, if it has exactly that.
@@ -610,6 +619,7 @@ mod tests {
                     run,
                     source,
                     position,
+                    gone_before: None,
                 };
                 shard.marks.set(k, Some(mark));
                 if let Some(has) = shard.marks.all() {
@@ -820,6 +830,30 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_only_gone_when_it_is_gone_at_all_shards_of_the_primary() {
+        let marks = Marks::new(2);
+        let says = |source, before: Option<u64>| {
+            let mark = Mark {
+                run: 1,
+                source,
+                position: 1,
+                gone_before: before.map(UnixMillis),
+            };
+            marks.set(source, Some(mark));
+            marks.gone_before().map(|UnixMillis(before)| before)
+        };
+        assert_eq!(says(1, Some(50)), None, "the other one has said nothing");
+        assert_eq!(says(0, Some(30)), Some(30));
+        assert_eq!(says(0, Some(70)), Some(50));
+        assert_eq!(says(1, None), None);
+        // The clock of the primary was set back.
+        assert_eq!(says(1, Some(20)), Some(20));
+        // Something new has come from there, but not all of it.
+        marks.set(0, None);
+        assert_eq!(marks.gone_before(), None);
+    }
+
+    #[test]
     fn what_a_shard_has_is_from_one_run_of_its_primary() {
         let marks = Marks::new(2);
         let position = 5;
@@ -828,6 +862,7 @@ mod tests {
                 run,
                 source,
                 position,
+                gone_before: None,
             })
         };
         marks.set(0, mark(1, 0));
