@@ -30,6 +30,7 @@
 
 use crate::keyspace_events::{self, Feed};
 use crate::locks::{self, Held, LockSet};
+use crate::replication::messages::{ForListeners, Outbox};
 use crate::serve::{
     PORTION, ShardState, ShardStoreImpl, Turn, shard_env, shard_pubsub, shard_state, shard_store,
 };
@@ -158,6 +159,8 @@ pub enum ShardWork {
     Leave(oneshot::Sender<()>),
     /// Others have events for those who listen on this shard ([`crate::keyspace_events`]).
     Events,
+    /// Clients of another node have published this, and somebody may listen here ([`crate::replication::messages`]).
+    Published(ForListeners),
 }
 
 impl ShardWork {
@@ -189,7 +192,8 @@ impl ShardWork {
             | ShardWork::LiveUpgrade(_)
             | ShardWork::Replicate(_)
             | ShardWork::Leave(_)
-            | ShardWork::Events => {}
+            | ShardWork::Events
+            | ShardWork::Published(_) => {}
         }
         set
     }
@@ -261,6 +265,8 @@ pub struct Inbox {
     queues: Arc<[mpsc::Sender<ShardWork>]>,
     /// What the shards have to tell each other for those who listen. This is the same in a session.
     feeds: Arc<[Feed]>,
+    /// What this node has to tell the others for those who listen there. This, too.
+    outbox: Arc<Outbox>,
     in_session: bool,
     /// Whose commands go this way. Each connection has an `Inbox` of its own.
     client: OnBehalf,
@@ -278,6 +284,7 @@ impl From<Vec<mpsc::Sender<ShardWork>>> for Inbox {
     fn from(queues: Vec<mpsc::Sender<ShardWork>>) -> Self {
         Inbox {
             feeds: queues.iter().cloned().map(Feed::new).collect(),
+            outbox: Arc::default(),
             queues: queues.into(),
             in_session: false,
             client: OnBehalf::NOBODY,
@@ -292,6 +299,7 @@ impl Inbox {
         Inbox {
             queues: queues.into(),
             feeds: Arc::clone(&self.feeds),
+            outbox: Arc::clone(&self.outbox),
             in_session: true,
             client: self.client,
         }
@@ -300,6 +308,11 @@ impl Inbox {
     /// The feed of each shard.
     pub(crate) fn feeds(&self) -> &[Feed] {
         &self.feeds
+    }
+
+    /// What clients publish on this node goes there, too.
+    pub(crate) fn outbox(&self) -> &Arc<Outbox> {
+        &self.outbox
     }
 
     /// From now on, this is for commands of `client`.
@@ -813,6 +826,7 @@ pub(crate) fn run_shard_work(
             });
         }
         ShardWork::Events => return keyspace_events::is_called(inbox, shard_index),
+        ShardWork::Published(messages) => return messages.leave_here(),
     }
     follow_up();
 }

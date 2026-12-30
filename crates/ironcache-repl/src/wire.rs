@@ -38,6 +38,15 @@
 //! which is for no shard, and a [`Question`] in place of the [`Hello`]. The connection is over with the answer
 //! ([`Has`], [`Objection`]).
 //!
+//! **What clients publish** is for those who listen on the other nodes, too. For that, a node keeps the connection of a
+//! [`Question::Messages`] after the answer, which is [`GO_ON`]:
+//!
+//! | from | what |
+//! |---|---|
+//! | who has asked | `[1]` `[channel]` `[message]`: somebody has published this |
+//! | who has asked | `[2]`: nobody has published anything for a second |
+//! | the other one | `[1]`: it is still there. It says that every second |
+//!
 //! Numbers are little-endian. A key is its length as a u32 and then its bytes. A record is what a snapshot has
 //! for a key, too ([`crate::kvcodec`]).
 //!
@@ -80,6 +89,14 @@ const ACK: u8 = 1;
 // The kinds of questions.
 const COPY_OF: u8 = 1;
 const HAND_OVER: u8 = 2;
+const MESSAGES: u8 = 3;
+
+// What comes after the answer to a `Question::Messages`.
+const PUBLISHED: u8 = 1;
+const NOTHING: u8 = 2;
+
+/// No request is longer than this, so no name of a channel is, and no message.
+const LONGEST_WORD: u32 = 1024 * 1024 * 1024;
 
 /// How the target begins a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,10 +383,25 @@ pub enum Question {
     /// answer. If it does, the replica hears that from the cluster, and closes the connection when it serves clients. If
     /// it closes the connection earlier, it does not want that any more.
     HandOver(String),
+    /// May the node `from` send the node `asked` what its clients publish? If so, the answer is [`GO_ON`], and it comes on
+    /// this connection ([`Published`]). If this is another node, or if it does not know `from`, it says [`NOT_ME`].
+    Messages {
+        /// The id of the one.
+        asked: String,
+        /// The id of the other.
+        from: String,
+    },
 }
 
-/// What a node says to a [`Question::CopyOf`] that is for another one: nothing, with the length in front of it.
+/// What a node says to a [`Question::CopyOf`] or [`Question::Messages`] that is for another one: nothing, with the length in
+/// front of it.
 pub const NOT_ME: [u8; 4] = [0; 4];
+
+/// What a node says to a [`Question::Messages`] if they may come, with the length in front of it.
+pub const GO_ON: [u8; 5] = [1, 0, 0, 0, 1];
+
+/// What it says after that every second, so that the other one knows that it is still there.
+pub const STILL_HERE: [u8; 1] = [1];
 
 impl Question {
     /// What it looks like, with its length in front of it.
@@ -385,6 +417,11 @@ impl Question {
                 out.push(HAND_OVER);
                 put_string(out, replica.as_bytes());
             }
+            Question::Messages { asked, from } => {
+                out.push(MESSAGES);
+                put_string(out, asked.as_bytes());
+                put_string(out, from.as_bytes());
+            }
         })
     }
 
@@ -398,9 +435,82 @@ impl Question {
                 of: take_text(source)?,
             }),
             HAND_OVER => Some(Question::HandOver(take_text(source)?)),
+            MESSAGES => Some(Question::Messages {
+                asked: take_text(source)?,
+                from: take_text(source)?,
+            }),
             _ => None,
         }
     }
+}
+
+/// What a node hears from one that has asked [`Question::Messages`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Published<'a> {
+    /// Somebody has published something there.
+    Message {
+        /// The name of the channel.
+        channel: &'a [u8],
+        /// What it is.
+        message: &'a [u8],
+    },
+    /// Nobody has for a while. This is only to say that the node is there.
+    Nothing,
+}
+
+impl<'a> Published<'a> {
+    /// What it looks like.
+    #[must_use]
+    pub fn to_bytes(self) -> Vec<u8> {
+        let Published::Message { channel, message } = self else {
+            return vec![NOTHING];
+        };
+        let mut out = Vec::with_capacity(1 + 4 + channel.len() + 4 + message.len());
+        out.push(PUBLISHED);
+        put_string(&mut out, channel);
+        put_string(&mut out, message);
+        out
+    }
+
+    /// The next one, or `None` if it is not all there yet. Then `rest` stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// Nobody knows what this is. There is no way to go on after that.
+    pub fn take(rest: &mut &'a [u8]) -> io::Result<Option<Self>> {
+        let mut after = *rest;
+        let published = match after.take_u8() {
+            Some(PUBLISHED) => {
+                let Some(channel) = take_word(&mut after)? else {
+                    return Ok(None);
+                };
+                let Some(message) = take_word(&mut after)? else {
+                    return Ok(None);
+                };
+                Published::Message { channel, message }
+            }
+            Some(NOTHING) => Published::Nothing,
+            Some(_) => return Err(unknown()),
+            None => return Ok(None),
+        };
+        *rest = after;
+        Ok(Some(published))
+    }
+}
+
+/// `None`: it is not all there yet. That it is too long is certain before that.
+fn take_word<'a>(rest: &mut &'a [u8]) -> io::Result<Option<&'a [u8]>> {
+    let Some(len) = rest.take_u32() else {
+        return Ok(None);
+    };
+    if len > LONGEST_WORD {
+        return Err(unknown());
+    }
+    let Some((word, after)) = rest.split_at_checked(len as usize) else {
+        return Ok(None);
+    };
+    *rest = after;
+    Ok(Some(word))
 }
 
 /// So much a node has of another one ([`Question::CopyOf`], [`Hello::has`]).
@@ -852,10 +962,12 @@ mod tests {
 
     #[test]
     fn questions_and_their_answers_come_through() {
-        let (id, of) = (|| "0123456789abcdef".to_owned(), "abc".to_owned());
+        let (id, other) = (|| "0123456789abcdef".to_owned(), || "abc".to_owned());
+        let (of, from) = (other(), other());
         for question in [
             Question::CopyOf { asked: id(), of },
             Question::HandOver(id()),
+            Question::Messages { asked: id(), from },
         ] {
             let bytes = question.to_bytes();
             let block = &bytes[4..];
@@ -864,11 +976,14 @@ mod tests {
                 assert_eq!(Question::from_bytes(&block[..len]), None, "{len}");
             }
         }
-        assert_eq!(Question::from_bytes(b"\x03what is this?"), None);
+        assert_eq!(Question::from_bytes(b"\x04what is this?"), None);
 
-        let (len, nothing) = NOT_ME.split_first_chunk().unwrap();
-        assert_eq!(u32::from_le_bytes(*len) as usize, nothing.len());
-        assert_eq!(Has::from_bytes(nothing), None);
+        for answer in [&NOT_ME[..], &GO_ON] {
+            let (len, block) = answer.split_first_chunk().unwrap();
+            assert_eq!(u32::from_le_bytes(*len) as usize, block.len());
+            assert_eq!(Has::from_bytes(block), None);
+        }
+        assert_ne!(NOT_ME[..], GO_ON);
         let (run, position) = (1 << 60, 5);
         let copies = [(None, true), (Some(Point { run, position }), false)];
         for (copy, is_leaving) in copies {
@@ -888,6 +1003,40 @@ mod tests {
         for len in 0..block.len() {
             assert_eq!(Objection::from_bytes(&block[..len]), None, "{len}");
         }
+    }
+
+    #[test]
+    fn what_clients_publish_comes_through_in_pieces() {
+        let message = |channel, message| Published::Message { channel, message };
+        let long = vec![b'x'; 100_000];
+        let all = [
+            message(b"news", b"one"),
+            Published::Nothing,
+            message(b"", b""),
+            message(b"news", &long),
+        ];
+        let bytes = all.map(Published::to_bytes).concat();
+
+        let mut rest = &bytes[..];
+        for published in all {
+            let len = published.to_bytes().len();
+            for len in [0, 1, 4, 5, len / 2, len - 1] {
+                let mut part = &rest[..len.min(published.to_bytes().len() - 1)];
+                let before = part;
+                assert_eq!(Published::take(&mut part).unwrap(), None, "{len}");
+                assert_eq!(part, before);
+            }
+            assert_eq!(Published::take(&mut rest).unwrap(), Some(published));
+        }
+        assert!(rest.is_empty());
+
+        // Nobody waits for the rest of these.
+        let too_long = [&[1][..], &(LONGEST_WORD + 1).to_le_bytes()].concat();
+        for unknown in [&b"\x03"[..], b"\x00", &too_long] {
+            assert!(Published::take(&mut &unknown[..]).is_err());
+        }
+        let longest = [&[1][..], &LONGEST_WORD.to_le_bytes()].concat();
+        assert_eq!(Published::take(&mut &longest[..]).unwrap(), None);
     }
 
     #[test]

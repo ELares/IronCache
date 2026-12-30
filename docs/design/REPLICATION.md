@@ -65,6 +65,8 @@ if the node has the slots that the other one asks for. If another node has the a
 that one says so, and nobody takes it for a sign of life of the right one. The messages are
 described in `crates/ironcache-repl/src/wire.rs`.
 
+What clients publish goes to the same port of the other nodes, but on connections of its own (SERVER_PUSH.md).
+
 A replica does not know how many shards its primary has when it connects for the first time,
 or after the primary was started again with another number. So the answer has that number, and
 the replica connects again with what it has learnt.

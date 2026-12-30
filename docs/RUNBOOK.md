@@ -690,6 +690,10 @@ indexed below with the file that emits them. Message text is verbatim.
   - WARN `ironcache: this primary goes on, although some of its replicas have not said whether they have newer data`
     (field `silent`) -> they did not answer within `failover_timeout_secs`, or 10 seconds if that is less. If one of
     them had more, that is lost.
+- WARN `ironcache: clients of another node do not hear what is published here` (fields `node`; `lost`: how many messages;
+  `why`) -> what clients `PUBLISH` at this node does not get to those who listen at that one: it can't be reached at its port
+  + 20000, or does not take the messages fast enough. Nobody sends them again. The log says it at most once a minute. INFO
+  `ironcache: clients of another node hear again what is published here` (`lost`: how many more there were) -> all is well.
 - The server does not start: `the port for the replicas of this node: ...` -> somebody else uses the port
   + 20000.
 

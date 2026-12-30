@@ -106,6 +106,23 @@ client-visible cluster contract (#70, the slot-math reference here).
   when it is full. The connection writes them at the same moments as messages, and before them: a
   message may be about a key that has changed, and the client may then look into its own cache.
 
+### Between the nodes of a cluster
+
+- With Raft (`cluster_mode = "raft"`), a `PUBLISH` is for those who listen at any node, as in Redis. Each node has
+  a connection to each other one for what its own clients publish, from the first time on that somebody does. It
+  goes to the port for replicas and is protected like theirs (REPLICATION.md).
+- A shard hands a message over to the first shard before its own clients hear of it, and that one sends it to the
+  other nodes. So they get what is published at one node in the same order, whatever shard it comes from. Between
+  what is published at different nodes no order is promised.
+- Whoever gets a message from another node leaves it for its own clients, and does not pass it on.
+- Nobody waits for that, and as in Redis a message can get lost on its way: if the other node can't be reached, if
+  the connection breaks, or if more than `pubsub-output-buffer-limit` waits for that node already. The log says so,
+  at most once a minute for each node (RUNBOOK.md). A message is only given up after an attempt to connect that has
+  begun after it was published.
+- The reply to a `PUBLISH` and those to `PUBSUB` are about the clients of the asked node, as in Redis.
+- Keyspace notifications stay where they are, as in Redis, and so do sharded messages.
+- With `cluster_mode = "static"` the nodes have no connections to each other, and a message stays at its node.
+
 ### The order
 
 - A push caused by a command comes after that command's reply, so a client never sees an invalidation
@@ -137,7 +154,6 @@ client-visible cluster contract (#70, the slot-math reference here).
 
 - Per-DB versus single cross-DB namespace for keyspace notifications, pending the SELECT
   decision.
-- A `PUBLISH` does not reach the clients of the other nodes of a cluster, as it does in Redis.
 - Whether replicas should also have sharded channels, as in Redis. For now only the primary has them.
 
 ## Acceptance and test hooks
@@ -148,6 +164,9 @@ client-visible cluster contract (#70, the slot-math reference here).
   everybody who listens, on every shard (`crates/ironcache/tests/listeners.rs`, `keyspace_notifications.rs`).
 - What has happened before something else is told before it, on every shard (`keyspace_notifications.rs`,
   `crates/ironcache/src/keyspace_events.rs`).
+- What is published at any node of a cluster gets to those who listen at all of them, once and in the right order
+  (`replicas.rs`). A node that hangs holds up nobody, and hears again what is new when it goes on
+  (`cluster_processes.rs`, `crates/ironcache/src/replication/messages.rs`).
 - Keyspace notifications default off and activate only via the config flag string
   [keyspace-notifications-off-by-default].
 - SSUBSCRIBE and a key write to the same hash tag resolve to one node via CRC16

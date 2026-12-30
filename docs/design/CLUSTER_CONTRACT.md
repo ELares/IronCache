@@ -82,7 +82,8 @@ routing (#147).
   before and then a push `sunsubscribe <channel> <how many it still has>`, as in Redis. So it knows that
   it has to look for the channel elsewhere. The node looks every 100 ms. (If the node is lost, the
   connection is, too.)
-- `SUBSCRIBE`, `PSUBSCRIBE` and `PUBLISH` have nothing to do with slots, and any node takes them.
+- `SUBSCRIBE`, `PSUBSCRIBE` and `PUBLISH` have nothing to do with slots, and any node takes them. With Raft, a
+  message goes to those who listen at any node (SERVER_PUSH.md, "Between the nodes of a cluster").
 
 ## With and without a cluster
 
@@ -103,7 +104,8 @@ What is different from Redis:
 - `CLUSTER FLUSHSLOTS` also works if there are still keys. In Redis that is an error.
 - `CLUSTER RESET` does not exist (`-ERR CLUSTER RESET is not supported`).
 - With Raft there is no `ASK` (above), and `CLUSTER SHARDS` leaves out nodes without slots.
-- `PUBLISH` only reaches those who listen at the same node. In Redis it reaches the clients of all nodes.
+- Without Raft, a `PUBLISH` only reaches those who listen at the same node, because the nodes have no connections
+  to each other. In Redis it reaches the clients of all nodes, and so it does here with Raft.
 - A replica sends whoever asks for a sharded channel to its primary. In Redis one can listen there, too.
 - A transaction may have keys and sharded channels of several slots, if the node has all of them. In Redis
   its `EXEC` is refused with `-CROSSSLOT`.

@@ -22,6 +22,7 @@
 //! - [`copies`] is about clients that keep copies of keys which another node gets.
 //! - [`hand_over`] is what the two do if a replica takes the place of its primary because somebody wants that.
 //! - [`leave`] is about a primary that is about to stop. It gives its place to a replica first.
+//! - [`messages`] is about something else that the nodes tell each other: what clients publish.
 //! - [`serving`] says what clients can do on a replica, and whether it has everything.
 
 mod asking;
@@ -37,6 +38,7 @@ mod leftovers;
 pub mod listener;
 #[cfg(test)]
 mod made_up;
+pub(crate) mod messages;
 mod serving;
 pub(crate) mod source;
 mod target;
@@ -248,6 +250,7 @@ pub(crate) fn start(
         runtime.spawn_on_shard(comeback::run(Rc::clone(&shard), applied));
         runtime.spawn_on_shard(control::keep_watch(Rc::clone(&shard)));
         runtime.spawn_on_shard(export::run(Rc::clone(&shard)));
+        runtime.spawn_on_shard(messages::run(Rc::clone(&shard)));
     }
     runtime.spawn_on_shard(contact::run(Rc::clone(&shard)));
     runtime.spawn_on_shard(leftovers::run(Rc::clone(&shard)));
@@ -314,14 +317,23 @@ fn not_reached(why: &BusError<io::Error>) -> io::Error {
 /// Read something that begins with its length.
 async fn read_block(stream: &mut SecureStream) -> io::Result<Vec<u8>> {
     let mut len = [0; 4];
-    AsyncReadExt::read_exact(stream, &mut len).await?;
+    read(stream, &mut len).await?;
     let len = u32::from_le_bytes(len);
     if len > LONGEST_BLOCK {
         return Err(unknown());
     }
     let mut block = vec![0; len as usize];
-    AsyncReadExt::read_exact(stream, &mut block).await?;
+    read(stream, &mut block).await?;
     Ok(block)
+}
+
+async fn read(stream: &mut SecureStream, bytes: &mut [u8]) -> io::Result<()> {
+    match AsyncReadExt::read_exact(stream, bytes).await {
+        Ok(_) => Ok(()),
+        // The log should say it in words that people understand.
+        Err(why) if why.kind() == io::ErrorKind::UnexpectedEof => Err(closed()),
+        Err(why) => Err(why),
+    }
 }
 
 fn unknown() -> io::Error {
