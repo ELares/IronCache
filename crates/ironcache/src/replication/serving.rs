@@ -66,7 +66,7 @@ pub(crate) fn what_it_has(ctx: &ServerContext, role: u64) -> String {
 }
 
 /// Whether this node is a replica that has begun to copy its primary, and does not have everything yet. Then it can't
-/// save anything: the last snapshot has more.
+/// save anything: the last snapshot has more. Nor can it say what keys there are, or how many.
 pub(crate) fn is_incomplete(ctx: &ServerContext) -> bool {
     let replication = ctx.replication.as_deref();
     ctx.is_replica() && replication.is_some_and(Replication::is_incomplete)
@@ -152,6 +152,10 @@ pub(crate) fn check_slots(ctx: &ServerContext, touches: &LockSet) -> Result<(), 
             return Err(Refusal::Uncertain);
         }
     }
+    if touches.reads_everything() && is_incomplete(ctx) {
+        // Nobody could tell from the answer that a part is missing.
+        return Err(Refusal::Loading);
+    }
     Ok(())
 }
 
@@ -164,6 +168,7 @@ mod tests {
     use crate::test_support::{
         PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
     };
+    use ironcache_protocol::ErrorReply;
     use ironcache_raft::NodeId;
     use ironcache_server::RaftHandle;
     use std::sync::Arc;
@@ -215,7 +220,7 @@ mod tests {
     /// These are about the key `a`, or about all keys.
     const ABOUT_KEYS: &[&str] = &["GET a", "SET a v", "BLPOP a 0", "FLUSHALL", "FLUSHDB"];
     /// These change nothing, and no key in particular counts for them.
-    const HARMLESS: &[&str] = &["DBSIZE", "KEYS *", "SCAN 0", "PING"];
+    const HARMLESS: &[&str] = &["DBSIZE", "KEYS *", "SCAN 0", "RANDOMKEY", "PING"];
 
     #[test]
     fn a_primary_does_everything() {
@@ -356,19 +361,30 @@ mod tests {
     fn a_replica_is_incomplete_from_the_beginning_of_a_copy_until_its_end() {
         let ctx = one_of_two(REPLICA);
         let now = ctx.replication.as_ref().unwrap().now();
-        assert!(!is_incomplete(&ctx), "it still has what it had before");
+        let assert_has_everything = || {
+            assert!(!is_incomplete(&ctx));
+            assert_says(&ctx, HARMLESS, "nothing");
+        };
+        // It still has what it had before.
+        assert_has_everything();
         let link = link_to_primary(&ctx);
         for begun in 1..3 {
             link.begin();
             assert!(is_incomplete(&ctx));
             assert_eq!(copies_begun(&ctx), begun);
+            let (harmless, about_everything) = HARMLESS.split_last().unwrap();
+            let loading = ErrorReply::loading().line();
+            assert_says(&ctx, about_everything, &loading);
+            assert_says(&ctx, &[harmless], "nothing");
+            // The primary has all of it.
+            assert_says(&ctx, &["GET a", "SORT_RO a BY b*"], MOVED);
             link.complete(7, now);
-            assert!(!is_incomplete(&ctx));
+            assert_has_everything();
         }
         // A primary has nothing but what it has.
         link.begin();
         let map = ctx.cluster.as_ref().unwrap();
         map.fail_over(PRIMARY, REPLICA, None).unwrap();
-        assert!(!is_incomplete(&ctx));
+        assert_has_everything();
     }
 }

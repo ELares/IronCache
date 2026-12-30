@@ -8,13 +8,16 @@
 use super::{HomeShard, begin_steps, encode_into};
 use crate::coordinator::{Inbox, follow_up};
 use crate::locks::{self, Access};
+use crate::replication;
 use crate::session::{Part, Refusal, Session};
 use crate::shards::{Shards, command};
 use crate::whole_keyspace::{run_on_shard, scan_shards};
 use bytes::Bytes;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, Layout, Request, SlotScan, Value, is_blocking_pop, route};
+use ironcache_server::{
+    ConnState, ErrorReply, Layout, Request, SlotScan, Value, is_blocking_pop, route,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Where a command runs.
@@ -365,7 +368,14 @@ async fn run_slot_scan(shards: Shards<'_>, scan: SlotScan) -> Value {
     let numbers = std::iter::once(usize::from(slot)).chain(count);
     let args: Vec<Bytes> = numbers.map(|number| number.to_string().into()).collect();
     let shard = ctx.layout().shard_of_slot(slot);
-    run_on_shard(inbox, ctx, &command(verb, &args), db, home.index, shard).await
+    let copies_begun = replication::copies_begun(ctx);
+    let was_incomplete = replication::is_incomplete(ctx);
+    let reply = run_on_shard(inbox, ctx, &command(verb, &args), db, home.index, shard).await;
+    // The shard does not ask that itself, as it does for `DBSIZE`, because this one takes no lock.
+    if was_incomplete || copies_begun != replication::copies_begun(ctx) {
+        return Value::error(ErrorReply::loading());
+    }
+    reply
 }
 
 #[cfg(test)]

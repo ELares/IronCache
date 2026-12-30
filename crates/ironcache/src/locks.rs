@@ -140,6 +140,11 @@ impl LockSet {
         self.whole == Some(Access::Write)
     }
 
+    /// Whether the whole shard is locked for reading.
+    pub(crate) fn reads_everything(&self) -> bool {
+        self.whole == Some(Access::Read)
+    }
+
     /// Whether there is nothing to lock.
     pub(crate) fn is_empty(&self) -> bool {
         self.whole.is_none() && self.keys.is_empty()

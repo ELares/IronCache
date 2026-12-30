@@ -135,7 +135,9 @@ wait until the last table is done. So the first copy ends, however much clients 
 
 Until then, the replica sends its clients to the primary, and it does not save anything: `SAVE`
 and `BGSAVE` answer `-LOADING`, and the last snapshot stays on the disk, since it has more than
-the memory at this time. The replica never needs memory for two copies.
+the memory at this time. Questions about all keys get the same answer: `SCAN`, `KEYS`, `DBSIZE`,
+`RANDOMKEY`, `CLUSTER COUNTKEYSINSLOT` and `CLUSTER GETKEYSINSLOT`. From the answer to one of them,
+nobody could tell that something is missing. The replica never needs memory for two copies.
 
 ### When a connection breaks
 

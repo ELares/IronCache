@@ -726,8 +726,10 @@ mod tests {
     use crate::test_log::begin_log;
     use crate::test_shard::{Client, LONG, busy_clients, until};
     use crate::test_support::{PRIMARY, REPLICA};
+    use ironcache_protocol::ErrorReply;
     use ironcache_raft::NodeId;
     use ironcache_repl::status::{NodeCopy, Point};
+    use std::collections::BTreeSet;
     use std::sync::Arc;
     use tokio::task::{JoinHandle, spawn_local};
     use tokio::time::timeout;
@@ -972,6 +974,74 @@ mod tests {
             source.arrives(8).await;
             assert!(may_read() && !is_incomplete(&shard.ctx));
             assert_eq!(held(&shard), ["e=xxxxx", "f=xxxxx", "g=xxxxx"]);
+        });
+    }
+
+    /// One step through the keys: where it goes on, and which keys the client has got.
+    async fn scan(client: &mut Client, cursor: &str) -> (String, Vec<String>) {
+        assert_eq!(client.ask(&format!("SCAN {cursor}")).await, "*2");
+        // Each of them has its length in front.
+        client.reply().await;
+        let next = client.reply().await;
+        let count = client.reply().await.replace('*', "").parse().unwrap();
+        let mut keys = Vec::new();
+        for _ in 0..count {
+            client.reply().await;
+            keys.push(client.reply().await);
+        }
+        (next, keys)
+    }
+
+    /// This node was the primary until now. A client is going through all of its keys, and goes on with that.
+    #[test]
+    fn nobody_takes_a_part_of_the_keys_for_all_of_them() {
+        with_a_primary(|shard, primary| async move {
+            let keys: BTreeSet<String> = (0..200).map(|n| format!("key:{n}")).collect();
+            for key in &keys {
+                write(&shard, key);
+            }
+            let mut client = Client::connect(&shard.ctx, &shard.inbox).await;
+            assert_eq!(client.ask("DBSIZE").await, ":200");
+            let (mut cursor, mut seen) = scan(&mut client, "0").await;
+
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            // Less than that would not be there before the end of the unit.
+            source.send(&[put("key:0", &"x".repeat(STEP))]).await;
+            until(|| held(&shard) == ["key:0=xxxxx"]).await;
+            let loading = ErrorReply::loading().line();
+            let goes_on = format!("SCAN {cursor}");
+            for command in [
+                "DBSIZE",
+                "KEYS *",
+                "RANDOMKEY",
+                "SCAN 0",
+                &goes_on,
+                "CLUSTER COUNTKEYSINSLOT 15495",
+                "CLUSTER GETKEYSINSLOT 15495 10",
+            ] {
+                assert_eq!(client.ask(command).await, loading, "{command}");
+            }
+            for (command, expected) in [("MULTI", "+OK"), ("DBSIZE", "+QUEUED")] {
+                assert_eq!(client.ask(command).await, expected);
+            }
+            let discarded =
+                loading.replacen('-', "-EXECABORT Transaction discarded because of: ", 1);
+            assert_eq!(client.ask("EXEC").await, discarded);
+
+            let all: Vec<_> = keys.iter().map(|key| put(key, "new")).collect();
+            source.send(&[all.concat(), complete(8)]).await;
+            source.arrives(8).await;
+            assert_eq!(client.ask("DBSIZE").await, ":200");
+            assert_eq!(client.ask("CLUSTER COUNTKEYSINSLOT 15495").await, ":0");
+            while cursor != "0" {
+                let (next, more) = scan(&mut client, &cursor).await;
+                cursor = next;
+                seen.extend(more);
+            }
+            let seen: BTreeSet<String> = seen.into_iter().collect();
+            assert_eq!(seen, keys);
         });
     }
 

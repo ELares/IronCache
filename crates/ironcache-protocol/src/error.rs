@@ -1227,8 +1227,9 @@ impl ErrorReply {
     /// `-LOADING server is loading the dataset in memory` - the transient reply the server returns
     /// when it cannot serve a command because it is loading the dataset (Redis 6+ `shared.loadingerr`,
     /// `"-LOADING Redis is loading the dataset in memory\r\n"`). IronCache says that to a write for the
-    /// moment in which a new process takes over in a live upgrade, and while it saves before it ends. Either
-    /// way the client can try it again soon, and until then nobody has done it. The
+    /// moment in which a new process takes over in a live upgrade, and while it saves before it ends. A
+    /// replica that has only a part of the keys says it to questions about all of them. In each case the
+    /// client can try it again soon, and until then nobody has done it. The
     /// leading `server` (rather than a product name) keeps the reply free of any deployment specifics
     /// while preserving the byte-exact `LOADING` token clients pattern-match to retry. The encoder
     /// appends the trailing CRLF, so [`Self::line`] returns the reply without it.
