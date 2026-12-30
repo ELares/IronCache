@@ -171,6 +171,8 @@ fn the_server_gets_along_with_the_unit_that_we_ship() {
         let mut client = Client::connect(service.port).await;
         // Long enough for the save of a server that is stopped (docs/UPGRADE.md, check 8).
         assert_eq!(service.property("TimeoutStopUSec"), "1min 30s");
+        // If there is not enough memory for the two processes of a live upgrade, one has to be left.
+        assert_eq!(service.property("OOMPolicy"), "continue");
         let first = service.property("MainPID");
         client.ask_well("SET key 1").await;
         client.ask_well("SAVE").await;

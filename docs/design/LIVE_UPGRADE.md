@@ -134,6 +134,16 @@ more, with what the machine has left, and with the limit of the container. If it
 begins anyway. That is so with the packaged systemd unit, which hides `/proc/meminfo` from the server
 (`ProcSubset=pid`).
 
+So the memory can still run out. Linux ends the largest process then, and that would be the old one, together with
+everything that is in it. Therefore the new process raises its `oom_score_adj` to 1000 when it starts, so that Linux
+ends it before any other one. When it takes over it gets back the number that it had, and the old one, which nobody
+needs any more, has 1000 for the rest of its time. systemd stops a whole unit when Linux has ended one of its
+processes, unless the unit has `OOMPolicy=continue`, as the packaged one does.
+
+This helps most of the time, but not always. The memory of a process that Linux has ended comes back a few milliseconds
+later. If the old process needs some in the meantime, Linux does not wait, and ends it as well: with a service that had
+too little memory for both that happened in 8 of 48 tries. So there really should be enough.
+
 ## Security
 
 Whoever is connected to the socket gets all the data. So its file is only for the user of the server, the old process

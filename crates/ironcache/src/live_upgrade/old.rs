@@ -20,6 +20,7 @@ use ironcache_server::dispatch::ServerContext;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, sleep, timeout};
 
+use super::oom;
 use super::send::{Phase, Task, open_line};
 use super::start::{self, Door, Program};
 use super::wire;
@@ -117,6 +118,7 @@ async fn upgrade(
 
 /// The new process has everything, and it serves as soon as it hears that this one does not any more.
 async fn end_this_process(ctx: &ServerContext, shards: &Shards) -> ! {
+    oom::goes_first();
     // When a process ends, the system takes its memory back first, and closes its connections after that. That can be
     // seconds. So they are closed now, and the clients can go to the new process.
     let close_all = || {

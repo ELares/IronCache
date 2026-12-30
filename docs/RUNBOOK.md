@@ -495,7 +495,8 @@ indexed below with the file that emits them. Message text is verbatim.
 - ERROR `ironcache: no live upgrade, this process goes on as before` (field `why`) -- somebody has sent SIGUSR1,
   and the new process could not take over. Clients are served as before, and there is no hurry. What there is
   to do is in `why`: free some memory, set `handoff_socket`, add `NotifyAccess=main` to the unit, or look at what
-  the new process has logged right before. `docs/UPGRADE.md`, "Live upgrade", has the rules.
+  the new process has logged right before. `signal: 9 (SIGKILL)` most likely means that the memory has run out, and
+  that Linux has ended the new process (see `dmesg`). `docs/UPGRADE.md`, "Live upgrade", has the rules.
 - INFO `ironcache: the new process has taken over -> exit 0` -- the end of the old process. The next line is from the
   new one: `ironcache: this process has taken over from the old one`.
 - WARN `ironcache: live upgrade: refused another process` (field `peer`) -- a process that the server has not started
