@@ -2137,10 +2137,10 @@ pub trait Keyspace {
     /// those that `keep` wants and where the next step begins. If that is [`ScanCursor::START`], this
     /// was the last one.
     ///
-    /// A key that is there from the first step to the last is looked at at least once, whatever else
-    /// comes and goes in between. `count` is a hint, as in Redis: a step may look at some keys more,
-    /// or find nothing although there is more to come. Keys whose time is up are left out. They are
-    /// not removed here.
+    /// A key that is there from the first step to the last is looked at exactly once, whatever else
+    /// comes and goes in between. (If a scan goes on in another process, some come again.) `count` is a
+    /// hint, as in Redis: a step may look at some keys more, or find nothing although there is more to
+    /// come. Keys whose time is up are left out. They are not removed here.
     fn scan_step(
         &mut self,
         db: u32,

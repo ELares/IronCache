@@ -5,11 +5,15 @@
 //! keys of a slot are on ONE internal shard, which is almost never the one that the client is
 //! connected to. So this verifies that the right one is asked. The server is driven over real sockets.
 
+mod common;
+
+use common::{Client, Reply};
 use ironcache::test_support::run_cluster_node_for_test_shards;
 use ironcache_config::{ClusterNode, ClusterTopology};
 use ironcache_protocol::key_slot;
 use ironcache_runtime::bootstrap::ShardSet;
 use ironcache_runtime::test_ports::free_port;
+use std::collections::BTreeSet;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -186,6 +190,42 @@ fn getkeysinslot_returns_no_more_keys_than_somebody_wants() {
         )
         .await;
         assert_eq!(array_len(&r), 0, "an empty slot yields no keys");
+    });
+}
+
+/// A shard has to look at so many keys in several steps.
+#[test]
+fn a_slot_can_have_many_keys() {
+    const KEYS: usize = 10_000;
+    with_runtime(async {
+        let port = free_port();
+        let _node: ShardSet =
+            run_cluster_node_for_test_shards(port, 4, one_node_topology(port), ID);
+        let mut client = Client::connect(port).await;
+        // Each of these slots is on another shard.
+        let slots = ["a", "b", "c", "d"].map(|tag| (tag, key_slot(tag.as_bytes())));
+        for (tag, _) in slots {
+            for first in (0..KEYS).step_by(1_000) {
+                let keys = (first..first + 1_000).map(|i| format!(" {{{tag}}}{i} 1"));
+                let command = format!("MSET{}", keys.collect::<String>());
+                assert_eq!(client.ask(&command).await, "+OK");
+            }
+        }
+        for (tag, slot) in slots {
+            let count = format!("CLUSTER COUNTKEYSINSLOT {slot}");
+            assert_eq!(client.ask(&count).await, format!(":{KEYS}"), "{tag}");
+            for wanted in [KEYS - 1, KEYS + 1] {
+                let get = format!("CLUSTER GETKEYSINSLOT {slot} {wanted}");
+                client.send([&*get]).await;
+                let Reply::Array(keys) = client.value().await else {
+                    panic!("{get}");
+                };
+                let keys: BTreeSet<String> = keys.iter().map(ToString::to_string).collect();
+                assert_eq!(keys.len(), wanted.min(KEYS), "{tag}");
+                let begins = format!("${{{tag}}}");
+                assert!(keys.iter().all(|key| key.starts_with(&begins)));
+            }
+        }
     });
 }
 

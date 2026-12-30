@@ -65,23 +65,13 @@ pub const ICSPUBLISH: &[u8] = b"__ICSPUBLISH";
 /// string.
 pub const ICEXISTS: &[u8] = b"__ICEXISTS";
 
-/// The INTERNAL verbs with which the cross-shard coordinator asks the shard that has a slot for
-/// `CLUSTER COUNTKEYSINSLOT` / `GETKEYSINSLOT` (#371, SLOT_KEY_ENUMERATION.md). NOT client commands:
-/// the serve-loop router rewrites a CLUSTER slot-scan into one of these. Like [`ICEXISTS`] they are
-/// DELIBERATELY ABSENT from the [`spec_of`] registry (they run like the whole-keyspace commands, which
-/// allow-list them in their defense check).
-pub const ICCOUNTKEYSINSLOT: &[u8] = b"__ICCOUNTKEYSINSLOT";
-/// See [`ICCOUNTKEYSINSLOT`]; this is the `GETKEYSINSLOT` (collect up to `<count>` keys) half.
-pub const ICGETKEYSINSLOT: &[u8] = b"__ICGETKEYSINSLOT";
-
 /// The INTERNAL whole-keyspace verb the coordinator uses to gather the NODE-WIDE `# Keyspace`
 /// section for INFO (#531): `__ICINFOKEYSPACE <databases>` asks every shard for what it knows of each
 /// database, and the home core adds that up (the SAME scatter-gather DBSIZE uses, so INFO's
 /// `# Keyspace` matches DBSIZE on a multi-shard node). Each shard replies an Array of Integers, four
 /// for each of its databases that is not empty: those of `ironcache_observe::KeyspaceDbLine`. NOT a
-/// client command: like [`ICCOUNTKEYSINSLOT`]/[`ICGETKEYSINSLOT`] it is DELIBERATELY ABSENT from the
-/// [`spec_of`] registry (dispatched only via the whole-keyspace fan-out, which allow-lists it in
-/// its defense check).
+/// client command: like [`ICEXISTS`] it is DELIBERATELY ABSENT from the [`spec_of`] registry
+/// (dispatched only via the whole-keyspace fan-out, which allow-lists it in its defense check).
 pub const ICINFOKEYSPACE: &[u8] = b"__ICINFOKEYSPACE";
 
 /// How many words a command takes, mirroring the `arity` field of the

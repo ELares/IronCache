@@ -348,7 +348,8 @@ these three:
   copied and sorted all of them. Now they are kept in order.
 - Every step of a `SCAN` sorted all keys of the shard, and `KEYS`, `CLUSTER COUNTKEYSINSLOT` and
   `CLUSTER GETKEYSINSLOT` did that once for every 256 keys. Now each key is looked at once
-  (ADR-0047). The key table grows in linear time, and compares its fingerprints with a tenth of the
+  (ADR-0047), and for the last two a shard does that in small steps, so other clients get their turn
+  meanwhile. The key table grows in linear time, and compares its fingerprints with a tenth of the
   instructions.
 
 ### Fixed: console and deployment

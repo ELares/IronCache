@@ -294,8 +294,9 @@ impl<T: Named> Members<T> {
             (place, again) = (0, 1);
         }
         let mut visited = 0;
+        let hash_at = |&at: &u32| self.hash(self.get(at).name());
         loop {
-            let next = self.places.visit_from(place as u32, |&at| {
+            let next = self.places.visit_from(place as u32, hash_at, |&at| {
                 visited += 1;
                 visit(self.get(at));
             });

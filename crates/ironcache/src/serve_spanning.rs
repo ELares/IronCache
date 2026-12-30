@@ -6,17 +6,17 @@
 //! [`run_spanning`], and give it the inbox of a session if it needs to have the keys to itself.
 
 use super::{HomeShard, begin_steps, encode_into};
-use crate::coordinator::{Inbox, follow_up};
-use crate::locks::{self, Access};
+use crate::coordinator::{Inbox, follow_up, shard_unavailable_error};
+use crate::locks::{self, Access, LockSet};
 use crate::replication;
 use crate::session::{Part, Refusal, Session};
-use crate::shards::{Shards, command};
-use crate::whole_keyspace::{run_on_shard, scan_shards};
-use bytes::Bytes;
+use crate::shards::{Here, Shards};
+use crate::whole_keyspace::scan_shards;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    ConnState, ErrorReply, Layout, Request, SlotScan, Value, is_blocking_pop, route,
+    ConnState, ErrorReply, Layout, Request, ScanCursor, SlotScan, Value, cmd_keyspace,
+    is_blocking_pop, route,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -279,7 +279,7 @@ pub(crate) async fn run_spanning(
         Spanning::WholeKeyspace => {
             return run_whole_keyspace(shards, conn, cmd_upper, request, out).await;
         }
-        Spanning::Slot(scan) => Ok(run_slot_scan(shards, scan).await),
+        Spanning::Slot(scan) => look_for_slot(shards, scan).await,
         Spanning::EachKey if cmd_upper == b"MGET" => {
             crate::multikey::get_all(shards, request).await
         }
@@ -353,35 +353,60 @@ async fn run_whole_keyspace(
     }
 }
 
-/// Ask the shard that has the slot, with the internal form of the command.
-async fn run_slot_scan(shards: Shards<'_>, scan: SlotScan) -> Value {
-    let Shards {
-        ctx,
-        home,
-        inbox,
-        db,
-    } = shards;
-    let (verb, slot, count) = match scan {
-        SlotScan::Count { slot } => (ironcache_server::ICCOUNTKEYSINSLOT, slot, None),
-        SlotScan::Get { slot, count } => (ironcache_server::ICGETKEYSINSLOT, slot, Some(count)),
+/// `CLUSTER COUNTKEYSINSLOT` and `GETKEYSINSLOT`: go through the keys of the shard that has the slot, one step after the
+/// other. Other clients get their turn in between.
+async fn look_for_slot(shards: Shards<'_>, scan: SlotScan) -> Result<Value, ErrorReply> {
+    let ctx = shards.ctx;
+    let (slot, most) = match scan {
+        SlotScan::Count { slot } => (slot, None),
+        SlotScan::Get { slot, count } => (slot, Some(count)),
     };
-    let numbers = std::iter::once(usize::from(slot)).chain(count);
-    let args: Vec<Bytes> = numbers.map(|number| number.to_string().into()).collect();
     let shard = ctx.layout().shard_of_slot(slot);
     let copies_begun = replication::copies_begun(ctx);
-    let was_incomplete = replication::is_incomplete(ctx);
-    let reply = run_on_shard(inbox, ctx, &command(verb, &args), db, home.index, shard).await;
     // The shard does not ask that itself, as it does for `DBSIZE`, because this one takes no lock.
-    if was_incomplete || copies_begun != replication::copies_begun(ctx) {
-        return Value::error(ErrorReply::loading());
+    if replication::is_incomplete(ctx) {
+        return Err(ErrorReply::loading());
     }
-    reply
+    let (mut count, mut keys) = (0, Vec::new());
+    let mut cursor = ScanCursor::START;
+    while most.is_none_or(|most| keys.len() < most) {
+        let left = most.map_or(0, |most| most - keys.len());
+        let step = move |here: &mut Here<'_>| {
+            cmd_keyspace::look_for_slot(here.store, here.db, here.now, slot, cursor, left)
+        };
+        let mut found = shards.on_each([(shard, LockSet::default(), step)]).await?;
+        let found = found.pop().ok_or_else(shard_unavailable_error)?;
+        if copies_begun != replication::copies_begun(ctx) {
+            return Err(ErrorReply::loading());
+        }
+        count += found.count;
+        keys.extend(found.keys);
+        cursor = found.next;
+        if cursor.is_start() {
+            break;
+        }
+        // The shard may be the one of this client, and then nobody else would get a turn.
+        tokio::task::yield_now().await;
+    }
+    Ok(if most.is_some() {
+        let keys = keys.into_iter().map(|key| Value::bulk(key.into_vec()));
+        Value::Array(Some(keys.collect()))
+    } else {
+        Value::Integer(count as i64)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coordinator::{build_inboxes, this_shards_store};
+    use crate::test_shard::{NO_CHANGE, on_a_shard, on_two_shards, two_shards};
+    use crate::test_support::{REPLICA, link_to_primary, one_of_two};
+    use ironcache_protocol::key_slot;
     use ironcache_server::command_spec::{CLIENT_COMMAND_NAMES, KeySpecKind, spec_of};
+    use ironcache_store::KvObj;
+    use std::future::{Future as _, poll_fn};
+    use std::pin::pin;
 
     /// A command without a kind would run on the connection's shard, and silently miss the keys of the
     /// others.
@@ -407,5 +432,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// So many keys there are in the slot of `a`, and as many in others.
+    const KEYS: usize = 20_000;
+
+    fn fill(ctx: &ServerContext) {
+        let store = this_shards_store(ctx);
+        let mut store = store.borrow_mut();
+        for i in 0..KEYS {
+            for name in [format!("{{a}}{i}"), format!("other:{i}")] {
+                store.insert_object(0, KvObj::from_bytes(name.as_bytes(), b"1", None));
+            }
+        }
+    }
+
+    /// What a client hears that is connected to the shard with the keys, and how many turns others had until then. They do
+    /// something with each of them.
+    async fn ask(
+        ctx: &ServerContext,
+        scan: SlotScan,
+        mut others: impl FnMut(usize),
+    ) -> (Result<Value, ErrorReply>, usize) {
+        let inbox = build_inboxes(1).0;
+        let shards = Shards {
+            ctx,
+            home: ShardId { index: 0, total: 1 },
+            inbox: &inbox,
+            db: 0,
+        };
+        let mut looking = pin!(look_for_slot(shards, scan));
+        let mut turns = 0;
+        let reply = poll_fn(|cx| {
+            let reply = looking.as_mut().poll(cx);
+            if reply.is_pending() {
+                turns += 1;
+                others(turns);
+            }
+            reply
+        });
+        (reply.await, turns)
+    }
+
+    #[test]
+    fn others_get_their_turn_while_a_shard_looks_for_the_keys_of_a_slot() {
+        let slot = key_slot(b"a");
+        on_a_shard(one_of_two(REPLICA), move |ctx| async move {
+            fill(&ctx);
+            let count = SlotScan::Count { slot };
+            let (reply, turns) = ask(&ctx, count, |_| ()).await;
+            assert_eq!(reply, Ok(Value::Integer(KEYS as i64)));
+            assert_eq!(turns, 9);
+            for (wanted, found, most_turns) in [
+                (0, 0, 0),
+                (5, 5, 1),
+                (KEYS - 1, KEYS - 1, 9),
+                (usize::MAX, KEYS, 9),
+            ] {
+                let get = SlotScan::Get {
+                    slot,
+                    count: wanted,
+                };
+                let (reply, turns) = ask(&ctx, get, |_| ()).await;
+                assert!(turns <= most_turns, "{turns} for {wanted}");
+                let Ok(Value::Array(Some(keys))) = reply else {
+                    panic!("{reply:?}");
+                };
+                assert_eq!(keys.len(), found);
+                let keys = keys.into_iter().map(|key| match key {
+                    Value::BulkString(Some(key)) if key_slot(&key) == slot => key,
+                    other => panic!("{other:?}"),
+                });
+                assert_eq!(keys.collect::<BTreeSet<_>>().len(), found);
+            }
+
+            // This node begins to copy its primary meanwhile. Until it has everything, nobody knows what keys there are.
+            let mut link = None;
+            let begin = |turn| {
+                if turn == 3 {
+                    link.insert(link_to_primary(&ctx)).begin();
+                }
+            };
+            let loading = Err(ErrorReply::loading());
+            assert_eq!(ask(&ctx, count, begin).await, (loading.clone(), 3));
+            assert_eq!(ask(&ctx, count, |_| ()).await, (loading, 0));
+        });
+    }
+
+    #[test]
+    fn another_shard_is_asked_for_one_step_at_a_time() {
+        on_a_shard(two_shards(), |ctx| async move {
+            fill(&ctx);
+            let slot = key_slot(b"a");
+            let count = async |shards: Shards<'_>, _: &Request| {
+                look_for_slot(shards, SlotScan::Count { slot }).await
+            };
+            let (reply, asked) = on_two_shards(&ctx, "PING", NO_CHANGE, count).await;
+            assert_eq!(reply, Ok(Value::Integer(KEYS as i64)));
+            assert_eq!(asked.len(), 10);
+        });
     }
 }

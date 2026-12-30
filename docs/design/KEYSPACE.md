@@ -55,7 +55,9 @@ the same bits. So a call takes whole segments, at most 64 keys each, until it ha
 looked at `COUNT` keys or more. It finds the next one without looking at any other
 key: a call costs the same with a thousand keys as with a hundred million. When a
 segment is split or two of them are merged between two calls, the order stays the
-same. After a merge, keys may come again that the client has seen already.
+same. If a segment begins before the place in the cursor after a merge, the call
+leaves out what comes before it. So no key comes twice, unless the scan goes on after
+a restart or at another replica.
 
 If a shard has no more keys, the call goes on with the next one as long as it has
 looked at fewer than `COUNT` keys. So a client gets a small database with a single
@@ -159,9 +161,9 @@ ENCODING) have one blob format to target, validated against the oracle
 
 ## Acceptance and test hooks
 
-- A SCAN during which the tables grow or shrink returns every key that stays at
-  least once (`crates/ironcache-store/tests/index_growth.rs`), and so does one that
-  goes on after a restart or at another replica (`crates/ironcache-store/src/scan.rs`).
+- A SCAN during which the tables grow or shrink returns every key that stays once, and
+  one that goes on after a restart or at another replica at least once
+  (`crates/ironcache-store/src/scan.rs`, `crates/ironcache-store/tests/index_growth.rs`).
 - A call looks at `COUNT` keys or a few more, however many there are, and a small
   database takes one call with any number of shards
   (`crates/ironcache/tests/coordinator_stage1.rs`).
