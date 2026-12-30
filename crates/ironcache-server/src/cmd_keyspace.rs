@@ -250,44 +250,42 @@ pub fn cmd_dbsize<S: Store + Keyspace>(store: &mut S, db: u32, req: &Request) ->
     Value::Integer(store.db_len(db) as i64)
 }
 
-/// `CLUSTER COUNTKEYSINSLOT <slot>` on the shard that has the slot: the number of live keys in `db`
-/// whose cluster slot is `slot`. It looks at every key of the shard. Nothing keeps count of them while
-/// they are written, because that would cost every write something, and nobody but an administrator asks.
-#[must_use]
-pub fn count_keys_in_slot<S: Keyspace>(store: &S, db: u32, slot: u16, now: UnixMillis) -> u64 {
-    let mut count = 0;
-    store.visit_keys(db, now, |key| {
-        count += u64::from(key_slot(key) == slot);
-        ControlFlow::Continue(())
-    });
-    count
+/// So many keys are looked at in one go for `CLUSTER COUNTKEYSINSLOT` and `GETKEYSINSLOT`, or a few more. That takes
+/// less than a millisecond.
+const KEYS_AT_ONCE: usize = 4096;
+
+/// What one step has found that looks for the keys of a slot ([`look_for_slot`]).
+#[derive(Debug)]
+pub struct InSlot {
+    /// How many keys of the slot there are among those that this step has looked at.
+    pub count: usize,
+    /// The first ones of them.
+    pub keys: Vec<Box<[u8]>>,
+    /// Where the next step begins, or [`ScanCursor::START`] if there is nothing left to look at.
+    pub next: ScanCursor,
 }
 
-/// `CLUSTER GETKEYSINSLOT <slot> <count>` on the shard that has the slot: up to `limit` live keys in `db`
-/// whose cluster slot is `slot`. As long as nothing changes these are the same ones every time.
-#[must_use]
-pub fn keys_in_slot<S: Keyspace>(
-    store: &S,
+/// One step of `CLUSTER COUNTKEYSINSLOT` and `GETKEYSINSLOT` on the shard that has the slot: count the live keys in `db`
+/// whose cluster slot is `slot`, and return up to `most` of them.
+///
+/// All steps together look at every key of the shard. Nothing keeps count of them while they are written, because that
+/// would cost every write something, and nobody but an administrator asks. So it is up to the caller to let others have
+/// their turn between two steps.
+pub fn look_for_slot<S: Keyspace>(
+    store: &mut S,
     db: u32,
-    slot: u16,
-    limit: usize,
     now: UnixMillis,
-) -> Vec<Box<[u8]>> {
-    let mut keys: Vec<Box<[u8]>> = Vec::new();
-    if limit == 0 {
-        return keys;
-    }
-    store.visit_keys(db, now, |key| {
-        if key_slot(key) == slot {
-            keys.push(key.into());
-        }
-        if keys.len() < limit {
-            ControlFlow::Continue(())
-        } else {
-            ControlFlow::Break(())
-        }
+    slot: u16,
+    cursor: ScanCursor,
+    most: usize,
+) -> InSlot {
+    let mut count = 0;
+    let (next, keys) = store.scan_step(db, cursor, KEYS_AT_ONCE, now, |key, _| {
+        let is_in_slot = key_slot(key) == slot;
+        count += usize::from(is_in_slot);
+        is_in_slot && count <= most
     });
-    keys
+    InSlot { count, keys, next }
 }
 
 /// `RANDOMKEY` -> a pseudo-random live key, or null if the DB is empty. `pick` is the
@@ -663,85 +661,73 @@ mod tests {
             .expect("16384 slots, at most 2 excluded")
     }
 
-    #[test]
-    fn count_keys_in_slot_counts_only_the_matching_slot() {
-        let mut store = test_store(1);
-        let now = UnixMillis(0);
-        // The `{hashtag}` rule routes `{tag}x` to `key_slot("tag")`, so these are deterministic.
-        let s1 = key_slot(b"tag1");
-        let s2 = key_slot(b"tag2");
-        assert_ne!(
-            s1, s2,
-            "the two tags must occupy distinct slots for the test"
-        );
-        for k in [b"{tag1}a".as_ref(), b"{tag1}b", b"{tag1}c"] {
-            store.insert_object(0, KvObj::from_bytes(k, b"v", None));
+    /// All steps that look for the keys of a slot: how many there are, and up to `most` keys of each step.
+    fn in_slot(store: &mut TestStore, slot: u16, most: usize) -> (usize, Vec<Vec<u8>>) {
+        let (mut count, mut keys) = (0, Vec::new());
+        let mut cursor = ScanCursor::START;
+        loop {
+            // The time of a key with the deadline 10 is up.
+            let found = look_for_slot(store, 0, UnixMillis(1000), slot, cursor, most);
+            assert!(found.keys.len() == found.count.min(most));
+            count += found.count;
+            keys.extend(found.keys.into_iter().map(Vec::from));
+            cursor = found.next;
+            if cursor.is_start() {
+                return (count, keys);
+            }
         }
-        store.insert_object(0, KvObj::from_bytes(b"{tag2}x", b"v", None));
-
-        assert_eq!(count_keys_in_slot(&store, 0, s1, now), 3);
-        assert_eq!(count_keys_in_slot(&store, 0, s2, now), 1);
-        // A slot with no keys is 0, not an error.
-        assert_eq!(count_keys_in_slot(&store, 0, an_empty_slot(s1, s2), now), 0);
-        // The per-slot counts sum to the whole db (conservation: every key lands in exactly one slot).
-        assert_eq!(u64::from(store.db_len(0) as u32), 4);
     }
 
     #[test]
-    fn keys_in_slot_returns_the_matching_keys_bounded_and_deterministic() {
+    fn the_keys_of_a_slot_are_those_with_its_number() {
         let mut store = test_store(1);
-        let now = UnixMillis(0);
-        let s1 = key_slot(b"tag1");
-        let s2 = key_slot(b"tag2");
-        for k in [b"{tag1}a".as_ref(), b"{tag1}b", b"{tag1}c"] {
-            store.insert_object(0, KvObj::from_bytes(k, b"v", None));
+        let [s1, s2] = [b"tag1", b"tag2"].map(|tag| key_slot(tag));
+        let names = [&b"{tag1}a"[..], b"{tag1}b", b"{tag1}c", b"{tag2}x"];
+        for name in names {
+            store.insert_object(0, KvObj::from_bytes(name, b"v", None));
         }
-        store.insert_object(0, KvObj::from_bytes(b"{tag2}x", b"v", None));
+        // This one is still there, but nobody can read it any more.
+        let dead = KvObj::from_bytes(b"{tag1}dead", b"v", Some(UnixMillis(10)));
+        store.insert_object(0, dead);
 
-        // A generous limit returns exactly the 3 keys in s1, and ONLY those (not the s2 key).
-        let mut got: Vec<Vec<u8>> = keys_in_slot(&store, 0, s1, 10, now)
-            .into_iter()
-            .map(Vec::from)
-            .collect();
-        got.sort();
+        let (count, mut keys) = in_slot(&mut store, s1, 10);
+        keys.sort();
         assert_eq!(
-            got,
-            vec![
-                b"{tag1}a".to_vec(),
-                b"{tag1}b".to_vec(),
-                b"{tag1}c".to_vec()
-            ]
+            (count, keys),
+            (3, names[..3].iter().map(|k| k.to_vec()).collect())
         );
+        assert_eq!(in_slot(&mut store, s2, 10), (1, vec![names[3].to_vec()]));
+        assert_eq!(in_slot(&mut store, an_empty_slot(s1, s2), 10), (0, vec![]));
 
-        // The limit bounds the result; a 0 limit returns nothing.
-        assert_eq!(keys_in_slot(&store, 0, s1, 1, now).len(), 1);
-        assert!(keys_in_slot(&store, 0, s1, 0, now).is_empty());
-
-        // Deterministic (ADR-0003): the same store state yields the same bounded prefix every call.
-        assert_eq!(
-            keys_in_slot(&store, 0, s1, 2, now),
-            keys_in_slot(&store, 0, s1, 2, now)
-        );
-
-        // An empty slot yields no keys.
-        assert!(keys_in_slot(&store, 0, an_empty_slot(s1, s2), 10, now).is_empty());
+        // Whoever wants fewer gets the first ones, and the same ones every time.
+        let all = in_slot(&mut store, s1, 10).1;
+        for most in 0..3 {
+            assert_eq!(in_slot(&mut store, s1, most), (3, all[..most].to_vec()));
+        }
     }
 
     #[test]
-    fn slot_partials_skip_lazily_expired_keys() {
+    fn a_step_only_looks_at_some_of_the_keys() {
         let mut store = test_store(1);
-        let s = key_slot(b"tag");
-        // A key whose deadline is in the past is not shown any more, although it is still there.
-        store.insert_object(0, KvObj::from_bytes(b"{tag}live", b"v", None));
-        store.insert_object(
-            0,
-            KvObj::from_bytes(b"{tag}dead", b"v", Some(UnixMillis(10))),
-        );
-        let now = UnixMillis(1000); // past the dead key's deadline.
-        assert_eq!(count_keys_in_slot(&store, 0, s, now), 1);
-        let keys = keys_in_slot(&store, 0, s, 10, now);
-        assert_eq!(keys.len(), 1);
-        assert_eq!(&*keys[0], b"{tag}live");
+        let keys = 5 * KEYS_AT_ONCE;
+        for i in 0..keys {
+            let name = format!("{{tag}}{i}");
+            store.insert_object(0, KvObj::from_bytes(name.as_bytes(), b"v", None));
+        }
+        let slot = key_slot(b"tag");
+        let mut steps = 0;
+        let mut cursor = ScanCursor::START;
+        loop {
+            let found = look_for_slot(&mut store, 0, UnixMillis(0), slot, cursor, 0);
+            assert!(found.count < KEYS_AT_ONCE + 64, "{}", found.count);
+            steps += 1;
+            cursor = found.next;
+            if cursor.is_start() {
+                break;
+            }
+        }
+        assert_eq!(steps, 5);
+        assert_eq!(in_slot(&mut store, slot, usize::MAX).1.len(), keys);
     }
 
     /// Drive SCAN to completion and return every key seen (as owned byte vecs).

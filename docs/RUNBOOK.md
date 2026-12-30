@@ -921,8 +921,8 @@ is time.
    that are about to move here` says what it means. Give the new node more memory (`CONFIG SET maxmemory`), or call the move
    off (step 5). It tries it again by itself, but after a while only every 5 minutes. If you do not want to wait, call the move
    off and begin it again.
-2. If it does copy, large slots take their time. `CLUSTER COUNTKEYSINSLOT <slot>` on both nodes shows how far it is. (Do not
-   ask all the time: with 10 million keys on a shard, its other clients wait for about a second.)
+2. If it does copy, large slots take their time. `CLUSTER COUNTKEYSINSLOT <slot>` on both nodes shows how far it is. (The shard
+   looks at all of its keys for that, but its other clients get their turn meanwhile.)
 3. Look at the log of the owner. `ironcache: another node does not get the slots yet ...` says what has gone wrong at the end.
    With `it has not caught up within 5s` or `it still lacked something after ... without new writes`, the new node is too slow
    for what clients write, or takes nothing at the moment. With `it has no contact with the majority of the cluster`, the

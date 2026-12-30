@@ -746,14 +746,25 @@ impl<T> DashIndex<T> {
     /// records from one place up to another, and this visits the one that `place` is in. Splits and
     /// merges change where segments begin and end, but the hash of a record stays the same. So a
     /// walk that begins at 0 and goes on where each step says comes across every record that is
-    /// there from its beginning to its end. It may meet a record twice: after a merge the next
-    /// segment can begin before `place`.
-    pub fn visit_from(&self, place: u32, visit: impl FnMut(&T)) -> Option<u32> {
+    /// there from its beginning to its end.
+    ///
+    /// It never meets a record twice. After a merge the segment can begin before `place`, and the
+    /// records there are left out. Only then their hashes are worked out with `hasher`.
+    pub fn visit_from(
+        &self,
+        place: u32,
+        hasher: impl Fn(&T) -> u64,
+        visit: impl FnMut(&T),
+    ) -> Option<u32> {
         let entry = place >> (PLACE_BITS - u32::from(self.global_depth));
         let segment = &self.segments[*self.directory.get(entry as usize)? as usize];
-        segment.iter().for_each(visit);
         let places = 1 << (PLACE_BITS - u32::from(segment.local_depth));
-        let next = (place & !(places - 1)) + places;
+        let first = place & !(places - 1);
+        let is_its_turn = |record: &&T| {
+            first == place || hasher(record) >> (u64::BITS - PLACE_BITS) >= u64::from(place)
+        };
+        segment.iter().filter(is_its_turn).for_each(visit);
+        let next = first + places;
         (next < 1 << PLACE_BITS).then_some(next)
     }
 
@@ -1290,7 +1301,7 @@ mod tests {
         let mut place = Some(0);
         while let Some(at) = place {
             let mut keys = Vec::new();
-            place = t.visit_from(at, |r| keys.push(r.key));
+            place = t.visit_from(at, |r| hash_of(r.key), |r| keys.push(r.key));
             assert!(place.is_none_or(|next| next > at), "it goes on");
             steps.push(keys);
             between(t);
@@ -1319,13 +1330,40 @@ mod tests {
             assert_eq!(seen, (0..n as u64).collect::<Vec<_>>());
             // There is nothing behind the last place.
             for beyond in [1 << PLACE_BITS, u32::MAX] {
-                assert_eq!(t.visit_from(beyond, |_| panic!("a record")), None);
+                let nothing = |_: &Rec| panic!("a record");
+                assert_eq!(t.visit_from(beyond, |r| hash_of(r.key), nothing), None);
             }
         }
     }
 
+    /// After a merge, a walk can go on in the middle of a segment.
     #[test]
-    fn a_walk_misses_nothing_while_segments_split_and_merge() {
+    fn a_step_begins_exactly_at_its_place() {
+        // The hash of a record is its key here, so there is one at the beginning of each segment, and one at each place that
+        // this asks for.
+        let count = SEGMENT_CAP as u64 * 8;
+        let key_of = |number: u64| number << (64 - count.ilog2());
+        let mut t: DashIndex<Rec> = DashIndex::new();
+        for key in (0..count).map(key_of) {
+            match t.entry(key, |r| r.key == key, |r| r.key) {
+                Entry::Occupied(_) => panic!("they are all different"),
+                Entry::Vacant(e) => e.insert(Rec { key, val: 0 }),
+            };
+        }
+        let place_of = |number: u64| (key_of(number) >> (64 - PLACE_BITS)) as u32;
+        for from in 0..count {
+            let mut seen = Vec::new();
+            let next = t.visit_from(place_of(from), |r| r.key, |r| seen.push(r.key));
+            let up_to =
+                (from..=count).find(|&number| number == count || next == Some(place_of(number)));
+            seen.sort_unstable();
+            assert_eq!(seen, (from..up_to.unwrap()).map(key_of).collect::<Vec<_>>());
+            assert!(!seen.is_empty() && seen.len() <= SEGMENT_CAP);
+        }
+    }
+
+    #[test]
+    fn a_walk_meets_every_record_once_while_segments_split_and_merge() {
         let stay = SEGMENT_CAP as u64 * if cfg!(miri) { 2 } else { 10 };
         let mut t = DashIndex::new();
         for k in 0..stay {
@@ -1348,13 +1386,10 @@ mod tests {
             let after = t.segment_count();
             assert_eq!(after > 2 * before, come, "{before} segments, then {after}");
             let mut seen = steps.concat();
-            seen.retain(|&k| k < stay);
             seen.sort_unstable();
-            let visits = seen.len();
-            seen.dedup();
+            assert!(seen.is_sorted_by(|a, b| a < b), "one has come twice");
+            seen.retain(|&k| k < stay);
             assert_eq!(seen, (0..stay).collect::<Vec<_>>());
-            // Some segment has grown at its beginning just when it was its turn.
-            assert_eq!(visits > seen.len(), !come);
         }
     }
 

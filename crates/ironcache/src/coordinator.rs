@@ -1091,13 +1091,10 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
         return ShardReply::refused(ErrorReply::loading());
     }
 
-    // The internal whole-keyspace partials run `cmd_keyspace` / `db_len` reads over THIS shard's
-    // partition, but are NOT in `spec_of`, so `classify` returns `AlwaysHome` for them; allow-list
-    // them alongside the classified set: the two #371 slot-scans and the #531 `__ICINFOKEYSPACE`
-    // per-db key-count gather for the node-wide INFO `# Keyspace`.
+    // The internal `__ICINFOKEYSPACE` (#531: what this shard has in each database, for the node-wide INFO
+    // `# Keyspace`) is NOT in `spec_of`, so `classify` returns `AlwaysHome` for it; allow-list it
+    // alongside the classified set.
     let is_whole_keyspace = matches!(classify(&cmd_upper), CommandClass::WholeKeyspace)
-        || cmd_upper == ironcache_server::ICCOUNTKEYSINSLOT
-        || cmd_upper == ironcache_server::ICGETKEYSINSLOT
         || cmd_upper == ironcache_server::ICINFOKEYSPACE;
 
     let mut deltas = CounterDeltas::default();

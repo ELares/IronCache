@@ -20,26 +20,28 @@ nothing.
 ## How it works
 
 - The slot decides which shard has a key (`Layout` in `route.rs`), so all keys of a slot
-  are on one shard. The shard that the client is connected to asks that one and passes its
-  answer on. The others notice nothing of it.
-- That shard goes through all keys of the selected database once (`Keyspace::visit_keys`)
-  and works out the slot of each. It counts those that match, or collects them until it
-  has `count`. Keys whose time is up do not count, also if they are still there: nobody
-  can read them any more.
-- Meanwhile it does nothing else, as with `KEYS`. With 100,000 keys on a shard this takes
-  about 9 ms.
+  are on one shard. The shard that the client is connected to asks that one. The others
+  notice nothing of it.
+- That shard has to look at all keys of the selected database and work out the slot of
+  each. It does that in steps of about 4,096 keys (`Keyspace::scan_step`), each of which
+  takes less than a millisecond. In a step it counts the keys that match, or returns them.
+  The shard of the client adds that up, and asks for the next step, until there are no more
+  keys or it has `count` of them (`look_for_slot` in `serve_spanning.rs`).
+- Between two steps the shard serves other clients. So nobody waits for long, however many
+  keys there are.
+- Keys whose time is up do not count, also if they are still there: nobody can read them any
+  more.
 
 `CLUSTER` is a command for the shard of the client. So the serve loop looks whether it is
-one of these two (`parse_slot_scan`), and sends the other shard an internal command
-instead (`__ICCOUNTKEYSINSLOT`, `__ICGETKEYSINSLOT`), which no client can send. If
-something is wrong with the slot or the count, the answer comes from `cmd_cluster.rs`, in
-the words of Redis.
+one of these two (`parse_slot_scan`). If something is wrong with the slot or the count, the
+answer comes from `cmd_cluster.rs`, in the words of Redis.
 
 As long as nothing changes, `GETKEYSINSLOT` returns the same keys every time. There is no
 cursor: whoever wants the next ones has to remove the first ones.
 
-While clients write, the count is that of one moment. So equal counts on two nodes do not
-show that a slot has arrived (ADR-0046).
+A key that is there all the time counts exactly once, whatever happens to others meanwhile
+(KEYSPACE.md, "SCAN"). One that comes or goes while the shard looks may count or not. So
+equal counts on two nodes do not show that a slot has arrived (ADR-0046).
 
 ## Rejected: keeping count
 

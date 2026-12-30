@@ -11,7 +11,7 @@
 //! its table whose hashes begin with the same bits, so a step takes whole segments, and it finds the
 //! next one without looking at any other key. What it costs depends on `COUNT`, not on how many keys
 //! there are. A segment that was split or merged since the last step has less or more of the same
-//! order. After a merge a key may come a second time, which `SCAN` allows.
+//! order. What comes before the place in the cursor is left out then, so no key comes twice.
 //!
 //! | Bits of a cursor | |
 //! |---|---|
@@ -122,11 +122,11 @@ pub(crate) fn step(
 #[cfg(not(feature = "hashbrown-index"))]
 fn visit_from(
     table: &HashTable<Entry>,
-    _hasher: &TableHash,
+    hasher: &TableHash,
     place: u32,
     visit: impl FnMut(&Entry),
 ) -> Option<u32> {
-    table.visit_from(place, visit)
+    table.visit_from(place, |entry| hasher.hash_one(entry.key()), visit)
 }
 
 /// The same for a table without segments. It has to look at all of its entries each time.
@@ -140,10 +140,10 @@ fn visit_from(
     // Parts of about 32 to 64 entries.
     let depth = (table.len() / 32).max(1).ilog2().min(PLACE_BITS);
     let part = place >> (PLACE_BITS - depth);
-    let place_of = |entry: &Entry| (hasher.hash_one(entry.key()) >> (64 - PLACE_BITS)) as u32;
-    let is_in_part = |entry: &&Entry| place_of(entry) >> (PLACE_BITS - depth) == part;
-    table.iter().filter(is_in_part).for_each(visit);
     let next = (part + 1) << (PLACE_BITS - depth);
+    let place_of = |entry: &Entry| (hasher.hash_one(entry.key()) >> (64 - PLACE_BITS)) as u32;
+    let is_its_turn = |entry: &&Entry| (place..next).contains(&place_of(entry));
+    table.iter().filter(is_its_turn).for_each(visit);
     (next < 1 << PLACE_BITS).then_some(next)
 }
 
@@ -240,6 +240,56 @@ mod tests {
         // Whoever reads the cursors as floating-point numbers gets every one of them right.
         let greatest = Position::table(255).cursor(u64::from(u32::MAX));
         assert!(greatest.0 < 1 << 48);
+    }
+
+    /// A key that is exactly where the last step has ended has not come yet.
+    #[test]
+    fn a_step_begins_exactly_at_its_place() {
+        let mut store = store(1, 4, 1_000);
+        for i in 0..1_000_u32 {
+            let key = i.to_be_bytes();
+            let there = Position {
+                table: crate::slot_index(&key, 4),
+                place: (store.hasher.hash_one(key) >> (64 - PLACE_BITS)) as u32,
+            };
+            let cursor = there.cursor(mark_of(&store.hasher));
+            assert!(step(&mut store, cursor).1.contains(&i));
+        }
+    }
+
+    /// Whoever counts keys in this way must not count one twice.
+    #[test]
+    fn a_key_that_stays_comes_once_while_others_come_and_go() {
+        let stay = 500;
+        let mut store = store(1, 4, stay);
+        for come in [true, false, true, false] {
+            let mut others = stay..stay * 20;
+            let mut change = |store: &mut ShardStore, count| {
+                for i in others.by_ref().take(count) {
+                    if come {
+                        put(store, i, ExpireWrite::Clear);
+                    } else {
+                        assert!(store.delete(0, &i.to_be_bytes(), NOW));
+                    }
+                }
+            };
+            let mut seen = Vec::new();
+            let mut cursor = ScanCursor::START;
+            loop {
+                let (next, more) = step(&mut store, cursor);
+                seen.extend(more);
+                if next.is_start() {
+                    break;
+                }
+                cursor = next;
+                change(&mut store, 1_000);
+            }
+            change(&mut store, usize::MAX);
+            seen.sort_unstable();
+            assert!(seen.is_sorted_by(|a, b| a < b), "one has come twice");
+            seen.retain(|&i| i < stay);
+            assert!(seen.into_iter().eq(0..stay));
+        }
     }
 
     #[test]

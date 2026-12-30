@@ -243,9 +243,9 @@ pub(crate) fn count_distinct<'a>(names: impl Iterator<Item = &'a [u8]>) -> i64 {
 }
 
 /// Inline capacity of [`UpperToken`]'s stack buffer. Every real RESP command verb,
-/// subcommand, and option token is far shorter than this (the longest internal token,
-/// `__ICCOUNTKEYSINSLOT`, is 19 bytes), so the inline path covers every hot-path
-/// uppercase; only a pathologically long token (never a real command) spills to the heap.
+/// subcommand, and option token is shorter than this (the longest one, `CANCELSLOTMIGRATIONS`,
+/// has 20 bytes), so the inline path covers every hot-path uppercase; only a pathologically long
+/// token (never a real command) spills to the heap.
 const UPPER_INLINE_CAP: usize = 32;
 
 /// A stack-backed ASCII-uppercased token, the return of [`ascii_upper`].
@@ -561,7 +561,7 @@ mod tests {
             b"set",
             b"HsEt",
             b"WITHSCORES",
-            b"__ICCOUNTKEYSINSLOT",
+            b"CANCELSLOTMIGRATIONS",
             b"Key-With_Digits123",
             b"\x00\x80\xffAbZ",
         ] {

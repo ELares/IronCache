@@ -1307,14 +1307,10 @@ pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
     let cmd = ascii_upper(req.command());
 
     // Defense in depth: only WholeKeyspace commands are fanned out here. Anything else is
-    // a coordinator classification bug; refuse it rather than run it on a wrong path. The three
-    // internal verbs are allow-listed: they are NOT in `spec_of` (so `classify` returns
-    // `AlwaysHome`), but only the coordinator ever sends them: the two #371 slot-scans to the shard
-    // that has the slot, and the #531 `__ICINFOKEYSPACE` of a node-wide INFO to all of them.
-    let is_internal_whole_keyspace = cmd == crate::command_spec::ICCOUNTKEYSINSLOT
-        || cmd == crate::command_spec::ICGETKEYSINSLOT
-        || cmd == crate::command_spec::ICINFOKEYSPACE;
-    if !is_internal_whole_keyspace
+    // a coordinator classification bug; refuse it rather than run it on a wrong path. The internal
+    // `__ICINFOKEYSPACE` of a node-wide INFO (#531) is allow-listed: it is NOT in `spec_of` (so
+    // `classify` returns `AlwaysHome`), but only the coordinator ever sends it.
+    if cmd != crate::command_spec::ICINFOKEYSPACE
         && !matches!(
             crate::route::classify(&cmd),
             crate::route::CommandClass::WholeKeyspace
@@ -1344,28 +1340,6 @@ pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
             };
             cmd_keyspace::cmd_randomkey(store, db, pick, now, req)
         }
-        // #371: CLUSTER COUNTKEYSINSLOT / GETKEYSINSLOT, which the serve loop rewrites into these
-        // internal verbs for the shard that has the slot. `args[1]` is the (pre-validated)
-        // slot; for GET `args[2]` is the count. The slot/count parses are defensive (the serve loop
-        // only routes a validated command here), falling back to an empty answer, never a panic.
-        b"__ICCOUNTKEYSINSLOT" => match whole_keyspace_slot_arg(req) {
-            Some(slot) => {
-                Value::Integer(cmd_keyspace::count_keys_in_slot(store, db, slot, now) as i64)
-            }
-            None => Value::Integer(0),
-        },
-        b"__ICGETKEYSINSLOT" => match whole_keyspace_slot_arg(req) {
-            Some(slot) => {
-                let limit = whole_keyspace_count_arg(req);
-                let keys = cmd_keyspace::keys_in_slot(store, db, slot, limit, now);
-                Value::Array(Some(
-                    keys.into_iter()
-                        .map(|k| Value::bulk(k.into_vec()))
-                        .collect(),
-                ))
-            }
-            None => Value::Array(Some(Vec::new())),
-        },
         // #531: what THIS shard knows for the node-wide INFO `# Keyspace` (see
         // `command_spec::ICINFOKEYSPACE`). `args[1]` is the `databases` count (from the issuing node's
         // config). A missing / malformed count is defensive-zero (an empty array), never a panic; the
@@ -1382,26 +1356,6 @@ pub fn dispatch_remote_whole_keyspace<E: Env, S: Store + Keyspace>(
             "command fanned out cross-shard is not whole-keyspace",
         )),
     }
-}
-
-/// Parse the slot argument (`args[1]`) of an `__ICCOUNTKEYSINSLOT`/`__ICGETKEYSINSLOT` internal
-/// request into an in-range slot, or `None` if absent / not an integer / out of `[0, 16384)`.
-fn whole_keyspace_slot_arg(req: &Request) -> Option<u16> {
-    let raw = req.args.get(1)?;
-    let n: u16 = std::str::from_utf8(raw).ok()?.parse().ok()?;
-    (n < ironcache_protocol::CLUSTER_SLOTS).then_some(n)
-}
-
-/// Parse the count argument (`args[2]`) of an `__ICGETKEYSINSLOT` internal request into a
-/// non-negative limit, or `0` if absent / malformed (an empty result, never a panic).
-fn whole_keyspace_count_arg(req: &Request) -> usize {
-    req.args
-        .get(2)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .and_then(|s| s.parse::<i64>().ok())
-        .filter(|&n| n >= 0)
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0)
 }
 
 /// Parse the `databases` argument (`args[1]`) of an `__ICINFOKEYSPACE` internal request (#531): the

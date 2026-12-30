@@ -258,7 +258,7 @@ pub async fn run_home_only(
 
 /// Run `request`, which is about all the keys of a shard, on `shard`: right here if that is `home`,
 /// else by a hop.
-pub(crate) async fn run_on_shard(
+async fn run_on_shard(
     inbox: &Inbox,
     ctx: &ServerContext,
     request: &Request,
