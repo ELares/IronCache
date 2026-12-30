@@ -319,6 +319,10 @@ impl MetricsState {
             if status.leader_id.is_none() {
                 return Err("raft: no leader recognized");
             }
+            // If its disk is full, it stands still, and does not even notice that it has no leader any more.
+            if raft.is_cut_off() {
+                return Err("raft: no contact with the majority of the cluster");
+            }
             // It hears of nothing that the others decide.
             if status.contradicted_by.is_some() {
                 return Err("raft: the leader contradicts what this node knows to be decided");
@@ -672,7 +676,9 @@ fn serve(listener: std::net::TcpListener, state: MetricsState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two};
+    use crate::test_support::{
+        PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
+    };
     use crate::topology::tests::handle_of;
     use ironcache_observe::ShardCounters;
     use ironcache_server::ServerContext;
@@ -896,6 +902,21 @@ mod tests {
         let map = ctx.cluster.as_deref().unwrap();
         map.fail_over(PRIMARY, REPLICA, None).unwrap();
         assert!(is_ready(), "it is a primary now");
+    }
+
+    /// If the disk with its log is full, it still knows of the leader that it had before.
+    #[test]
+    fn a_node_that_has_lost_contact_is_not_ready() {
+        let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+        let mut state = state_of(&ctx);
+        state.raft.clone_from(&ctx.raft);
+        let get = || String::from_utf8(state.respond("GET", "/readyz")).unwrap();
+        assert!(get().starts_with("HTTP/1.1 200 "));
+        raft.cut_off_for_test(true);
+        let why = "\r\n\r\nnot ready: raft: no contact with the majority of the cluster\n";
+        assert!(get().ends_with(why), "{}", get());
+        raft.cut_off_for_test(false);
+        assert!(get().starts_with("HTTP/1.1 200 "));
     }
 
     #[test]

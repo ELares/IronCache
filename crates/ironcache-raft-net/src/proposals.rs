@@ -34,6 +34,10 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
 /// more steps down, and that ends it, too. This is for one that hears from them, and does not get any further all the same.
 const PROPOSE_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// By then, whoever proposes something has heard what has come of it. Otherwise this node stands still, because its disk is
+/// full ([`FileStorage`](crate::FileStorage)), and nobody waits for that.
+pub(crate) const LONGEST: Duration = PROPOSE_COMMIT_TIMEOUT.saturating_add(Duration::from_secs(1));
+
 /// A proposal of which this node, the leader, has an entry in its log. It is not certain yet whether that counts.
 pub(crate) struct Pending {
     /// The term of the entry.
@@ -91,6 +95,10 @@ where
         now: Monotonic,
         effects: &mut Effects,
     ) {
+        // This node has stood still for so long that nobody waits for it any more ([`LONGEST`]).
+        if ack.is_closed() {
+            return;
+        }
         if self.raft.is_leader() {
             self.propose(payload, Asker::Here(ack), now, effects);
             return;
@@ -376,6 +384,22 @@ mod tests {
 
     fn last(node: &Node) -> u64 {
         node.raft.storage().last_log_index()
+    }
+
+    #[test]
+    fn a_proposal_that_nobody_waits_for_any_more_is_not_made() {
+        on_a_local_set(async || {
+            let mut follower = node(2, 1000);
+            hears(&mut follower, OTHER, heartbeat());
+            for mut node in [leader(1, 1000), follower] {
+                let before = last(&node);
+                let (ack, outcome) = oneshot::channel();
+                drop(outcome);
+                let payload = SOMETHING;
+                assert!(give(&mut node, Event::Propose { payload, ack }).is_empty());
+                assert_eq!((last(&node), node.passed_on.len()), (before, 0));
+            }
+        });
     }
 
     #[test]

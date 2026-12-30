@@ -462,11 +462,18 @@ impl NodeHandle {
     /// Proposes `payload`, and waits until it is certain what has become of it, but not for ever: a few seconds at most.
     /// It makes no difference which node this is. If the leader is another one, it gets the proposal from this one.
     ///
-    /// If the node has stopped, the outcome is [`ProposeOutcome::NotLeader`].
+    /// If the node has stopped, or stands still because its disk is full, the outcome is [`ProposeOutcome::NotLeader`].
     pub async fn propose(&self, payload: EntryPayload) -> ProposeOutcome {
+        self.propose_within(proposals::LONGEST, payload).await
+    }
+
+    async fn propose_within(&self, limit: Duration, payload: EntryPayload) -> ProposeOutcome {
         let (ack, outcome) = oneshot::channel();
         let _ = self.inbox.send(Event::Propose { payload, ack });
-        outcome.await.unwrap_or(ProposeOutcome::NotLeader)
+        let outcome = tokio::time::timeout(limit, outcome).await;
+        outcome.map_or(ProposeOutcome::NotLeader, |said| {
+            said.unwrap_or(ProposeOutcome::NotLeader)
+        })
     }
 
     /// Asks all the others who they are. Whoever waits for the answer gets it after a few seconds, at the latest.
@@ -1896,6 +1903,25 @@ mod tests {
             ..handle
         };
         (node, events)
+    }
+
+    #[test]
+    fn nobody_waits_for_a_node_that_stands_still() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (node, mut events) = a_node(1, None);
+            let limit = Duration::from_millis(20);
+            let outcome = node.propose_within(limit, EntryPayload::Noop).await;
+            assert_eq!(outcome, ProposeOutcome::NotLeader);
+            // When it goes on, it can see that.
+            let Some(Event::Propose { ack, .. }) = events.recv().await else {
+                panic!("nothing has arrived");
+            };
+            assert!(ack.is_closed());
+        });
     }
 
     #[test]

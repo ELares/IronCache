@@ -65,6 +65,7 @@ three fixed routes. Semantics are in `crates/ironcache/src/metrics_http.rs`.
 | `GET /readyz` | `200` `OK` | Load-on-boot is complete for EVERY shard AND (raft mode) a leader is recognized, the node knows the state of the cluster, and has a complete copy of its primary if it is a replica. |
 | `GET /readyz` | `503` `not ready: load-on-boot incomplete` | At least one shard has not finished restoring its snapshot. |
 | `GET /readyz` | `503` `not ready: raft: no leader recognized` | Raft mode: the node has not yet joined a formed cluster / an election is unresolved. |
+| `GET /readyz` | `503` `not ready: raft: no contact with the majority of the cluster` | Raft mode: it still knows of a leader, but has heard from nobody for seconds. Mostly the disk with the cluster's log is full: see [below](#full-disk-save-failure). |
 | `GET /readyz` | `503` `not ready: raft: the state of the cluster is not known yet` | Raft mode: there is a leader, but this node has not heard from it yet which slots it has. Until then it refuses every key. This only takes a moment after a start. |
 | `GET /readyz` | `503` `not ready: replication: asking the replicas for newer data` | Raft mode: this primary was started again, and one of its replicas may have more than it has loaded. It refuses every key until that is clear. This only takes a moment if all its replicas answer. If one does not, it takes `failover_timeout_secs`, but 10 seconds at most. |
 | `GET /readyz` | `503` `not ready: replication: this replica does not have everything from its primary yet` | Raft mode: until then it can neither serve anybody nor take the place of its primary. See [below](#a-readyz-stuck-at-not-ready-replication-this-replica-does-not-have-everything-from-its-primary-yet). |
@@ -610,6 +611,12 @@ indexed below with the file that emits them. Message text is verbatim.
   upgrade from 0.1.0.
 - ERROR `raft: two servers run with the id of this node. ...` (fields `node`, `one`, `other`) -> the cluster is in danger. Stop
   one of them at once: [Two servers with one id](#two-servers-with-one-id).
+- WARN `raft: the disk with the cluster's log is full. The log uses the 1 MB now that was kept for it. ...` / WARN `raft: no
+  room can be kept for the cluster's log, ...` (fields `path`, `why`) -> the node goes on as before, but not for ever: make
+  room ([Full-disk SAVE failure](#full-disk-save-failure)).
+- ERROR `raft: the disk with the cluster's log is full, so this node can't take part in the cluster until there is room
+  again` (field `path`), once a minute, and later INFO `raft: there is room for the cluster's log again` -> the same, but
+  now the others can't reach this node.
 - WARN `raft: from now on this node is the only member of a new cluster, as somebody has told it to go on without the
   others` (field `cluster`: its new number) -> the node got a `CLUSTER RECOVER`
   ([Lost raft quorum](#lost-raft-quorum-no-leader), step 7). If the others were not gone after all, there are two clusters
@@ -1155,6 +1162,13 @@ Symptom: `SAVE` answers with an error, the log says `A SAVE HAS FAILED` with the
    save until the next good one. The chart has the alert `IronCacheSaveFailed`.
 5. `/readyz` stays `200`. The server still has all the data, and a full volume often hits all
    nodes at the same time: taking them out of service would make an outage of it.
+6. With `cluster_mode = "raft"`, the cluster's log is on the same volume, and a node writes to it at
+   every election and every change of the cluster. For that it keeps 1 MB free, in
+   `ironcache-raft-<port>.log.reserve`. Its log says when it begins to use this: from then on, there
+   is not much time left. If this is used up, too, the node waits, the others can't reach it, and
+   its `/readyz` says `503`. A primary with replicas stops then after some seconds, and one of them
+   takes its place, if it has room itself. The node does not end, and keeps what it has in memory.
+   As soon as there is room, it goes on by itself.
 
 ---
 

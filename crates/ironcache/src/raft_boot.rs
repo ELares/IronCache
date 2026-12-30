@@ -85,8 +85,12 @@ fn open_log(data_dir: Option<&Path>, port: u16, me: NodeId) -> Result<FileStorag
             FileStorage::rename(&was, &path).map_err(|why| no_good(&was, why))?;
         }
     }
-    let log = FileStorage::open(&path).map_err(|why| no_good(&path, why))?;
+    let mut log = FileStorage::open(&path).map_err(|why| no_good(&path, why))?;
     check_owner(log.owner(), me, &path)?;
+    // The folder for temporary files belongs to everybody.
+    if data_dir.is_some() {
+        log.keep_room();
+    }
     Ok(log)
 }
 
@@ -855,6 +859,9 @@ mod tests {
             assert_eq!(term_in(Some(&dir), port), Ok(5));
         }
         assert!(!path("17001.log").exists() && !path("17003.log").exists());
+        // So does the room that is kept for it.
+        let has_room = |port| path(&format!("{port}.log.reserve")).exists();
+        assert!(has_room("17004") && !has_room("17003"));
 
         // As long as there is one with the right name, no other one counts.
         write("17001", 4);
@@ -902,6 +909,8 @@ mod tests {
         std::fs::write(&of_another, "the log of another one").unwrap();
         assert_eq!(term_in(None, port), Ok(0));
         assert!(of_another.exists());
+        let its_own = raft_log_path(None, port).with_extension("log.reserve");
+        assert!(!its_own.exists(), "nobody keeps room in there");
         for file in [raft_log_path(None, port), of_another] {
             std::fs::remove_file(file).unwrap();
         }
