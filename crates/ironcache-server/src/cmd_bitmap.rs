@@ -53,8 +53,9 @@
 //! follow-up. The logical type is ALWAYS `DataType::String` (a bitmap is the string
 //! type), so the divergence is purely the embstr-vs-raw internal-representation name.
 
+use crate::bits::{self, Operation};
 use crate::cmd_keyspace::remove_key;
-use crate::cmd_util::{UpperToken, ascii_upper};
+use crate::cmd_util::{ascii_upper, clamp_range, is_backwards};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, parse_i64};
@@ -89,10 +90,11 @@ fn bit_offset_ceiling(max_bulk_len: usize) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// The bit-manipulation helper (get/set a bit MSB-first, popcount over byte/bit
-// ranges, bitpos scan, the BITFIELD signed/unsigned field engine). Pure, panic-free,
-// and unit-tested below. Bit 0 is the MOST SIGNIFICANT bit of byte 0 (big-endian
-// within each byte), matching Redis [redis-setbit-zerofill-growth-bigendian].
+// The bit-manipulation helper (get/set a bit MSB-first, the BITFIELD signed/unsigned
+// field engine). Pure, panic-free, and unit-tested below. Bit 0 is the MOST
+// SIGNIFICANT bit of byte 0 (big-endian within each byte), matching Redis
+// [redis-setbit-zerofill-growth-bigendian]. What goes through many bits is in
+// `bits.rs`.
 // ---------------------------------------------------------------------------
 
 /// The bit at absolute `offset` in `data` (MSB-first within each byte). Returns `0`
@@ -127,61 +129,6 @@ fn set_bit(data: &mut Vec<u8>, offset: u64, value: u8) -> u8 {
         data[byte] |= mask;
     }
     old
-}
-
-/// Count the set bits in the byte slice (whole-string BITCOUNT). A simple per-byte
-/// popcount; the byte/bit-range variants narrow the slice first.
-fn popcount(data: &[u8]) -> u64 {
-    data.iter().map(|b| u64::from(b.count_ones())).sum()
-}
-
-/// Count the set bits in the inclusive BIT range `[start_bit, end_bit]` of `data`
-/// (BITCOUNT ... BIT). Both bounds are already normalized to in-range bit indices
-/// with `start_bit <= end_bit`; an empty/inverted range is handled by the caller.
-fn popcount_bit_range(data: &[u8], start_bit: u64, end_bit: u64) -> u64 {
-    let mut count = 0u64;
-    // Walk whole bytes where possible; the partial first/last bytes are scanned bit
-    // by bit. (A #8 follow-up could mask the edge bytes and popcount the middle in
-    // one pass; the per-bit edge scan is correct and simple for v1.)
-    let mut bit = start_bit;
-    while bit <= end_bit {
-        // If `bit` is byte-aligned (low 3 bits zero) and the whole byte is inside the
-        // range, popcount it directly; otherwise scan the edge byte bit by bit.
-        if bit.trailing_zeros() >= 3 && bit + 7 <= end_bit {
-            let byte = (bit >> 3) as usize;
-            count += u64::from(data[byte].count_ones());
-            bit += 8;
-        } else {
-            count += u64::from(get_bit(data, bit));
-            bit += 1;
-        }
-    }
-    count
-}
-
-/// The position of the first `bit` (0 or 1) in `data` over the inclusive BIT range
-/// `[start_bit, end_bit]`, or `None` if not found in that range. Both bounds are
-/// in-range with `start_bit <= end_bit`.
-fn bitpos_in_range(data: &[u8], target: u8, start_bit: u64, end_bit: u64) -> Option<u64> {
-    let mut bit = start_bit;
-    while bit <= end_bit {
-        // Whole-byte fast skip: when scanning for a 1, skip an all-0 aligned byte;
-        // when scanning for a 0, skip an all-1 (0xFF) aligned byte. `bit` is byte
-        // -aligned when its low 3 bits are zero.
-        if bit.trailing_zeros() >= 3 && bit + 7 <= end_bit {
-            let byte = (bit >> 3) as usize;
-            let b = data[byte];
-            if (target == 1 && b == 0x00) || (target == 0 && b == 0xFF) {
-                bit += 8;
-                continue;
-            }
-        }
-        if get_bit(data, bit) == target {
-            return Some(bit);
-        }
-        bit += 1;
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -299,19 +246,14 @@ fn parse_bit_offset(arg: &[u8], ceiling: u64) -> Option<u64> {
 /// (Redis 7), negative-from-end and INCLUSIVE. A missing key is 0. WRONGTYPE on a
 /// non-string. Read-only (via `read`).
 pub fn cmd_bitcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    // BITCOUNT key | BITCOUNT key start end | BITCOUNT key start end BYTE|BIT. Below the
-    // minimum arity (no key) is the generic wrong-arity error, NOT a syntax error (Redis
-    // arity -2); the malformed-but-arity-ok forms (e.g. one range bound) fall through to
-    // syntax_error.
+    // Below the minimum arity (no key) is the generic wrong-arity error, NOT a syntax error (Redis
+    // arity -2).
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("bitcount"));
     }
-    if req.args.len() != 2 && req.args.len() != 4 && req.args.len() != 5 {
-        return Value::error(ErrorReply::syntax_error());
-    }
     // Parse the optional [start end [BYTE|BIT]] tail BEFORE the lookup so a malformed
     // range is a syntax/not-integer error regardless of the key (matching Redis).
-    let range = match parse_count_range(req) {
+    let range = match parse_count_range(&req.args[2..]) {
         Ok(r) => r,
         Err(e) => return Value::error(e),
     };
@@ -320,28 +262,14 @@ pub fn cmd_bitcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Req
         Some(_) => return Value::error(ErrorReply::wrong_type()),
         None => return Value::Integer(0),
     };
-    match range {
-        None => Value::Integer(popcount(data) as i64),
-        Some((start, end, unit)) => {
-            let total_bits = (data.len() as u64) * 8;
-            let (lo, hi) = match unit {
-                RangeUnit::Byte => {
-                    // Resolve byte indices, then convert to a bit range.
-                    let Some((bs, be)) = resolve_range(start, end, data.len() as u64) else {
-                        return Value::Integer(0);
-                    };
-                    (bs * 8, be * 8 + 7)
-                }
-                RangeUnit::Bit => {
-                    let Some((bs, be)) = resolve_range(start, end, total_bits) else {
-                        return Value::Integer(0);
-                    };
-                    (bs, be)
-                }
-            };
-            Value::Integer(popcount_bit_range(data, lo, hi) as i64)
-        }
-    }
+    let count = match range {
+        None => bits::count(data),
+        Some((start, end, unit)) => match unit.bits_of(data, start, end) {
+            Some((first, last)) if !is_backwards(start, end) => bits::count_in(data, first, last),
+            _ => 0,
+        },
+    };
+    Value::Integer(count as i64)
 }
 
 /// The BYTE/BIT range unit for BITCOUNT/BITPOS (Redis 7).
@@ -353,57 +281,43 @@ enum RangeUnit {
     Bit,
 }
 
-/// Parse the BITCOUNT `[start end [BYTE|BIT]]` tail. Returns `Ok(None)` for the
-/// no-range form, `Ok(Some((start, end, unit)))` for a range, or an error (syntax for
-/// a bad unit keyword, not-an-integer for a non-integer bound).
-fn parse_count_range(req: &Request) -> Result<Option<(i64, i64, RangeUnit)>, ErrorReply> {
-    if req.args.len() == 2 {
-        return Ok(None);
-    }
-    let Some(start) = parse_i64(&req.args[2]) else {
-        return Err(ErrorReply::not_an_integer());
-    };
-    let Some(end) = parse_i64(&req.args[3]) else {
-        return Err(ErrorReply::not_an_integer());
-    };
-    let unit = if req.args.len() == 5 {
-        match ascii_upper(&req.args[4]).as_slice() {
-            b"BYTE" => RangeUnit::Byte,
-            b"BIT" => RangeUnit::Bit,
-            _ => return Err(ErrorReply::syntax_error()),
+impl RangeUnit {
+    fn parse(word: Option<&Bytes>) -> Result<Self, ErrorReply> {
+        match word.map(|word| ascii_upper(word)) {
+            None => Ok(RangeUnit::Byte),
+            Some(word) if word.as_slice() == b"BYTE" => Ok(RangeUnit::Byte),
+            Some(word) if word.as_slice() == b"BIT" => Ok(RangeUnit::Bit),
+            Some(_) => Err(ErrorReply::syntax_error()),
         }
-    } else {
-        RangeUnit::Byte
-    };
-    Ok(Some((start, end, unit)))
+    }
+
+    /// The first and the last bit of `data` that `start` and `end` mean, if any.
+    fn bits_of(self, data: &[u8], start: i64, end: i64) -> Option<(usize, usize)> {
+        match self {
+            RangeUnit::Byte => {
+                let (first, last) = clamp_range(start, end, data.len())?;
+                Some((first * 8, last * 8 + 7))
+            }
+            RangeUnit::Bit => clamp_range(start, end, data.len() * 8),
+        }
+    }
 }
 
-/// Normalize a signed inclusive Redis `[start, end]` range against `len` units (bytes
-/// or bits) into an inclusive in-range `(lo, hi)` pair, or `None` if the range is
-/// empty/inverted or `len` is 0. Negative indices count from the end; bounds are
-/// clamped to `[0, len-1]` (Redis BITCOUNT/BITPOS range normalization).
-fn resolve_range(start: i64, end: i64, len: u64) -> Option<(u64, u64)> {
-    if len == 0 {
-        return None;
-    }
-    let len_i = len as i64;
-    let mut s = if start < 0 { start + len_i } else { start };
-    let mut e = if end < 0 { end + len_i } else { end };
-    if s < 0 {
-        s = 0;
-    }
-    if e < 0 {
-        // After adjusting, an end still below 0 means the range is entirely before the
-        // start of the string -> empty.
-        return None;
-    }
-    if e >= len_i {
-        e = len_i - 1;
-    }
-    if s > e || s >= len_i {
-        return None;
-    }
-    Some((s as u64, e as u64))
+/// One of the numbers of a range.
+fn parse_place(word: &[u8]) -> Result<i64, ErrorReply> {
+    parse_i64(word).ok_or_else(ErrorReply::not_an_integer)
+}
+
+/// Parse what comes after the key of `BITCOUNT`: `[start end [BYTE|BIT]]`.
+fn parse_count_range(words: &[Bytes]) -> Result<Option<(i64, i64, RangeUnit)>, ErrorReply> {
+    let (start, end, unit) = match words {
+        [] => return Ok(None),
+        [start, end] => (start, end, None),
+        [start, end, unit] => (start, end, Some(unit)),
+        _ => return Err(ErrorReply::syntax_error()),
+    };
+    let (start, end) = (parse_place(start)?, parse_place(end)?);
+    Ok(Some((start, end, RangeUnit::parse(unit)?)))
 }
 
 // ---------------------------------------------------------------------------
@@ -417,105 +331,63 @@ fn resolve_range(start: i64, end: i64, len: u64) -> Option<(u64, u64)> {
 /// search to the stored bits. A missing key: bit 0 -> 0, bit 1 -> -1. WRONGTYPE on a
 /// non-string. Read-only (via `read`).
 pub fn cmd_bitpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    // BITPOS key bit | + start | + start end | + start end BYTE|BIT. Below the minimum
-    // arity (no bit argument) is the generic wrong-arity error, NOT a syntax error
-    // (Redis arity -3); the malformed-but-arity-ok forms fall through to syntax_error.
+    // Below the minimum arity (no bit argument) is the generic wrong-arity error, NOT a syntax
+    // error (Redis arity -3).
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("bitpos"));
     }
-    if req.args.len() > 6 {
-        return Value::error(ErrorReply::syntax_error());
-    }
-    // The bit argument is parsed as an integer first (a non-integer / leading-zero form
-    // is the generic not-an-integer error); a parsed-but-not-0/1 value (e.g. 2, -1) is
-    // the dedicated "The bit argument must be 1 or 0." error (note the trailing period).
-    let target: u8 = match parse_i64(&req.args[2]) {
-        Some(0) => 0,
-        Some(1) => 1,
-        Some(_) => return Value::error(ErrorReply::bitpos_bit_arg()),
-        None => return Value::error(ErrorReply::not_an_integer()),
-    };
-    // Parse the optional [start [end [BYTE|BIT]]] tail before the lookup.
-    let start_arg = if req.args.len() >= 4 {
-        match parse_i64(&req.args[3]) {
-            Some(n) => Some(n),
-            None => return Value::error(ErrorReply::not_an_integer()),
-        }
-    } else {
-        None
-    };
-    let end_arg = if req.args.len() >= 5 {
-        match parse_i64(&req.args[4]) {
-            Some(n) => Some(n),
-            None => return Value::error(ErrorReply::not_an_integer()),
-        }
-    } else {
-        None
-    };
-    let unit = if req.args.len() == 6 {
-        match ascii_upper(&req.args[5]).as_slice() {
-            b"BYTE" => RangeUnit::Byte,
-            b"BIT" => RangeUnit::Bit,
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    } else {
-        RangeUnit::Byte
+    // Parse everything before the lookup.
+    let (target, start_arg, end_arg, unit) = match parse_bitpos(&req.args[2..]) {
+        Ok(parsed) => parsed,
+        Err(error) => return Value::error(error),
     };
 
     let data = match store.read(db, &req.args[1], now) {
         Some(v) if v.data_type() == DataType::String => v.as_bytes(),
         Some(_) => return Value::error(ErrorReply::wrong_type()),
-        // A missing key is an empty string: searching for 0 -> 0, for 1 -> -1
-        // (Redis: BITPOS on a non-existent key behaves like an empty string).
+        // A missing key is a string of zeros without an end: searching for 0 -> 0, for 1 -> -1.
         None => return Value::Integer(if target == 0 { 0 } else { -1 }),
     };
 
     Value::Integer(bitpos(data, target, start_arg, end_arg, unit))
 }
 
+/// Parse what comes after the key of `BITPOS`: `bit [start [end [BYTE|BIT]]]`. If several of them are wrong,
+/// Redis names the bit first, then `start`, the unit, and `end`.
+fn parse_bitpos(words: &[Bytes]) -> Result<(u8, Option<i64>, Option<i64>, RangeUnit), ErrorReply> {
+    let target = match parse_place(&words[0])? {
+        0 => 0,
+        1 => 1,
+        _ => return Err(ErrorReply::bitpos_bit_arg()),
+    };
+    let (start, end, unit) = match &words[1..] {
+        [] => (None, None, None),
+        [start] => (Some(start), None, None),
+        [start, end] => (Some(start), Some(end), None),
+        [start, end, unit] => (Some(start), Some(end), Some(unit)),
+        _ => return Err(ErrorReply::syntax_error()),
+    };
+    let start = start.map(|start| parse_place(start)).transpose()?;
+    let unit = RangeUnit::parse(unit)?;
+    let end = end.map(|end| parse_place(end)).transpose()?;
+    Ok((target, start, end, unit))
+}
+
 /// The BITPOS core, factored out for unit testing. `start`/`end` are the optional raw
 /// signed range bounds; `unit` selects BYTE vs BIT indexing. Implements the Redis edge
 /// rules exactly (see [`cmd_bitpos`]).
 fn bitpos(data: &[u8], target: u8, start: Option<i64>, end: Option<i64>, unit: RangeUnit) -> i64 {
-    let total_bits = (data.len() as u64) * 8;
-    if data.is_empty() {
-        // An empty string: 0 is found at position 0 (the implicit trailing zero) only
-        // when no explicit end bounds it; 1 is never found.
-        return if target == 0 && end.is_none() { 0 } else { -1 };
-    }
-    // The default range is the whole string (start 0, end = last unit). Resolve the
-    // explicit bounds into an inclusive bit range.
-    let (lo, hi) = match unit {
-        RangeUnit::Byte => {
-            let s = start.unwrap_or(0);
-            let e = end.unwrap_or((data.len() as i64) - 1);
-            match resolve_range(s, e, data.len() as u64) {
-                Some((bs, be)) => (bs * 8, be * 8 + 7),
-                None => return -1,
-            }
-        }
-        RangeUnit::Bit => {
-            let s = start.unwrap_or(0);
-            let e = end.unwrap_or((total_bits as i64) - 1);
-            match resolve_range(s, e, total_bits) {
-                Some((bs, be)) => (bs, be),
-                None => return -1,
-            }
-        }
+    let range = unit.bits_of(data, start.unwrap_or(0), end.unwrap_or(-1));
+    let Some((first, last)) = range else {
+        // There is no bit at all, neither a 0 nor a 1. An empty string is no exception.
+        return -1;
     };
-    match bitpos_in_range(data, target, lo, hi) {
-        Some(pos) => pos as i64,
-        None => {
-            // Not found in the range. The Redis special case: when searching for a 0
-            // and NO explicit end was given, the bit just PAST the string counts as 0
-            // (the implicit trailing zero), so return the first bit past the end.
-            // With an explicit end the search is bounded and returns -1.
-            if target == 0 && end.is_none() {
-                total_bits as i64
-            } else {
-                -1
-            }
-        }
+    match bits::find(data, target == 1, first, last) {
+        Some(at) => at as i64,
+        // The Redis special case: when searching for a 0 and NO explicit end was given, the bit
+        // just PAST the string counts as 0 (the implicit trailing zero).
+        None if target == 0 && end.is_none() => (data.len() * 8) as i64,
+        None => -1,
     }
 }
 
@@ -523,24 +395,25 @@ fn bitpos(data: &[u8], target: u8, start: Option<i64>, end: Option<i64>, unit: R
 // BITOP.
 // ---------------------------------------------------------------------------
 
-/// Parse `BITOP op dest src [src ...]`: the operator, in upper case. Mirrors Redis 8.2 `bitopCommand`: an
-/// unknown op is a syntax error; NOT takes exactly one source; DIFF/DIFF1/ANDOR take at least two;
-/// AND/OR/XOR/ONE take one or more.
-pub fn parse_bitop(req: &Request) -> Result<UpperToken, ErrorReply> {
-    let [_, op, _, sources @ ..] = req.args.as_slice() else {
+/// Parse `BITOP op dest src [src ...]`: what to do. Mirrors Redis 8.2 `bitopCommand`: an unknown op is a
+/// syntax error; NOT takes exactly one source; DIFF/DIFF1/ANDOR take at least two; AND/OR/XOR/ONE take one or
+/// more.
+pub fn parse_bitop(req: &Request) -> Result<Operation, ErrorReply> {
+    let [_, name, _, sources @ ..] = req.args.as_slice() else {
         return Err(ErrorReply::wrong_arity("bitop"));
     };
     if sources.is_empty() {
         return Err(ErrorReply::wrong_arity("bitop"));
     }
-    let op = ascii_upper(op);
-    match op.as_slice() {
-        b"NOT" if sources.len() != 1 => Err(ErrorReply::bitop_not_single_source()),
-        name @ (b"DIFF" | b"DIFF1" | b"ANDOR") if sources.len() < 2 => Err(
-            ErrorReply::bitop_min_two_sources(&String::from_utf8_lossy(name)),
-        ),
-        b"AND" | b"OR" | b"XOR" | b"ONE" | b"NOT" | b"DIFF" | b"DIFF1" | b"ANDOR" => Ok(op),
-        _ => Err(ErrorReply::syntax_error()),
+    let name = ascii_upper(name);
+    let operation = Operation::named(name.as_slice()).ok_or_else(ErrorReply::syntax_error)?;
+    match operation {
+        Operation::Not if sources.len() != 1 => Err(ErrorReply::bitop_not_single_source()),
+        Operation::Diff | Operation::Diff1 | Operation::AndOr if sources.len() < 2 => {
+            let name = String::from_utf8_lossy(name.as_slice());
+            Err(ErrorReply::bitop_min_two_sources(&name))
+        }
+        _ => Ok(operation),
     }
 }
 
@@ -551,8 +424,8 @@ pub fn parse_bitop(req: &Request) -> Result<UpperToken, ErrorReply> {
 /// two; AND/OR/XOR/ONE take one or more. WRONGTYPE if any source is a non-string. `denyoom` (it
 /// materializes a value at the destination).
 pub fn cmd_bitop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    let op = match parse_bitop(req) {
-        Ok(op) => op,
+    let operation = match parse_bitop(req) {
+        Ok(operation) => operation,
         Err(error) => return Value::error(error),
     };
     // A key that does not exist is an empty string. Anything but a string is an error, and then nothing is
@@ -564,7 +437,7 @@ pub fn cmd_bitop<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
         None => Ok(&b""[..]),
     });
     let result = match sources.collect::<Result<Vec<&[u8]>, ErrorReply>>() {
-        Ok(sources) => bitop_compute(op.as_slice(), &sources),
+        Ok(sources) => bits::combine(operation, &sources),
         Err(error) => return Value::error(error),
     };
     store_bits(store, db, now, &req.args[2], result)
@@ -596,96 +469,6 @@ pub fn store_bits<S: Store>(
         });
     }
     Value::Integer(len)
-}
-
-/// Compute the BITOP result bytes over `sources` (a missing key is an empty one). The
-/// result length equals the LONGEST source (shorter sources
-/// zero-padded); NOT inverts the single source to an equal-length result. The Redis 8.2
-/// set-algebra ops combine the FIRST source against the disjunction (bitwise OR) of the
-/// rest: DIFF = `first & !disjunction`, DIFF1 = `!first & disjunction`, ANDOR =
-/// `first & disjunction`, and ONE keeps a bit set only where it appears in exactly one
-/// source. The coordinator uses this too, when the keys are on several shards.
-///
-/// Complexity: O(L * k) for a result of length L over k sources, optimal because every op
-/// must read each source bit at least once; working memory is the O(L) output buffer alone
-/// (no per-source scratch). This matches Redis's `bitopCommand` cost. The operator is decoded
-/// ONCE into an enum so the per-byte hot loop branches on a cheap discriminant rather than
-/// re-comparing the op byte-slice for every byte. (A word-at-a-time SIMD pass is the next
-/// lever and is tracked with the other bit-kernel SIMD work, not here.)
-#[must_use]
-pub fn bitop_compute(op: &[u8], sources: &[&[u8]]) -> Vec<u8> {
-    #[derive(Clone, Copy)]
-    enum Op {
-        And,
-        Or,
-        Xor,
-        Not,
-        Diff,
-        Diff1,
-        AndOr,
-        One,
-    }
-    let op = match op {
-        b"AND" => Op::And,
-        b"OR" => Op::Or,
-        b"XOR" => Op::Xor,
-        b"NOT" => Op::Not,
-        b"DIFF" => Op::Diff,
-        b"DIFF1" => Op::Diff1,
-        b"ANDOR" => Op::AndOr,
-        b"ONE" => Op::One,
-        // Unreachable: callers get the op from `parse_bitop`. An empty result
-        // is the safe no-panic default (it deletes the dest, like an empty combine).
-        _ => return Vec::new(),
-    };
-    if let Op::Not = op {
-        // NOT: exactly one source (the caller enforced arity); invert every byte.
-        let src = sources.first().copied().unwrap_or_default();
-        return src.iter().map(|b| !b).collect();
-    }
-    let max_len = sources.iter().map(|source| source.len()).max().unwrap_or(0);
-    if max_len == 0 {
-        return Vec::new();
-    }
-    // `byte_at(s, i)` reads source `s`'s byte `i`, zero-padding past its end.
-    let byte_at = |s: &[&[u8]], idx: usize, i: usize| s[idx].get(i).copied().unwrap_or(0);
-    let mut out = vec![0u8; max_len];
-    for (i, byte) in out.iter_mut().enumerate() {
-        // The first source seeds the byte; the rest fold in. Each source byte is read once.
-        let first = sources.first().and_then(|s| s.get(i)).copied().unwrap_or(0);
-        *byte = match op {
-            Op::And => (1..sources.len()).fold(first, |acc, k| acc & byte_at(sources, k, i)),
-            Op::Or => (1..sources.len()).fold(first, |acc, k| acc | byte_at(sources, k, i)),
-            Op::Xor => (1..sources.len()).fold(first, |acc, k| acc ^ byte_at(sources, k, i)),
-            // DIFF/DIFF1/ANDOR combine `first` against the disjunction (OR) of sources[1..].
-            Op::Diff | Op::Diff1 | Op::AndOr => {
-                let disjunction =
-                    (1..sources.len()).fold(0u8, |acc, k| acc | byte_at(sources, k, i));
-                match op {
-                    Op::Diff => first & !disjunction,
-                    Op::Diff1 => !first & disjunction,
-                    _ => first & disjunction, // ANDOR (the only remaining arm)
-                }
-            }
-            // ONE: a bit survives only where it is set in EXACTLY one source. `common`
-            // accumulates bits already seen in two or more sources; `output` carries the
-            // seen-once bits and is cleared wherever a bit becomes common.
-            Op::One => {
-                let mut output = first;
-                let mut common = 0u8;
-                for k in 1..sources.len() {
-                    let b = byte_at(sources, k, i);
-                    common |= output & b;
-                    output ^= b;
-                    output &= !common;
-                }
-                output
-            }
-            // Unreachable: NOT is handled above before the per-byte loop.
-            Op::Not => first,
-        };
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1253,25 +1036,6 @@ mod tests {
         // Clearing a bit returns its old value and zeroes it.
         assert_eq!(set_bit(&mut buf, 100, 0), 1);
         assert_eq!(get_bit(&buf, 100), 0);
-    }
-
-    // ---- Bit helper: popcount over byte AND bit ranges. ----
-
-    #[test]
-    fn popcount_whole_and_ranges() {
-        // 0xFF 0x0F: 8 + 4 = 12 set bits.
-        let data = [0xFFu8, 0x0F];
-        assert_eq!(popcount(&data), 12);
-        // BIT range covering only the first byte (bits 0..=7) -> 8.
-        assert_eq!(popcount_bit_range(&data, 0, 7), 8);
-        // BIT range bits 8..=15 (second byte 0x0F) -> 4.
-        assert_eq!(popcount_bit_range(&data, 8, 15), 4);
-        // BIT range straddling a byte boundary: bits 4..=11.
-        // byte0 0xFF bits 4..7 = 4 set; byte1 0x0F bits 8..11 = 0 set (high nibble) -> 4.
-        assert_eq!(popcount_bit_range(&data, 4, 11), 4);
-        // A single bit range.
-        assert_eq!(popcount_bit_range(&data, 0, 0), 1);
-        assert_eq!(popcount_bit_range(&data, 15, 15), 1);
     }
 
     // ---- Bit helper: bitpos incl. all-1s-find-0 and not-found edges. ----
@@ -1843,9 +1607,9 @@ mod tests {
         let mut s = test_store();
         store_string(&mut s, b"a", &[0b1110_0000]);
         store_string(&mut s, b"b", &[0b0011_0000]);
-        store_string(&mut s, b"c", &[0b0000_1000]);
-        // Per bit: bit7 (a only), bit6 (a only), bit5 (a+b -> dropped), bit4 (b only),
-        // bit3 (c only). Result = 1101_1000 = 0xD8.
+        store_string(&mut s, b"c", &[0b0010_1000]);
+        // Per bit: bit7 (a only), bit6 (a only), bit5 (all three -> dropped, while XOR would
+        // keep it), bit4 (b only), bit3 (c only). Result = 1101_1000 = 0xD8.
         cmd_bitop(
             &mut s,
             0,

@@ -53,8 +53,14 @@ in the kvobj (#111); the bit commands are a view over the existing string bytes.
 - BITPOS edge rules follow Redis: searching for a 1 in an all-0 string returns
   -1; searching for a 0 with no explicit end on an all-1 string returns the bit
   just past the end (the implicit trailing zero), whereas an explicit end bounds
-  the search to the stored bits [redis-bitcount-bitpos-byte-bit-range-7-0]. These
-  asymmetric cases are pinned to the oracle (#97).
+  the search to the stored bits [redis-bitcount-bitpos-byte-bit-range-7-0]. An
+  empty string has no bit at all, so both searches return -1; for a missing key,
+  a 0 is found at 0. These asymmetric cases are pinned to the oracle (#97).
+- A start or an end that is still negative after the length was added is 0, so
+  `BITCOUNT key 0 -100` counts the first byte of a short string. GETRANGE reads
+  its range in the same way. If both are negative and the start is after the end,
+  BITCOUNT and GETRANGE find nothing, whatever the length is; BITPOS has no such
+  rule.
 
 ### BITOP allocation and result length
 
@@ -65,6 +71,10 @@ in the kvobj (#111); the bit commands are a view over the existing string bytes.
 - The destination is allocated once at the known result length (a single
   out-of-line buffer if it exceeds the inline threshold, #112) and overwritten;
   an empty/missing source contributes all-zero bytes of the padded length.
+- The result is made in blocks of 4 KB, for one source after the other, so that
+  each of them stays in the nearest cache. BITCOUNT, BITPOS and BITOP all go many
+  bytes at a time (`crates/ironcache-server/src/bits.rs`): the compiler uses the
+  vector registers for their loops.
 
 ### BITFIELD widths and overflow modes
 
@@ -105,8 +115,8 @@ in the kvobj (#111); the bit commands are a view over the existing string bytes.
 
 - Whether SETBIT and BITFIELD should change the stored bytes in place instead of
   a copy of them (see "Compression interaction"), measured on the harness (#8).
-- Whether BITOP should go through its sources in blocks. If they are on several
-  shards, those send them as a whole at the moment (COORDINATOR.md).
+- Whether a BITOP should also get its sources in blocks if they are on several
+  shards. Those send them as a whole at the moment (COORDINATOR.md).
 
 ## Acceptance and test hooks
 

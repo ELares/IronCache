@@ -15,6 +15,7 @@
 
 pub mod acl;
 pub mod admission;
+pub mod bits;
 pub mod cmd_acl;
 pub mod cmd_bitmap;
 pub mod cmd_block;

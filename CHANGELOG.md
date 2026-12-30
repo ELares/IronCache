@@ -277,6 +277,9 @@ these three:
   that leaves the key alone, as in Redis. `SET`, `GETEX`, `MSETEX`, `HSETEX`, the `EXPIRE` family
   and the commands for the time to live of hash fields accept and refuse the same options as Redis,
   with the same errors: `HSETEX` takes them in any order, for example, and an option may come again.
+- `BITCOUNT` and `BITPOS` found nothing if the end of the range was before the beginning of the string
+  (`BITCOUNT key 0 -100`). It means the first byte then, as in Redis. `BITPOS key 0` of an empty string
+  is -1 instead of 0, and `GETRANGE key -1 -5` of a string with one byte is empty.
 - `MGET`, `HMGET`, `HGETEX`, `COMMAND INFO`, `CLIENT LIST`, and `SRANDMEMBER`, `HRANDFIELD` and
   `ZRANDMEMBER` with a negative count return an error if their reply would be longer than
   `output-buffer-limit` allows. All of it was in memory first, and then the connection was closed.
@@ -311,7 +314,9 @@ these three:
   `ZINTER` 330 and now 0.07. A key on another shard is sent once, however often the command names it.
   The same goes for `BITOP`, `PFCOUNT` and `PFMERGE`.
 - `BITCOUNT`, `BITPOS`, `BITFIELD_RO` and a `BITFIELD` that only reads do not copy the string any more,
-  and neither does `BITOP` if all keys are on one shard.
+  and neither does `BITOP` if all keys are on one shard. The first two and `BITOP` go many bytes at a
+  time: with 8 MB, `BITCOUNT` took 4.1 ms and now takes 0.3, `BITPOS` took 8.6 and now takes 0.4, and
+  `BITOP AND` of two strings took 17 and now takes 2.7.
 - `RENAME` and `MOVE` take the value along instead of copying it (between two shards it is still
   copied).
 - An `HSET` with 100,000 new fields took 41 seconds, and now takes well under one. `SADD` and `ZADD`
