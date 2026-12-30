@@ -23,7 +23,7 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_store::ShardStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 // `Rc` / `RefCell` are used only by the `serve_tests.rs` unit tests (via
 // `use super::*`) now that the serve loops + router moved out of this file (#625), so their imports
 // are `#[cfg(test)]`.
@@ -360,12 +360,49 @@ pub struct BootHandles {
     pub ctx: ServerContext,
     /// Whether new connections are welcome.
     pub accept_gate: AcceptGate,
+    /// What has to happen before this server is ready.
+    pub opening: Opening,
     /// `Some` if this process takes over from another one. It does not serve before that has happened.
     pub arrival: Option<Arc<Arrival>>,
     /// The hot TLS cert-reload handle (#563), `Some` only when `tls = on`. On SIGHUP the binary calls
     /// [`reload_on_sighup`] with it so the configured cert/key can be re-read and atomically swapped
     /// WITHOUT a restart.
     pub tls_reload: Option<TlsReloadHandle>,
+}
+
+/// Lets the clients in when all data is loaded, and tells the operator when the server is ready. That takes the data, and
+/// what the main thread starts besides the shards, in whichever order they are done.
+#[derive(Clone)]
+pub struct Opening {
+    gate: AcceptGate,
+    /// How many of the two are still to come.
+    to_come: Arc<AtomicUsize>,
+}
+
+impl Opening {
+    fn new(gate: AcceptGate, has_to_load: bool) -> Self {
+        let to_come = Arc::new(AtomicUsize::new(1 + usize::from(has_to_load)));
+        Opening { gate, to_come }
+    }
+
+    /// Every shard has its data.
+    pub(crate) fn has_loaded(&self) {
+        self.gate.open();
+        self.is_done();
+    }
+
+    /// The main thread has started everything.
+    pub fn has_started(&self) {
+        self.is_done();
+    }
+
+    fn is_done(&self) {
+        if self.to_come.fetch_sub(1, Ordering::SeqCst) == 1 {
+            tracing::info!(
+                "ironcache: ready (PING -> +PONG). Ctrl-C to stop. SIGUSR1 -> live upgrade."
+            );
+        }
+    }
 }
 
 /// The hot TLS certificate-reload handle threaded out of the boot wiring (#563): the shared
@@ -464,9 +501,13 @@ pub fn run_server_observed(
     // Before anything in it is read.
     let data_dir = crate::data_dir::lock(config)?;
     let bind: SocketAddr = SocketAddr::new(config.bind, config.port);
-    // The new process of a live upgrade has the listening socket of the old one, and must not take any of its
-    // clients before it can serve them.
-    let accept_gate = AcceptGate::new(!live_upgrade::is_new_process(config));
+    // Whoever gets in before all shards have their data sees only a part of it, or gets no answer, and a stop could
+    // lose what they write. So they wait until then ([`coordinator::run_drain_loop`]). The new process of a live
+    // upgrade has the listening socket of the old one, and must not take any of its clients before it can serve them.
+    let is_new_process = live_upgrade::is_new_process(config);
+    let has_to_load = config.data_dir.is_some() && !is_new_process;
+    let accept_gate = AcceptGate::new(!has_to_load && !is_new_process);
+    let opening = Opening::new(accept_gate.clone(), has_to_load);
     let shard_cfg = ShardConfig {
         shards: config.shards,
         bind,
@@ -948,6 +989,7 @@ pub fn run_server_observed(
     // save timer.
     let drain = {
         let (inbox, arrival, setup) = (inbox.clone(), arrival.clone(), replication_setup);
+        let opening = opening.clone();
         // The readiness countdown (OBSERVABILITY.md, #152): MOVED into the drain closure (then cloned
         // per shard via the closure's own `Clone`) so each shard signals one unit AFTER its
         // load-on-boot completes. `None` when the metrics endpoint is off (byte-identical: the drain
@@ -960,12 +1002,13 @@ pub fn run_server_observed(
             let persist = persist.clone();
             let ready = ready.clone();
             let (arrival, setup) = (arrival.clone(), setup.clone());
+            let opening = opening.clone();
             // The shutdown flag (the SAME one the signal handler flips) lets shard 0's drain loop
             // save (#139) when a SIGTERM/SIGINT-triggered stop begins, and the others help. `ready`
             // is the per-shard readiness countdown (#152): this shard decrements it once its
             // load-on-boot has finished, so `/readyz` flips to 200 only after EVERY shard loaded.
             coordinator::run_drain_loop(
-                index, rx, ctx, inbox, persist, shutdown, ready, arrival, setup,
+                index, rx, ctx, inbox, persist, shutdown, ready, opening, arrival, setup,
             )
         }
     };
@@ -1125,6 +1168,7 @@ pub fn run_server_observed(
         inbox: inbox_for_handles,
         ctx: ctx_for_handles,
         accept_gate,
+        opening,
         arrival,
         tls_reload,
     })

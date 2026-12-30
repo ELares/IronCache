@@ -58,7 +58,9 @@ services:
       interval: 10s
       timeout: 3s
       retries: 5
-      start_period: 10s
+      # While a server loads its data, it does not answer. That is no fault: one good answer ends
+      # this time, and only after it a server without one counts as unhealthy.
+      start_period: 600s
     # The server saves when it is stopped, for up to 45s (shutdown_save_timeout_secs). Docker
     # would kill it after 10s.
     stop_grace_period: 60s

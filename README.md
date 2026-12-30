@@ -105,7 +105,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   (`dump-shard-<n>-<save id>.icss`) plus a manifest under `data_dir`. A save that fails or is
   interrupted leaves the snapshot before it complete.
 - **Load on boot**: a node with a `data_dir` restores its keyspace at startup;
-  `/readyz` does not report ready until every shard has finished loading.
+  `/readyz` does not report ready until every shard has finished loading, and whoever
+  connects before that waits.
 - **Save policy**: `save_interval_secs` + `save_min_changes` (the Redis
   `save <seconds> <changes>` cadence), with a final save on graceful shutdown.
 - **Write-side durability bound** in a cluster: `min-replicas-to-write` /

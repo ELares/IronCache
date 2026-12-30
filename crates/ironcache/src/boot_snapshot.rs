@@ -130,6 +130,20 @@ impl BootSnapshot {
             problems,
         })
     }
+
+    /// Tell the operator what the server begins with. If its volume is not mounted, it looks like one that is new.
+    pub(crate) fn log(&self) {
+        let dir = self.dir.display();
+        if self.snapshot.manifest.is_some() {
+            tracing::info!(
+                %dir,
+                keys = self.snapshot.usable,
+                "ironcache: loading the snapshot; whoever connects waits until that is done"
+            );
+        } else if self.problems.is_empty() {
+            tracing::info!(%dir, "ironcache: there is no snapshot here, so this server starts empty");
+        }
+    }
 }
 
 /// Whether the snapshot in `staging` is at least as new as the one in the data dir. An older one is left over
@@ -223,6 +237,47 @@ mod tests {
             &mut SnapshotDir::open(data),
             Some(staging.to_path_buf()),
         )
+    }
+
+    #[test]
+    fn the_log_says_what_the_server_begins_with() {
+        for (state, says) in [
+            (
+                None,
+                "there is no snapshot here, so this server starts empty",
+            ),
+            (
+                Some(Whole(5)),
+                "loading the snapshot; whoever connects waits until that is done",
+            ),
+            (
+                Some(Damaged(5)),
+                "loading the snapshot; whoever connects waits until that is done",
+            ),
+        ] {
+            let (data, staging) = dirs("log");
+            if let Some(state) = state {
+                write(&data, state);
+            }
+            let boot = choose(&Config::default(), &data, &staging).unwrap();
+            let ((), log) = crate::test_log::log_of(|| boot.log());
+            assert!(log.contains(says), "{state:?}: {log}");
+            assert!(
+                log.contains(&format!("dir={}", data.display())),
+                "{state:?}: {log}"
+            );
+            let keys = state.map(|state| if matches!(state, Damaged(_)) { 1 } else { 2 });
+            assert_eq!(log.contains("keys="), keys.is_some(), "{state:?}: {log}");
+            if let Some(keys) = keys {
+                assert!(log.contains(&format!("keys={keys}")), "{state:?}: {log}");
+            }
+        }
+        // This is no new server. The log has said already what is wrong.
+        let (data, staging) = dirs("log");
+        write(&data, BadManifest);
+        let boot = choose(&Config::default(), &data, &staging).unwrap();
+        let ((), log) = crate::test_log::log_of(|| boot.log());
+        assert_eq!(log, "");
     }
 
     #[test]

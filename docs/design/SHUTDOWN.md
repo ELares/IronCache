@@ -129,8 +129,9 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
   failed, ran out of time or was cut off by a second signal exits with `1` and an
   error in the log, so a supervisor can distinguish a clean stop from one that lost
   data.
-- A stop during the boot, before every shard has loaded its part of the snapshot and
-  with nothing written since, has nothing to save: it exits `0` at once.
+- A stop during the boot, before every shard has loaded its part of the snapshot, has
+  nothing to save: it exits `0` at once. No client has got in by then (PERSISTENCE.md, "How a
+  start goes").
 - The save, together with the wait for a save that is already running, is bounded by
   `shutdown_save_timeout_secs`, 45 seconds by default. Before that, a primary has
   `shutdown_failover_timeout_secs`, 10 seconds, to give its place away. Together that fits inside the
