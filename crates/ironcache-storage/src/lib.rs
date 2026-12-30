@@ -585,6 +585,18 @@ impl NewValueOwned {
     pub fn zset(pairs: Vec<(Vec<u8>, f64)>) -> Self {
         NewValueOwned::ZSet(pairs)
     }
+
+    /// Whether this is a collection without elements. A store must not get one: a key with nothing in it does
+    /// not go when its last element does, and nobody would hear of its first one.
+    #[must_use]
+    pub fn is_empty_collection(&self) -> bool {
+        match self {
+            NewValueOwned::Bytes(_) | NewValueOwned::Int(_) => false,
+            NewValueOwned::List(elements) | NewValueOwned::Set(elements) => elements.is_empty(),
+            NewValueOwned::Hash(pairs) | NewValueOwned::HashEx(pairs, _) => pairs.is_empty(),
+            NewValueOwned::ZSet(pairs) => pairs.is_empty(),
+        }
+    }
 }
 
 /// How a write affects the entry's TTL deadline (SET options, EXPIRATION.md).

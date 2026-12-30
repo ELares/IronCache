@@ -51,9 +51,8 @@
 //! plus the 7.4 pre-GA forms 22 / 23) are DECODED into a hash carrying each field's absolute-ms expiry
 //! deadline (a field TTL is never silently dropped): the GA metadata form's ttl is delta-encoded against
 //! a `minExpire` header on save and is undone here, while the listpack_ex form stores the deadline
-//! absolute. The ziplist-based list encodings (`RDB_TYPE_LIST_QUICKLIST` / `RDB_TYPE_LIST_ZIPLIST`,
-//! which modern redis never DUMPs) are a tracked follow-up, refused as bad data rather than
-//! mis-decoded; a type we do not yet decode is refused as bad data, never mis-decoded.
+//! absolute. The ziplists and zipmaps in which Redis before 7.0 DUMPs its lists, small hashes and small
+//! sorted sets are refused as bad data, like every type that we cannot decode.
 //!
 //! The reusable RDB codec substrate (the CRC-64 footer, the RDB length + string encodings, and the
 //! container element iterators the aggregate types build on) lives in [`crate::rdb`]; this slice is
@@ -78,6 +77,7 @@ use ironcache_storage::{
 };
 
 use crate::cmd_hash::{HashView, read_hash};
+use crate::cmd_util::ascii_upper;
 use crate::rdb::{
     DECODE_PREALLOC_CAP, DUMP_RDB_VERSION, HASH_METADATA_RDB_VERSION, LpElem,
     QUICKLIST_NODE_CONTAINER_PACKED, QUICKLIST_NODE_CONTAINER_PLAIN, RDB_TYPE_HASH,
@@ -763,11 +763,9 @@ fn deserialize_zset(blob: &[u8]) -> Result<ZSetPairs, RestoreParseError> {
 /// * `RDB_TYPE_LIST` (1, legacy plain): an RDB length = the element count, then that many RDB strings,
 ///   each one element in order.
 ///
-/// The legacy ziplist-based list encodings -- `RDB_TYPE_LIST_QUICKLIST` (14) and
-/// `RDB_TYPE_LIST_ZIPLIST` (10) -- wrap a ZIPLIST, which the shared `rdb` codec has no decoder for
-/// yet (only [`listpack_iter`]); they are refused as [`RestoreParseError::BadData`] here (a tracked
-/// follow-up), never mis-decoded. Modern Redis never emits either on DUMP, so this is not a
-/// migration gap in practice.
+/// The ziplist-based list encodings -- `RDB_TYPE_LIST_QUICKLIST` (14) and `RDB_TYPE_LIST_ZIPLIST` (10) --
+/// are those of Redis before 7.0. The shared `rdb` codec has no decoder for a ziplist yet (only
+/// [`listpack_iter`]), so they are refused as [`RestoreParseError::BadData`] here, never mis-decoded.
 ///
 /// Every declared length is bounds-checked before a slice or allocation (the shared `rdb` discipline),
 /// so a hostile blob is a clean [`RestoreParseError::BadData`], never a panic or an over-allocation.
@@ -853,9 +851,9 @@ fn deserialize_list(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
             }
             Ok(out)
         }
-        // The legacy ziplist-based list encodings (`RDB_TYPE_LIST_QUICKLIST` = 14 and
+        // The ziplist-based list encodings (`RDB_TYPE_LIST_QUICKLIST` = 14 and
         // `RDB_TYPE_LIST_ZIPLIST` = 10) wrap a ziplist the shared codec cannot decode yet, so they
-        // are refused as BadData (a tracked follow-up), never mis-decoded. Any OTHER type reaching
+        // are refused as BadData, never mis-decoded. Any OTHER type reaching
         // here is a routing bug (the caller dispatches the decodable types elsewhere); it is likewise
         // BadData, since the value cannot be reconstructed. The cases share a body, so they collapse
         // into one wildcard arm.
@@ -919,7 +917,7 @@ fn dump_hash(hash: &HashView<'_>) -> Value {
 /// type bytes route to `deserialize_list`, which cleanly refuses them as `BadData` (a tracked
 /// follow-up), so no key is created.
 fn deserialize(blob: &[u8]) -> Result<NewValueOwned, RestoreParseError> {
-    match blob.first() {
+    let value = match blob.first() {
         Some(&RDB_TYPE_SET | &RDB_TYPE_SET_INTSET | &RDB_TYPE_SET_LISTPACK) => {
             deserialize_set(blob).map(NewValueOwned::Set)
         }
@@ -941,85 +939,102 @@ fn deserialize(blob: &[u8]) -> Result<NewValueOwned, RestoreParseError> {
             | &RDB_TYPE_LIST_ZIPLIST,
         ) => deserialize_list(blob).map(NewValueOwned::List),
         _ => deserialize_string(blob).map(|v| NewValueOwned::Bytes(Bytes::from(v))),
+    }?;
+    // A collection has at least one element. Redis refuses the others, too.
+    if value.is_empty_collection() {
+        return Err(RestoreParseError::BadData);
+    }
+    Ok(value)
+}
+
+/// What the options of `RESTORE` say.
+#[derive(Debug, Default)]
+struct RestoreOptions {
+    /// `REPLACE`: whatever is at the key goes.
+    replaces: bool,
+    /// `ABSTTL`: the time to live is a point in time.
+    is_absolute: bool,
+}
+
+impl RestoreOptions {
+    /// Parse `[REPLACE] [ABSTTL] [IDLETIME seconds | FREQ frequency]`.
+    fn parse(words: &[Bytes]) -> Result<Self, ErrorReply> {
+        let mut options = RestoreOptions::default();
+        // These two say when or how often the key has been used. They do not change the value, so nothing
+        // comes of them here. As in Redis they have to make sense, and only one of them may be there.
+        let (mut has_idle_time, mut has_frequency) = (false, false);
+        let mut words = words.iter();
+        while let Some(word) = words.next() {
+            match ascii_upper(word).as_slice() {
+                b"REPLACE" => options.replaces = true,
+                b"ABSTTL" => options.is_absolute = true,
+                b"IDLETIME" if !has_frequency => {
+                    has_idle_time = true;
+                    if number_of(words.next())? < 0 {
+                        return Err(ErrorReply::err("Invalid IDLETIME value, must be >= 0"));
+                    }
+                }
+                b"FREQ" if !has_idle_time => {
+                    has_frequency = true;
+                    if !(0..=255).contains(&number_of(words.next())?) {
+                        return Err(ErrorReply::err(
+                            "Invalid FREQ value, must be >= 0 and <= 255",
+                        ));
+                    }
+                }
+                _ => return Err(ErrorReply::syntax_error()),
+            }
+        }
+        Ok(options)
     }
 }
 
-/// `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds] [FREQ freq]` -> `+OK`.
+/// The number behind an option.
+fn number_of(word: Option<&Bytes>) -> Result<i64, ErrorReply> {
+    let word = word.ok_or_else(ErrorReply::syntax_error)?;
+    parse_i64(word).ok_or_else(ErrorReply::not_an_integer)
+}
+
+/// When the restored key goes: never if `ttl` is 0.
+fn deadline(ttl: &[u8], is_absolute: bool, now: UnixMillis) -> Result<ExpireWrite, ErrorReply> {
+    let ttl = parse_i64(ttl).ok_or_else(ErrorReply::not_an_integer)?;
+    let ttl = u64::try_from(ttl).map_err(|_| ErrorReply::restore_invalid_ttl())?;
+    Ok(match ttl {
+        0 => ExpireWrite::Clear,
+        _ if is_absolute => ExpireWrite::Set(UnixMillis(ttl)),
+        _ => ExpireWrite::Set(UnixMillis(now.0.saturating_add(ttl))),
+    })
+}
+
+/// `RESTORE key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds | FREQ freq]` -> `+OK`.
 /// Recreates the value from a DUMP blob. `ttl` is milliseconds (0 = no expiry; `ABSTTL` = an absolute
-/// unix-ms deadline). Without `REPLACE`, an existing key is a `BUSYKEY` error. `IDLETIME`/`FREQ` are
-/// accepted and ignored (LRU/LFU hints do not affect the value). `denyoom`.
+/// unix-ms deadline). Without `REPLACE`, an existing key is a `BUSYKEY` error. `denyoom`.
+///
+/// If several things are wrong, the error is the one of Redis: that of the options, then `BUSYKEY`, then that
+/// of the `ttl`, and that of the payload last.
 pub fn cmd_restore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 4 {
         return Value::error(ErrorReply::wrong_arity("restore"));
     }
-    // Parse ttl + the option flags.
-    let Some(ttl_ms) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
+    let options = match RestoreOptions::parse(&req.args[4..]) {
+        Ok(options) => options,
+        Err(error) => return Value::error(error),
     };
-    if ttl_ms < 0 {
-        return Value::error(ErrorReply::restore_invalid_ttl());
-    }
-    let mut replace = false;
-    let mut absttl = false;
-    let mut i = 4;
-    while i < req.args.len() {
-        match crate::cmd_util::ascii_upper(&req.args[i]).as_slice() {
-            b"REPLACE" => {
-                replace = true;
-                i += 1;
-            }
-            b"ABSTTL" => {
-                absttl = true;
-                i += 1;
-            }
-            // IDLETIME/FREQ carry an LRU/LFU hint that does not change the value, but redis still
-            // RANGE-validates them (and errors on a non-integer as NOT-an-integer, not a syntax error).
-            b"IDLETIME" => match req.args.get(i + 1).and_then(|a| parse_i64(a)) {
-                None if req.args.len() <= i + 1 => return Value::error(ErrorReply::syntax_error()),
-                None => return Value::error(ErrorReply::not_an_integer()),
-                Some(v) if v < 0 => {
-                    return Value::error(ErrorReply::err("Invalid IDLETIME value, must be >= 0"));
-                }
-                Some(_) => i += 2,
-            },
-            b"FREQ" => match req.args.get(i + 1).and_then(|a| parse_i64(a)) {
-                None if req.args.len() <= i + 1 => return Value::error(ErrorReply::syntax_error()),
-                None => return Value::error(ErrorReply::not_an_integer()),
-                Some(v) if !(0..=255).contains(&v) => {
-                    return Value::error(ErrorReply::err(
-                        "Invalid FREQ value, must be >= 0 and <= 255",
-                    ));
-                }
-                Some(_) => i += 2,
-            },
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
-
-    // Compute the deadline: 0 -> no expiry; ABSTTL -> the value as-is; else now + ttl.
-    // ttl_ms is validated >= 0 above, so the u64 cast is lossless.
-    let ttl = ttl_ms as u64;
-    let expire = if ttl_ms == 0 {
-        ExpireWrite::Clear
-    } else if absttl {
-        ExpireWrite::Set(UnixMillis(ttl))
-    } else {
-        ExpireWrite::Set(UnixMillis(now.0.saturating_add(ttl)))
+    // Whatever fails, nothing changes.
+    let refuse = |error| RmwStep {
+        action: RmwAction::Keep,
+        expire: ExpireWrite::Unchanged,
+        reply: Value::error(error),
     };
-
-    // The decode happens INSIDE the rmw closure so redis's error PRECEDENCE holds: an existing key
-    // without REPLACE is BUSYKEY *before* the payload is even parsed. A bad payload on the write path
-    // returns Keep (no mutation) -- still fail-closed.
-    let blob = &req.args[3];
-    store.rmw(db, &req.args[1], now, move |entry| {
-        if matches!(entry, RmwEntry::Occupied(_)) && !replace {
-            return RmwStep {
-                action: RmwAction::Keep,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::error(ErrorReply::busykey_target_exists()),
-            };
+    store.rmw(db, &req.args[1], now, |entry| {
+        if matches!(entry, RmwEntry::Occupied(_)) && !options.replaces {
+            return refuse(ErrorReply::busykey_target_exists());
         }
-        match deserialize(blob) {
+        let expire = match deadline(&req.args[2], options.is_absolute, now) {
+            Ok(expire) => expire,
+            Err(error) => return refuse(error),
+        };
+        match deserialize(&req.args[3]) {
             // Vacant, or Occupied with REPLACE. With a deadline that is not in the future (ABSTTL), the
             // value is gone before it is there, and so is what it should replace.
             Ok(_) if matches!(expire, ExpireWrite::Set(at) if at <= now) => RmwStep {
@@ -1036,11 +1051,7 @@ pub fn cmd_restore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
                     reply: Value::ok(),
                 }
             }
-            Err(e) => RmwStep {
-                action: RmwAction::Keep,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::error(e.into_reply()),
-            },
+            Err(error) => refuse(error.into_reply()),
         }
     })
 }
@@ -1340,50 +1351,32 @@ mod tests {
     fn restore_freq_and_idletime_are_range_validated() {
         let mut s = test_store();
         let blob = serialize_string(b"v");
-        let line = |v: Value| match v {
-            Value::Error(e) => e.line(),
-            o => panic!("{o:?}"),
+        let mut restore = |options: &str| {
+            let mut words = vec![&b"RESTORE"[..], b"k", b"0", &blob];
+            words.extend(options.split(' ').map(str::as_bytes));
+            cmd_restore(&mut s, 0, NOW, &req(&words))
         };
-        // FREQ out of [0,255].
-        assert_eq!(
-            line(cmd_restore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"RESTORE", b"a", b"0", &blob, b"FREQ", b"999"])
-            )),
-            "-ERR Invalid FREQ value, must be >= 0 and <= 255"
-        );
-        // IDLETIME negative.
-        assert_eq!(
-            line(cmd_restore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"RESTORE", b"b", b"0", &blob, b"IDLETIME", b"-1"])
-            )),
-            "-ERR Invalid IDLETIME value, must be >= 0"
-        );
-        // A non-integer FREQ argument is NOT-an-integer, not a syntax error.
-        assert_eq!(
-            line(cmd_restore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"RESTORE", b"c", b"0", &blob, b"FREQ", b"x"])
-            )),
-            "-ERR value is not an integer or out of range"
-        );
-        // A valid FREQ is accepted + ignored (value still restored).
-        assert_eq!(
-            cmd_restore(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"RESTORE", b"d", b"0", &blob, b"FREQ", b"5"])
+        for (options, error) in [
+            (
+                "FREQ 999",
+                "-ERR Invalid FREQ value, must be >= 0 and <= 255",
             ),
-            Value::ok()
-        );
+            ("IDLETIME -1", "-ERR Invalid IDLETIME value, must be >= 0"),
+            // A non-integer FREQ argument is NOT-an-integer, not a syntax error.
+            ("FREQ x", "-ERR value is not an integer or out of range"),
+            ("FREQ", "-ERR syntax error"),
+            // There can only be one of the two.
+            ("IDLETIME 1 FREQ 1", "-ERR syntax error"),
+            ("FREQ 1 IDLETIME 1", "-ERR syntax error"),
+        ] {
+            let Value::Error(found) = restore(options) else {
+                panic!("{options} is fine");
+            };
+            assert_eq!(found.line(), error, "{options}");
+        }
+        // A valid one is accepted + ignored (value still restored).
+        assert_eq!(restore("FREQ 5"), Value::ok());
+        assert_eq!(restore("IDLETIME 5 REPLACE IDLETIME 6"), Value::ok());
     }
 
     // ---- SET RESTORE (#612 phase 2): the three RDB set encodings. ----
@@ -1699,6 +1692,46 @@ mod tests {
             "-ERR Bad data format"
         );
         assert!(s.read(0, b"h", NOW).is_none(), "no key must be created");
+    }
+
+    #[test]
+    fn a_collection_without_elements_is_bad_data() {
+        let string = |bytes: &[u8]| [&[bytes.len() as u8], bytes].concat();
+        let ziplist = string(&[11, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0xFF]);
+        let listpack = string(&[7, 0, 0, 0, 0, 0, 0xFF]);
+        // When the first field goes. None ever does.
+        let never = [0; 8];
+        let cases = [
+            (RDB_TYPE_LIST, vec![0]),
+            (RDB_TYPE_LIST_ZIPLIST, ziplist.clone()),
+            (RDB_TYPE_LIST_QUICKLIST, vec![0]),
+            (RDB_TYPE_LIST_QUICKLIST, [&[1], &ziplist[..]].concat()),
+            (RDB_TYPE_LIST_QUICKLIST_2, vec![0]),
+            (RDB_TYPE_LIST_QUICKLIST_2, [&[1, 2], &listpack[..]].concat()),
+            (RDB_TYPE_SET, vec![0]),
+            (RDB_TYPE_SET_INTSET, string(&[2, 0, 0, 0, 0, 0, 0, 0])),
+            (RDB_TYPE_SET_LISTPACK, listpack.clone()),
+            (RDB_TYPE_ZSET, vec![0]),
+            (RDB_TYPE_ZSET_2, vec![0]),
+            (RDB_TYPE_ZSET_LISTPACK, listpack.clone()),
+            (RDB_TYPE_HASH, vec![0]),
+            (RDB_TYPE_HASH_LISTPACK, listpack.clone()),
+            (RDB_TYPE_HASH_METADATA, [&never[..], &[0]].concat()),
+            (RDB_TYPE_HASH_METADATA_PRE_GA, vec![0]),
+            (RDB_TYPE_HASH_LISTPACK_EX, [&never[..], &listpack].concat()),
+            (RDB_TYPE_HASH_LISTPACK_EX_PRE_GA, listpack),
+        ];
+        let mut store = test_store();
+        for (kind, body) in cases {
+            let blob = set_blob(kind, &body);
+            let reply = cmd_restore(&mut store, 0, NOW, &req(&[b"RESTORE", b"k", b"0", &blob]));
+            assert_eq!(
+                reply,
+                Value::error(ErrorReply::restore_bad_data()),
+                "kind {kind}, {body:?}"
+            );
+            assert!(store.read(0, b"k", NOW).is_none(), "kind {kind}");
+        }
     }
 
     // ---- HASH RESTORE (#612 phase 3): the two non-field-TTL RDB hash encodings. ----

@@ -175,9 +175,9 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   by a real Redis `RESTORE`s here with identical members/fields/scores/order (a NaN score is refused,
   matching `ZADD`; +inf/-inf are preserved). All four aggregate types therefore round-trip
   BIDIRECTIONALLY with real Redis, and `RESTORE` now accepts EVERY hash form a Redis 7.4+ can `DUMP`
-  (#612 hash decode complete). The only `RESTORE` gap left is the legacy ziplist-based list encodings
-  (`RDB_TYPE_LIST_QUICKLIST` / `RDB_TYPE_LIST_ZIPLIST`, which modern Redis never DUMPs), still refused
-  as bad data.
+  (#612 hash decode complete). What Redis before 7.0 `DUMP`s for a list, a small hash or a small sorted
+  set is still refused as bad data: they are ziplists (types 10, 12, 13 and 14), or zipmaps (9) from very
+  old versions.
 
 For the full type-by-type feature list see the [README](../README.md); for the byte-for-byte
 parity story see [docs/design/DIFFERENTIAL_TESTING.md](design/DIFFERENTIAL_TESTING.md).

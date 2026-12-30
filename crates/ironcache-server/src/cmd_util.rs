@@ -62,6 +62,63 @@ pub(crate) fn is_backwards(start: i64, end: i64) -> bool {
     end < start && start < 0
 }
 
+/// A number from `least` to `most`. The texts are those of Redis (src/object.c,
+/// `getRangeLongFromObjectOrReply`).
+pub(crate) fn parse_between(word: &[u8], least: i64, most: i64) -> Result<i64, ErrorReply> {
+    let number = parse_i64(word).ok_or_else(ErrorReply::not_an_integer)?;
+    if (least..=most).contains(&number) {
+        return Ok(number);
+    }
+    Err(ErrorReply::err(format!(
+        "value is out of range, value must between {least} and {most}"
+    )))
+}
+
+/// A count whose sign says something: from which end `LREM` begins, say, or that `SRANDMEMBER` may pick the
+/// same member again. The least number of all is none, because there is no positive one for it.
+pub(crate) fn parse_signed_count(word: &[u8]) -> Result<i64, ErrorReply> {
+    parse_between(word, -i64::MAX, i64::MAX)
+}
+
+/// How many elements to pop. Redis has the same error for a negative number and for what is none.
+pub(crate) fn parse_pop_count(word: &[u8]) -> Result<usize, ErrorReply> {
+    parse_i64(word)
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(ErrorReply::value_out_of_range_must_be_positive)
+}
+
+/// The number of one of the `databases`, for `SELECT`, `MOVE` and `COPY`.
+pub(crate) fn parse_database(word: &[u8], databases: u32) -> Result<u32, ErrorReply> {
+    let number = parse_between(word, i64::from(i32::MIN), i64::from(i32::MAX))?;
+    u32::try_from(number)
+        .ok()
+        .filter(|number| *number < databases)
+        .ok_or_else(ErrorReply::select_out_of_range)
+}
+
+/// Parse what comes after the key of `HRANDFIELD` and `ZRANDMEMBER`: `[count [option]]`, where `option` is
+/// `WITHVALUES` or `WITHSCORES`. Returns the count, if there is one, and whether the option is there.
+pub(crate) fn parse_picks(
+    words: &[Bytes],
+    option: &str,
+) -> Result<(Option<i64>, bool), ErrorReply> {
+    let [count, rest @ ..] = words else {
+        return Ok((None, false));
+    };
+    let count = parse_signed_count(count)?;
+    match rest {
+        [] => Ok((Some(count), false)),
+        [word] if word.eq_ignore_ascii_case(option.as_bytes()) => {
+            // With the option there are twice as many elements in the reply.
+            if count.unsigned_abs() > i64::MAX.unsigned_abs() / 2 {
+                return Err(ErrorReply::value_out_of_range());
+            }
+            Ok((Some(count), true))
+        }
+        _ => Err(ErrorReply::syntax_error()),
+    }
+}
+
 /// What is at `key`, for a command that changes nothing. `kind` says what it has to be:
 /// [`ValueRef::as_set`], for example. This is `None` if there is nothing, and WRONGTYPE if it is
 /// something else.
@@ -597,5 +654,65 @@ mod tests {
         }
         // The bound of a range does not have to fit.
         assert!(parse_score_bound(b"(1e400").is_some());
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_number_is_said_as_in_redis() {
+        const NO_NUMBER: &str = "-ERR value is not an integer or out of range";
+        const NOT_POSITIVE: &str = "-ERR value is out of range, must be positive";
+        const NO_DATABASE: &str = "-ERR DB index is out of range";
+        const TOO_LOW: &str = "-ERR value is out of range, value must between -9223372036854775807 and \
+                               9223372036854775807";
+        fn why<T: std::fmt::Debug>(parsed: Result<T, ErrorReply>) -> String {
+            parsed.unwrap_err().line()
+        }
+
+        assert_eq!(parse_between(b"1", 1, 5), Ok(1));
+        assert_eq!(parse_between(b"5", 1, 5), Ok(5));
+        let refused = why(parse_between(b"6", 1, 5));
+        assert_eq!(
+            refused,
+            "-ERR value is out of range, value must between 1 and 5"
+        );
+        assert_eq!(why(parse_between(b"a", 1, 5)), NO_NUMBER);
+
+        assert_eq!(parse_signed_count(b"9223372036854775807"), Ok(i64::MAX));
+        assert_eq!(parse_signed_count(b"-9223372036854775807"), Ok(-i64::MAX));
+        assert_eq!(why(parse_signed_count(b"-9223372036854775808")), TOO_LOW);
+
+        assert_eq!(parse_pop_count(b"0"), Ok(0));
+        for word in ["-1", "a", ""] {
+            assert_eq!(why(parse_pop_count(word.as_bytes())), NOT_POSITIVE);
+        }
+
+        assert_eq!(parse_database(b"15", 16), Ok(15));
+        for word in ["16", "-1", "2147483647"] {
+            assert_eq!(why(parse_database(word.as_bytes(), 16)), NO_DATABASE);
+        }
+        let refused = why(parse_database(b"2147483648", 16));
+        assert!(
+            refused.ends_with("between -2147483648 and 2147483647"),
+            "{refused}"
+        );
+
+        let picks = |words: &[&'static str]| {
+            let words: Vec<Bytes> = words.iter().map(|word| Bytes::from(*word)).collect();
+            parse_picks(&words, "WITHSCORES")
+        };
+        assert_eq!(picks(&[]), Ok((None, false)));
+        assert_eq!(picks(&["-3"]), Ok((Some(-3), false)));
+        assert_eq!(picks(&["3", "withScores"]), Ok((Some(3), true)));
+        // The reply would have twice as many elements.
+        assert_eq!(
+            picks(&["4611686018427387903", "WITHSCORES"]).unwrap().0,
+            Some(i64::MAX / 2)
+        );
+        let refused = why(picks(&["4611686018427387904", "WITHSCORES"]));
+        assert_eq!(refused, "-ERR value is out of range");
+        for words in [&["3", "WITHVALUES"][..], &["3", "WITHSCORES", "3"]] {
+            assert_eq!(why(picks(words)), "-ERR syntax error");
+        }
+        // The number is looked at first.
+        assert_eq!(why(picks(&["a", "WITHVALUES", "3"])), NO_NUMBER);
     }
 }

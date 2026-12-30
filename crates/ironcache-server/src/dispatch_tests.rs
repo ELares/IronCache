@@ -1233,7 +1233,7 @@ fn incr_overflow_and_decr_underflow_and_decrby_min_edge() {
         err_line(run_on(&c, &mut s, &mut st, t, &[b"DECR", b"min"])),
         "-ERR increment or decrement would overflow"
     );
-    // DECRBY key i64::MIN: the decrement cannot be negated -> overflow error.
+    // DECRBY key i64::MIN: the decrement cannot be negated, which has an error of its own.
     run_on(&c, &mut s, &mut st, t, &[b"SET", b"x", b"0"]);
     assert_eq!(
         err_line(run_on(
@@ -1243,7 +1243,7 @@ fn incr_overflow_and_decr_underflow_and_decrby_min_edge() {
             t,
             &[b"DECRBY", b"x", b"-9223372036854775808"]
         )),
-        "-ERR increment or decrement would overflow"
+        "-ERR decrement would overflow"
     );
     // The value was not modified by any of the failed ops.
     assert_eq!(run_on(&c, &mut s, &mut st, t, &[b"GET", b"x"]), bulk(b"0"));

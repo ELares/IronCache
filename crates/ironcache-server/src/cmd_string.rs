@@ -706,9 +706,9 @@ pub fn cmd_incrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// `DECRBY key decrement` -> the new value (old - decrement) as a RESP integer.
 ///
 /// The decrement is negated before adding. `i64::MIN` cannot be negated within
-/// i64, so `DECRBY key -9223372036854775808` is the overflow error (matching
-/// Redis, which detects `incr == LLONG_MIN` and replies with the overflow text
-/// rather than wrapping). A non-integer decrement argument is the not-an-integer
+/// i64, so `DECRBY key -9223372036854775808` is an error of its own (matching
+/// Redis, which detects `incr == LLONG_MIN` rather than wrapping). A non-integer
+/// decrement argument is the not-an-integer
 /// error (checked first, like Redis).
 pub fn cmd_decrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() != 3 {
@@ -720,7 +720,7 @@ pub fn cmd_decrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     // Negate the decrement; i64::MIN has no positive i64, so its negation overflows
     // and is the overflow error (the DECRBY i64::MIN edge).
     let Some(incr) = decr.checked_neg() else {
-        return Value::error(ErrorReply::increment_overflow());
+        return Value::error(ErrorReply::err("decrement would overflow"));
     };
     incr_by(store, db, now, &req.args[1], incr)
 }

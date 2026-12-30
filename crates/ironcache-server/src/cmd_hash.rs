@@ -33,7 +33,9 @@
 //! that all come from that one seed, so a seeded replay is byte-identical.
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
-use crate::cmd_util::{ascii_upper, count_distinct, look_at, parse_f64, parse_i64, pick_random};
+use crate::cmd_util::{
+    ascii_upper, count_distinct, look_at, parse_f64, parse_i64, parse_picks, pick_random,
+};
 use crate::replies::{Allowance, Values, length_as_bulk};
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
@@ -659,32 +661,13 @@ pub fn cmd_hrandfield<S: Store>(
     req: &Request,
     allowance: &Allowance,
 ) -> Value {
-    // HRANDFIELD key | HRANDFIELD key count | HRANDFIELD key count WITHVALUES.
-    if req.args.len() < 2 || req.args.len() > 4 {
+    if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("hrandfield"));
     }
-    // Parse the optional count + WITHVALUES.
-    let count: Option<i64> = if req.args.len() >= 3 {
-        match parse_i64(&req.args[2]) {
-            Some(n) => Some(n),
-            None => return Value::error(ErrorReply::not_an_integer()),
-        }
-    } else {
-        None
+    let (count, with_values) = match parse_picks(&req.args[2..], "WITHVALUES") {
+        Ok(picks) => picks,
+        Err(error) => return Value::error(error),
     };
-    let with_values = if req.args.len() == 4 {
-        if ascii_upper(&req.args[3]).as_slice() == b"WITHVALUES" {
-            true
-        } else {
-            return Value::error(ErrorReply::syntax_error());
-        }
-    } else {
-        false
-    };
-    // WITHVALUES is only valid with a count (Redis: HRANDFIELD key WITHVALUES is a
-    // syntax error; the count form is required). The arity check above already requires
-    // 4 args for WITHVALUES, so a count is always present here.
-
     read_hash(store, db, now, &req.args[1], |hash| {
         hrandfield_reply(hash, count, with_values, seed, allowance)
     })

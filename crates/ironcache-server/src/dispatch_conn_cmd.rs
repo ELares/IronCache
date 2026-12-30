@@ -6,7 +6,7 @@
 
 use super::{ServerContext, ascii_upper};
 use crate::cmd_client::client_name;
-use crate::cmd_util::parse_i64;
+use crate::cmd_util::{parse_database, parse_i64};
 use crate::conn::ConnState;
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
 
@@ -341,12 +341,11 @@ pub(crate) fn cmd_select(ctx: &ServerContext, state: &mut ConnState, req: &Reque
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("select"));
     }
-    let Some(idx) = parse_i64(&req.args[1]) else {
-        return Value::error(ErrorReply::not_an_integer());
-    };
-    if idx < 0 || idx >= i64::from(ctx.databases) {
-        return Value::error(ErrorReply::select_out_of_range());
+    match parse_database(&req.args[1], ctx.databases) {
+        Ok(number) => {
+            state.db = number;
+            Value::ok()
+        }
+        Err(error) => Value::error(error),
     }
-    state.db = idx as u32;
-    Value::ok()
 }

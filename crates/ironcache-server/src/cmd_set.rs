@@ -43,7 +43,8 @@
 
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{
-    ascii_upper, count_distinct, look_at, parse_i64, pick_distinct, pick_random, random_numbers,
+    ascii_upper, count_distinct, look_at, parse_i64, parse_pop_count, parse_signed_count,
+    pick_distinct, pick_random, random_numbers,
 };
 use crate::names::Names;
 use crate::parts::{Members, Most, Part};
@@ -256,16 +257,11 @@ pub fn cmd_spop<S: Store>(
     if req.args.len() > 3 {
         return Value::error(ErrorReply::syntax_error());
     }
-    // The optional count. Unlike SRANDMEMBER, SPOP does not accept a negative one, and Redis has the
-    // same error for that and for what is no number.
-    let count: Option<i64> = if req.args.len() == 3 {
-        let count = parse_i64(&req.args[2]).filter(|count| *count >= 0);
-        if count.is_none() {
-            return Value::error(ErrorReply::value_out_of_range_must_be_positive());
-        }
-        count
-    } else {
-        None
+    // Unlike SRANDMEMBER, SPOP does not accept a negative count.
+    let count = match req.args.get(2).map(|count| parse_pop_count(count)) {
+        None => None,
+        Some(Ok(count)) => Some(count),
+        Some(Err(error)) => return Value::error(error),
     };
 
     let key = &req.args[1];
@@ -285,8 +281,7 @@ pub fn cmd_spop<S: Store>(
                 return keep(Value::Set(Vec::new()));
             }
             record(EventClass::Set, "spop", key, db);
-            let wanted = count.map_or(1, |count| count as usize);
-            let places = pick_distinct(wanted, set.len(), random_numbers(seed));
+            let places = pick_distinct(count.unwrap_or(1), set.len(), random_numbers(seed));
             let mut members = members_at(set, &places);
             let reply = match count {
                 None => members.pop().unwrap_or(Value::Null),
@@ -321,16 +316,16 @@ pub fn cmd_srandmember<S: Store>(
     req: &Request,
     allowance: &Allowance,
 ) -> Value {
-    if req.args.len() < 2 || req.args.len() > 3 {
+    if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("srandmember"));
     }
-    let count: Option<i64> = if req.args.len() == 3 {
-        match parse_i64(&req.args[2]) {
-            Some(n) => Some(n),
-            None => return Value::error(ErrorReply::not_an_integer()),
-        }
-    } else {
-        None
+    if req.args.len() > 3 {
+        return Value::error(ErrorReply::syntax_error());
+    }
+    let count = match req.args.get(2).map(|count| parse_signed_count(count)) {
+        None => None,
+        Some(Ok(count)) => Some(count),
+        Some(Err(error)) => return Value::error(error),
     };
 
     let set = match look_at(store, db, now, &req.args[1], ValueRef::as_set) {

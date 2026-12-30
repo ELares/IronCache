@@ -1972,6 +1972,21 @@ fn made_up_commands_do_what_they_do_in_redis() {
     });
 }
 
+/// What is wrong with a command, and which mistake is named if there are several.
+#[test]
+fn odd_arguments_are_refused_as_in_redis() {
+    let Some(redis) = redis_or_skip("odd_arguments_are_refused_as_in_redis") else {
+        return;
+    };
+    common::run(async {
+        for (shards, seed) in [(1, 301), (4, 302)] {
+            let (iron, port) = common::boot(shards);
+            common::odd_arguments::compare(redis.port, port, seed, 20_000).await;
+            iron.shutdown_and_join().expect("ironcache shutdown");
+        }
+    });
+}
+
 /// Clients that wait in blocking commands: who is served, and with what.
 #[test]
 fn waiting_clients_get_what_they_get_in_redis() {
