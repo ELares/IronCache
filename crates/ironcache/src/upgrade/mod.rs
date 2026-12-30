@@ -402,7 +402,8 @@ where
     stop.begin([swap::new_path, swap::lock_path].map(|path| path(&args.target)));
     let (staged, versions) = check_programs(&verifier, &resolved, args)?;
     let before = look_at_the_server(&probe, &service, args)?;
-    ask_the_operator(args, &versions, &before, confirm)?;
+    let unit_limit = service.memory_limit(before.process_id());
+    ask_the_operator(args, &versions, &before, unit_limit, confirm)?;
 
     if !stop.may_hold_up() {
         let unfreeze = String::new();
@@ -574,6 +575,7 @@ fn ask_the_operator(
     args: &UpgradeArgs,
     versions: &Versions,
     before: &Running,
+    unit_limit: Option<u64>,
     confirm: &mut dyn Confirm,
 ) -> Result<(), UpgradeError> {
     let installed = versions.installed.as_deref();
@@ -595,6 +597,14 @@ fn ask_the_operator(
              Releases up to 0.1.0 do not count everything. The new version does, so it removes keys \
              when it loads them, or refuses writes. First set maxmemory to a tenth more than what \
              the server takes (docs/UPGRADE.md, check 7)"
+        ));
+    }
+    if let Some((used, limit)) = before.data().takes_too_much_for(unit_limit) {
+        warn(&format!(
+            "the server that runs takes {used} bytes of memory, and has no maxmemory. The new version \
+             keeps to 70 % of what its unit can have, which is {limit}, so it removes keys when it \
+             loads them, or refuses writes. First raise MemoryMax= of the unit, or set maxmemory \
+             (docs/UPGRADE.md, check 7)"
         ));
     }
     if args.yes {
@@ -883,8 +893,12 @@ mod tests {
         /// What a server says about its data after a restart. Before that it has a thousand keys, saved at 100. The last
         /// ones come shortly before nobody can write any more.
         finds: &'static str,
-        /// How much memory it takes. The limit is 1,000.
+        /// How much memory it takes.
         memory: u64,
+        /// Its own limit.
+        maxmemory: u64,
+        /// The limit that systemd has set.
+        unit_limit: Option<u64>,
         /// During this step a signal comes.
         signal_during: &'static str,
         stop: Stop,
@@ -916,6 +930,8 @@ mod tests {
                 broken: Cell::new(""),
                 finds: "rdb_last_save_time:100\ndb0:keys=998,expires=0\n",
                 memory: 1_000,
+                maxmemory: 1_000,
+                unit_limit: None,
                 signal_during: "",
                 stop: Stop::default(),
                 saves: true,
@@ -1107,8 +1123,8 @@ mod tests {
             };
             let info = format!(
                 "process_id:{number}\nrun_id:0\nironcache_version:{version}\nused_memory:{}\n\
-                 maxmemory:1000\n{data}",
-                self.memory
+                 maxmemory:{}\n{data}",
+                self.memory, self.maxmemory
             );
             Ok(Running::new(&info).unwrap())
         }
@@ -1146,6 +1162,10 @@ mod tests {
             assert_eq!(runs, Some(process_id));
             // There may be another program with the name `systemctl`, which knows only how to restart something.
             Ok(unit == "ironcache" || self.may("show").is_err())
+        }
+
+        fn memory_limit(&self, _: u32) -> Option<u64> {
+            self.unit_limit
         }
 
         fn restart(&self, unit: &str) -> Result<(), ServiceError> {
@@ -1494,7 +1514,27 @@ mod tests {
             let warning = "\n  WARNING: the server that runs takes 1300 bytes of memory, although \
                            its maxmemory is 1000. ";
             assert_eq!(asked.contains(warning), is_too_much, "{asked}");
-            assert_eq!(asked.contains("WARNING"), is_too_much, "{asked}");
+            let warnings = asked.matches("WARNING").count();
+            assert_eq!(warnings, usize::from(is_too_much), "{asked}");
+        }
+        // Without a maxmemory it is the limit of the unit that counts, or 70 % of it.
+        for (maxmemory, unit_limit, is_too_much) in [
+            (0, None, false),
+            (0, Some(2_000), false),
+            (0, Some(1_800), true),
+            (1_300, Some(1_800), false),
+        ] {
+            let mut machine = Machine::new("memory", "");
+            (machine.memory, machine.maxmemory) = (1_300, maxmemory);
+            machine.unit_limit = unit_limit;
+            machine.upgrade(|_| ()).unwrap();
+            let asked = machine.asked.borrow();
+            let warning = "\n  WARNING: the server that runs takes 1300 bytes of memory, and has no \
+                           maxmemory. The new version keeps to 70 % of what its unit can have, which \
+                           is 1260, ";
+            assert_eq!(asked.contains(warning), is_too_much, "{asked}");
+            let warnings = asked.matches("WARNING").count();
+            assert_eq!(warnings, usize::from(is_too_much), "{asked}");
         }
         // Nobody is asked, but it is in the log.
         let mut machine = Machine::new("memory", "");

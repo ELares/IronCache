@@ -275,11 +275,11 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // LOUD warning. This makes a low `ulimit -n` a clean bounded ceiling at boot
     // rather than an `EMFILE` mid-traffic. Boot / OS-seam code, outside ADR-0003.
     fd_budget::apply_fd_budget(&mut cfg)?;
-    // K8s/k3s OOMKill GUARD (P0-1): if `maxmemory` was left unset and this process runs under a
-    // finite cgroup MEMORY limit, cap it at a fraction of the limit so the cache EVICTS under
-    // pressure instead of being OOMKilled (exit 137 -> data loss). No-op when `maxmemory` is set
-    // explicitly or there is no cgroup limit (non-container / non-Linux). Boot / OS-seam, outside
-    // ADR-0003 (like `apply_fd_budget` above). Logged at INFO when it fires.
+    // OOMKill GUARD (P0-1): if `maxmemory` was left unset and this process runs under a finite cgroup
+    // MEMORY limit (that of a container, or `MemoryMax=` of a systemd unit), cap it at a fraction of the
+    // limit so the cache EVICTS under pressure instead of being OOMKilled (exit 137 -> data loss). No-op
+    // when `maxmemory` is set explicitly or there is no cgroup limit. Boot / OS-seam, outside ADR-0003
+    // (like `apply_fd_budget` above). Logged at INFO when it fires.
     cfg.apply_cgroup_memory_guard();
     // CLUSTER-BUS SECURITY (#557): if a clustered mode is configured WITHOUT a cluster_secret and
     // with cluster_tls off, the inter-node RAFTMSG bus + replication stream run plaintext and
@@ -541,7 +541,7 @@ fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
         "  maxmemory   = {} bytes{}",
         cfg.maxmemory,
         if cfg.maxmemory == 0 {
-            " (unlimited)"
+            " (unlimited, unless its systemd unit has a memory limit)"
         } else {
             ""
         }

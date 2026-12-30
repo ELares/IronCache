@@ -65,7 +65,7 @@ pass `--metrics-addr off`.
 | `bind` | `IRONCACHE_BIND` | listen address (use `0.0.0.0` in a container) |
 | `port` | `IRONCACHE_PORT` | client RESP port (default 6379) |
 | `shards` | `IRONCACHE_SHARDS` | per-core runtimes (default = available parallelism) |
-| `maxmemory` | `IRONCACHE_MAXMEMORY` | memory ceiling ("512mb", "1gb", 0 = unlimited) |
+| `maxmemory` | `IRONCACHE_MAXMEMORY` | memory ceiling ("512mb", "1gb"; 0, the default, = 70 % of what the container or the systemd unit can have, or unlimited if they have no limit) |
 | `maxmemory_policy` | `IRONCACHE_MAXMEMORY_POLICY` | eviction policy (default `allkeys-lru`) |
 | `requirepass` | `IRONCACHE_REQUIREPASS` | client AUTH password (hashed at rest) |
 | `maxclients` | `IRONCACHE_MAXCLIENTS` | max connections (default 10000; 0 = unlimited) |
@@ -242,6 +242,19 @@ Environment=IRONCACHE_DATA_DIR=/var/lib/ironcache
 then `systemctl restart ironcache`, and `redis-cli SAVE` has to say `OK`. Also set a save
 cadence (`IRONCACHE_SAVE_INTERVAL_SECS` / `IRONCACHE_SAVE_MIN_CHANGES`, or the TOML
 keys) -- the built-in periodic-save default is OFF (section 8).
+
+**Memory.** Give the server a limit, or it takes what it gets until Linux ends it.
+That can be its own (`maxmemory`), or one of the unit:
+
+```ini
+[Service]
+MemoryMax=4G
+```
+
+The server sees that, and without a `maxmemory` it keeps to 70 % of it: it evicts
+keys instead of being ended. The rest is for buffers, for what the allocator holds
+on to, and for a save while clients write. (A live upgrade needs the memory for the
+data twice, [docs/UPGRADE.md](docs/UPGRADE.md).)
 
 **File descriptors.** At boot the server budgets `RLIMIT_NOFILE` against
 `maxclients` (`fd_budget.rs`). It keeps 64 for itself and 8 for each shard, RAISES

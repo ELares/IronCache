@@ -115,8 +115,14 @@ validation as startup.
 
 ### Container awareness
 
-The default memory ceiling (ADR-0007) is derived from the cgroup limit when
-present, not just host RAM, so a containerized IronCache sizes itself correctly.
+Without a `maxmemory` the server keeps to 70 % of what Linux lets it have
+(ADR-0007): the lowest memory limit of its control group and of all that this one
+is in (`crates/ironcache-config/src/cgroup.rs`). That is the limit of a container,
+or `MemoryMax=` and `MemoryHigh=` of a systemd unit. At `memory.max` Linux ends the
+server. At `memory.high` it slows it down so much that it nearly stands still. If
+there is no such limit there is none at all: the server does not go by the memory
+of the machine. `ironcache check` and `ironcache config` do not know what the
+unit has, because they do not run in it.
 
 ### Durable data directory
 

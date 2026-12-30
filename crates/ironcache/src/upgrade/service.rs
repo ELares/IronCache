@@ -60,6 +60,9 @@ pub trait ServiceManager {
     /// Returns a [`ServiceError`] when the manager can't say it.
     fn has_process(&self, unit: &str, process_id: u32) -> Result<bool, ServiceError>;
 
+    /// How many bytes the unit of this process can have, or `None` if there is no limit.
+    fn memory_limit(&self, process_id: u32) -> Option<u64>;
+
     /// Restart `unit`, returning once the manager reports the restart was issued/completed.
     ///
     /// # Errors
@@ -112,6 +115,10 @@ impl ServiceManager for SystemdManager {
         let group = property("ControlGroup").filter(|group| !group.is_empty());
         let groups = std::fs::read_to_string(format!("/proc/{process_id}/cgroup"));
         Ok(group.is_some_and(|group| is_in(&groups.unwrap_or_default(), group)))
+    }
+
+    fn memory_limit(&self, process_id: u32) -> Option<u64> {
+        ironcache_config::cgroup::memory_limit_of(process_id)
     }
 
     fn restart(&self, unit: &str) -> Result<(), ServiceError> {

@@ -23,6 +23,7 @@
 // whole crate forbids unsafe, matching every other workspace crate.
 #![forbid(unsafe_code)]
 
+pub mod cgroup;
 pub mod notify;
 pub mod persist_cpu;
 pub mod registry;
@@ -225,65 +226,6 @@ fn maxmemory_auto_fraction_from_env() -> f64 {
             _ => MAXMEMORY_AUTO_FRACTION,
         },
         Err(_) => MAXMEMORY_AUTO_FRACTION,
-    }
-}
-
-/// The container's cgroup MEMORY limit in bytes, or `None` when unlimited / unknown / non-Linux.
-/// Reads cgroup v2 (`/sys/fs/cgroup/memory.max`) then falls back to v1
-/// (`/sys/fs/cgroup/memory/memory.limit_in_bytes`). A literal `max` (v2) or the kernel "no limit"
-/// sentinel (v1, a near-`u64::MAX` page-aligned value) is treated as UNLIMITED -> `None`, so a pod
-/// with NO memory limit never auto-caps `maxmemory` to node capacity (the Downward-API footgun this
-/// deliberately reads the cgroup directly to avoid).
-///
-/// Assumes the modern k8s/containerd/CRI-O `cgroupns=private` default, where the container's own
-/// cgroup appears at the `/sys/fs/cgroup` root. On a non-private cgroup namespace (or on the bare
-/// host) this reads the root/unlimited value and returns `None` -- a SAFE degradation to the prior
-/// unlimited behavior, never a mis-derived cap. Every read/parse is fallible-then-`None`, so a
-/// missing / unreadable / malformed file is treated as unlimited.
-#[must_use]
-pub fn cgroup_memory_limit_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        // cgroup v2 (the default on modern k8s / k3s hosts): a decimal byte count or the literal
-        // `max`. This file's PRESENCE means a v2 unified hierarchy, so try it first.
-        if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
-            let s = s.trim();
-            if s == "max" {
-                return None; // no limit set on this cgroup.
-            }
-            if let Ok(v) = s.parse::<u64>() {
-                return finite_cgroup_limit(v);
-            }
-        }
-        // cgroup v1 fallback: `memory.limit_in_bytes` is a decimal count, and "unlimited" is a huge
-        // page-aligned sentinel (PAGE_COUNTER_MAX ~= i64::MAX page-aligned).
-        if let Ok(s) = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes") {
-            if let Ok(v) = s.trim().parse::<u64>() {
-                return finite_cgroup_limit(v);
-            }
-        }
-        None
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Non-Linux (dev/macOS): no cgroup, so no derivation -- `maxmemory` stays as configured.
-        None
-    }
-}
-
-/// Reject the "unlimited" cgroup sentinels (v1's near-`u64::MAX` page-aligned value; also `0`, never
-/// a real limit) so an effectively-unlimited cgroup never becomes a `maxmemory` cap. Anything at or
-/// above `2^62` (~4.6 EiB, far past any real container limit) is treated as unlimited. Only CALLED
-/// from the Linux branch above, but kept un-gated so it is unit-testable on every host (hence the
-/// off-Linux dead-code allow).
-#[must_use]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn finite_cgroup_limit(v: u64) -> Option<u64> {
-    const UNLIMITED_FLOOR: u64 = 1 << 62;
-    if v == 0 || v >= UNLIMITED_FLOOR {
-        None
-    } else {
-        Some(v)
     }
 }
 
@@ -1197,12 +1139,13 @@ impl Config {
             .max(ironcache_cluster::SHORTEST_PATIENCE)
     }
 
-    /// K8s/k3s OOMKill guard (P0-1): if `maxmemory` was left unset (`0` = unlimited) and this process
-    /// runs under a finite cgroup MEMORY limit, cap `maxmemory` at [`MAXMEMORY_AUTO_FRACTION`] of the
-    /// limit so the cache EVICTS (its default `allkeys-lru` policy) under memory pressure instead of
-    /// being OOMKilled (exit 137 -> data loss + cluster disruption) -- the single most common way a
-    /// cache dies on Kubernetes. An explicit `maxmemory` is NEVER overridden; with no cgroup limit
-    /// (or on non-Linux) `maxmemory` stays exactly as configured (unlimited).
+    /// OOMKill guard (P0-1): if `maxmemory` was left unset (`0` = unlimited) and this process runs
+    /// under a finite cgroup MEMORY limit ([`cgroup::memory_limit`]: that of a container or of a systemd
+    /// unit), cap `maxmemory` at [`MAXMEMORY_AUTO_FRACTION`] of the limit so the cache EVICTS (its
+    /// default `allkeys-lru` policy) under memory pressure instead of being OOMKilled (exit 137 -> data
+    /// loss + cluster disruption) -- the single most common way a cache dies on Kubernetes. An explicit
+    /// `maxmemory` is NEVER overridden; with no cgroup limit (or on non-Linux) `maxmemory` stays exactly
+    /// as configured (unlimited).
     ///
     /// Applied at BOOT (from `main`'s `run_server` + `check`), NOT inside [`Config::resolve`], so
     /// unit tests and a containerized CI -- both of which resolve configs but must observe the
@@ -1218,16 +1161,16 @@ impl Config {
             return; // an explicit ceiling wins (and makes re-application a no-op).
         }
         let fraction = maxmemory_auto_fraction_from_env();
-        let limit = cgroup_memory_limit_bytes();
+        let limit = cgroup::memory_limit();
         let derived = derive_maxmemory_from_cgroup(self.maxmemory, limit, fraction);
         if derived == 0 {
-            // No cgroup limit detected (bare host / non-Linux / non-private cgroupns / a pod with no
-            // memory limit): maxmemory stays UNLIMITED. Surface it -- the common k8s footgun is
-            // forgetting `resources.limits.memory`, which silently leaves the cache unbounded.
+            // No cgroup limit detected (bare host / non-Linux / a pod or a unit with no memory limit):
+            // maxmemory stays UNLIMITED. Surface it -- the common k8s footgun is forgetting
+            // `resources.limits.memory`, which silently leaves the cache unbounded.
             tracing::info!(
                 "maxmemory is unset and no cgroup memory limit was detected; running with UNLIMITED \
-                 maxmemory (set resources.limits.memory on Kubernetes, or IRONCACHE_MAXMEMORY, to \
-                 bound it)"
+                 maxmemory (set resources.limits.memory on Kubernetes, MemoryMax= in a systemd unit, or \
+                 IRONCACHE_MAXMEMORY, to bound it)"
             );
             return;
         }
@@ -5082,15 +5025,5 @@ mod tests {
             derive_maxmemory_from_cgroup(0, Some(1_000_000_000), -0.5),
             base
         );
-    }
-
-    #[test]
-    fn finite_cgroup_limit_rejects_unlimited_sentinels() {
-        // 0 and the v1 near-u64::MAX "no limit" sentinel are UNLIMITED -> None.
-        assert_eq!(finite_cgroup_limit(0), None);
-        assert_eq!(finite_cgroup_limit(u64::MAX), None);
-        assert_eq!(finite_cgroup_limit(0x7FFF_FFFF_FFFF_F000), None);
-        // A real container limit passes through.
-        assert_eq!(finite_cgroup_limit(2_147_483_648), Some(2_147_483_648));
     }
 }

@@ -70,6 +70,10 @@ Environment=RUST_BACKTRACE=1
 #     one itself, but not the hard one.
 LimitNOFILE=65535
 
+# --- Memory. Without a limit the server takes what it gets, until Linux ends it. With this one it keeps to
+#     70 % of it, and evicts keys (or set `maxmemory` in its configuration). In a file of your own.
+# MemoryMax=4G
+
 # --- Identity: transient, allocated-per-start UID/GID, no persistent account.
 DynamicUser=yes
 
