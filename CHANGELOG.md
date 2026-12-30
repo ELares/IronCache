@@ -54,6 +54,8 @@ these three:
   so. The same goes for a snapshot of a newer version.
 - Two servers with the same `data_dir` replaced each other's snapshots, and two on the same port
   each got a part of the clients. The second one does not start now.
+- A stop right after a save wrote everything once more. Now it only does that if something has
+  changed since. So `ironcache upgrade`, which saves before it stops the server, takes less time.
 - `SAVE` and `BGSAVE` said `OK` without a `data_dir`, and while another save was going on, although
   nothing was saved. Both are errors now.
 - Saves and starts need no copy of the data in memory any more. Loading a large hash, set or sorted

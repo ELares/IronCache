@@ -791,51 +791,83 @@ fn a_save_at_the_end_that_takes_too_long_is_not_a_clean_exit() {
     }
 }
 
+/// If the disk has everything already, a stop does not write it once more. That is no reason for concern.
+#[cfg(unix)]
+#[test]
+fn a_stop_right_after_a_save_has_nothing_to_save() {
+    let dir = temp_data_dir("saved-already");
+    let port = free_port();
+    let mut child = binary(port, Some(&dir), 3600)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut s = connect_blocking(port);
+    assert_eq!(send_cmd(&mut s, &["SET", "k", "v"]), b"+OK\r\n");
+    assert_eq!(send_cmd(&mut s, &["SAVE"]), b"+OK\r\n");
+    let manifest = std::fs::read(dir.join("dump.manifest")).unwrap();
+    send_signal(&child, libc::SIGTERM);
+    read_log_until(&mut log, "nothing has changed since the last save");
+    read_log_until(&mut log, "ironcache: everything is saved");
+    let status = wait_for_exit(&mut child);
+    assert!(status.success(), "{status:?}");
+    assert_eq!(std::fs::read(dir.join("dump.manifest")).unwrap(), manifest);
+    assert_eq!(ask_after_restart(&dir, &["GET", "k"]), "$1\r\nv\r\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// If a `SHUTDOWN` runs out of time, the server stays up and takes writes again. The save goes on like
-/// any other in the background.
+/// any other in the background, or it turns out that there is nothing to save.
 #[cfg(unix)]
 #[test]
 fn after_a_shutdown_that_takes_too_long_the_server_goes_on() {
-    let dir = temp_data_dir("stays-up");
-    let port = free_port();
-    let child = binary(port, Some(&dir), 0)
-        .env("IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS", "1")
-        .spawn()
-        .unwrap();
-    let mut on_shard_0 = connect_blocking(port);
-    let mut on_shard_1 = connect_blocking(port);
-    assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k", "v"]), b"+OK\r\n");
-    assert_eq!(send_cmd(&mut on_shard_1, &["PING"]), b"+PONG\r\n");
-    let mut in_multi = connect_blocking(port);
-    assert_eq!(send_cmd(&mut in_multi, &["MULTI"]), b"+OK\r\n");
-    let queued = send_cmd(&mut in_multi, &["SET", "k", "v2"]);
-    assert_eq!(queued, b"+QUEUED\r\n");
-    send_only(&mut on_shard_1, "DEBUG SLEEP 2");
-    std::thread::sleep(Duration::from_millis(100));
+    for is_saved in [false, true] {
+        let dir = temp_data_dir(&format!("stays-up-{is_saved}"));
+        let port = free_port();
+        let child = binary(port, Some(&dir), 0)
+            .env("IRONCACHE_SHUTDOWN_SAVE_TIMEOUT_SECS", "1")
+            .spawn()
+            .unwrap();
+        let mut on_shard_0 = connect_blocking(port);
+        let mut on_shard_1 = connect_blocking(port);
+        assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k", "v"]), b"+OK\r\n");
+        assert_eq!(send_cmd(&mut on_shard_1, &["PING"]), b"+PONG\r\n");
+        if is_saved {
+            assert_eq!(send_cmd(&mut on_shard_0, &["SAVE"]), b"+OK\r\n");
+        }
+        let mut in_multi = connect_blocking(port);
+        assert_eq!(send_cmd(&mut in_multi, &["MULTI"]), b"+OK\r\n");
+        let queued = send_cmd(&mut in_multi, &["SET", "k", "v2"]);
+        assert_eq!(queued, b"+QUEUED\r\n");
+        send_only(&mut on_shard_1, "DEBUG SLEEP 2");
+        std::thread::sleep(Duration::from_millis(100));
 
-    send_only(&mut on_shard_0, "SHUTDOWN");
-    std::thread::sleep(Duration::from_millis(300));
-    // Writes are refused. For its client a transaction is over after that, so it has to be over here.
-    let refused = send_cmd(&mut in_multi, &["EXEC"]);
-    assert!(refused.starts_with(b"-EXECABORT"), "{refused:?}");
-    assert_eq!(send_cmd(&mut in_multi, &["PING"]), b"+PONG\r\n");
-    let mut reply = [0; 512];
-    let len = on_shard_0.read(&mut reply).unwrap();
-    let reply = String::from_utf8_lossy(&reply[..len]);
-    assert!(
-        reply.starts_with("-ERR Errors trying to SHUTDOWN"),
-        "{reply:?}"
-    );
-    assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k2", "v"]), b"+OK\r\n");
-    // The save has failed, until it is finished after all.
-    assert_eq!(last_save_status(&mut on_shard_0), "err");
-    while send_cmd(&mut on_shard_0, &["LASTSAVE"]) == b":0\r\n" {
-        std::thread::sleep(Duration::from_millis(50));
+        send_only(&mut on_shard_0, "SHUTDOWN");
+        std::thread::sleep(Duration::from_millis(300));
+        // Writes are refused. For its client a transaction is over after that, so it has to be over here.
+        let refused = send_cmd(&mut in_multi, &["EXEC"]);
+        assert!(refused.starts_with(b"-EXECABORT"), "{refused:?}");
+        assert_eq!(send_cmd(&mut in_multi, &["PING"]), b"+PONG\r\n");
+        let mut reply = [0; 512];
+        let len = on_shard_0.read(&mut reply).unwrap();
+        let reply = String::from_utf8_lossy(&reply[..len]);
+        assert!(
+            reply.starts_with("-ERR Errors trying to SHUTDOWN"),
+            "{reply:?}"
+        );
+        // It counts as failed until it is finished after all.
+        assert_eq!(last_save_status(&mut on_shard_0), "err");
+        if !is_saved {
+            assert_eq!(send_cmd(&mut on_shard_0, &["SET", "k2", "v"]), b"+OK\r\n");
+        }
+        while last_save_status(&mut on_shard_0) == "err" {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_ne!(send_cmd(&mut on_shard_0, &["LASTSAVE"]), b":0\r\n");
+        shutdown_and_wait(child, &mut on_shard_0, &["SHUTDOWN", "NOSAVE"]);
+        assert_eq!(ask_after_restart(&dir, &["GET", "k"]), "$1\r\nv\r\n");
+        std::fs::remove_dir_all(&dir).ok();
     }
-    assert_eq!(last_save_status(&mut on_shard_0), "ok");
-    shutdown_and_wait(child, &mut on_shard_0, &["SHUTDOWN", "NOSAVE"]);
-    assert_eq!(ask_after_restart(&dir, &["GET", "k"]), "$1\r\nv\r\n");
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// A server that has something to save, but can't begin with that for some seconds, because a shard is busy. It has got a

@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use ironcache_repl::status::Point;
@@ -36,6 +37,22 @@ pub struct SavePlan {
     pub mode: SaveMode,
     /// The snapshot that a delta adds to.
     pub prior: Option<Manifest>,
+}
+
+/// What a snapshot looks like from the outside. Nobody has to read all of its files to find out that it is still the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fingerprint {
+    manifest: Vec<u8>,
+    files: Vec<FileMark>,
+}
+
+/// A file changes at least one of these if somebody writes to it, or puts another one in its place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileMark {
+    inode: u64,
+    length: u64,
+    /// When it was written last: seconds, and nanoseconds.
+    written: (i64, i64),
 }
 
 impl SnapshotDir {
@@ -229,6 +246,26 @@ impl SnapshotDir {
             self.manifest = Some(bytes);
         }
         written
+    }
+
+    /// What the snapshot looks like that is here now.
+    ///
+    /// # Errors
+    ///
+    /// There is none, or one of its files is missing.
+    pub fn fingerprint(&self) -> io::Result<Fingerprint> {
+        let manifest = read_manifest_bytes(&self.path)?.unwrap_or_default();
+        let named = Manifest::decode(&manifest).ok_or(io::ErrorKind::InvalidData)?;
+        let files = named.files().map(|file| {
+            let file = std::fs::metadata(self.path.join(file.name()))?;
+            Ok(FileMark {
+                inode: file.ino(),
+                length: file.size(),
+                written: (file.mtime(), file.mtime_nsec()),
+            })
+        });
+        let files = files.collect::<io::Result<_>>()?;
+        Ok(Fingerprint { manifest, files })
     }
 
     /// Delete every file that a save has written and that the manifest does not name: those of the
@@ -479,6 +516,65 @@ mod tests {
         let error = commit.unwrap_err();
         assert!(error.to_string().contains("dump-shard-0-2.icss is gone"));
         assert_eq!(read_manifest(&path).unwrap().save_id, 1);
+        std::fs::remove_dir_all(&path).ok();
+    }
+
+    #[test]
+    fn whoever_touches_a_snapshot_leaves_a_mark() {
+        let path = temp_dir("fingerprint");
+        let mut dir = SnapshotDir::open(&path);
+        assert!(dir.fingerprint().is_err(), "there is nothing yet");
+        let id = save(&mut dir);
+        let file = path.join(shard_file_name(0, id));
+        let plan = dir.begin(true).unwrap();
+        let (delta, prior) = (write_delta(&path, id, 1), plan.prior.unwrap());
+        let changes = delta.file.clone();
+        dir.commit(id, 100, None, prior.entries, vec![delta])
+            .unwrap();
+        let ours = dir.fingerprint().unwrap();
+        assert_eq!(dir.fingerprint().unwrap(), ours);
+
+        // Files that do not belong to it do not matter.
+        std::fs::write(path.join("notes.txt"), b"x").unwrap();
+        assert_eq!(dir.fingerprint().unwrap(), ours);
+
+        // Another file with the same name, the same length and the same age.
+        let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+        for file in [&file, &path.join(changes)] {
+            let (copy, original) = (path.join("copy"), path.join("original"));
+            std::fs::copy(file, &copy).unwrap();
+            let age = std::fs::metadata(file).unwrap().modified().unwrap();
+            let opened = std::fs::File::options().append(true).open(&copy).unwrap();
+            opened.set_modified(age).unwrap();
+            std::fs::rename(file, &original).unwrap();
+            assert!(dir.fingerprint().is_err(), "a file is missing");
+            std::fs::rename(&copy, file).unwrap();
+            assert_ne!(dir.fingerprint().unwrap(), ours);
+            std::fs::rename(&original, file).unwrap();
+            assert_eq!(dir.fingerprint().unwrap(), ours);
+        }
+
+        // It becomes longer, or it was only written later.
+        let opened = std::fs::File::options().append(true).open(&file).unwrap();
+        opened.set_len(2).unwrap();
+        opened.set_modified(written).unwrap();
+        assert_ne!(dir.fingerprint().unwrap(), ours);
+        opened.set_len(1).unwrap();
+        let later = written + std::time::Duration::from_nanos(1_000);
+        opened.set_modified(later).unwrap();
+        assert_ne!(dir.fingerprint().unwrap(), ours);
+        opened.set_modified(written).unwrap();
+        assert_eq!(dir.fingerprint().unwrap(), ours);
+
+        // Another server says that these files are its snapshot.
+        let named = read_manifest(&path).unwrap();
+        let mut other = SnapshotDir::open(&path);
+        other
+            .commit(id, 101, None, named.entries, named.deltas)
+            .unwrap();
+        let theirs = dir.fingerprint().unwrap();
+        assert_eq!(theirs.files, ours.files);
+        assert_ne!(theirs, ours);
         std::fs::remove_dir_all(&path).ok();
     }
 

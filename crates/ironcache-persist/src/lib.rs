@@ -65,7 +65,7 @@ pub mod load;
 pub mod save;
 
 pub use check::{Checked, FileProblem, Problem, check_snapshot, set_aside};
-pub use dir::{SavePlan, SnapshotDir};
+pub use dir::{Fingerprint, SavePlan, SnapshotDir};
 pub use format::{
     DeltaManifestEntry, MANIFEST_VERSION_BASE, MANIFEST_VERSION_DELTA, MANIFEST_VERSION_POINT,
     Manifest, ManifestError, ShardManifestEntry, crc32, delta_file_name, manifest_path,

@@ -1813,10 +1813,10 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
     // COWs a frozen slot on its first write. In the SAME borrow, take the names of the keys that have changed
     // since the save before, if this is a delta (#676): that way the two belong together. A SHORT
     // `borrow_mut`, dropped at the end of this block -- no store borrow is held across the await below.
-    let (frozen, changed) = {
+    let (frozen, changed, count) = {
         let mut store = store_rc.borrow_mut();
         let Some(changed) = begin_snapshot(&mut store, mode, ctx.boot.snapshot_deltas) else {
-            return crate::persist::encode_save_reply(&crate::persist::SaveReply::NeedsBase);
+            return crate::persist::encode_save_reply(&crate::persist::SaveReply::NeedsBase, 0);
         };
         if matches!(mode, SaveMode::Delta { .. }) {
             // For an operator who wants to know whether deltas are worth it.
@@ -1827,7 +1827,9 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
                 "ironcache: this save writes only what has changed"
             );
         }
-        (store.freeze(), changed)
+        // The last save before the end of the process looks whether there are more by then.
+        let count = store.changes().load(std::sync::atomic::Ordering::Relaxed);
+        (store.freeze(), changed, count)
     };
 
     // The oneshot carries the persist thread's save result (a BASE or DELTA manifest entry) back to
@@ -1900,7 +1902,7 @@ async fn save_shard_local(ctx: &ServerContext, request: &Request) -> Value {
     // `frozen` and its `done_tx` before/at return).
     store_rc.borrow_mut().settle();
     match result {
-        Ok(Ok(reply)) => crate::persist::encode_save_reply(&reply),
+        Ok(Ok(reply)) => crate::persist::encode_save_reply(&reply, count),
         Ok(Err(e)) => Value::error(ironcache_protocol::ErrorReply::err(format!(
             "save failed: {e}"
         ))),

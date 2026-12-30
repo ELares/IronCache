@@ -187,7 +187,8 @@ to the whole group.
 
 The server writes its data before it is stopped, and the new one loads it. Before that `SAVE`, the
 command holds up the writes of all clients (`CLIENT PAUSE ... WRITE`), so the snapshot has everything that
-anybody has got an `OK` for. If the save fails, nothing has been swapped yet, and the server goes on as it was.
+anybody has got an `OK` for. If the save fails, nothing has been swapped yet, and the server goes on as it was. When
+it is stopped after that, it finds that nothing has changed, and does not write the same once more (SHUTDOWN.md).
 
 A rollback does not touch the `data_dir`. The old version loads what is there: the snapshot from before the
 restart, or one that the new version has written since.

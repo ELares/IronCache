@@ -474,6 +474,8 @@ indexed below with the file that emits them. Message text is verbatim.
     does, or until it is back` -- the INFO lines before it say why. If there are none, no replica was connected, or all of
     them were about to stop as well. Start this node again soon: with the default settings a replica takes its place after 5
     seconds, and what that one lacks is lost.
+- INFO `ironcache: nothing has changed since the last save, so there is nothing to save` -- the
+  last snapshot has everything already, and stays as it is.
 - INFO `ironcache: everything is saved -> exit 0` / `ironcache: SHUTDOWN -> exit 0`
   (field `mode`) -- a clean stop.
 - ERROR `ironcache: STOPPED WITHOUT SAVING; everything written since the last good snapshot
@@ -764,11 +766,12 @@ hang in this path.
 2. A primary with replicas gives its place to one of them first. If the log says `a replica can not have the place of this
    node yet`, it has tried that for up to `shutdown_failover_timeout_secs` (default 10). `SHUTDOWN NOW` does not try it.
 3. Otherwise a slow stop is almost always the SAVE that every stop makes if a `data_dir` is
-   configured. It may take `shutdown_save_timeout_secs` (default 45), with the wait for a
-   save that is already running. For a large keyspace raise that limit, and with it what the
-   supervisor grants: Kubernetes `terminationGracePeriodSeconds` (which also has to cover the
-   preStop sleep), systemd `TimeoutStopSec`, `docker stop -t`. Or stop with `SHUTDOWN NOSAVE`
-   when you do not need the snapshot.
+   configured and something has changed since the last save. It may take
+   `shutdown_save_timeout_secs` (default 45), with the wait for a save that is already running.
+   For a large keyspace raise that limit, and with it what the supervisor grants: Kubernetes
+   `terminationGracePeriodSeconds` (which also has to cover the preStop sleep), systemd
+   `TimeoutStopSec`, `docker stop -t`. Or stop with `SHUTDOWN NOSAVE` when you do not need the
+   snapshot.
 4. If you must stop NOW, a SIGINT during the stop (`kill -INT`, Ctrl-C) ends the process at once
    (the WARN above), with exit code 1 if that cut off the save. Another SIGTERM changes nothing.
 5. `STOPPED WITHOUT SAVING` -> its `reason` says why; for a write error see

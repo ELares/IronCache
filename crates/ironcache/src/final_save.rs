@@ -10,6 +10,8 @@
 //! - After a signal, shard 0 makes the save, and it needs all the others for it. They stay until shard 0
 //!   says that it is over ([`FinalSave::is_over`]). They cannot tell by themselves: shard 0 may be busy
 //!   with a slow command, and their own part may take a while to write.
+//! - If nothing has changed since the last save, that one is as good as another, and there is no new one
+//!   ([`is_everything_saved`]).
 //! - Running out of time ends the waiting, never the save itself. A save that is dropped halfway leaves
 //!   threads behind that still write its files, while the next one already starts.
 
@@ -25,7 +27,7 @@ use ironcache_server::dispatch::ServerContext;
 use tokio::sync::oneshot;
 
 use crate::coordinator::Inbox;
-use crate::persist::{PersistState, do_save_all, wait_to_begin_save};
+use crate::persist::{PersistState, do_save_all, is_everything_saved, wait_to_begin_save};
 use crate::replication;
 
 /// What the shards and the main thread have to know about the save before the end. One per node, in
@@ -259,8 +261,8 @@ pub async fn save_before_exit(
     }
 }
 
-/// Save everything, unless this node is a replica that has only a part of what its primary has. Then the last snapshot
-/// is the best that there is, and it stays.
+/// Save everything, if the last snapshot does not have it already. A replica that has only a part of what its primary has
+/// does not save either: the last snapshot is the best that there is.
 async fn save_what_is_there(
     persist: &Arc<PersistState>,
     inbox: &Inbox,
@@ -270,6 +272,14 @@ async fn save_what_is_there(
     now_secs: u64,
 ) -> Result<(), String> {
     if !replication::is_incomplete(ctx) {
+        if is_everything_saved(persist, inbox, ctx, home).await {
+            tracing::info!(
+                "ironcache: nothing has changed since the last save, so there is nothing to save"
+            );
+            // If the answer took too long, it counts as a save that has failed by now ([`save_before_exit`]).
+            persist.stats.set_last_bgsave_ok(true);
+            return Ok(());
+        }
         let saved = do_save_all(persist, inbox, ctx, home, db, now_secs).await;
         // It may have begun with that just now.
         if saved.is_ok() || !replication::is_incomplete(ctx) {
