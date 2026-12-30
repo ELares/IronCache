@@ -327,16 +327,21 @@ fn neither_a_save_nor_a_start_evicts_anything() {
     // With a lower limit it is too much. What goes is counted.
     let (server, mut clients) = start(LIMIT);
     std::thread::sleep(Duration::from_millis(500));
-    let (used, evicted) = (
-        clients[0].used_memory(),
-        clients[0].info("evicted_keys:") as usize,
-    );
+    let used = clients[0].used_memory();
     assert!(
         (LIMIT * 85 / 100..=LIMIT + LIMIT / 10).contains(&used),
         "{used} bytes used, the limit is {LIMIT}"
     );
+    // It may still be at work.
+    let (evicted, left) = loop {
+        let evicted = clients[0].info("evicted_keys:");
+        let left = clients[0].keys();
+        if clients[0].info("evicted_keys:") == evicted {
+            break (evicted as usize, left);
+        }
+    };
     assert!(evicted > 0);
-    assert_eq!(clients[0].keys() + evicted, KEYS);
+    assert_eq!(left + evicted, KEYS);
     drop(clients);
     server.shutdown_and_join().unwrap();
     std::fs::remove_dir_all(&dir).ok();

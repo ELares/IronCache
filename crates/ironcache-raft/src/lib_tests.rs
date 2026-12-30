@@ -4169,53 +4169,26 @@ fn slot_ownership_under_partition() {
 }
 
 // =====================================================================
-// HA-8: FAILOVER (promotion) -- THE SPLIT-BRAIN GATE.
+// HA-8: FAILOVER (promotion).
 //
-// A committed FailOver transfers the slots of a (dead) primary to an in-sync
-// replica. The danger is SPLIT-BRAIN (two owners of a slot) and
-// DATA LOSS (promoting a stale replica). These scenarios prove the APPLY-side
-// fence: across an entire partition/heal failover timeline, NO two nodes ever
-// `owns()` a slot at the SAME committed state, and the epoch advances on the
-// promotion. The pure engine here has no replication, so it always feeds an
-// in-sync candidate; the DATA-LOSS half (a too-stale replica is NEVER proposed)
-// is proven where it lives, by the unit tests of `ironcache::replication::control`.
+// A committed FailOver gives the slots of a primary that is gone to one of its replicas. These scenarios break and heal
+// the network around that, and look at what the nodes make of the decisions: those that have applied the same ones agree
+// on who has each slot, the epoch only goes up, and in the end all nodes agree.
+//
+// They do NOT show that only one node serves a slot. A primary that is cut off hears of nothing, and still has the slots in
+// its map. It has to stop by itself before another one can get its place, and that depends on who has heard of whom and
+// when: see `contact_tests.rs` in `ironcache-raft-net`. How much a replica has to have before it wants the place is tested
+// in `ironcache::replication::control`.
 // =====================================================================
 
-/// THE SPLIT-BRAIN ASSERTION (the merge-blocker): NO two nodes ever have
-/// `owns()==true` for the same slot AT THE SAME CONFIG EPOCH. It asserts the
-/// `owns()` PROPERTY but evaluates it via each node's COLD `owner_by_slot`
-/// projection (the `owner[]` array, coalesced from `ranges()`), which is
-/// equivalent to the hot `mine[]`/`owns()` bitmap by the separately-tested
-/// owner/`mine[]` lockstep invariant -- and O(assigned) per node, so the
-/// thousands-of-timelines sweep stays fast.
+/// No slot has two owners among the nodes that are at the same config epoch. These have applied the same decisions, so they
+/// must agree on what follows from them.
 ///
-/// This is the rigorous form of THE FENCE (CONTROL_PLANE.md / the HA-8 design point
-/// 2): the config epoch advances on every committed ownership change, so two nodes
-/// at the SAME epoch have applied the identical committed prefix and therefore agree
-/// on every slot's single owner. The qualifier "at the same committed state" is the
-/// EPOCH: a client (or node) at epoch E always sees exactly one owner of a slot.
+/// A node that is cut off is at an earlier epoch, and may have a slot in its map that somebody else has got by now. This
+/// function does not count that. Whether such a node still serves its slots is another question (see above).
 ///
-/// Why epoch-keyed and not unconditional: during an ACTIVE partition a stale
-/// minority node sits at an EARLIER epoch (it cannot commit), still showing
-/// `owns()==true` for a slot it last owned, while the majority commits a
-/// FailOver that gives a NEW owner the slot at a HIGHER epoch. That transient
-/// is NOT split-brain -- the two believe they own at DIFFERENT epochs, and a client
-/// touching the stale node gets MOVED carrying the OLD epoch (the system as a whole
-/// has advanced). The DANGEROUS thing -- two owners a client could see as
-/// simultaneously authoritative -- is exactly two owners AT ONE EPOCH, which this
-/// forbids. (The post-heal convergence to ONE global owner is asserted separately,
-/// unconditionally, once every node has caught its log up.)
-///
-/// Because each node's `ConfigSm` is seeded `empty_self` for THAT node's id,
-/// `map(id).owns(slot)` is true iff node `id` is the slot's owner in its OWN
-/// committed view; this scans all nodes and groups self-owned slots by (slot, epoch).
-///
-/// It iterates each node's `owner_by_slot()` projection (the ASSIGNED slots only,
-/// coalesced from `ranges()`) rather than all 16384 raw slots, and counts a slot as
-/// owned by `id` only when that node's OWN view resolves the owner to `id` (i.e.
-/// `owns()` would be true) -- the same fact, but O(assigned) per node so the
-/// thousands-of-timelines sweep stays fast. A slot owned by two nodes at one epoch
-/// is exactly the split-brain a failover must never produce.
+/// It looks at `owner_by_slot()`, and not at `owns()` for each of the 16384 slots, so thousands of runs do not take long.
+/// Other tests show that these two always say the same.
 fn assert_at_most_one_owner_per_slot(cluster: &ConfigCluster) {
     // (slot, epoch) -> the (single) node observed to own it at that epoch.
     let mut owner_of: BTreeMap<(u16, u64), NodeId> = BTreeMap::new();
@@ -4240,11 +4213,8 @@ fn assert_at_most_one_owner_per_slot(cluster: &ConfigCluster) {
     }
 }
 
-/// The UNCONDITIONAL post-convergence form: once the cluster has fully healed and
-/// every node has caught its committed log up, NO slot may be `owns()==true` on more
-/// than one node, FULL STOP (every node is at the same final epoch, so this is the
-/// epoch-keyed property collapsed to one epoch). Called only at the end of a
-/// scenario, after `run_until_idle`, to prove the failover converged to ONE owner.
+/// No slot has two owners, whatever the epochs of the nodes are. For the end of a scenario, when all of them have heard of
+/// all decisions.
 fn assert_exactly_one_owner_after_convergence(cluster: &ConfigCluster) {
     let mut owner_of: BTreeMap<u16, NodeId> = BTreeMap::new();
     for &id in &cluster.ids {
@@ -4266,8 +4236,7 @@ fn assert_exactly_one_owner_after_convergence(cluster: &ConfigCluster) {
 }
 
 /// Elect a single leader CONFINED to `group` (a partitioned side). Returns it, or
-/// `None` if the side does not elect one within the budget. Asserts the
-/// split-brain invariant at every chunk so a bad promotion mid-election trips.
+/// `None` if the side does not elect one within the budget.
 fn run_to_leader_in_group(
     cluster: &mut ConfigCluster,
     group: &[SimId],
@@ -4288,17 +4257,12 @@ fn run_to_leader_in_group(
     None
 }
 
-/// Replay the HA-8 split-brain failover gate for one `seed` with `partition_after`
-/// controlling WHEN (in chunks) the owner is partitioned away, so the seed sweep
-/// randomizes partition timing. Returns the final per-node owner-by-slot snapshot +
-/// epoch (for the seed-sweep convergence assertion). The split-brain checker
-/// (`assert_at_most_one_owner_per_slot`) and the epoch-monotonic checker run at
-/// EVERY quiescent step throughout.
+/// A failover with this `seed`. The primary is cut off after `partition_after` steps, so that this happens at different
+/// moments. Returns who has which slot in the end in the map of each node, with its epoch.
 ///
 /// The engine knows nothing of how much a replica has. In a server only a replica with a complete copy proposes
 /// itself (`replication/control.rs` of the `ironcache` crate). So the test does the same: it proposes only
-/// `in_sync_replica`, never `stale_replica`, and proves that the COMMITTED PROMOTION itself is split-brain-safe
-/// then.
+/// `in_sync_replica`, never `stale_replica`.
 #[allow(clippy::too_many_lines)]
 fn run_failover_split_brain_gate(
     seed: u64,
@@ -4382,10 +4346,8 @@ fn run_failover_split_brain_gate(
     cluster.net.partition(&[to_sim(owner)], &majority);
 
     // The majority elects a leader. The failover controller (this test) PROMOTES the
-    // IN-SYNC replica -- NEVER the stale one (the lag gate). A spurious promotion
-    // (the owner is actually alive across the partition) is SAFE for split-brain: the
-    // committed entry atomically transfers ownership and the old owner steps down on
-    // apply (proven by the checker, which runs through the whole timeline).
+    // IN-SYNC replica -- NEVER the stale one (the lag gate). The old owner is alive on its
+    // side of the partition, and hears of this when the network heals.
     let maj_leader = run_to_leader_in_group(&mut cluster, &majority, 200)
         .expect("the majority side must elect a leader");
 
@@ -4485,20 +4447,7 @@ fn run_failover_split_brain_gate(
 
 #[test]
 fn failover_split_brain_gate() {
-    // THE MERGE-BLOCKER, across thousands of (seed, partition-timing) pairs. For
-    // each seed we vary `partition_after` so the owner is isolated at different
-    // points in the timeline (randomized partition timing). Throughout EVERY run:
-    // - the split-brain checker (`assert_at_most_one_owner_per_slot`) runs at every
-    //   quiescent step -> two simultaneous owners would panic immediately;
-    // - the epoch is monotone everywhere and the new owner's epoch exceeds the
-    //   pre-promotion epoch;
-    // - the lag gate never promotes the stale replica;
-    // and after heal all nodes converge to ONE ownership view (the old primary
-    // having lost the slots and MOVED to the new owner).
-    //
-    // 200 seeds x 5 partition-timing offsets = 1000 distinct failover timelines,
-    // each scanning all 3 nodes' ASSIGNED slots (epoch-keyed) for two owners at
-    // every quiescent chunk across the partition/heal timeline.
+    // 1000 different runs. In each one the primary is cut off at another moment.
     for seed in 0..200u64 {
         for partition_after in 0..5usize {
             let snaps = run_failover_split_brain_gate(seed, partition_after);
@@ -4531,12 +4480,9 @@ fn failover_split_brain_gate() {
 // (`assert_at_most_one_owner_per_slot`); the epoch is monotone; and after heal EXACTLY one owner
 // (`assert_exactly_one_owner_after_convergence`), with every node's committed prefix agreeing.
 //
-// It reuses the SAME owns()-property checkers as the HA-8 failover gate (the migration FLIP and
-// the failover promotion both transfer ownership through one committed ConfigCmd, so the
-// split-brain property is identical), driven by a slot move (MoveSlots, then the SetSlotOwner
-// FLIP). The data MOVE itself is not modeled in the pure
-// engine (it has no store / replication link); this gate proves the STATE MACHINE + the
-// committed FLIP + the crash-at-FLIP safety, which is the part that cannot be stubbed.
+// It looks at the maps in the same way as the failover scenarios above. So it does not show either whether a node that is
+// cut off still serves its slots. The data MOVE itself is not modeled in the pure engine (it has no store / replication
+// link).
 // =====================================================================
 
 /// Replay the HA-6 crash-at-FLIP gate for one `seed` with `partition_after` controlling WHEN (in
@@ -4634,8 +4580,8 @@ fn run_migration_crash_at_flip_gate(
     cluster.net.partition(&[to_sim(src)], &majority);
 
     // The majority elects a leader, then proposes THE FLIP: SetSlotOwner(slot -> DEST). On
-    // commit, DEST owns, and nothing is about to move any more. A spurious FLIP (SRC alive across the partition) is SAFE for split-brain: the
-    // committed entry atomically transfers ownership and SRC steps down on apply.
+    // commit, DEST owns, and nothing is about to move any more. SRC is alive on its side of the
+    // partition, and hears of this when the network heals.
     let maj_leader = run_to_leader_in_group(&mut cluster, &majority, 200)
         .expect("the majority side must elect a leader");
     for &s in &slots {

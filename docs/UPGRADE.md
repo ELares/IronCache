@@ -826,7 +826,7 @@ above costs nothing either, if such a replica is there. After it, the node is a 
   not get the new version, or gets a wrong one, the last changes do not arrive, there is no leader, or a
   primary does not hear that another one has taken its place.
 - `failover_split_brain_gate` (`crates/ironcache-raft/src/lib_tests.rs`) simulates networks that break and
-  heal: a slot never has two owners.
+  heal: nodes that know the same decisions agree on who has which slot, and in the end all of them do.
 - The tests in `crates/ironcache-raft-net/src/contact_tests.rs` simulate nodes that are cut off, stand still, hang or
   are started again: whoever serves a slot is its owner by the newest decision that any node has heard of.
 - `tests/cluster-upgrade-smoke/` runs the command itself, with containers and two versions. It needs Docker and
