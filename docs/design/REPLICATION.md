@@ -146,7 +146,8 @@ nobody could tell that something is missing. The replica never needs memory for 
 
 The shard of the primary goes on remembering names for a replica that is away, and knows which
 of them were on their way. If the replica comes back within five minutes, it gets these again, and
-then everything that has changed since.
+then everything that has changed since. It is the same if the primary itself was cut off, and has
+closed the connection because of that.
 
 It begins from scratch if one of the two was started again, if it has another number of shards
 now, or if more was on its way than names: a whole table, or more than 64 MB of them.
@@ -174,7 +175,13 @@ other replica may have them.
 The replica begins from scratch if nobody has these notes any more: the names take up to 1/64 of the memory that the shard
 uses (at least 256 KB, at most 8 MB, and four times as much for the last three rounds), and the new primary forgets them after
 five minutes. So it does if the replica has emptied a database since its round began, because nobody knows then which keys the
-new primary may still have there. The old primary has no such notes.
+new primary may still have there.
+
+**The old primary** is a replica now. It goes on in the same way if its process still runs, for example after a `CLUSTER
+FAILOVER`, or when it was cut off for a while. What it has is everything up to its own last change. After a `CLUSTER
+FAILOVER`, the new primary has all of that, too. Otherwise it may lack the last changes. The old one knows the names of these
+keys without any rounds: a primary keeps them for each replica until that one has confirmed that it has everything (see
+above).
 
 ### How far a replica is
 
@@ -294,10 +301,10 @@ How much a replica has is one number for all shards. In the last moment before a
 something that the other one lacks. So a write is only sure to survive if `WAIT` has counted all replicas that could take
 over.
 
-**The old primary** becomes a replica as soon as it hears of that, removes its data and copies the new
-one. A node that was cut off hears of all changes in a row, and may have been a replica for a moment
-only. So it waits for a second before it removes anything because of its role. **The other replicas** go on with what they
-have (see "When the primary is another one").
+**The old primary** becomes a replica as soon as it hears of that. A node that was cut off hears of all changes in a row,
+and may have been a replica for a moment only. So it waits for a second before it changes anything because of its role. Then
+it goes on with what it has, and so do **the other replicas** (see "When the primary is another one"). Whatever the new
+primary did not have yet is gone then.
 
 ### When a primary is cut off
 
@@ -312,7 +319,7 @@ happen (ADR-0039, `ironcache-raft-net/src/contact.rs`):
 3. If it goes on for another second, the primary closes the connections with its replicas, because none of them would
    take its place as long as it hears from it. Clients that wait in a blocking command are sent away.
 4. When it is in contact again, it hears of what has happened. If its place is still its own, it goes on with all that
-   it has, and its replicas copy it again.
+   it has, and its replicas get what they have missed.
 
 It is the same for a machine that stands still for a while: when it goes on, the first command that it finds is refused
 already, unless it was only for a moment. It may have stopped right after a write. So before a client gets the reply to
@@ -495,8 +502,8 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
   same slot cannot, as long as the primary lives.
 - A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that
   change all the time, this is a lot.
-- After a failover, the old primary makes a new copy when it is back. So does a replica whose primary was started again.
-  Until that is complete, a node can't take over from another one.
+- A node that was started again makes a new copy, and so does a replica whose primary was started again. Until that is
+  complete, a node can't take over from another one.
 - If a primary fails for good before the first copy was complete, the replica cannot take its place, and
   has only its last snapshot. A start brings that back.
 - Both nodes need the same number of databases.
@@ -528,7 +535,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 ## Open questions
 
 - Large collections: which changes can be sent as such, instead of the whole value.
-- Going on without a new copy after a restart, and as the old primary after a planned failover.
+- Going on without a new copy after a restart.
 
 ## Acceptance and test hooks
 

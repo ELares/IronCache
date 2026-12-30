@@ -22,6 +22,11 @@
 //! **Phases.** A shard that goes on with another primary does not hear any more what happens at the one before. If it comes
 //! back to that one later, it has a gap. So its rounds belong to phases, and what it says about itself, and what it looks
 //! for, is always about one phase.
+//!
+//! **The old primary** is a replica now, if it still runs. The others have copies of it, so it is like one of them that has
+//! everything up to its own last change. A new phase begins with that ([`History::was_primary`]). The other shard may lack
+//! something of it. Then this one still knows which keys that are, because it has kept their names for its replicas until
+//! then ([`super::source::changed_since`]).
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -167,6 +172,28 @@ impl History {
         });
     }
 
+    /// The shard has got something from one shard of its primary, and is in the middle of something from another one. So this
+    /// is no moment for a new round, but it can say that it has this.
+    pub(super) fn reach(&mut self, mark: Mark) {
+        let last = self.0.as_mut().and_then(|noted| noted.rounds.back_mut());
+        if let Some(last) = last {
+            last.has.reach(mark.run, mark.source, mark.position);
+        }
+    }
+
+    /// This shard was one of a primary until now, and others have copies of it. It has exactly so much of itself.
+    pub(super) fn was_primary(&mut self, store: &mut ShardStoreImpl, now: Monotonic, has: &Past) {
+        self.end_phase();
+        self.complete(store, now, has);
+    }
+
+    /// What this shard gets from now on is from somebody else.
+    fn end_phase(&mut self) {
+        if let Some(noted) = &mut self.0 {
+            noted.phase += 1;
+        }
+    }
+
     /// Nobody needs it any more, or it is worth nothing: this shard begins from scratch.
     pub(super) fn forget(&mut self, store: &mut ShardStoreImpl) {
         if let Some(noted) = self.0.take() {
@@ -228,19 +255,22 @@ impl History {
     }
 
     /// From now on this shard gets everything from another one, which has had so much of the same primary. The answer is the
-    /// keys that may be different there because they have changed here. `None`: nobody knows that any more.
+    /// keys that may be different there because they have changed here. If these notes do not say it, somebody else may know
+    /// it (`known`). `None`: nobody does.
     pub(super) fn go_on(
         &mut self,
         store: &mut ShardStoreImpl,
         other: &Past,
+        known: impl FnOnce(&mut ShardStoreImpl) -> Option<Vec<Changed>>,
     ) -> Option<Vec<Rc<ChangedKeys>>> {
         // What this shard has said about itself is from the last phase.
         let is_it = |round: &Round, last: u64| round.phase == last && round.had.is_within(other);
-        let (changed, _) = self.look_back(store, is_it)?;
+        let own = self.look_back(store, is_it);
+        let changed = own.map(|(changed, _)| changed).or_else(|| known(store))?;
         // If a database was emptied here, nobody has a list of what the other shard may still have there.
         let keys = |(emptied, keys): Changed| emptied.is_empty().then_some(keys);
         let changed = changed.into_iter().map(keys).collect::<Option<_>>()?;
-        self.0.as_mut()?.phase += 1;
+        self.end_phase();
         Some(changed)
     }
 
@@ -319,6 +349,7 @@ mod tests {
     use ironcache_repl::pairing::Pairing;
     use ironcache_repl::wire::{self, Decoder, Message};
     use ironcache_store::{KvObj, Wanted};
+    use std::mem::{replace, take};
     use std::sync::atomic::Ordering;
 
     const NOW: UnixMillis = UnixMillis(0);
@@ -336,17 +367,26 @@ mod tests {
         marks: Marks,
         /// If the node is a replica: one for each shard of the primary that has keys for this one.
         streams: Vec<Stream>,
+        /// If it was a primary until now: these were the streams of the others.
+        known: Vec<Known>,
     }
 
     #[derive(Default)]
     struct Stream {
         /// What the primary knows about this one, as long as it does.
         follower: Option<FollowerId>,
-        /// This was on its way when the connection broke.
+        /// This was on its way when the connection broke, or it has arrived, but the primary has not heard of that.
         on_its_way: Vec<Changed>,
-        /// Something has arrived as a whole.
-        is_complete: bool,
+        /// Something has arrived as a whole. The primary knows that this one has everything up to this change.
+        done: Option<u64>,
         is_connected: bool,
+    }
+
+    /// See [`super::super::source::changed_since`].
+    struct Known {
+        node: usize,
+        shard: u32,
+        stream: Stream,
     }
 
     impl Node {
@@ -356,6 +396,7 @@ mod tests {
                 history: History::default(),
                 marks: Marks::new(0),
                 streams: Vec::new(),
+                known: Vec::new(),
             };
             let shards = (0..shards).map(shard).collect();
             Node { run, shards }
@@ -371,10 +412,15 @@ mod tests {
             &mut self.shards[shard as usize]
         }
 
-        /// From now on it is a replica of a node with so many shards.
-        fn copies(&mut self, sources: u32) {
+        /// From now on it is a replica of a node with so many shards. See also [`super::super::control::run`].
+        fn copies(&mut self, sources: u32, now: Monotonic) {
             let pairing = Pairing::new(sources, self.count()).unwrap();
-            for shard in &mut self.shards {
+            for (index, shard) in (0..).zip(&mut self.shards) {
+                if !shard.known.is_empty() {
+                    let position = shard.store.changes().load(Ordering::Relaxed);
+                    let has = Past::new(self.run, vec![(index, position)]);
+                    shard.history.was_primary(&mut shard.store, now, &has);
+                }
                 shard.marks = Marks::new(pairing.sources_of_each());
                 shard.streams.clear();
                 let streams = 0..pairing.sources_of_each();
@@ -385,7 +431,7 @@ mod tests {
         /// Whether it has everything, so that it can take the place of its primary.
         fn is_complete(&self) -> bool {
             let mut shards = self.shards.iter();
-            shards.all(|shard| shard.streams.iter().all(|stream| stream.is_complete))
+            shards.all(|shard| shard.streams.iter().all(|stream| stream.done.is_some()))
         }
     }
 
@@ -448,7 +494,7 @@ mod tests {
             let mut nodes: Vec<Node> = nodes.map(|(run, shards)| Node::new(run, shards)).collect();
             let sources = nodes[0].count();
             for node in &mut nodes[1..] {
-                node.copies(sources);
+                node.copies(sources, Monotonic::ZERO);
             }
             Cluster {
                 nodes,
@@ -523,12 +569,12 @@ mod tests {
                 source, target, k, ..
             } = place;
             // Both at once.
-            let mut to = std::mem::replace(&mut self.nodes[node], Node::new(0, 0));
+            let mut to = replace(&mut self.nodes[node], Node::new(0, 0));
             let primary = &mut self.nodes[self.primary];
             let from = &mut primary.shards[source as usize];
             let shard = &mut to.shards[target as usize];
             if !shard.streams[k as usize].is_connected {
-                match connect(from, shard, place) {
+                match connect((self.primary, from), (to.run, shard), place) {
                     Some(true) => self.kept += 1,
                     Some(false) => self.begun += 1,
                     None => {}
@@ -552,10 +598,14 @@ mod tests {
             }
             let stream = &mut shard.streams[k as usize];
             if is_whole {
-                stream.is_complete = true;
-                stream.on_its_way.clear();
                 let (run, position) = (primary.run, from.store.changes());
                 let position = position.load(Ordering::Relaxed);
+                // Then the connection breaks before the primary has heard of it.
+                stream.is_connected = stream.done.is_none() || self.random.gen_below(8) > 0;
+                if stream.is_connected {
+                    stream.done = Some(position);
+                    stream.on_its_way.clear();
+                }
                 let mark = Mark {
                     run,
                     source,
@@ -564,6 +614,9 @@ mod tests {
                 shard.marks.set(k, Some(mark));
                 if let Some(has) = shard.marks.all() {
                     shard.history.complete(&mut shard.store, self.now, &has);
+                    shard.known.clear();
+                } else {
+                    shard.history.reach(mark);
                 }
                 assert_eq!(place.of(&shard.store), place.of(&from.store));
             } else {
@@ -582,16 +635,30 @@ mod tests {
 
         /// The primary is gone, and this replica takes its place.
         fn fail_over(&mut self, node: usize) {
-            let before = std::mem::replace(&mut self.primary, node);
+            let before = replace(&mut self.primary, node);
             self.away.push(before);
-            // It is not a copy any more. The others are strangers to it, and to the one before they do not matter.
+            // It is not a copy any more, and the others are strangers to it. The one before still knows them.
             let sources = self.nodes[node].count();
             for replica in 0..self.nodes.len() {
-                for shard in &mut self.nodes[replica].shards {
-                    shard.streams.clear();
+                let count = self.nodes[replica].count();
+                let pairing = Pairing::new(self.nodes[before].count(), count).unwrap();
+                for shard in 0..count {
+                    let streams = take(&mut self.nodes[replica].shards[shard as usize].streams);
+                    for (k, stream) in (0..).zip(streams) {
+                        if stream.follower.is_none() {
+                            continue;
+                        }
+                        let source = pairing.source(shard, k).unwrap();
+                        let known = &mut self.nodes[before].shards[source as usize].known;
+                        known.push(Known {
+                            node: replica,
+                            shard,
+                            stream,
+                        });
+                    }
                 }
                 if replica != node && !self.away.contains(&replica) {
-                    self.nodes[replica].copies(sources);
+                    self.nodes[replica].copies(sources, self.now);
                 }
             }
         }
@@ -604,7 +671,7 @@ mod tests {
                 self.nodes[node] = Node::new(run, count.into());
             }
             let sources = self.nodes[self.primary].count();
-            self.nodes[node].copies(sources);
+            self.nodes[node].copies(sources, self.now);
         }
 
         /// Anything happens.
@@ -643,18 +710,24 @@ mod tests {
         }
     }
 
-    /// What [`super::super::source`] and [`super::super::target`] do when there is a connection. Whether the shard goes on
-    /// with what it has. `None`: that was clear, because the two know each other, or because it had nothing.
-    fn connect(from: &mut Shard, shard: &mut Shard, place: Place) -> Option<bool> {
+    /// What [`super::super::source`] and [`super::super::target`] do when there is a connection from a shard of the node with
+    /// the number `node` to one of a node with this `run`. Whether that one goes on with what it has. `None`: that was
+    /// clear, because the two know each other, or because it had nothing.
+    fn connect(
+        (node, from): (usize, &mut Shard),
+        (run, shard): (u64, &mut Shard),
+        place: Place,
+    ) -> Option<bool> {
         let Shard {
             store,
             history,
             marks,
             streams,
+            known,
         } = shard;
         let stream = &mut streams[place.k as usize];
         stream.is_connected = true;
-        if let Some(follower) = stream.follower.filter(|_| stream.is_complete) {
+        if let Some(follower) = stream.follower.filter(|_| stream.done.is_some()) {
             for (emptied, changed) in stream.on_its_way.drain(..) {
                 from.store.put_back(follower, &emptied, &changed);
             }
@@ -669,7 +742,14 @@ mod tests {
         let since = past.as_ref();
         let since = since.and_then(|past| from.history.since(&mut from.store, past));
         if let Some((changed, has)) = since {
-            if let Some(names) = history.go_on(store, &has) {
+            let is_it = |known: &&mut Known| {
+                let its = |done| Past::new(run, vec![(place.target, done)]);
+                let its = known.stream.done.map(its);
+                (known.node, known.shard) == (node, place.source)
+                    && its.is_some_and(|its| its.is_within(&has))
+            };
+            let known = |store: &mut _| known.iter_mut().find(is_it)?.stream.changed(store);
+            if let Some(names) = history.go_on(store, &has, known) {
                 marks.set(place.k, None);
                 let begins_with = BeginsWith::Everything;
                 let follower = from.store.follow_some(begins_with, wanted());
@@ -685,6 +765,7 @@ mod tests {
         }
         marks.set(place.k, None);
         history.forget(store);
+        known.clear();
         for db in 0..DATABASES {
             if place.is_alone() {
                 store.flush_db(db);
@@ -727,6 +808,14 @@ mod tests {
                 other => panic!("{other:?}"),
             };
             std::iter::from_fn(next).collect()
+        }
+
+        /// What has changed since the primary has heard from this one.
+        fn changed(&mut self, from: &mut ShardStoreImpl) -> Option<Vec<Changed>> {
+            let news = from.take_news(self.follower?)?;
+            assert!(news.table.is_none());
+            self.on_its_way.push((news.emptied, Rc::new(news.changed)));
+            Some(self.on_its_way.clone())
         }
     }
 
@@ -867,6 +956,21 @@ mod tests {
         assert_eq!(noted.rounds.len(), 256 * 1024 / (ROOM + 2 * 256 * 16));
     }
 
+    /// This one was a replica, then a primary, and now it is a replica again.
+    #[test]
+    fn an_old_primary_still_knows_what_it_had_before() {
+        let (mut store, mut history) = (fresh_shard_store(1, "noeviction"), History::default());
+        let pasts = [(1, 5), (2, 9)].map(|(run, position)| Past::new(run, vec![(0, position)]));
+        let [before, own] = &pasts;
+        history.complete(&mut store, Monotonic::ZERO, before);
+        history.was_primary(&mut store, Monotonic::ZERO, own);
+        assert_eq!(history.has().as_ref(), Some(own));
+        for past in &pasts {
+            let (_, has) = history.since(&mut store, past).unwrap();
+            assert_eq!(has, *past);
+        }
+    }
+
     #[test]
     fn whoever_goes_on_with_another_primary_has_the_same_as_that_one() {
         let (mut kept, mut begun) = (0, 0);
@@ -936,9 +1040,13 @@ mod tests {
                 assert_eq!(cluster.begun, 0, "seed {seed}, after {round} rounds");
                 let (before, next) = (cluster.primary, cluster.below(replicas.len()));
                 cluster.fail_over(replicas[next]);
-                cluster.comes_back(before, false);
+                // It may not know at once that it is not the primary any more.
+                for _ in 0..cluster.below(10) {
+                    cluster.write(before);
+                }
+                cluster.comes_back(before, true);
             }
-            assert!(cluster.kept >= 8, "two replicas each time");
+            assert!(cluster.kept >= 12, "three replicas each time");
         }
     }
 }

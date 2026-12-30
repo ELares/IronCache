@@ -70,3 +70,10 @@ failover, the two shards find out from their notes in which keys they can differ
 - If a database was emptied at the replica since the round that it has found, it begins from scratch: there is no list of what
   the new primary may still have. The same goes for one that lacks more than what the names of the new primary go back to.
 - A key whose time is up can stay at a replica, where nobody sees it, until this node is a primary itself.
+
+## Amendment (2026-12-30): the old primary
+
+An old primary that still runs goes on with what it has as well, after a planned failover or when it was cut off. It has
+everything up to its own last change, and says so. The new primary can lack the last changes. The old one needs no rounds to
+know which keys these are: it keeps the names of what each replica has not confirmed yet, and until now, it forgot them when
+it was not a primary any more. So this costs nothing while it is one. Only a node that was started again begins from scratch.

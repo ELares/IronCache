@@ -1117,6 +1117,13 @@ fn a_replica_takes_over(name: &str, trouble: Trouble) {
             assert!(is_refused, "{reply}");
         }
         check_all_nodes(&cluster, primary, 1_000_000).await;
+        // If it still has its data, nobody has to send all of it again.
+        let (begun, kept) = how_often_it_copies(&cluster, 0);
+        let is_as_expected = match trouble {
+            Trouble::Crash => begun > 0,
+            Trouble::Frozen | Trouble::Busy => begun == 0 && kept > 0,
+        };
+        assert!(is_as_expected, "{}", cluster.log(0));
     });
 }
 
@@ -1152,6 +1159,39 @@ fn the_other_replicas_go_on_with_what_they_have() {
         }
         writers.end().await;
         let mut client = cluster.nodes[primary].client().await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        let expected = everything(&mut client).await;
+        assert!(expected.len() > 1_000, "{}", expected.len());
+        for node in &cluster.nodes {
+            assert!(everything(&mut node.client().await).await == expected);
+        }
+    });
+}
+
+/// When somebody wants another node to be the primary, all of them have everything, or nearly so, also the old one.
+#[test]
+fn nobody_copies_everything_after_a_planned_failover() {
+    run(async {
+        let cluster = a_primary_with_two_replicas("planned", [2, 3, 1], NEVER).await;
+        let writers = Writers::start(&cluster);
+        let mut client = cluster.nodes[0].client().await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        // As above.
+        sleep(Duration::from_secs(1)).await;
+        for primary in [1, 0, 2] {
+            let before = [0, 1, 2].map(|node| how_often_it_copies(&cluster, node));
+            let mut client = cluster.nodes[primary].client().await;
+            change(&mut client, "CLUSTER FAILOVER").await;
+            cluster.until(&led_by(primary)).await;
+            assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+            for node in (0..3).filter(|node| *node != primary) {
+                let ((begun, kept), before) = (how_often_it_copies(&cluster, node), before[node]);
+                assert_eq!(begun, before.0, "{}", cluster.log(node));
+                assert!(kept > before.1, "{}", cluster.log(node));
+            }
+        }
+        writers.have_lost_nothing(&cluster, &[(2, ALL)]).await;
+        let mut client = cluster.nodes[2].client().await;
         assert_eq!(client.ask("WAIT 2 15000").await, ":2");
         let expected = everything(&mut client).await;
         assert!(expected.len() > 1_000, "{}", expected.len());

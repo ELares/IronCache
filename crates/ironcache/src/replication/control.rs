@@ -3,6 +3,7 @@
 
 use std::mem::replace;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ironcache_cluster::NodeEntry;
@@ -10,12 +11,13 @@ use ironcache_config::Config;
 use ironcache_env::Monotonic;
 use ironcache_raft::{Claim, ConfigCmd, ProposeOutcome};
 use ironcache_repl::status::Point;
+use ironcache_repl::wire::Past;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 use super::asking::Asking;
 use super::target::{self, What};
-use super::{LOOK, Shard, import, source};
+use super::{LOOK, Shard, history, import, source};
 use crate::blocking;
 
 /// A role in which this shard has to give up its data must be there for so long before that happens.
@@ -46,8 +48,16 @@ pub(super) async fn run(shard: Rc<Shard>) {
         };
         // Nobody copies from a copy. This one only changes together with its primary from now on, also when the time
         // of a key is up.
-        source::end_all();
+        let now = shard.replication.now();
+        let has_copies = source::end_all(now);
         store.borrow_mut().set_passive(true);
+        if has_copies {
+            // Others have copies of this node, and its primary is one of them. So this shard does not have to begin from scratch.
+            let mut store = store.borrow_mut();
+            let position = store.changes().load(Ordering::Relaxed);
+            let has = Past::new(shard.replication.run(), vec![(shard.index, position)]);
+            history::with(|history| history.was_primary(&mut store, now, &has));
+        }
         let another = || until_another_role(&shard, role.number, is_leaving);
         if is_leaving {
             // What came now might not be in the last snapshot. And whoever has just given away its place would remove
@@ -416,8 +426,11 @@ impl Quiet {
 
 #[cfg(test)]
 mod tests {
-    use super::super::PATIENCE;
-    use super::super::made_up::{OtherNode, complete, held, listener, put, with_a_primary, write};
+    use super::super::made_up::{
+        OtherNode, complete, gone, held, listener, put, session, with_a_primary, write,
+    };
+    use super::super::source::tests::Target;
+    use super::super::{PATIENCE, unix_now};
     use super::*;
     use crate::test_shard::{LONG, until};
     use crate::test_support::{PRIMARY, REPLICA, link_to_primary};
@@ -425,9 +438,10 @@ mod tests {
     use ironcache_raft::{EntryPayload, NodeId};
     use ironcache_repl::wire::{Has, Question};
     use ironcache_server::RaftHandle;
+    use ironcache_storage::{Keyspace as _, Store as _};
     use std::cell::Cell;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use tokio::task::spawn_local;
 
@@ -501,6 +515,7 @@ mod tests {
             // Here it is not over so soon.
             shard.map.fail_over(REPLICA, PRIMARY, None).unwrap();
             let mut source = primary.accept().await;
+            assert_eq!(source.hello.past, None, "nobody has a copy of this");
             assert!(is_passive());
             assert_eq!(held(&shard), ["a=0"]);
             source.welcome(1, 1, false).await;
@@ -513,6 +528,89 @@ mod tests {
             until(|| !is_passive()).await;
             assert_eq!(held(&shard), ["b=1"]);
         });
+    }
+
+    /// A node was a primary, and one of its replicas has its place now. When that one has said for the last time how much it
+    /// has, there were 10 changes. After that came one more, then the `last` thing that happened, and two more. The other
+    /// one lacks so many of all changes. These are the keys that the old primary names then. `None`: it begins from scratch.
+    fn an_old_primary_goes_on(
+        last: fn(&Shard),
+        missing: u64,
+        names: Option<&'static [&'static str]>,
+    ) {
+        with_a_primary(move |shard, primary| async move {
+            shard.map.fail_over(PRIMARY, REPLICA, None).unwrap();
+            spawn_local(run(Rc::clone(&shard)));
+            for n in 0..10 {
+                write(&shard, &n.to_string());
+            }
+            let mut replica = Target::new(&shard.ctx, 0, 1).of_node(PRIMARY);
+            assert_eq!(replica.connect().await, Ok(false));
+            assert_eq!(replica.unit().await.len(), 10);
+            write(&shard, "1");
+            while !replica.take_next().await {}
+            last(&shard);
+            write(&shard, "3");
+            write(&shard, "x");
+            let mut has = held(&shard);
+            let changes = shard.store().borrow().changes().load(Ordering::Relaxed);
+            let own = |position| Past::new(shard.replication.run(), vec![(0, position)]);
+
+            shard.map.fail_over(REPLICA, PRIMARY, None).unwrap();
+            // The connection with it may be gone before this shard has heard of that.
+            drop(replica);
+            let mut source = primary.accept().await;
+            assert_eq!(source.hello.past, Some(own(changes)));
+            let says = source.has_had(1, own(changes - missing), session(1)).await;
+            let owned = |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+            assert_eq!(says, names.map(owned));
+            if says.is_none() {
+                has.clear();
+                source = primary.accept().await;
+                assert_eq!(source.hello.past, None);
+                source.welcome(1, 1, false).await;
+                until(|| held(&shard).is_empty()).await;
+                assert!(!source::end_all(shard.replication.now()), "it knows them");
+            }
+            let unit = [put("1", "1"), put("2", "2"), gone("x"), complete(3)];
+            source.send(&unit).await;
+            source.arrives(3).await;
+            has.retain(|item| !["1=0", "2=0", "x=0"].contains(&&**item));
+            has.extend(["1=1", "2=2"].map(str::to_owned));
+            has.sort_unstable();
+            assert_eq!(held(&shard), has);
+            // It only takes notes for whoever comes after this primary.
+            assert_eq!(shard.store().borrow().followers(), 1);
+        });
+    }
+
+    #[test]
+    fn an_old_primary_goes_on_with_what_it_has() {
+        let deletes = |shard: &Shard| {
+            assert!(shard.store().borrow_mut().delete(0, b"2", unix_now()));
+        };
+        an_old_primary_goes_on(deletes, 0, Some(&[]));
+        for missing in [1, 4] {
+            an_old_primary_goes_on(deletes, missing, Some(&["0 1", "0 2", "0 3", "0 x"]));
+        }
+        // That can't be, because it has said that it has more.
+        an_old_primary_goes_on(deletes, 5, None);
+    }
+
+    #[test]
+    fn an_old_primary_begins_from_scratch_if_nobody_knows_what_the_other_one_lacks() {
+        let empties = |shard: &Shard| {
+            shard.store().borrow_mut().flush_db(0);
+        };
+        an_old_primary_goes_on(empties, 0, Some(&[]));
+        an_old_primary_goes_on(empties, 3, None);
+        // These are too many to remember their names.
+        let writes_a_lot = |shard: &Shard| {
+            for n in 0..60_000 {
+                write(shard, &format!("one of many {n}"));
+            }
+        };
+        an_old_primary_goes_on(writes_a_lot, 1, None);
     }
 
     #[test]

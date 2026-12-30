@@ -788,7 +788,7 @@ upgrade: whatever the replica lacks is lost with it. `TAKEOVER` is not supported
 An error that begins with `CLUSTERDOWN` means that nobody knows yet whether it has happened. The replica
 may still take over a little later, so look at `CLUSTER NODES` before you try again.
 
-**4. Upgrade the old primary.** It is a replica now, and copies everything from the new one. Wait until it has
+**4. Upgrade the old primary.** It is a replica now, and has to get what it lacks from the new one. Wait until it has
 done that, as in step 2, and upgrade it. Then go on with the next primary.
 
 ### When a primary fails
