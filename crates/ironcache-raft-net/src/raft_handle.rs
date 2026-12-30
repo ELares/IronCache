@@ -93,6 +93,19 @@ impl RaftHandle {
         raft
     }
 
+    /// For a test: nobody leads the cluster any more. Once the second part of the result is called, it is as it was before.
+    #[doc(hidden)]
+    pub fn without_a_leader(mut self) -> (Self, impl FnOnce()) {
+        let before = self.status();
+        let mut status = before;
+        status.leader_id = None;
+        let (now, seen) = watch::channel(status);
+        self.inner.status = seen;
+        (self, move || {
+            now.send_replace(before);
+        })
+    }
+
     /// For a test: these nodes have a vote, and nobody is about to change that.
     #[doc(hidden)]
     #[must_use]

@@ -50,6 +50,9 @@ const LONGEST: Duration = Duration::from_secs(20);
 
 const HAS_CHANGED: &str = "the cluster has changed in the meantime";
 
+/// Why nobody has to wait for an agreement now.
+pub(super) const NO_LEADER: &str = "nobody leads the cluster at the moment";
+
 /// The replica `to` wants to have the place of this node, and waits at the other end of `stream`. This runs on the shard
 /// `home`.
 pub(super) async fn hand_over(
@@ -110,6 +113,9 @@ impl<'a> Ready<'a> {
         home: ShardId,
         to: &str,
     ) -> Result<Self, String> {
+        // Maybe the others are just electing somebody.
+        let (_, raft, _) = parts(ctx)?;
+        raft.until(|now| now.leader_id.is_some()).await;
         // If it takes nothing at the moment, nobody has to wait for that.
         if !catches_up(ctx, to, CATCH_UP).await? {
             return Err(format!("the replica has not caught up within {CATCH_UP:?}"));
@@ -256,6 +262,9 @@ pub(super) fn check(ctx: &ServerContext, to: &str) -> Result<(), String> {
         "the primary was started a moment ago, and does not serve anybody yet"
     } else if ctx.is_cut_off() {
         "the primary has no contact with the majority of the cluster"
+    } else if raft.leader_id().is_none() {
+        // With two voters, that is how it hears of it if they are cut off from each other.
+        NO_LEADER
     } else if !map.primary_of(to).is_some_and(|its| map.is_self(&its)) {
         "the primary does not know it as its replica"
     } else if !is_complete(replication, to) {
@@ -683,6 +692,23 @@ pub(super) mod tests {
         });
     }
 
+    /// Meanwhile its clients go on.
+    #[test]
+    fn a_primary_waits_until_somebody_leads_the_cluster() {
+        with_a_replica(Others::Agree, async |pair| {
+            let raft = pair.ctx.raft.clone().unwrap();
+            let (raft, elect) = raft.without_a_leader();
+            pair.ctx.raft = Some(raft);
+            let mut stream = wants_the_place(&pair.ctx, REPLICA).await;
+            let answer = timeout(Duration::from_millis(50), objection(&mut stream)).await;
+            assert_eq!(answer.ok(), None);
+            pair.goes_on().await;
+            elect();
+            let map = pair.map.clone();
+            pair.replica.go_on_until(|| map.is_replica()).await;
+        });
+    }
+
     #[test]
     fn a_primary_says_why_it_keeps_its_place() {
         with_a_replica(Others::Agree, async |pair| {
@@ -705,6 +731,8 @@ pub(super) mod tests {
             let why = "the primary has no contact with the majority of the cluster";
             assert_eq!(says(ctx, REPLICA).await, why);
             raft.cut_off_for_test(false);
+            let leaderless = with_raft(Some(raft.clone().without_a_leader().0));
+            assert_eq!(says(&leaderless, REPLICA).await, NO_LEADER);
 
             // One at a time.
             let hold = ctx.clients.hold_writes().unwrap();

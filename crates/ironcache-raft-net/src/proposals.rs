@@ -205,12 +205,14 @@ where
         }
     }
 
-    /// Every now and then: a node that has joined gets a vote once it has everything that the leader has. There is only one
-    /// change of the members at a time, so the next one has to wait for the next time.
+    /// Every now and then: a node that has joined gets a vote once it has everything that the leader has. But not if it does
+    /// not answer any more: then its vote would only be missing. There is only one change of the members at a time, so the
+    /// next one has to wait for the next time.
     pub(crate) fn on_membership_tick(&mut self, now: Monotonic, effects: &mut Effects) {
         let raft = &self.raft;
+        let is_ready = |node| raft.learner_caught_up(node) && raft.is_in_contact(node, now);
         let mut learners = raft.learners().iter().copied();
-        if let Some(node) = learners.find(|&node| raft.learner_caught_up(node)) {
+        if let Some(node) = learners.find(|&node| is_ready(node)) {
             let change = MembershipChange::PromoteLearner(node);
             // Nobody waits for it. If it does not work now, it will the next time.
             let _ = self.append(change.into(), now, effects);
@@ -409,6 +411,53 @@ mod tests {
                 let there = confirms(&mut node, OTHER, first + 3);
                 assert_eq!(there, [(8, ProposeOutcome::Committed(first + 3))]);
                 assert!(node.pending.is_empty());
+            }
+        });
+    }
+
+    /// At this moment `from` answers that it has everything up to this entry. If that is 0, it lacks something.
+    fn answers_at(node: &mut Node, from: NodeId, match_index: u64, now: Monotonic) {
+        let msg = RaftMsg::AppendEntriesResp {
+            term: node.raft.current_term(),
+            success: match_index > 0,
+            match_index,
+        };
+        let envelope = Envelope::default();
+        let event = Event::Inbound {
+            from,
+            msg,
+            envelope,
+        };
+        node.take(event, now).expect("the node ignores it");
+    }
+
+    /// Two nodes have joined, and the first one is gone again.
+    #[test]
+    fn a_new_node_gets_a_vote_when_it_has_everything_and_answers() {
+        on_a_local_set(async || {
+            const NEXT: NodeId = NodeId(4);
+            for voters in [1, 2] {
+                let mut node = leader(voters, 1000);
+                for new in [NEW, NEXT] {
+                    // As long as there is something that the other voter may not have, no node can join.
+                    let index = last(&node);
+                    confirms(&mut node, OTHER, index);
+                    asks_here(&mut node, MembershipChange::AddLearner(new));
+                }
+                let (everything, now) = (last(&node), node.contact.now());
+                let later = now.saturating_add(SILENT);
+                answers_at(&mut node, NEW, everything, now);
+                answers_at(&mut node, OTHER, everything, later);
+                answers_at(&mut node, NEXT, 0, later);
+                assert!(node.raft.learner_caught_up(NEW));
+                node.take(Event::MembershipTick, later);
+                assert_eq!(node.raft.members().learners, [NEW, NEXT].into());
+
+                answers_at(&mut node, NEXT, everything, later);
+                node.take(Event::MembershipTick, later);
+                let members = node.raft.members();
+                assert!(members.voters.contains(&NEXT), "{members:?}");
+                assert_eq!(members.learners, [NEW].into());
             }
         });
     }

@@ -118,7 +118,8 @@ mechanics (#75).
 - Those who have a vote after a change already have to agree to the change itself. So the leader makes none after which
   too few of the voters would be up. If one of three nodes is down, for example, neither of the other two can go before it.
   Otherwise the change could neither be decided nor taken back, and the cluster would stand still until the node is up
-  again. For the same reason, a node that has joined gets its vote only while it answers.
+  again. For the same reason, a node that has joined gets its vote only while it answers. One that does not answer keeps
+  nobody else from getting one.
 - If most of the nodes are gone for good, nobody can win an election any more. Then somebody can tell one of the others to
   go on alone (`CLUSTER RECOVER`, `RaftNode::go_on_alone`, `crates/ironcache-raft/src/beginning.rs`). Nobody can say any
   more which of the last entries in its log were committed, so from then on all of them are. It writes a snapshot of that
