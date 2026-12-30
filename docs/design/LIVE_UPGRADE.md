@@ -130,9 +130,9 @@ for the end of the server. The old process looks who that is before it does anyt
 ## Memory
 
 For a moment there are two processes with the same data. Beforehand the old one compares what it uses, and a quarter
-more, with what the machine has left, and with the limit of the container. If it cannot find out either of them, it
-begins anyway. That is so with the packaged systemd unit, which hides `/proc/meminfo` from the server
-(`ProcSubset=pid`).
+more, with what the machine has left, and with the memory limit of its container or systemd unit. If it cannot find
+out either of them, it begins anyway. The packaged unit hides `/proc/meminfo` from the server (`ProcSubset=pid`), so
+there it only knows of the limit.
 
 So the memory can still run out. Linux ends the largest process then, and that would be the old one, together with
 everything that is in it. Therefore the new process raises its `oom_score_adj` to 1000 when it starts, so that Linux

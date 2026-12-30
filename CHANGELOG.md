@@ -407,6 +407,10 @@ these three:
   open files allowed than it needs, a damaged log of the cluster, wrong slots or an address that two
   nodes have in the `cluster_topology`, or a certificate for `cluster_tls` that no other node would
   accept.
+- **Without a `maxmemory`, a server keeps to 70 % of the memory that its container or its systemd unit
+  can have** (`MemoryMax=`, `MemoryHigh=`), and evicts keys when it gets there. 0.1.0 grew until Linux
+  ended it. So if an old server takes more than that already, raise the limit before the upgrade
+  (docs/UPGRADE.md, check 7).
 - `query_buffer_limit` and `output_buffer_limit` can be 0 (no limit) or at least 1 MiB, also in a
   `CONFIG SET`. A lower one, or a `proto-max-bulk-len` of a few bytes, locked out every client until
   a restart.

@@ -18,6 +18,7 @@
 use std::io;
 use std::time::Duration;
 
+use ironcache_config::{MAXMEMORY_AUTO_FRACTION, derive_maxmemory_from_cgroup};
 use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -79,6 +80,15 @@ impl Data {
         // A server that counts everything can also be a little above its limit for a moment.
         let is_clear = limit > 0 && used > limit.saturating_add(limit / 20);
         is_clear.then_some((used, limit))
+    }
+
+    /// How much memory it takes, and what the new version will keep to, in bytes, if that is less. That one goes by what its
+    /// unit can have (`unit_limit`) if there is no `maxmemory`, and releases up to 0.1.0 do not.
+    #[must_use]
+    pub fn takes_too_much_for(&self, unit_limit: Option<u64>) -> Option<(u64, u64)> {
+        let (used, own) = (self.used_memory, self.maxmemory);
+        let limit = derive_maxmemory_from_cgroup(own, unit_limit, MAXMEMORY_AUTO_FRACTION);
+        (own == 0 && limit > 0 && used > limit).then_some((used, limit))
     }
 }
 

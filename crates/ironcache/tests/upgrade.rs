@@ -274,6 +274,10 @@ impl ServiceManager for &Service {
         Ok(unit == "ironcache" && own == Some(process_id))
     }
 
+    fn memory_limit(&self, _: u32) -> Option<u64> {
+        None
+    }
+
     fn restart(&self, unit: &str) -> Result<(), ServiceError> {
         assert_eq!(unit, "ironcache", "nobody wants this one to be restarted");
         self.step("restart");

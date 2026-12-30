@@ -125,6 +125,13 @@ impl Service {
         said.trim().to_owned()
     }
 
+    /// Give it another limit while it runs.
+    fn may_have(&self, memory: &str) {
+        let unit = format!("{}.service", self.name);
+        let limit = format!("MemoryMax={memory}");
+        sudo_well(&["systemctl", "set-property", "--runtime", &unit, &limit]);
+    }
+
     fn log(&self) -> String {
         sudo_well(&["journalctl", "--no-pager", "-o", "cat", "-u", &self.name])
     }
@@ -152,8 +159,13 @@ impl Drop for Service {
         sudo(&["systemctl", "stop", name]);
         sudo(&["systemctl", "clean", "--what=all", name]);
         sudo(&["systemctl", "reset-failed", name]);
-        for part in [".socket", ".service", ".service.d"] {
-            sudo(&["rm", "-rf", &format!("/run/systemd/system/{name}{part}")]);
+        for file in [
+            format!("system/{name}.socket"),
+            format!("system/{name}.service"),
+            format!("system/{name}.service.d"),
+            format!("system.control/{name}.service.d"),
+        ] {
+            sudo(&["rm", "-rf", &format!("/run/systemd/{file}")]);
         }
         sudo(&["rm", "-f", &format!("/usr/local/bin/{name}")]);
         sudo(&["systemctl", "daemon-reload"]);
@@ -190,15 +202,25 @@ fn the_server_gets_along_with_the_unit_that_we_ship() {
         let second = service.property("MainPID");
         assert!(second != first && second != "0", "{first}, then {second}");
 
-        // The server saves when it is stopped. Then it raises the limit of open files itself, if it has to.
+        // The server saves when it is stopped. Then it raises the limit of open files itself, if it has to, and keeps
+        // to 70 % of the memory that the unit can have.
         service.write(
-            ".service.d/files.conf",
-            "[Service]\nLimitNOFILE=1024:65535\n",
+            ".service.d/limits.conf",
+            "[Service]\nLimitNOFILE=1024:65535\nMemoryMax=400M\n",
         );
         service.systemctl("restart");
         let mut client = Client::connect(service.port).await;
         assert_eq!(client.ask("GET key").await, "$2");
         service.says("raised the open-file soft limit").await;
+        assert_eq!(client.figure("memory", "maxmemory").await, 293_601_280);
+
+        // Two processes would need more than this.
+        service.may_have("70M");
+        service.systemctl("kill -s USR1");
+        service
+            .says("not enough memory: the new process needs")
+            .await;
+        assert_eq!(client.ask("GET key").await, "$2");
         assert_eq!(service.property("Result"), "success");
         assert_eq!(service.property("NRestarts"), "0", "it has not ended");
     });
@@ -212,6 +234,7 @@ fn systemd_knows_whose_server_it_is() {
     }
     run(async {
         let service = Service::install();
+        service.write(".service.d/memory.conf", "[Service]\nMemoryMax=400M\n");
         let name = &service.name;
         let from_a_script = format!(
             "[Service]\nExecStart=\n\
@@ -236,6 +259,7 @@ fn systemd_knows_whose_server_it_is() {
                 let has = systemd.has_process(unit, process_id);
                 assert_eq!(has.unwrap(), expected, "{unit}");
             }
+            assert_eq!(systemd.memory_limit(process_id), Some(400 << 20));
         }
     });
 }

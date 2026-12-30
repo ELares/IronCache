@@ -55,7 +55,7 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    #   runtime     = tokio
    #   databases   = 16
    #   persist-cpu = off (no pin)
-   #   maxmemory   = 0 bytes (unlimited)
+   #   maxmemory   = 0 bytes (unlimited, unless its systemd unit has a memory limit)
    #   policy      = allkeys-lru
    #   requirepass = set
    #   tls         = off (plaintext)
@@ -190,8 +190,10 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    more than `used_memory`. The server takes that much already. (`ironcache upgrade` looks at this as
    well, and warns before it asks whether to go on. With `--yes` the warning is only in its log.)
 
-   In a container without a `maxmemory` the limit is 70 % of the container's memory. 0.1.0 had no limit
-   there. So give the container more memory if `used_memory` is above that.
+   Without a `maxmemory` the limit is 70 % of what the container or the systemd unit can have
+   (`MemoryMax=`, `MemoryHigh=`). 0.1.0 had no limit there, until Linux ended it. So if `used_memory` is
+   above that, give the container or the unit more memory, or set a `maxmemory`. (`ironcache upgrade`
+   warns of this as well.)
 
 8. **The unit or the Compose file is that of the new version.** `ironcache upgrade` only replaces the
    program, and a new tag only the image. But with a `data_dir` this version saves whenever it is stopped,
@@ -432,10 +434,11 @@ works is in [design/LIVE_UPGRADE.md](design/LIVE_UPGRADE.md).
 **What it needs**
 
 - Both versions are 2026.1224 or later. Restart the server once to get there from an older one.
-- Free memory for the data once more, and a quarter on top. The server refuses if there is less, but with the
-  packaged systemd unit it cannot see that, so look yourself (`free -m`). If the memory runs out all the same, Linux
-  ends the new process first. Most of the time the old one goes on, but it can be ended as well, right after it. With
-  a `data_dir`, there also has to be room on the disk for a second snapshot.
+- Free memory for the data once more, and a quarter on top. The server refuses if its container or systemd unit
+  cannot have that much (`MemoryMax=`), or if the machine has less. With the packaged unit it cannot see what the
+  machine has, so look yourself (`free -m`). If the memory runs out all the same, Linux ends the new process first.
+  Most of the time the old one goes on, but it can be ended as well, right after it. With a `data_dir`, there also has
+  to be room on the disk for a second snapshot.
 - `handoff_socket` in the configuration of the running server. This is the path of a unix socket, through which the
   new process gets the data. Every server needs its own. It has to be in a folder where only the user of the server
   can create files, because the new process trusts whoever is there.

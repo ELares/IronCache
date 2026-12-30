@@ -93,7 +93,7 @@ pub(super) fn check<'a>(
     let used = memory.used_memory().max(memory.counted());
     let resident = memory.used_memory_rss().max(used);
     let free = available_memory();
-    let limit = ironcache_config::cgroup_memory_limit_bytes();
+    let limit = ironcache_config::cgroup::memory_limit();
     match memory_obstacle(used, resident, free, limit) {
         Some(why) => Err(why),
         None => Ok((socket, program)),
