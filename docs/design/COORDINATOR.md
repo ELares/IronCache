@@ -100,9 +100,9 @@ test `spanning_commands.rs` holds a server with several shards against one with 
 
 - Per-shard channels are bounded: when a shard's inbound queue is full the
   coordinator awaits a slot rather than dropping work or growing unbounded memory,
-  so a hot or slow shard throttles its producers instead of exhausting memory. The
-  await-vs-reject policy (block the coordinator vs reply -BUSY when the queue stays
-  full past a threshold) is an open knob below; either way memory is bounded.
+  so a hot or slow shard throttles its producers instead of exhausting memory. A
+  queue has room for 1024 messages, and a connection has at most one on its way to each
+  shard. Nobody gets an error because a queue is full.
 - Replies take memory as well, and a long pipeline can keep a shard busy. So a shard need not
   get through with the commands of a pipeline that it is sent together. After 1 ms, or with
   256 KiB of replies, it answers with what it has, and the home core sends the others again
@@ -134,12 +134,6 @@ test `spanning_commands.rs` holds a server with several shards against one with 
 
 ## Open questions
 
-- Back-pressure policy: await on a full shard channel (bound latency to fairness)
-  vs reply -BUSY past a depth/time threshold (bound coordinator stall); decided on
-  the harness (#8).
-- Bounded channel depth per shard, and whether depth scales with shard fan-in.
-- Pub/Sub topology: a dedicated channel-broker shard vs broadcast to all shards
-  (#29 open decision), measured against the same hop budget.
 - The exact multi-key fraction at which a shared map (papaya) wins, from
   runtime-bakeoff.md (#26) and the #24 bake-off.
 
@@ -152,8 +146,8 @@ test `spanning_commands.rs` holds a server with several shards against one with 
 - Transactions with overlapping keys on several shards, in any key order, do not block each
   other forever, and neither another transaction nor a command on one shard sees half of one
   (`tests/coordinator_txn.rs`).
-- A saturated shard channel back-pressures its coordinators (await or -BUSY per
-  the chosen policy) and total queued memory stays bounded (a back-pressure test).
+- A saturated shard channel back-pressures its coordinators, and total queued memory stays
+  bounded.
 - The coordinator-hop cost and the multi-key-fraction crossover are recorded from
   runtime-bakeoff.md (#26) at 0/5/25/50% multi-key.
 
