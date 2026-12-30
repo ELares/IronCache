@@ -68,11 +68,29 @@ remembers what, and who hears of what, and when. What the frames look like is in
   does `WATCH`, nor what `KEYS` and `SCAN` find, nor the keys that a pattern of `SORT_RO` leads to.
 - **As a change** counts what counts for `WATCH`, and that a key expires or is evicted. Only the name
   of a key matters, not its database.
-- When a slot has moved to another node of the cluster, the old one removes its keys, and tells this for
-  each of them, like for any key that goes (REPLICATION.md). What happens to a key after that, a client only
-  hears from its new node.
 - `FLUSHALL`, `FLUSHDB`, `SWAPDB`, and a replica that takes a new copy of all data from its primary
   tell every client with tracking to forget everything.
+
+### When another node gets the keys
+
+In a cluster, a node only hears of changes to its own keys. So its clients have to forget their copies before
+another node can change anything (`crates/ironcache/src/replication/copies.rs`). After that, a client only hears
+from the new node what happens to a key.
+
+- Before a slot moves, and before a primary hands over its place to a replica, the node holds up all commands
+  for a moment (REPLICATION.md). It does nothing with these keys any more from then on, so nobody can get
+  another copy. That is when everybody is told who has read a key in one of these slots. A client with `BCAST`
+  may have a copy of anything, so it has to forget everything.
+- A primary that is cut off from the others can't hear that a replica has its place. When it stops answering
+  commands about its keys, it tells its clients to forget everything. No replica takes the place that early.
+- The rest is only told when it has happened, within about two tenths of a second: the slots of a replica's
+  primary have moved, somebody has taken a slot away with `CLUSTER DELSLOTS`, or a node has become a replica of
+  another one without being asked.
+- To find the keys of some slots, a shard has to go through its whole table. The clients have to wait meanwhile.
+  With 100,000 keys, that was about 15 milliseconds in a test. If there are more, everybody has to forget
+  everything instead.
+
+A replica hears of a change when it gets it from its primary, and so do its clients.
 
 ### Limits
 
@@ -121,6 +139,8 @@ remembers what, and who hears of what, and when. What the frames look like is in
   value among them, one that does not read, and what is not the same as in Redis.
 - `crates/ironcache-store/tests/changes.rs` checks that the store tells of every kind of change, and
   the tests of `tracking.rs` and `clients.rs` who hears of it, and what happens at the limits.
+- The tests of `replication/{export,hand_over,contact}.rs` check that clients have forgotten their copies before
+  another node can change the keys.
 
 ## References
 

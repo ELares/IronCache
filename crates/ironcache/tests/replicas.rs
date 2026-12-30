@@ -6,7 +6,7 @@ mod common;
 
 use common::cluster::{Cluster, change, id, view, with_slots};
 use common::made_up::{Like, Script, everything};
-use common::tracking::{changed_keys, tracked};
+use common::tracking::{told, tracked};
 use common::{Client, DEADLINE, run};
 use ironcache::raft_boot::bus_port;
 use ironcache_config::{Config, TlsMode};
@@ -204,7 +204,7 @@ async fn until(client: &mut Client, command: &str, expected: &str) {
     let mut reply = String::new();
     let asking = async {
         while reply != expected {
-            sleep(Duration::from_millis(20)).await;
+            sleep(Duration::from_millis(1)).await;
             reply = client.ask(command).await;
         }
     };
@@ -260,12 +260,16 @@ fn fail_over(setting: impl Fn(&mut Config)) {
         for command in ["MULTI", "FLUSHALL"] {
             emptying.ask_well(command).await;
         }
+        let mut copying = tracked(cluster.ports[0], "").await;
+        assert_eq!(told(&mut copying, "GET a").await, "");
 
         take_over(&mut nodes[1]).await;
         let expected = "0 copies 1, 1 has 0-16383, 2 copies 1";
         assert_eq!(view(&mut nodes[1]).await, expected, "it knows it at once");
         assert_eq!(nodes[1].ask("GET a").await, "$1");
         nodes[1].ask_well("SET a 2").await;
+        let forgets = told(&mut copying, "").await;
+        assert_eq!(forgets, "*", "it may have a copy of anything");
         cluster.until(expected).await;
         let moved = |slot| format!("-MOVED {slot} 127.0.0.1:{}", cluster.ports[1]);
         assert_eq!(nodes[0].ask("SET a 3").await, moved(15495));
@@ -274,7 +278,7 @@ fn fail_over(setting: impl Fn(&mut Config)) {
         let discarded = "-EXECABORT Transaction discarded because of: READONLY You can't write against a read only replica.";
         assert_eq!(emptying.ask("EXEC").await, discarded);
 
-        drop((nodes, waiting, queueing, emptying));
+        drop((nodes, waiting, queueing, emptying, copying));
         cluster.stop();
     });
 }
@@ -615,6 +619,12 @@ fn with_tags(slots: Range<u16>) -> Vec<(u16, String)> {
     with_tag.collect()
 }
 
+/// The commands that read these keys.
+fn gets(keys: &[String]) -> String {
+    let commands = keys.iter().map(|key| format!("GET {key}"));
+    commands.collect::<Vec<_>>().join("; ")
+}
+
 /// The clients have to wait for a moment, and then they go where the keys are. Everything that they have written is there.
 #[test]
 fn slots_move_with_all_their_keys() {
@@ -649,10 +659,11 @@ fn slots_move_with_all_their_keys() {
         for command in [&watch, "MULTI", "SET a 1"] {
             watching.ask_well(command).await;
         }
-        // And this one has a copy of a value.
-        let copied = format!("{{{tag}}}:2");
+        // And this one has a copy of something in each of them.
+        let copied = slots.iter().map(|(_, tag)| format!("{{{tag}}}:2"));
+        let copied: Vec<_> = copied.collect();
         let mut copying = tracked(cluster.ports[0], "").await;
-        copying.ask_well(format!("GET {copied}")).await;
+        assert_eq!(told(&mut copying, &gets(&copied)).await, "");
 
         // Everybody may be told where a slot goes, and the node that gets it may be told where it comes from. Whoever
         // knows Redis tells both.
@@ -669,6 +680,15 @@ fn slots_move_with_all_their_keys() {
                 change(&mut nodes[*node], format!("CLUSTER SETSLOT {slot} {what}")).await;
             }
         }
+        let mut forgotten = String::new();
+        for key in &copied {
+            until(&mut nodes[1], &format!("SET {key} old"), "+OK").await;
+            // As soon as anybody can change it there, it has been forgotten here.
+            let forgets = told(&mut copying, "").await;
+            forgotten = format!("{forgotten} {forgets}");
+            let is_forgotten = forgotten.split(' ').any(|forgotten| forgotten == key);
+            assert!(is_forgotten, "{key}: {forgotten}");
+        }
         cluster
             .until("0 has 0-99 112-16383, 1 has 100-111, 2 has nothing")
             .await;
@@ -679,9 +699,6 @@ fn slots_move_with_all_their_keys() {
         assert_eq!(watching.ask("EXEC").await, "*-1");
         assert_eq!(nodes[0].ask("GET a").await, "$-1");
         writers.go_on().await;
-        // It must not keep that for ever.
-        let news = changed_keys(&copying.value().await);
-        assert_eq!(news, Some(vec![copied]));
         // Whoever goes to another one is sent back, whatever they say.
         let get = format!("GET {{{tag}}}:1");
         for node in [0, 2] {

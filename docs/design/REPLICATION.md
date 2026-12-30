@@ -191,9 +191,10 @@ asks the primary, on the port from which it copies, and that one does the rest:
    5 seconds, the replica takes nothing at the moment, and the primary refuses.
 2. It holds up all commands that write, waits until those are done that have begun, and until the replica has the rest. If
    it still lacks something after 5 seconds, everybody goes on. Otherwise the primary holds up all other commands, too.
-3. It proposes the entry `FailOver`. From now on the replica may have its place, whether this node hears of it or not. So it
-   counts as cut off (see below) until it knows what has come of the entry. If nobody can say that, it proposes it again.
-   After 2 seconds it lets its clients go on, but refuses commands about its keys until it knows.
+3. From now on it does nothing with its keys: it counts as cut off (see below). Clients that keep copies of keys have to
+   forget them (CLIENT_TRACKING.md). Then it proposes the entry `FailOver`, and the replica may have its place, whether
+   this node hears of it or not. So it stays cut off until it knows what has come of the entry. If nobody can say that, it
+   proposes it again. After 2 seconds it lets its clients go on, but refuses commands about its keys until it knows.
 4. As soon as the replica serves its clients, it closes the connection. Then the old primary lets its own clients go on, and
    sends them there (`-MOVED`).
 
@@ -271,8 +272,8 @@ happen (ADR-0039, `ironcache-raft-net/src/contact.rs`):
 1. The nodes say with every message between them when they have sent it, and get the last time back that has arrived at
    the other end. So each knows up to when it was in contact with the majority, however long a message was on its way.
 2. If that is `failover_timeout_secs` less one second ago, a primary with replicas refuses all commands about its keys
-   with `-CLUSTERDOWN The cluster is down`, reads as well. `CLUSTER INFO` says `cluster_state:fail`. The leader lets no
-   replica take the place earlier than half a second after that.
+   with `-CLUSTERDOWN The cluster is down`, reads as well. `CLUSTER INFO` says `cluster_state:fail`. Clients that keep
+   copies of keys have to forget them. The leader lets no replica take the place earlier than half a second after that.
 3. If it goes on for another second, the primary closes the connections with its replicas, because none of them would
    take its place as long as it hears from it. Clients that wait in a blocking command are sent away.
 4. When it is in contact again, it hears of what has happened. If its place is still its own, it goes on with all that
@@ -385,7 +386,8 @@ over" above):
 1. It waits until the new node has everything that has changed up to now. Nobody has to wait for that.
 2. It holds up all writes. When those that have begun are done, nothing changes any more. It waits until the new node has
    the rest, and has said so after this moment. Then it holds up all other commands as well.
-3. It proposes an entry that gives the slots away (`HandOverSlots`), with the numbers of their moves and its own run. So
+3. From now on it does nothing with these slots, and clients that keep copies of their keys have to forget them. Then it
+   proposes an entry that gives the slots away (`HandOverSlots`), with the numbers of their moves and its own run. So
    nothing comes of it if somebody has called a move off in the meantime, if the owner was started again, or if a replica
    has its place.
 4. With everything that the new node confirms, it says how many of these slots are still on their way, as far as it knows.

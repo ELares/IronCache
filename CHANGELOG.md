@@ -230,8 +230,8 @@ these three:
 - A client that waits in one of them only keeps its command in memory, with each key once. Before, it
   kept everything that had come in with the command, and more for each time that it named a key.
 - **A client with `CLIENT TRACKING` hears of every change.** With 8 shards it heard of 8 of 64
-  changes, and went on with its old values. Expired and evicted keys, transactions and moved slots
-  were not told either.
+  changes, and went on with its old values. Expired and evicted keys and transactions were not told
+  either, nor that another node has the keys now. That is told before anything can change there.
 - **A client that listens to channels is only cut off if it does not keep up.** Before, more than
   1,024 messages at once were enough, whatever their size: from a pipeline, a transaction, or a
   `DEL` of some thousand keys with keyspace events. Now the size of what waits for it counts

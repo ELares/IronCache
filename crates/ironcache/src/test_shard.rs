@@ -211,6 +211,31 @@ impl Client {
         Client(connect_to(ctx, inbox, home).await.0)
     }
 
+    /// A client that keeps copies of what it has read.
+    pub(crate) async fn with_copies(ctx: &ServerContext, inbox: &Inbox) -> Self {
+        let mut client = Client::connect(ctx, inbox).await;
+        client.send("HELLO 3").await;
+        // This is the end of the answer.
+        while client.reply().await != "*0" {}
+        assert_eq!(client.ask("CLIENT TRACKING on").await, "+OK");
+        client
+    }
+
+    /// Which of its copies it has to forget, or `*` if all of them. This waits until it hears of that.
+    pub(crate) async fn has_to_forget(&mut self) -> String {
+        for expected in [">2", "$10", "invalidate"] {
+            assert_eq!(self.reply().await, expected);
+        }
+        match self.reply().await.as_str() {
+            "_" => "*".to_owned(),
+            "*1" => {
+                self.reply().await;
+                self.reply().await
+            }
+            other => panic!("{other}"),
+        }
+    }
+
     pub(crate) async fn send(&mut self, command: &str) {
         let line = format!("{command}\r\n");
         self.0.write_all(line.as_bytes()).await.unwrap();

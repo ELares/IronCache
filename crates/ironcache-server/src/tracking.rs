@@ -17,7 +17,7 @@ use crate::route::{KeySpec, command_keys};
 use bytes::Bytes;
 use ironcache_observe::ClientHandle;
 use ironcache_observe::clients::Notice;
-use ironcache_protocol::Request;
+use ironcache_protocol::{Request, key_slot};
 use ironcache_storage::changes::{self, Changed};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -231,6 +231,25 @@ fn hear(changed: Changed<'_>) {
     });
 }
 
+/// A shard goes through so many keys at most to find those of some slots. All clients of the node have to wait meanwhile, and
+/// this takes about 15 milliseconds.
+const MOST_SEARCHED: usize = 100_000;
+
+/// The keys of some slots are going to change at another node, and this shard does not hear of that. So whoever keeps copies
+/// of them is told now that they have changed.
+pub fn slots_go(is_one: impl Fn(u16) -> bool) {
+    TABLE.with_borrow_mut(|table| {
+        if let Some(table) = table {
+            table.slots_go(is_one);
+        }
+    });
+}
+
+/// The same for all keys.
+pub fn everything_goes() {
+    hear(Changed::Everything);
+}
+
 /// Who wants to hear of what on this shard.
 #[derive(Debug, Default)]
 struct Table {
@@ -404,6 +423,24 @@ impl Table {
                 for tracked in self.clients.values() {
                     tracked.tell(Notice::All);
                 }
+            }
+        }
+    }
+
+    /// Tell those who have read something that is in one of these slots. Those who listen for keys may have a copy of
+    /// anything, so they have to forget everything. And if there are very many keys, so does everybody.
+    fn slots_go(&mut self, is_one: impl Fn(u16) -> bool) {
+        if self.keys.len() > MOST_SEARCHED {
+            self.has_changed(Changed::Everything, OnBehalf::NOBODY.id);
+            return;
+        }
+        let keys = self.keys.iter().filter(|key| is_one(key_slot(key)));
+        for key in keys.cloned().collect::<Vec<_>>() {
+            self.tell_readers(&key, OnBehalf::NOBODY.id);
+        }
+        for tracked in self.clients.values() {
+            if tracked.tracking.bcast {
+                tracked.tell(Notice::All);
             }
         }
     }

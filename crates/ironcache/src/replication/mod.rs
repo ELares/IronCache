@@ -19,6 +19,7 @@
 //! - [`asking`] is how nodes find out what others have of a primary.
 //! - [`contact`] is about a primary that is cut off from the rest of the cluster. It gives up, so that one of its
 //!   replicas can take its place.
+//! - [`copies`] is about clients that keep copies of keys which another node gets.
 //! - [`hand_over`] is what the two do if a replica takes the place of its primary because somebody wants that.
 //! - [`leave`] is about a primary that is about to stop. It gives its place to a replica first.
 //! - [`serving`] says what clients can do on a replica, and whether it has everything.
@@ -27,6 +28,7 @@ mod asking;
 mod comeback;
 mod contact;
 mod control;
+mod copies;
 mod export;
 mod hand_over;
 mod import;
