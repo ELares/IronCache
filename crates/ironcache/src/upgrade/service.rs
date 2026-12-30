@@ -15,8 +15,8 @@ use std::time::Duration;
 use super::proc::{BoundedError, run_bounded};
 
 /// The bound on a `systemctl` invocation: a wedged systemctl / hung unit must not hang the upgrade
-/// forever (review fix #7). A restart waits until the old process has saved and ended, for which systemd
-/// gives it 90 s by default (`TimeoutStopSec`), so this has to be longer.
+/// forever (review fix #7). A restart waits until the old process has ended, for which our unit gives it 90 s
+/// (`TimeoutStopSec`), so this has to be longer. What the process may take to save comes on top.
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A typed service-manager failure.
@@ -72,19 +72,26 @@ pub trait ServiceManager {
 pub struct SystemdManager {
     /// The program that talks to it.
     systemctl: PathBuf,
+    /// How long a restart may take.
+    patience: Duration,
 }
 
-impl Default for SystemdManager {
-    fn default() -> Self {
+impl SystemdManager {
+    /// For a server that may take so long to save. It does that when it is stopped, too, and with much data its unit gives it
+    /// more time than ours.
+    #[must_use]
+    pub fn new(save_timeout: Duration) -> Self {
         Self {
             systemctl: "systemctl".into(),
+            patience: SYSTEMCTL_TIMEOUT.saturating_add(save_timeout),
         }
     }
 }
 
 impl ServiceManager for SystemdManager {
     fn has_process(&self, unit: &str, process_id: u32) -> Result<bool, ServiceError> {
-        let says = self.run(&["show", "--property=MainPID,ControlGroup", unit])?;
+        let show = ["show", "--property=MainPID,ControlGroup", unit];
+        let says = self.run(&show, SYSTEMCTL_TIMEOUT)?;
         let property = |name: &str| {
             let mut lines = says.lines();
             lines.find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
@@ -110,8 +117,9 @@ impl ServiceManager for SystemdManager {
     fn restart(&self, unit: &str) -> Result<(), ServiceError> {
         // systemd starts a unit only so many times in a while (`StartLimitBurst=`). A new version that has crashed at every
         // start may have used them up, and the old one needs one more. If this fails, so does the next command, and says why.
-        let _ = self.run(&["reset-failed", unit]);
-        self.run(&["restart", unit]).map(|_says_nothing| ())
+        let _ = self.run(&["reset-failed", unit], SYSTEMCTL_TIMEOUT);
+        let restarted = self.run(&["restart", unit], self.patience);
+        restarted.map(|_says_nothing| ())
     }
 }
 
@@ -124,14 +132,14 @@ fn is_in(groups: &str, group: &str) -> bool {
 }
 
 impl SystemdManager {
-    /// Run `systemctl` with these words, for [`SYSTEMCTL_TIMEOUT`] at most. Returns what it says.
-    fn run(&self, words: &[&str]) -> Result<String, ServiceError> {
+    /// Run `systemctl` with these words, for so long at most. Returns what it says.
+    fn run(&self, words: &[&str], patience: Duration) -> Result<String, ServiceError> {
         let tool = "systemctl".to_owned();
         let mut command = Command::new(&self.systemctl);
         // Ctrl-C goes to all processes of a group. It is meant for this command, which goes on now ([`super::stop`]), and not
         // for the one that it waits for.
         command.args(words).process_group(0);
-        let output = match run_bounded(&mut command, SYSTEMCTL_TIMEOUT) {
+        let output = match run_bounded(&mut command, patience) {
             Ok(output) => output,
             Err(BoundedError::Timeout { timeout, .. }) => {
                 return Err(ServiceError::Timeout { tool, timeout });
@@ -167,7 +175,14 @@ mod tests {
         let script = format!("#!/bin/sh\nasked='{}/asked'\n{script}", dir.display());
         std::fs::write(&systemctl, script).unwrap();
         std::fs::set_permissions(&systemctl, Permissions::from_mode(0o755)).unwrap();
-        (dir, SystemdManager { systemctl })
+        let patience = SYSTEMCTL_TIMEOUT;
+        (
+            dir,
+            SystemdManager {
+                systemctl,
+                patience,
+            },
+        )
     }
 
     #[test]
@@ -191,6 +206,23 @@ mod tests {
         // On a machine without systemd.
         let refused = systemd.restart("cache").unwrap_err();
         assert!(matches!(refused, ServiceError::Spawn { .. }), "{refused}");
+    }
+
+    /// systemd goes on with a restart that nobody waits for any more.
+    #[test]
+    fn nobody_waits_for_a_restart_for_ever() {
+        let (dir, mut systemd) =
+            made_up("slow", "[ \"$1\" = restart ] && exec sleep 100\nexit 0\n");
+        systemd.patience = Duration::from_millis(300);
+        let ended = systemd.restart("cache").unwrap_err();
+        let is_right =
+            matches!(ended, ServiceError::Timeout { timeout, .. } if timeout == systemd.patience);
+        assert!(is_right, "{ended}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let patience = |save| SystemdManager::new(save).patience;
+        assert_eq!(patience(Duration::from_secs(600)), Duration::from_secs(720));
+        assert_eq!(patience(Duration::MAX), Duration::MAX);
     }
 
     #[test]

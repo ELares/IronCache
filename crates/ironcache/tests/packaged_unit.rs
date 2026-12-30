@@ -224,13 +224,14 @@ fn systemd_knows_whose_server_it_is() {
             let process_id = client.figure("server", "process_id").await as u32;
             let main = service.property("MainPID");
             assert_eq!(main != process_id.to_string(), is_a_script);
+            let systemd = SystemdManager::new(Duration::ZERO);
             for (unit, expected) in [
                 (name.as_str(), true),
                 (&format!("{name}.service"), true),
                 ("systemd-journald", false),
                 ("ironcache-nobody-has-this", false),
             ] {
-                let has = SystemdManager::default().has_process(unit, process_id);
+                let has = systemd.has_process(unit, process_id);
                 assert_eq!(has.unwrap(), expected, "{unit}");
             }
         }

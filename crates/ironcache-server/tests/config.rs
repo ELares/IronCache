@@ -54,6 +54,7 @@ fn ctx(runtime: Arc<RuntimeConfig>, boot: Config) -> ServerContext {
             run_id: "0000000000000000000000000000000000000000",
             cluster_enabled: false,
             replication_protocol: 1,
+            live_upgrade_enabled: false,
         },
         cluster: None,
         raft: None,

@@ -174,7 +174,8 @@ Load-bearing fields per section:
 
 - `# Server`: `redis_version:7.4.0` (compatibility tag), `ironcache_version:<real>`,
   `redis_mode:standalone`, `process_id`, `run_id`, `tcp_port`, `uptime_in_seconds`,
-  `io_threads_active` (= shard count).
+  `io_threads_active` (= shard count), `live_upgrade_enabled` (1 if it has a `handoff_socket`,
+  and can be upgraded [without a restart](UPGRADE.md#live-upgrade-sigusr1)).
 - `# Clients`: `connected_clients`, `maxclients`, `blocked_clients` (how many wait in a
   BLPOP, BLMOVE, WAIT or the like, on all shards), `tracking_clients` (with
   `CLIENT TRACKING`), `cluster_connections:0`.

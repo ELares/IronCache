@@ -145,7 +145,7 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Bench) => cmd_bench(),
         Some(Command::Check) => cmd_check(&cli),
         Some(Command::Config) => cmd_config(&cli),
-        Some(Command::Upgrade(args)) => cmd_upgrade(&cli, args),
+        Some(Command::Upgrade(args)) => cmd_upgrade(args),
     }
 }
 
@@ -644,24 +644,13 @@ fn cmd_config(cli: &Cli) -> anyhow::Result<()> {
 /// [`ironcache::upgrade::UpgradeArgs`] (reading the auth password from its FILE so it never lands in
 /// argv/logs), then drives the orchestrator. A failure is surfaced as a nonzero exit via the
 /// returned `anyhow::Result`; the structured per-step logging lives in the module.
-fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
+fn cmd_upgrade(args: &cli::UpgradeArgs) -> anyhow::Result<()> {
     use ironcache::{client, upgrade};
 
     // CLUSTER MODE (#392): a completely separate orchestrator path. Branch FIRST so the single-node
     // flow below is byte-unchanged when `--cluster` is absent.
     if args.cluster {
         return cmd_upgrade_cluster(args);
-    }
-
-    // Whoever has set `handoff_socket` does not want the server to stop for an upgrade, and what follows does
-    // that. A configuration that cannot be read is no reason to stop here: this command may run somewhere else
-    // than the server.
-    if load_config(cli).is_ok_and(|cfg| cfg.handoff_socket.is_some()) {
-        anyhow::bail!(
-            "handoff_socket is set, and this command cannot upgrade a server live. Put the new program in the \
-             place of the old one, and send SIGUSR1 to the server. If a restart is all right, run this command \
-             with a configuration without handoff_socket."
-        );
     }
 
     let server = client::Server {
@@ -694,6 +683,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
         yes: args.yes,
         allow_same: args.allow_same,
         no_freeze: args.no_freeze,
+        restart: args.restart,
     };
 
     // A release archive (--from-url, --to, or a local one) hands the orchestrator a DERIVED per-binary
@@ -716,9 +706,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
                 keys = outcome.keys,
                 "ironcache upgrade: SUCCESS"
             );
-            // Whoever has started this may be gone by now.
-            let _ = writeln!(
-                std::io::stdout(),
+            say(&format!(
                 "upgrade succeeded: now running {} (was {}), with {} keys ({} before the restart){}",
                 outcome.installed_version,
                 outcome.previous_version.as_deref().unwrap_or("unknown"),
@@ -729,7 +717,7 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
                 } else {
                     " [WARNING: no persisted snapshot was confirmed; in-memory data was not saved]"
                 },
-            );
+            ));
             Ok(())
         }
         Err(e) => {
@@ -738,6 +726,11 @@ fn cmd_upgrade(cli: &Cli, args: &cli::UpgradeArgs) -> anyhow::Result<()> {
             Err(anyhow::Error::new(e).context("ironcache upgrade failed"))
         }
     }
+}
+
+/// Tell whoever has started an upgrade. If the terminal is gone by now, `println!` would end the process, half way.
+fn say(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
 }
 
 /// `ironcache upgrade --cluster`: all nodes of a cluster get a new version, one after the other.
@@ -767,18 +760,20 @@ fn cmd_upgrade_cluster(args: &cli::UpgradeArgs) -> anyhow::Result<()> {
     if args.dry_run {
         let steps = roll.preview().context("nothing was changed")?;
         for (step, number) in steps.iter().zip(1..) {
-            println!("{number}. {step}");
+            say(&format!("{number}. {step}"));
         }
-        println!(
+        say(&format!(
             "Nothing was changed. After {} steps all nodes would have {version}.",
             steps.len()
-        );
+        ));
         return Ok(());
     }
-    roll.run(&mut |line| println!("{line}")).with_context(|| {
+    roll.run(&mut say).with_context(|| {
         "the upgrade of the cluster has stopped. Run the same command again, and it goes on from here"
     })?;
-    println!("All nodes have {version}, and all replicas have a complete copy.");
+    say(&format!(
+        "All nodes have {version}, and all replicas have a complete copy."
+    ));
     Ok(())
 }
 
@@ -837,14 +832,14 @@ fn resolve_upgrade_source(
         })?;
         let bounds = fetch::FetchBounds::default();
         let tag = if spec.eq_ignore_ascii_case("latest") {
-            println!("upgrade: resolving the latest release of {repo}");
+            say(&format!("upgrade: resolving the latest release of {repo}"));
             fetch::resolve_latest_tag(repo, bounds).context("resolving the latest release tag")?
         } else {
             spec.to_owned()
         };
         let version = fetch::version_from_tag(&tag);
         let (tarball_url, sums_url) = fetch::github_release_urls(repo, &tag, version, plat);
-        println!("upgrade: fetching {tarball_url}");
+        say(&format!("upgrade: fetching {tarball_url}"));
         let fetched = fetch::fetch_release(&tarball_url, &sums_url, bounds)
             .context("fetching the release from GitHub")?;
         return Ok(from_archive(fetched));
@@ -862,13 +857,13 @@ fn resolve_upgrade_source(
                 "--sha256sums is for the local --binary source; use --sums-url with --from-url"
             );
         }
-        println!("upgrade: fetching {url}");
+        say(&format!("upgrade: fetching {url}"));
         let fetched = fetch::fetch_release(url, sums_url, fetch::FetchBounds::default())
             .context("fetching the release over HTTPS")?;
-        println!(
+        say(&format!(
             "upgrade: fetched + verified the tarball; installing the extracted binary {}",
             fetched.binary.display()
-        );
+        ));
         return Ok(from_archive(fetched));
     }
 
@@ -882,7 +877,7 @@ fn resolve_upgrade_source(
         .clone()
         .ok_or_else(|| anyhow::anyhow!("--binary requires --sha256sums"))?;
     if fetch::is_release_archive(&binary) {
-        println!("upgrade: unpacking {}", binary.display());
+        say(&format!("upgrade: unpacking {}", binary.display()));
         let release = fetch::unpack_release(&binary, &sums, fetch::FetchBounds::default())
             .context("unpacking the release archive")?;
         return Ok(from_archive(release));

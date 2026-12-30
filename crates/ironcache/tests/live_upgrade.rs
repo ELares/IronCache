@@ -615,19 +615,3 @@ fn systemd_hears_of_the_new_process() {
         }
     });
 }
-
-/// `ironcache upgrade` stops the server for a moment. If somebody has prepared a server for live upgrades, that is
-/// not what they want.
-#[test]
-fn the_upgrade_command_does_not_pretend_to_do_this() {
-    let nowhere = ["--binary", "/nowhere/ironcache", "--sha256sums", "/nowhere"];
-    let output = Command::new(PROGRAM)
-        .args(["upgrade", "--yes"])
-        .args(nowhere)
-        .env("IRONCACHE_HANDOFF_SOCKET", "/run/ironcache/handoff.sock")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("send SIGUSR1 to the server"), "{error}");
-}

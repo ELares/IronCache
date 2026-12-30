@@ -66,6 +66,8 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    rolling builds before 2026.1224, which ignored these things:
 
    - A file named with `--config` has to exist. They ran with the defaults if it did not.
+   - The setting `upgrade_handoff_dir` of the rolling builds from 2026.0709.4 on does not exist any more.
+     Take it out of the configuration file before the upgrade. The server that runs does not notice that.
    - `proto_max_bulk_len` can be 1 GiB at most and 1 MiB at least. `query_buffer_limit` and
      `output_buffer_limit` can be 1 MiB at least, or 0 for no limit.
    - `databases` times `slots_per_db` can be 16,777,216 at most.
@@ -131,7 +133,8 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    > WITHOUT an explicit `--metrics-addr` serves the ops endpoint on `127.0.0.1:9091`
    > (`DEFAULT_METRICS_ADDR` in `crates/ironcache/src/cli.rs`). On such a node the upgrade
    > stops before it changes anything, with `there is no /readyz at 127.0.0.1:9121`; pass
-   > `--readyz-addr 127.0.0.1:9091` (or whatever your unit binds).
+   > `--readyz-addr 127.0.0.1:9091` (or whatever your unit binds). It also stops there if another
+   > server answers at that address: each answer of the endpoint says which process it comes from.
 
 5. **The users have the rights you expect.** Every command and subcommand is in the ACL
    categories that it has in Redis 7.4. 0.1.0 and the rolling builds before 2026.1224 have some
@@ -315,6 +318,7 @@ Verified flags and defaults (`UpgradeArgs` in `crates/ironcache/src/cli.rs`):
 | `--yes` | off | skip the confirm prompt; also allow persistence-off + same-version |
 | `--allow-same` | off | permit re-installing the SAME version without `--yes` |
 | `--no-freeze` | off | skip the `CLIENT PAUSE WRITE` freeze (SAVE-first only); an [older server](#from-an-older-release-or-by-hand) then loses what it still acknowledges after the SAVE, for up to 5 s |
+| `--restart` | off | restart the server even if it has a `handoff_socket`. Without this the command does nothing then, because such a server can be upgraded [without a restart](#live-upgrade-sigusr1) |
 
 Exactly one source (`--binary`, `--from-url`, or `--to`) must be given. If persistence is
 NOT configured, `ironcache upgrade` refuses unless `--yes` (you are accepting a cold
@@ -349,6 +353,11 @@ and `./ironcache check --config ...`), put it in the place of the old one, and s
 > upgrade off, and the server goes on with its writes and its save policy. After that the command goes
 > on by itself until the new version runs as it should, or the old one again. A second Ctrl-C ends it
 > all the same: then see for yourself whether the server is well.
+>
+> If it is ended by force after that moment (`kill -9`, a power cut), the new program is in its place, and
+> nobody has seen whether it is well. The next run says that this version `is already installed`. With
+> `--allow-same` it restarts the server once more, looks at it as usual, and can still go back: the
+> `.old` stays as it is. If no server runs, there is nothing to ask: put the `.old` back [by hand](#manual).
 
 > SIGNED RELEASES ONLY: nothing is installed without a valid signature. The formal releases
 > have one, the rolling builds do not have one yet. Install those
@@ -478,8 +487,9 @@ A unit of your own needs `NotifyAccess=main` and `RuntimeDirectory=ironcache`.
 
 To go back, put the old binary in its place again and send the signal once more.
 
-`ironcache upgrade` cannot do this: it always restarts the server. If there is a `handoff_socket` in the configuration
-file, it says so and does nothing. It does not see what is in the unit.
+`ironcache upgrade` cannot do this: it always restarts the server. If the server says that it can be upgraded live
+(`live_upgrade_enabled:1` in `INFO server`: it has a `handoff_socket`), the command does nothing, unless you add
+`--restart`.
 
 **If it does not work**, the old process goes on as if nothing had happened, and says why:
 
@@ -704,8 +714,9 @@ the login and for TLS are refused together with `--cluster`.
 **How a node gets the new version.** For each node the command runs `ssh <ssh_target> ironcache
 upgrade <upgrade_source> --yes`. So everything happens there that is described in
 [The upgrade](#the-upgrade): the check of the files, the save, the restart, and the way back if the new
-version does not work. Where nodes are containers, or something else than ssh installs programs, give
-it a command of your own:
+version does not work. If the connection breaks off, or is dead for a minute, the upgrade of that node
+goes on there, but this command ends. Run it again a little later. Where nodes are containers, or
+something else than ssh installs programs, give it a command of your own:
 
 ```sh
 ironcache upgrade --cluster --inventory cluster.toml --to v1.2.3 \

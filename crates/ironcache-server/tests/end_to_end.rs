@@ -63,6 +63,7 @@ fn ctx_cfg(port: u16, pass: Option<&str>, cluster_enabled: bool) -> ServerContex
             run_id: "abcdef0123456789abcdef0123456789abcdef01",
             cluster_enabled,
             replication_protocol: 1,
+            live_upgrade_enabled: false,
         },
         cluster: None,
         raft: None,

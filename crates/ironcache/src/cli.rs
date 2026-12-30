@@ -291,6 +291,12 @@ pub struct UpgradeArgs {
     #[arg(long)]
     pub no_freeze: bool,
 
+    /// Restart the server even if it has a `handoff_socket`. Without this the upgrade ends before anything
+    /// has changed then, because such a server can be upgraded without a restart (live upgrade, SIGUSR1).
+    /// This command cannot do that.
+    #[arg(long)]
+    pub restart: bool,
+
     /// Upgrade all nodes of a cluster (`cluster_mode = "raft"`), one after the other, while clients go on
     /// reading and writing. Needs `--inventory` and `--to`. Every primary must have a replica, which takes its
     /// place before it is stopped. The command can be broken off at any time: run again, it goes on where it was.

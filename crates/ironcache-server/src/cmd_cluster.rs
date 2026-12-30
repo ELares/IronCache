@@ -1221,6 +1221,7 @@ mod tests {
                 run_id: TEST_NODE_ID,
                 cluster_enabled: boot.cluster_enabled,
                 replication_protocol: 1,
+                live_upgrade_enabled: false,
             },
             // No slot map: the single-node-owns-all fallback (slice-1 behavior). The
             // projection tests below use `ctx_with_map` to supply a real multi-node map.

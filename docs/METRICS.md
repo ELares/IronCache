@@ -31,6 +31,9 @@ dedicated port (`--metrics-addr`). It serves four fixed routes:
 | `GET /readyz`   | `text/plain`                       | Readiness: `200` when load-on-boot is done and (raft mode) a leader is recognized, the node knows the state of the cluster, and has a complete copy if it is a replica, else `503`. With `?exclude=copy` a replica does not need the copy. |
 | `GET /topology` | `application/json`                 | Structured membership/slots/epoch (the console reads this instead of parsing text). |
 
+Every answer has a header `X-IronCache-Process-Id`, with the same number as `process_id` in `INFO`. So whoever
+asks both ports can see whether they belong to the same server, as `ironcache upgrade` does.
+
 ### Default-on (localhost)
 
 Since #555 the endpoint is ON by default, bound to `127.0.0.1:9091` (the tunability

@@ -1629,6 +1629,8 @@ pub struct ServerInfo {
     /// The version of the protocol with which a replica copies its primary. Two nodes can only do that if it is the
     /// same (INFO's `replication_protocol`).
     pub replication_protocol: u16,
+    /// Whether another process can take the place of this one while it serves (INFO's `live_upgrade_enabled`).
+    pub live_upgrade_enabled: bool,
 }
 
 /// A memory snapshot for the INFO `memory` section (ADR-0006, OBSERVABILITY.md).
@@ -2408,6 +2410,8 @@ pub fn build_info<C: Clock>(
         let _ = write!(out, "ironcache_version:{SERVER_VERSION}\r\n");
         let protocol = server.replication_protocol;
         let _ = write!(out, "replication_protocol:{protocol}\r\n");
+        let live = u8::from(server.live_upgrade_enabled);
+        let _ = write!(out, "live_upgrade_enabled:{live}\r\n");
         // `redis_mode` honesty (#527): report `cluster` when this node booted in a clustered mode
         // (raft governance / a static shard-owner topology -- both set `cluster_enabled`), else
         // `standalone`. Matches Redis's field semantics (a node started with `cluster-enabled yes`
@@ -2996,6 +3000,7 @@ mod tests {
             run_id: "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4",
             cluster_enabled: false,
             replication_protocol: 3,
+            live_upgrade_enabled: true,
         }
     }
 
@@ -3058,7 +3063,8 @@ mod tests {
         assert!(body.contains("connected_clients:0\r\n"));
         assert!(body.contains("mem_allocator:jemalloc\r\n"));
         assert!(body.contains(&format!(
-            "ironcache_version:{SERVER_VERSION}\r\nreplication_protocol:3\r\n"
+            "ironcache_version:{SERVER_VERSION}\r\nreplication_protocol:3\r\n\
+             live_upgrade_enabled:1\r\n"
         )));
         // #527: a non-cluster node reports `redis_mode:standalone`.
         assert!(body.contains("redis_mode:standalone\r\n"), "{body}");

@@ -22,7 +22,7 @@ use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::client::{AskError, Connection, Server, within};
-use crate::metrics_http::LOADING;
+use crate::metrics_http::{LOADING, PROCESS_ID};
 
 /// How long to wait between two looks at the server.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -49,6 +49,8 @@ pub struct Running {
     run_id: String,
     /// `None` if it does not say one, see [`NO_VERSION`].
     version: Option<String>,
+    /// See [`Self::is_prepared_for_live_upgrades`].
+    is_prepared: bool,
     data: Data,
 }
 
@@ -99,6 +101,7 @@ impl Running {
             process_id: field("process_id")?.parse().ok()?,
             run_id: field("run_id")?.to_owned(),
             version: (version != NO_VERSION).then(|| version.to_owned()),
+            is_prepared: field("live_upgrade_enabled") == Some("1"),
             data: Data {
                 keys: keys.fold(0, u64::saturating_add),
                 last_save: field("rdb_last_save_time")
@@ -115,6 +118,12 @@ impl Running {
     #[must_use]
     pub fn data(&self) -> &Data {
         &self.data
+    }
+
+    /// Whether a new version could take its place without a restart ([`crate::live_upgrade`]).
+    #[must_use]
+    pub fn is_prepared_for_live_upgrades(&self) -> bool {
+        self.is_prepared
     }
 
     /// The number of its process.
@@ -214,12 +223,12 @@ pub struct ProbeError(pub String);
 
 /// The looks at the server. (The tests of the upgrade have a made-up one.)
 pub trait HealthProbe {
-    /// Whether a server answers for `/readyz` at this address, ready or not. If there is none, or something else (the port
-    /// for the clients), the new version could never pass, however good it is.
+    /// Whether a server answers for `/readyz` at this address, ready or not, and which process that is, if it says so. If
+    /// there is none, or something else (the port for the clients), the new version could never pass, however good it is.
     ///
     /// # Errors
     /// If there is no `/readyz`.
-    fn preflight(&self, readyz_addr: &str) -> Result<(), ProbeError>;
+    fn preflight(&self, readyz_addr: &str) -> Result<Option<u32>, ProbeError>;
 
     /// Which server runs now.
     ///
@@ -240,10 +249,10 @@ pub trait HealthProbe {
 pub struct LoopbackProbe;
 
 impl HealthProbe for LoopbackProbe {
-    fn preflight(&self, readyz_addr: &str) -> Result<(), ProbeError> {
+    fn preflight(&self, readyz_addr: &str) -> Result<Option<u32>, ProbeError> {
         run(async {
             let answer = attempt("/readyz", ask_readyz(readyz_addr)).await;
-            answer.map_or_else(|e| Err(ProbeError(e.why())), |_ready_or_not| Ok(()))
+            answer.map_or_else(|e| Err(ProbeError(e.why())), |readyz| Ok(readyz.process_id))
         })
     }
 
@@ -384,7 +393,8 @@ impl Watch<'_> {
 
 /// One look: the server that runs, if it is ready, or why it is not.
 async fn look(target: &HealthTarget) -> Result<Running, NotReady> {
-    let (code, body) = attempt("/readyz", ask_readyz(&target.readyz_addr)).await?;
+    let readyz = attempt("/readyz", ask_readyz(&target.readyz_addr)).await?;
+    let Readyz { code, body, .. } = readyz;
     if code != 200 {
         let why = format!("/readyz says {code}: {body}");
         return Err(if body.contains(LOADING) {
@@ -398,7 +408,14 @@ async fn look(target: &HealthTarget) -> Result<Running, NotReady> {
         let server = ask_who_runs(server).await;
         server.map_err(|e| NotReady::Other(format!("INFO: {e}")))
     };
-    attempt("INFO", who).await
+    let runs = attempt("INFO", who).await?;
+    match readyz.process_id {
+        Some(other) if other != runs.process_id => Err(NotReady::Other(format!(
+            "the server is process {}, but at --readyz-addr there is process {other}",
+            runs.process_id
+        ))),
+        _ => Ok(runs),
+    }
 }
 
 /// Ask this, and give up after [`ATTEMPT_TIMEOUT`].
@@ -421,8 +438,17 @@ async fn ask_who_runs(server: &Server) -> Result<Running, AskError> {
     })?)
 }
 
-/// `GET /readyz`: the status code, which is 200 or 503, and the text that comes with it.
-async fn ask_readyz(addr: &str) -> Result<(u16, String), NotReady> {
+/// The answer to `GET /readyz`.
+struct Readyz {
+    /// 200 or 503.
+    code: u16,
+    /// The text that comes with it.
+    body: String,
+    /// Which process answers, if it says that. Releases up to 0.1.0 do not.
+    process_id: Option<u32>,
+}
+
+async fn ask_readyz(addr: &str) -> Result<Readyz, NotReady> {
     let raw = http_get(addr, READYZ).await?;
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
@@ -432,7 +458,15 @@ async fn ask_readyz(addr: &str) -> Result<(u16, String), NotReady> {
         line.chars().take(80).collect()
     };
     match status_code(head) {
-        Some(code @ (200 | 503)) => Ok((code, begin(body))),
+        Some(code @ (200 | 503)) => Ok(Readyz {
+            code,
+            body: begin(body),
+            process_id: head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                let is_it = name.eq_ignore_ascii_case(PROCESS_ID);
+                is_it.then(|| value.trim().parse().ok())?
+            }),
+        }),
         _ => Err(format!("this is no answer for /readyz: {:?}", begin(head)).into()),
     }
 }
@@ -771,6 +805,18 @@ mod tests {
             let expected = refused.map(|line| format!("this is no answer for /readyz: {line:?}"));
             assert_eq!(looked.err().map(|e| e.to_string()), expected);
         }
+        // Releases up to 0.1.0 do not say which process it is.
+        for (head, process) in [
+            ("HTTP/1.1 503 No\r\nContent-Length: 7", None),
+            ("HTTP/1.1 200 OK\r\nx-ironcache-process-id:70", Some(70)),
+            ("HTTP/1.1 200 OK\r\nX-IronCache-Process-Id: x", None),
+        ] {
+            let looked = std::thread::scope(|scope| {
+                scope.spawn(|| answer(&listener, &format!("{head}\r\n\r\n{PROCESS_ID}: 8")));
+                LoopbackProbe.preflight(&addr)
+            });
+            assert_eq!(looked.unwrap(), process, "{head}");
+        }
         drop(listener);
         let refused = LoopbackProbe.preflight(&addr).unwrap_err().to_string();
         assert!(refused.contains("no connection to"), "{refused}");
@@ -819,6 +865,23 @@ mod tests {
         assert!(looked.unwrap().may_be("0.1.0"));
         assert!(asked.starts_with(get), "{asked}");
         assert!(asked.ends_with("*1\r\n$4\r\nINFO\r\n"), "{asked}");
+
+        // Is that the `/readyz` of this server?
+        for (process, why) in [
+            (24_543, None),
+            (
+                24_544,
+                Some(
+                    "Other(\"the server is process 24543, but at --readyz-addr there is process \
+                     24544\")",
+                ),
+            ),
+        ] {
+            let ready = format!("HTTP/1.1 200 OK\r\n{PROCESS_ID}: {process}\r\n\r\nOK\n");
+            let (looked, _) = look(&[&ready, &info]);
+            let refused = looked.err().map(|why| format!("{why:?}"));
+            assert_eq!(refused.as_deref(), why);
+        }
 
         let (looked, _) = look(&[ready, "-NOPERM no\r\n"]);
         assert_eq!(refusal(looked), r#"Other("INFO: NOPERM no")"#);
