@@ -7,11 +7,12 @@ mod common;
 use common::cluster::{Cluster, change, id, view, with_slots};
 use common::made_up::{Like, Script, everything};
 use common::tracking::{told, tracked};
-use common::{Client, DEADLINE, run};
+use common::{Client, DEADLINE, Reply, run};
 use ironcache::raft_boot::bus_port;
 use ironcache_config::{Config, TlsMode};
 use ironcache_protocol::key_slot;
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::Path;
@@ -603,6 +604,73 @@ fn replicas_have_what_their_primary_has() {
         for reader in readers {
             assert!(reader.await.unwrap().is_some());
         }
+
+        drop(nodes);
+        cluster.stop();
+    });
+}
+
+const LOADING: &str = "-LOADING server is loading the dataset in memory";
+
+/// A step of a `SCAN`: where it goes on, and which keys it has found. `None`: the node does not have all keys.
+async fn scan(client: &mut Client, cursor: &str) -> Option<(String, Vec<String>)> {
+    client.send([format!("SCAN {cursor} COUNT 10")]).await;
+    let step = client.value().await;
+    if step == Reply::One(LOADING.to_owned()) {
+        return None;
+    }
+    let Reply::Array(parts) = &step else {
+        panic!("{step}");
+    };
+    let [Reply::One(next), Reply::Array(keys)] = &parts[..] else {
+        panic!("{step}");
+    };
+    let keys = keys.iter().map(|key| key.to_string()[1..].to_owned());
+    Some((next[1..].to_owned(), keys.collect()))
+}
+
+/// A node that was the primary until now removes all of its keys, and copies the new one. Somebody goes through the keys
+/// again and again, once of it while that happens.
+#[test]
+fn nobody_takes_a_part_of_the_keys_for_all_of_them() {
+    run(async {
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 2, 1])).await;
+        let mut nodes = cluster.clients().await;
+        let keys: BTreeSet<String> = (0..5_000).map(|n| format!("key:{n}")).collect();
+        let writes = keys.iter().map(|key| format!("SET {key} 1"));
+        nodes[0].send(writes).await;
+        for _ in &keys {
+            assert_eq!(nodes[0].reply().await, "+OK");
+        }
+        change(&mut nodes[1], format!("CLUSTER REPLICATE {}", id(0))).await;
+        assert_eq!(nodes[0].ask("WAIT 1 15000").await, ":1");
+        take_over(&mut nodes[1]).await;
+
+        let client = &mut nodes[0];
+        let (mut cursor, mut seen) = ("0".to_owned(), BTreeSet::new());
+        let (mut refused, mut is_over) = (0, false);
+        let looking = async {
+            while !is_over {
+                let size = client.ask("DBSIZE").await;
+                let is_complete = size != LOADING;
+                assert!(!is_complete || size == ":5000", "{size} of 5000");
+                let Some((next, found)) = scan(client, &cursor).await else {
+                    refused += 1;
+                    continue;
+                };
+                seen.extend(found);
+                if next == "0" {
+                    let missing = keys.difference(&seen).count();
+                    assert_eq!(missing, 0, "after {refused} refusals");
+                    seen.clear();
+                    is_over = refused > 0 && is_complete;
+                }
+                cursor = next;
+            }
+        };
+        let in_time = timeout(DEADLINE, looking).await.is_ok();
+        assert!(in_time, "refused {refused} times");
 
         drop(nodes);
         cluster.stop();

@@ -425,6 +425,9 @@ these three:
 - With replicas, as in Redis: `INFO replication` says `role:slave`, `min_replicas_max_lag` is in
   seconds, `replica_max_lag` is off by default, `WAIT` on a replica is an error, and `FLUSHALL`
   there gets `-READONLY`. `repl_backlog_disk_bytes` has no effect any more.
+- A replica that has to copy everything anew removes its own data first, so it never needs memory for
+  two copies. Until it has everything, it sends clients that want a key to the primary. `SCAN`,
+  `KEYS`, `DBSIZE` and `SAVE` get `-LOADING`, as from a Redis replica.
 - A primary with replicas that has no contact to most of the nodes refuses commands with keys, also
   those that only read, and `CLUSTER INFO` says `cluster_state:fail`. A `failover_timeout_secs`
   under 4 counts as 4. After a planned stop it comes back as a replica. A replica whose copy is more

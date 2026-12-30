@@ -76,7 +76,7 @@ enum Answer {
 pub enum Refusal {
     /// A key the client watches has changed.
     Changed,
-    /// A shard takes no writes at the moment.
+    /// A shard takes no writes at the moment. Or this is about all keys, and this replica has got only some of them yet.
     Loading,
     /// Another node has one of the keys now. This is what sends the client there.
     Elsewhere(ErrorReply),

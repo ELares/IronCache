@@ -36,6 +36,10 @@ The server remembers nothing of a scan between two calls. So the cursor alone ha
 to say where it goes on, and that place must still be the right one when tables
 have grown and shrunk in the meantime.
 
+A replica that is copying its primary has only a part of the keys until the copy is
+complete (REPLICATION.md). Until then `SCAN` answers `-LOADING`, as from a Redis
+replica. After that, the client can go on with the same cursor.
+
 Redis achieves it with reverse-binary-iteration over its dict bucket index, a
 trick tied to its bucket layout and its incremental two-table rehash
 [redis-dict-two-table-rehash]. Here a scan goes through the keys in an order that
