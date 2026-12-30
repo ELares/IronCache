@@ -138,6 +138,8 @@ these three:
 - A primary that was started again right after a crash went on with its last snapshot, and its
   replicas threw their newer copies away. Now it asks them first, and one that has more takes its
   place, also if it has got another address meanwhile.
+- After a failover, all other replicas copied everything again from the new primary. Now they go on
+  with what they have, and only get what is different.
 - A replica did not remove keys that had expired on its primary, so its memory grew without end. One
   that had stood still for a while could show old data for new.
 - A replica that is about to stop no longer confirms writes that are not in its last snapshot.

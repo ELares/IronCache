@@ -5,7 +5,7 @@ mod common;
 
 use common::cluster::{AGREEMENT, change, id, view, with_slots};
 use common::processes::{Node, PROGRAM, Processes, READY, TWICE};
-use common::{Client, DEADLINE, free_port, run};
+use common::{Client, DEADLINE, Reply, free_port, run};
 use ironcache::client::AskError;
 use ironcache::cluster_upgrade::inventory::{self, Target};
 use ironcache::cluster_upgrade::nodes::{Seen, Servers, World, normalize_version};
@@ -16,6 +16,7 @@ use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use ironcache_observe::SERVER_VERSION;
 use ironcache_protocol::key_slot;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -1119,6 +1120,98 @@ fn a_replica_takes_over(name: &str, trouble: Trouble) {
     });
 }
 
+/// The replicas of a primary that is gone have nearly the same data. So when one of them has its place, the others go on with
+/// what they have. If they began from scratch, nobody could take over from the new primary until they are done.
+#[test]
+fn the_other_replicas_go_on_with_what_they_have() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("go-on", [2, 3, 1], 4).await;
+        let writers = Writers::start(&cluster);
+        let mut primary = 0;
+        for _ in 0..2 {
+            let mut client = cluster.nodes[primary].client().await;
+            assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+            // They only know what has changed since they had a complete copy, and one of them had that a moment later.
+            sleep(Duration::from_secs(1)).await;
+            let before = [0, 1, 2].map(|node| how_often_it_copies(&cluster, node));
+            cluster.nodes[primary].kill();
+            let left: Vec<usize> = (0..3).filter(|node| *node != primary).collect();
+            let next = until_somebody_has_the_place(&cluster, &left).await;
+            let other = left[0] + left[1] - next;
+
+            let mut client = cluster.nodes[next].client().await;
+            assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+            let ((begun, kept), before) = (how_often_it_copies(&cluster, other), before[other]);
+            assert_eq!(begun, before.0, "{}", cluster.log(other));
+            assert!(kept > before.1, "{}", cluster.log(other));
+
+            // The one that was killed has nothing.
+            cluster.nodes[primary].start();
+            cluster.until(&led_by(next)).await;
+            primary = next;
+        }
+        writers.end().await;
+        let mut client = cluster.nodes[primary].client().await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        let expected = everything(&mut client).await;
+        assert!(expected.len() > 1_000, "{}", expected.len());
+        for node in &cluster.nodes {
+            assert!(everything(&mut node.client().await).await == expected);
+        }
+    });
+}
+
+/// How often shards of this node have begun to copy something from scratch, and how often they went on with what they had.
+fn how_often_it_copies(cluster: &Processes, node: usize) -> (usize, usize) {
+    let log = cluster.log(node);
+    let count = |what| log.matches(what).count();
+    (
+        count("begins to copy"),
+        count("goes on with the copy that it has"),
+    )
+}
+
+/// Wait until these two nodes agree that one of them has all slots, and the other one copies it. Returns the number of the
+/// first.
+async fn until_somebody_has_the_place(cluster: &Processes, nodes: &[usize]) -> usize {
+    let agree = async {
+        loop {
+            let mut views = Vec::new();
+            for &node in nodes {
+                views.push(view(&mut cluster.nodes[node].client().await).await);
+            }
+            let has_it = |primary: &&usize| views.iter().all(|view| *view == led_by(**primary));
+            if let Some(&primary) = nodes.iter().find(has_it) {
+                return primary;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let in_time = timeout(AGREEMENT, agree).await;
+    in_time.expect("nobody has the place of the primary")
+}
+
+/// All keys of this node with their values.
+async fn everything(client: &mut Client) -> BTreeMap<String, String> {
+    client.ask_well("READONLY").await;
+    client.send(["KEYS *"]).await;
+    let Reply::Array(keys) = client.value().await else {
+        panic!("it does not say which keys it has");
+    };
+    let keys = keys.iter().map(|key| key.to_string()[1..].to_owned());
+    let keys: Vec<String> = keys.collect();
+    let mut all = BTreeMap::new();
+    for keys in keys.chunks(1_000) {
+        client
+            .send(keys.iter().map(|key| format!("GET {key}")))
+            .await;
+        for key in keys {
+            all.insert(key.clone(), client.reply().await);
+        }
+    }
+    all
+}
+
 /// It does so although the other one is the first to notice that the primary is gone.
 #[test]
 fn the_replica_with_the_newest_copy_takes_over() {
@@ -1574,13 +1667,19 @@ impl Writers {
         Writers { stop, writing }
     }
 
-    /// Everything that a node has confirmed is on the one that has the slot now. These are the nodes that have some.
-    async fn have_lost_nothing(self, cluster: &Processes, owners: &[(usize, &[[u16; 2]])]) {
+    /// They stop. Returns how much each of them has written.
+    async fn end(self) -> Vec<(char, usize)> {
         self.stop.set(true);
         let mut done = Vec::new();
         for (writer, writing) in self.writing {
             done.push((writer, writing.await.unwrap()));
         }
+        done
+    }
+
+    /// Everything that a node has confirmed is on the one that has the slot now. These are the nodes that have some.
+    async fn have_lost_nothing(self, cluster: &Processes, owners: &[(usize, &[[u16; 2]])]) {
+        let done = self.end().await;
         for &(node, slots) in owners {
             let mut client = cluster.nodes[node].client().await;
             for &(writer, done) in &done {

@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use ironcache_env::Monotonic;
 use ironcache_repl::wire::{
-    self, Ack, Answer, Has, Hello, Preamble, Question, Refusal, Session, VERSION, Welcome,
+    self, Ack, Answer, Change, Decoder, Has, Hello, Message, Past, Preamble, Question, Refusal,
+    Sends, Session, VERSION, Welcome,
 };
 use ironcache_runtime::SecureStream;
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
@@ -164,8 +165,45 @@ impl Source {
 
     /// It gets what it wants. The other node has so many shards, and this is the number of the session.
     pub(super) async fn welcome(&mut self, sources: u32, number: u64, goes_on: bool) {
-        let session = session(number);
-        self.answer(sources, Ok(Welcome { session, goes_on })).await;
+        let sends = if goes_on {
+            Sends::Rest
+        } else {
+            Sends::Everything
+        };
+        let welcome = Welcome {
+            session: session(number),
+            sends,
+        };
+        self.answer(sources, Ok(welcome)).await;
+    }
+
+    /// The other node is another one, but it had so much of the same primary. It has so many shards. The answer is what the
+    /// shard has to say about itself then, or `None` if it closes the connection.
+    pub(super) async fn has_had(
+        &mut self,
+        sources: u32,
+        past: Past,
+        session: Session,
+    ) -> Option<Vec<String>> {
+        let sends = Sends::Difference(past);
+        self.answer(sources, Ok(Welcome { session, sends })).await;
+        let mut len = [0; 8];
+        let read = timeout(LONG, self.stream.read_exact(&mut len)).await;
+        read.expect("nothing has come").ok()?;
+        let mut names = vec![0; u64::from_le_bytes(len) as usize];
+        self.stream.read_exact(&mut names).await.unwrap();
+        let mut decoder = Decoder::default();
+        decoder.room().extend_from_slice(&names);
+        let mut keys = Vec::new();
+        while let Some(message) = decoder.message().unwrap() {
+            let Message::Change(Change::Gone(db, key)) = message else {
+                panic!("{message:?}");
+            };
+            keys.push(format!("{db} {}", String::from_utf8_lossy(&key)));
+        }
+        assert_eq!(decoder.taken(), names.len() as u64);
+        keys.sort_unstable();
+        Some(keys)
     }
 
     /// It gets nothing.

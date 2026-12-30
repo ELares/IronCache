@@ -236,20 +236,20 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Remember from now on what is new for somebody who keeps a copy of this shard, until
     /// [`Self::unfollow`].
     pub fn follow(&mut self, begins_with: BeginsWith) -> FollowerId {
+        self.add_follower(begins_with, None)
+    }
+
+    /// The same for somebody who only wants these keys.
+    pub fn follow_some(&mut self, begins_with: BeginsWith, wanted: Wanted) -> FollowerId {
+        self.add_follower(begins_with, Some(wanted))
+    }
+
+    fn add_follower(&mut self, begins_with: BeginsWith, wanted: Option<Wanted>) -> FollowerId {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
         let next = match begins_with {
             BeginsWith::Nothing => 0,
             BeginsWith::Everything => self.slots,
         };
-        self.add_follower(None, next)
-    }
-
-    /// The same for somebody who has nothing yet, and only wants these keys.
-    pub fn follow_some(&mut self, wanted: Wanted) -> FollowerId {
-        self.add_follower(Some(wanted), 0)
-    }
-
-    fn add_follower(&mut self, wanted: Option<Wanted>, next: usize) -> FollowerId {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = FollowerId(NEXT.fetch_add(1, Ordering::Relaxed));
         let follower = Follower::new(id, wanted, self.dbs.len(), next);
         self.followers.push(follower);
@@ -326,6 +326,14 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
         for (db, key) in changed.iter() {
             follower.note((db as usize, slot_index(key, slots)), key, most);
+        }
+    }
+
+    /// What is at `key` in the database `db` is new for this follower, although nothing has happened to it here.
+    pub fn note_for(&mut self, id: FollowerId, db: u32, key: &[u8]) {
+        let (slot, most) = (slot_index(key, self.slots), most_names(self.used));
+        if let Some(at) = self.position(id) {
+            self.followers[at].note((db as usize, slot), key, most);
         }
     }
 
@@ -518,7 +526,7 @@ mod tests {
             Mirror {
                 id: match &wanted {
                     None => store.follow(BeginsWith::Nothing),
-                    Some(wanted) => store.follow_some(wanted.clone()),
+                    Some(wanted) => store.follow_some(BeginsWith::Nothing, wanted.clone()),
                 },
                 wanted,
                 copy: test_store(store.databases() as u32, 4),
@@ -835,7 +843,7 @@ mod tests {
         for i in 0..10 {
             put(&mut store, 0, &i.to_string());
         }
-        let id = store.follow_some(some());
+        let id = store.follow_some(BeginsWith::Nothing, some());
         // All of them are in the table.
         let news = store.take_news(id).unwrap();
         assert_eq!(news.table.unwrap().entries().count(), 10);
@@ -885,7 +893,28 @@ mod tests {
         // This one does not follow the store any more.
         store.unfollow(id);
         store.put_back(id, &[0], &ChangedKeys::default());
+        store.note_for(id, 0, b"a");
         assert!(store.take_news(id).is_none());
+    }
+
+    #[test]
+    fn a_key_can_be_new_although_nothing_has_happened_to_it() {
+        let mut store = test_store(2, 256);
+        for i in 0..4 {
+            put(&mut store, 1, &i.to_string());
+        }
+        // This one wants half of them, and has them already.
+        let id = store.follow_some(BeginsWith::Everything, some());
+        assert_eq!(store.changed_keys(id), Some(0));
+        let count = store.changes().load(Ordering::Relaxed);
+        for key in ["0", "1", "8", "9", "0"] {
+            store.note_for(id, 1, key.as_bytes());
+        }
+        assert_eq!(store.changes().load(Ordering::Relaxed), count);
+        put(&mut store, 1, "2");
+        let news = store.take_news(id).unwrap();
+        let changed = ["0", "8", "2"].map(|key| (1, key.to_owned())).to_vec();
+        assert_eq!(summary(&news), (vec![], false, changed));
     }
 
     /// Counts how often somebody was woken.
@@ -902,7 +931,7 @@ mod tests {
     fn whoever_waits_for_news_is_woken() {
         let mut store = test_store(2, 256);
         put(&mut store, 0, "0");
-        let id = store.follow_some(some());
+        let id = store.follow_some(BeginsWith::Nothing, some());
         let alarm = Arc::new(Alarm::default());
         let waker = Waker::from(Arc::clone(&alarm));
         let context = Context::from_waker(&waker);

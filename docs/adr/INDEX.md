@@ -54,6 +54,7 @@ in [OPEN.md](OPEN.md); research questions in [QUESTIONS.md](QUESTIONS.md).
 | [0046](0046-the-owner-of-a-slot-gives-it-away-itself.md) | The owner of a slot gives it away itself | Accepted | #75 |
 | [0047](0047-a-scan-goes-in-the-order-of-the-tables.md) | A scan goes through the keys in the order of the tables | Accepted | #129 |
 | [0048](0048-a-large-sorted-set-counts-its-members.md) | A large sorted set is a table and a tree that counts its members | Accepted | #134 |
+| [0049](0049-replicas-go-on-after-a-failover.md) | After a failover, the other replicas go on with what they have | Accepted | #77 |
 
 As `[DECISION]` issues close, each adds its row here and its `NNNN-*.md` record.
 The numbering is monotonic and never reused, even after supersession.

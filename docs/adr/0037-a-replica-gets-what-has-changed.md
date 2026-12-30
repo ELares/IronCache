@@ -98,3 +98,7 @@ looked up when it is sent.**
 - Redis cannot be a replica of IronCache, or the other way round. ADR-0026 says that
   tools for the replication of Redis work unchanged. That is true for `INFO`, `WAIT` and
   the `CLUSTER` commands, but not for tools that connect as a replica.
+
+## Amendment (2026-12-30): after a failover
+
+The other replicas do not copy everything any more (ADR-0049). The old primary still does.
