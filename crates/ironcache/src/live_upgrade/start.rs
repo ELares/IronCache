@@ -22,6 +22,7 @@ use tokio::net::UnixListener;
 use tokio::signal::unix::SignalKind;
 use tokio::time::timeout;
 
+use super::memory;
 use super::wire::introduced;
 
 /// The new process says which shard a connection is for as soon as it has opened it.
@@ -89,12 +90,9 @@ pub(super) fn check<'a>(
     if let Some(why) = Surroundings::look().obstacle() {
         return Err(why);
     }
-    let memory = &ctx.process_memory;
-    let used = memory.used_memory().max(memory.counted());
-    let resident = memory.used_memory_rss().max(used);
-    let free = available_memory();
-    let limit = ironcache_config::cgroup::memory_limit();
-    match memory_obstacle(used, resident, free, limit) {
+    let used = ctx.process_memory.used_memory();
+    let used = used.max(ctx.process_memory.counted());
+    match memory::obstacle(used, ctx.shards) {
         Some(why) => Err(why),
         None => Ok((socket, program)),
     }
@@ -170,39 +168,6 @@ fn ends_or_starts_again(pid: u32, name: &str) -> bool {
     ];
     const ANYWHERE: [&str; 4] = ["supervisord", "runsv", "supervise", "s6-supervise"];
     (pid == 1 && FIRST_OF_A_CONTAINER.contains(&name)) || ANYWHERE.contains(&name)
-}
-
-/// How many bytes programs can still get on this machine, if Linux says that (`/proc/meminfo`).
-fn available_memory() -> Option<u64> {
-    let says = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let mut lines = says.lines();
-    // "MemAvailable:   12345678 kB"
-    let available = lines.find_map(|line| line.strip_prefix("MemAvailable:"))?;
-    let kilobytes: u64 = available.split_whitespace().next()?.parse().ok()?;
-    kilobytes.checked_mul(1024)
-}
-
-/// Whether there is not enough memory for the data in two processes. This one has `used` bytes, and with everything
-/// that it does not need at the moment it is `resident`. The machine has `free` bytes left, and all processes of the
-/// container together can have `limit`. What nobody knows is no obstacle.
-fn memory_obstacle(
-    used: u64,
-    resident: u64,
-    free: Option<u64>,
-    limit: Option<u64>,
-) -> Option<String> {
-    // The new process has buffers, and memory gets lost in between. This one has a list of what changes, and copies
-    // the few tables that change while they are on their way.
-    let needed = used + used / 4 + (64 << 20);
-    let below_limit = limit.map(|limit| limit.saturating_sub(resident));
-    let room = free.into_iter().chain(below_limit).min()?;
-    (needed > room).then(|| {
-        format!(
-            "not enough memory: the new process needs about {} MB, and there are {} MB",
-            needed >> 20,
-            room >> 20
-        )
-    })
 }
 
 /// The socket that the new process connects to. Its file goes away with this.
@@ -502,28 +467,6 @@ mod tests {
             let found = surroundings.obstacle().unwrap_or_default();
             assert!(found.contains(why), "{surroundings:?}: {found}");
         }
-    }
-
-    #[test]
-    fn there_has_to_be_room_for_the_data_twice() {
-        // With 100 MB of data it needs 100 + 25 + 64 MB. This process has 150 MB.
-        let is_possible = |free: Option<u64>, limit: Option<u64>| {
-            let bytes = |mb| mb << 20;
-            let (free, limit) = (free.map(bytes), limit.map(bytes));
-            memory_obstacle(bytes(100), bytes(150), free, limit).is_none()
-        };
-        assert!(is_possible(None, None), "nobody knows");
-        assert!(is_possible(Some(189), None));
-        assert!(!is_possible(Some(188), None));
-        assert!(is_possible(None, Some(150 + 189)));
-        assert!(!is_possible(None, Some(150 + 188)));
-        assert!(!is_possible(None, Some(100)));
-        assert!(is_possible(Some(1_000), Some(1_000)));
-        assert!(!is_possible(Some(1_000), Some(200)));
-        assert!(!is_possible(Some(100), Some(1_000)));
-        assert_eq!(available_memory().is_some(), cfg!(target_os = "linux"));
-        let why = memory_obstacle(100 << 20, 0, Some(70 << 20), None).unwrap();
-        assert!(why.contains("about 189 MB, and there are 70 MB"), "{why}");
     }
 
     #[tokio::test(flavor = "current_thread")]

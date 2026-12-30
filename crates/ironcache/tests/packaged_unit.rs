@@ -137,6 +137,48 @@ impl Service {
         sudo_well(&["systemctl", "set-property", "--runtime", &unit, &limit]);
     }
 
+    /// Install a new version that begins with another program. That takes so many MB, and keeps them until
+    /// [`Self::free_the_memory`]. After that comes the server.
+    fn install_a_greedy_version(&self, megabytes: usize) {
+        let name = &self.name;
+        let script = format!(
+            "#!/bin/sh\n\
+             grep -q MemFree: /sys/devices/system/node/node0/meminfo || exit 1\n\
+             taken=/run/{name}/taken\n\
+             (head -c {megabytes}M /dev/zero; touch $taken; while [ -e $taken ]; do sleep 0.1; done) |\n\
+             tail -n 1 > /dev/null &\n\
+             until [ -e $taken ]; do sleep 0.1; done\n\
+             exec /usr/local/bin/{name}-new \"$@\"\n"
+        );
+        let file = std::env::temp_dir().join(format!("{name}-script"));
+        std::fs::write(&file, script).unwrap();
+        let program = format!("/usr/local/bin/{name}");
+        sudo_well(&["mv", &program, &format!("{program}-new")]);
+        sudo_well(&["install", "-m0755", file.to_str().unwrap(), &program]);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    /// The other program ends, and there is no trace of it any more.
+    async fn free_the_memory(&self) {
+        let name = &self.name;
+        sudo_well(&["rm", &format!("/run/{name}/taken")]);
+        let is_alone = async {
+            while self.group("cgroup.procs").lines().count() > 1 {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(DEADLINE, is_alone).await.unwrap();
+        let program = format!("/usr/local/bin/{name}");
+        sudo_well(&["mv", &format!("{program}-new"), &program]);
+    }
+
+    /// What Linux says about the control group of the unit.
+    fn group(&self, file: &str) -> String {
+        let name = &self.name;
+        std::fs::read_to_string(format!("/sys/fs/cgroup/system.slice/{name}.service/{file}"))
+            .unwrap()
+    }
+
     fn log(&self) -> String {
         sudo_well(&["journalctl", "--no-pager", "-o", "cat", "-u", &self.name])
     }
@@ -172,7 +214,9 @@ impl Drop for Service {
         ] {
             sudo(&["rm", "-rf", &format!("/run/systemd/{file}")]);
         }
-        sudo(&["rm", "-f", &format!("/usr/local/bin/{name}")]);
+        for program in [name, &format!("{name}-new")] {
+            sudo(&["rm", "-f", &format!("/usr/local/bin/{program}")]);
+        }
         sudo(&["systemctl", "daemon-reload"]);
     }
 }
@@ -306,6 +350,47 @@ fn a_server_does_not_start_without_the_volume_of_its_data() {
         service.systemctl("start");
         let mut client = Client::connect(service.port).await;
         assert_eq!(client.ask("GET key").await, "$1");
+    });
+}
+
+/// Something else takes the memory while a new process gets the data. The old one has to notice that in time, so that
+/// Linux does not have to end anybody.
+#[test]
+fn a_live_upgrade_ends_before_the_memory_runs_out() {
+    const COUNT: usize = 150;
+    if !may_install() {
+        return;
+    }
+    run(async {
+        let service = Service::install();
+        let limit = "[Service]\nMemoryMax=500M\nMemorySwapMax=0\n";
+        service.write(".service.d/memory.conf", limit);
+        service.systemctl("start");
+        let mut client = Client::connect(service.port).await;
+        let value = "x".repeat(1_000_000);
+        for n in 0..COUNT {
+            client.ask_well(format!("SET key:{n} {value}")).await;
+        }
+        let process = service.property("MainPID");
+
+        service.install_a_greedy_version(200);
+        service.systemctl("kill -s USR1");
+        service.says("not enough memory for two processes: ").await;
+        assert_eq!(client.ask("DBSIZE").await, format!(":{COUNT}"));
+        client.ask_well("SET key:0 1").await;
+        assert_eq!(service.property("MainPID"), process);
+        let events = service.group("memory.events");
+        assert!(events.contains("\noom_kill 0\n"), "{events}");
+
+        // As soon as that is over, the same works.
+        service.free_the_memory().await;
+        service.systemctl("kill -s USR1");
+        assert!(client.is_closed().await);
+        let mut client = Client::connect(service.port).await;
+        assert_eq!(client.ask("DBSIZE").await, format!(":{COUNT}"));
+        assert_eq!(client.ask("GET key:0").await, "$1");
+        drop(client);
+        assert_ne!(service.property("MainPID"), process);
     });
 }
 

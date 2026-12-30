@@ -8,7 +8,6 @@ use std::io::{self, BufWriter, Read, Write};
 use std::mem::take;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_server::dispatch::ServerContext;
@@ -16,6 +15,7 @@ use ironcache_storage::UnixMillis;
 use ironcache_store::{BeginsWith, FollowerId, FrozenSlot, News};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use super::memory::Watch;
 use super::wire::{self, Question};
 use crate::coordinator::this_shards_store;
 use crate::locks::{self, Access, LockSet};
@@ -197,21 +197,21 @@ pub enum Job {
 }
 
 /// Start the thread that does everything with the `connection` for the data of `shard`. It ends when nobody can give
-/// it anything to do any more. `moved` counts the bytes in both directions, and `cpus` is what the thread may use
-/// ([`crate::affinity`]).
+/// it anything to do any more. It sends nothing if there is not enough `memory` for that. `cpus` is what the thread may
+/// use ([`crate::affinity`]).
 ///
 /// # Errors
 ///
 /// There can't be another thread.
-pub fn open_line(
+pub(super) fn open_line(
     shard: usize,
     connection: UnixStream,
-    moved: Arc<AtomicU64>,
+    memory: Arc<Watch>,
     cpus: &str,
 ) -> io::Result<mpsc::Sender<Job>> {
     let (line, jobs) = mpsc::channel(PIECES);
     let cpus = cpus.to_owned();
-    let connection = Counted { connection, moved };
+    let connection = Counted { connection, memory };
     std::thread::Builder::new()
         .name(format!("ic-upgrade-{shard}"))
         .spawn(move || {
@@ -252,6 +252,7 @@ impl Line {
         let told = wire::is_closed(&e).then(|| wire::wait_for_answer(self.out.get_mut()));
         let why = match told {
             Some(Err(why)) => why,
+            _ if e.kind() == io::ErrorKind::OutOfMemory => e.to_string(),
             _ => cannot_send(&e),
         };
         self.failed = Some(why);
@@ -274,30 +275,24 @@ fn send_table(out: &mut impl Write, table: &FrozenSlot, now: UnixMillis) -> io::
     entries.try_for_each(|entry| wire::put(out, table.db(), entry))
 }
 
-/// A connection that counts what goes through.
+/// A connection that counts what goes through, and sends nothing for which there is no room.
 struct Counted {
     connection: UnixStream,
-    moved: Arc<AtomicU64>,
-}
-
-impl Counted {
-    fn count(&self, bytes: usize) -> usize {
-        self.moved.fetch_add(bytes as u64, Ordering::Relaxed);
-        bytes
-    }
+    memory: Arc<Watch>,
 }
 
 impl Read for Counted {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         let count = self.connection.read(bytes)?;
-        Ok(self.count(count))
+        self.memory.has_come(count);
+        Ok(count)
     }
 }
 
 impl Write for Counted {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let count = self.connection.write(bytes)?;
-        Ok(self.count(count))
+        let Counted { connection, memory } = self;
+        memory.send(bytes.len(), || connection.write(bytes))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -308,6 +303,7 @@ impl Write for Counted {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_upgrade::memory::tests::{unlimited, with_left};
     use crate::live_upgrade::new::receive;
     use crate::live_upgrade::save::TakeoverSave;
     use crate::live_upgrade::settings;
@@ -322,9 +318,12 @@ mod tests {
     use ironcache_persist::{check_snapshot, load_shard};
     use ironcache_storage::{ExpireWrite, NewValue, Store as _};
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread::JoinHandle;
     use tokio::sync::mpsc::error::TryRecvError;
     use tokio::task::{spawn_local, yield_now};
+
+    const MB: usize = 1 << 20;
 
     /// Run `test` on the only shard of a server with two databases.
     fn on_a_shard<F: Future<Output = ()>>(test: impl FnOnce(ServerContext) -> F + Send + 'static) {
@@ -347,8 +346,17 @@ mod tests {
     impl<T: Send + 'static> Transfer<T> {
         /// Begin it. This is what the new process does.
         fn begin(ctx: &ServerContext, new: impl FnOnce(UnixStream) -> T + Send + 'static) -> Self {
+            Self::begin_with(ctx, unlimited(), new)
+        }
+
+        /// The same, with so much memory.
+        fn begin_with(
+            ctx: &ServerContext,
+            memory: Arc<Watch>,
+            new: impl FnOnce(UnixStream) -> T + Send + 'static,
+        ) -> Self {
             let (ours, theirs) = UnixStream::pair().unwrap();
-            let line = open_line(0, ours, Arc::default(), "").unwrap();
+            let line = open_line(0, ours, memory, "").unwrap();
             let phases = watch::Sender::new(Phase::Copy);
             let (report, reports) = mpsc::unbounded_channel();
             let task = Task::new(0, line, phases.subscribe(), report);
@@ -563,6 +571,38 @@ mod tests {
                 assert_eq!(store.changed_keys(snapshot), Some(1));
             });
         }
+    }
+
+    #[test]
+    fn a_shard_sends_nothing_that_there_is_no_room_for() {
+        on_a_shard(|ctx| async move {
+            for n in 0..100 {
+                let set = format!("SET {n} {}", "x".repeat(MB));
+                assert_eq!(run(&ctx, 0, &set), Some(true));
+            }
+            // 33 MB of these have to stay.
+            let left = Arc::new(AtomicU64::new(53));
+            let memory = with_left(1_000, &left);
+            let mut transfer = Transfer::begin_with(&ctx, memory, move |link| {
+                let mut reader = Reader::new(&link);
+                reader.greeting().unwrap();
+                Answer::Done.write(&mut &link).unwrap();
+                let mut count = 0;
+                while reader.message().is_ok() {
+                    left.fetch_sub(1, Ordering::Relaxed);
+                    count += 1;
+                }
+                count
+            });
+            let why = transfer.report(|| ()).await.unwrap().unwrap_err();
+            assert!(
+                why.starts_with("shard 0: not enough memory for two processes: "),
+                "{why}"
+            );
+            let count = transfer.call_off().await;
+            assert!((10..=20).contains(&count), "{count} values of 1 MB");
+            assert_eq!(run(&ctx, 0, "SET key 2"), Some(true));
+        });
     }
 
     #[test]

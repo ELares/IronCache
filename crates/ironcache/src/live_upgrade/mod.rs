@@ -18,8 +18,10 @@
 //! - [`old`] is what the old process does, [`start`] how it starts the new one, and [`send`] what its shards do.
 //! - [`new`] is what the new process does, and [`save`] how it saves what it gets.
 //! - [`wire`] is what they say to each other.
-//! - `oom` tells Linux which of them it should end if there is not enough memory for both.
+//! - `memory` sees to it that there is enough for both of them, and `oom` tells Linux which one it should end if there
+//!   is not.
 
+mod memory;
 pub mod new;
 pub mod old;
 mod oom;
