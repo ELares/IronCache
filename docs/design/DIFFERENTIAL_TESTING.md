@@ -54,6 +54,10 @@ conformance suite (#95) and consumes the oracle and error decisions of #96/#18.
   (`NOPROTO`, `NOAUTH`/`WRONGPASS`, `EXECABORT`, `WRONGTYPE`, unknown-command,
   arity) is held to byte-exact full text per ERRORS.md (#18); that exact-text set
   is the explicit exception list to the leading-token default.
+- As built, whole texts are compared for much more than that. One of the tests in
+  `crates/ironcache/tests/differential.rs` sends made-up commands whose arguments
+  make little sense (`odd_arguments_are_refused_as_in_redis`), and every error has
+  to be the one of the real Redis, word for word.
 
 ### Encoding mapping
 
@@ -107,8 +111,6 @@ conformance suite (#95) and consumes the oracle and error decisions of #96/#18.
 ## Open questions
 
 - Cadence and ownership of the oracle re-pin / drift job (nightly vs on-bump).
-- Whether any non-handshake error graduates from leading-token to exact-text as
-  commands land (resolved case by case against the oracle, ERRORS.md #18).
 - How aggressively to normalize expiry-timing fields without masking real bugs.
 
 ## Acceptance and test hooks

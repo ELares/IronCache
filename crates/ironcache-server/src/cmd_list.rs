@@ -25,7 +25,7 @@
 //! among the named keys). The BLOCKING variants (BLPOP/BRPOP/BLMOVE/BLMPOP) are in
 //! `cmd_block`.
 
-use crate::cmd_util::{ascii_upper, look_at, parse_i64};
+use crate::cmd_util::{ascii_upper, look_at, parse_i64, parse_pop_count, parse_signed_count};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -199,15 +199,10 @@ fn pop_generic<S: Store>(
     if req.args.len() < 2 || req.args.len() > 3 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    // The optional count. Redis has the same error for a negative one and for what is no number.
-    let count: Option<i64> = if req.args.len() == 3 {
-        let count = parse_i64(&req.args[2]).filter(|count| *count >= 0);
-        if count.is_none() {
-            return Value::error(ErrorReply::value_out_of_range_must_be_positive());
-        }
-        count
-    } else {
-        None
+    let count = match req.args.get(2).map(|count| parse_pop_count(count)) {
+        None => None,
+        Some(Ok(count)) => Some(count),
+        Some(Err(error)) => return Value::error(error),
     };
 
     let key = &req.args[1];
@@ -241,7 +236,6 @@ fn pop_generic<S: Store>(
                 }
                 Some(0) => keep(Value::Array(Some(Vec::new()))),
                 Some(n) => {
-                    let n = n as usize;
                     let mut out: Vec<Value> = Vec::with_capacity(n.min(list.len()));
                     for _ in 0..n {
                         let popped = if front {
@@ -331,13 +325,16 @@ pub fn cmd_lindex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("lindex"));
     }
-    let Some(index) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
+    // As in Redis, the index only matters if there is a list.
+    let list = match look_at(store, db, now, &req.args[1], ValueRef::as_list) {
+        Ok(Some(list)) => list,
+        Ok(None) => return Value::Null,
+        Err(error) => return Value::error(error),
     };
-    look_at(store, db, now, &req.args[1], ValueRef::as_list).map_or_else(Value::error, |list| {
-        let element = list.and_then(|list| list.get(index));
-        element.map_or(Value::Null, bulk)
-    })
+    match parse_i64(&req.args[2]) {
+        Some(index) => list.get(index).map_or(Value::Null, bulk),
+        None => Value::error(ErrorReply::not_an_integer()),
+    }
 }
 
 /// `LPOS key element [RANK rank] [COUNT count] [MAXLEN maxlen]` -> the matched
@@ -348,57 +345,10 @@ pub fn cmd_lpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         return Value::error(ErrorReply::wrong_arity("lpos"));
     }
     let element = &req.args[2];
-    // Parse the option tail: RANK r (non-zero), COUNT c (>= 0), MAXLEN m (>= 0).
-    let mut rank: i64 = 1;
-    let mut count: Option<usize> = None;
-    let mut maxlen: usize = 0;
-    let mut i = 3;
-    while i < req.args.len() {
-        let opt = ascii_upper(&req.args[i]);
-        match opt.as_slice() {
-            b"RANK" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                match parse_i64(&req.args[i + 1]) {
-                    // A non-integer RANK is the generic not-an-integer error (Redis
-                    // throws it in the integer parse, before the zero check).
-                    None => return Value::error(ErrorReply::not_an_integer()),
-                    // RANK 0 has its own specific reply (the rank can't be zero).
-                    Some(0) => return Value::error(ErrorReply::lpos_rank_zero()),
-                    Some(r) => rank = r,
-                }
-                i += 2;
-            }
-            b"COUNT" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                match parse_i64(&req.args[i + 1]) {
-                    // A non-integer COUNT is the generic not-an-integer error.
-                    None => return Value::error(ErrorReply::not_an_integer()),
-                    // A negative COUNT has its own specific reply.
-                    Some(c) if c < 0 => return Value::error(ErrorReply::lpos_count_negative()),
-                    Some(c) => count = Some(c as usize),
-                }
-                i += 2;
-            }
-            b"MAXLEN" => {
-                if i + 1 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                match parse_i64(&req.args[i + 1]) {
-                    // A non-integer MAXLEN is the generic not-an-integer error.
-                    None => return Value::error(ErrorReply::not_an_integer()),
-                    // A negative MAXLEN has its own specific reply.
-                    Some(m) if m < 0 => return Value::error(ErrorReply::lpos_maxlen_negative()),
-                    Some(m) => maxlen = m as usize,
-                }
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-    }
+    let (rank, count, maxlen) = match parse_lpos(&req.args[3..]) {
+        Ok(options) => options,
+        Err(error) => return Value::error(error),
+    };
 
     look_at(store, db, now, &req.args[1], ValueRef::as_list).map_or_else(Value::error, |list| {
         let positions = list.map_or_else(Vec::new, |list| list.pos(element, rank, count, maxlen));
@@ -411,6 +361,32 @@ pub fn cmd_lpos<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     })
 }
 
+/// Parse the options of `LPOS`: `[RANK rank] [COUNT count] [MAXLEN maxlen]`, in this order in the result.
+/// Without them the rank is 1, there is no count, and 0 stands for a list of any length.
+fn parse_lpos(options: &[Bytes]) -> Result<(i64, Option<usize>, usize), ErrorReply> {
+    // For these two Redis says the same of a negative number and of what is none.
+    let count_of = |word: &Bytes| parse_i64(word).and_then(|number| usize::try_from(number).ok());
+    let (mut rank, mut count, mut maxlen) = (1, None, 0);
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        let number = options.next().ok_or_else(ErrorReply::syntax_error)?;
+        match ascii_upper(option).as_slice() {
+            b"RANK" => rank = parse_signed_count(number)?,
+            b"COUNT" => {
+                count = Some(count_of(number).ok_or_else(ErrorReply::lpos_count_negative)?);
+            }
+            b"MAXLEN" => {
+                maxlen = count_of(number).ok_or_else(ErrorReply::lpos_maxlen_negative)?;
+            }
+            _ => return Err(ErrorReply::syntax_error()),
+        }
+        if rank == 0 {
+            return Err(ErrorReply::lpos_rank_zero());
+        }
+    }
+    Ok((rank, count, maxlen))
+}
+
 // ---------------------------------------------------------------------------
 // In-place edit commands: LSET / LINSERT / LREM / LTRIM.
 // ---------------------------------------------------------------------------
@@ -421,9 +397,6 @@ pub fn cmd_lset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("lset"));
     }
-    let Some(index) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
-    };
     let element = req.args[3].clone();
     let key = &req.args[1];
     store.rmw_mut(db, key, now, move |entry| match entry {
@@ -433,6 +406,10 @@ pub fn cmd_lset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
             let th = o.thresholds();
             let Some(list) = o.as_list_mut() else {
                 return wrong_type();
+            };
+            // As in Redis, the index only matters if there is a list.
+            let Some(index) = parse_i64(&req.args[2]) else {
+                return keep(Value::error(ErrorReply::not_an_integer()));
             };
             if list.set(index, &element, &th) {
                 record(EventClass::List, "lset", key, db);
@@ -501,8 +478,9 @@ pub fn cmd_lrem<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("lrem"));
     }
-    let Some(count) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
+    let count = match parse_signed_count(&req.args[2]) {
+        Ok(count) => count,
+        Err(error) => return Value::error(error),
     };
     let element = req.args[3].clone();
     let key = &req.args[1];
@@ -874,18 +852,16 @@ pub fn parse_mpop_args<'a>(
     let Some(&direction) = allowed.iter().find(|d| **d == dir_up.as_slice()) else {
         return Err(ErrorReply::syntax_error());
     };
-    let mut count = 1usize;
-    match tail {
-        [] => {}
-        [kw, cnt] if ascii_upper(kw) == b"COUNT" => {
-            count = match parse_i64(cnt) {
-                Some(n) if n > 0 => n as usize,
-                _ => return Err(ErrorReply::err("count should be greater than 0")),
-            };
-        }
-        // Anything else after the direction (a lone COUNT, a bad keyword, extra tokens) is
-        // a syntax error.
-        _ => return Err(ErrorReply::syntax_error()),
+    let (count, rest) = match tail {
+        [option, count, rest @ ..] if ascii_upper(option) == b"COUNT" => match parse_i64(count) {
+            Some(count) if count > 0 => (count as usize, rest),
+            _ => return Err(ErrorReply::err("count should be greater than 0")),
+        },
+        _ => (1, tail),
+    };
+    // Anything else after the direction (a lone COUNT, a second one, another word) is a syntax error.
+    if !rest.is_empty() {
+        return Err(ErrorReply::syntax_error());
     }
     Ok(MpopArgs {
         keys,
@@ -1147,21 +1123,35 @@ mod tests {
     }
 
     #[test]
-    fn lpos_non_integer_option_is_not_an_integer() {
-        // A NON-integer COUNT/RANK/MAXLEN is still the generic not-an-integer error,
-        // DISTINCT from the negative/zero specific replies.
+    fn lpos_names_what_is_wrong_with_an_option() {
         let mut store = test_store();
         cmd_rpush(&mut store, 0, NOW, &req(&[b"RPUSH", b"k", b"a"]));
-        let reply = cmd_lpos(
-            &mut store,
-            0,
-            NOW,
-            &req(&[b"LPOS", b"k", b"a", b"COUNT", b"xx"]),
-        );
-        assert_eq!(
-            err_line(&reply),
-            "-ERR value is not an integer or out of range"
-        );
+        for (option, number, error) in [
+            ("RANK", "xx", "value is not an integer or out of range"),
+            // As in Redis, these two have only one error for all that can be wrong with them.
+            ("COUNT", "xx", "COUNT can't be negative"),
+            ("MAXLEN", "xx", "MAXLEN can't be negative"),
+        ] {
+            let words = [
+                &b"LPOS"[..],
+                b"k",
+                b"a",
+                option.as_bytes(),
+                number.as_bytes(),
+            ];
+            let reply = cmd_lpos(&mut store, 0, NOW, &req(&words));
+            assert_eq!(err_line(&reply), format!("-ERR {error}"));
+            // The option alone.
+            let reply = cmd_lpos(&mut store, 0, NOW, &req(&words[..4]));
+            assert_eq!(err_line(&reply), "-ERR syntax error");
+        }
+        // Several things are wrong, and the first one counts.
+        let rank = [&b"LPOS"[..], b"k", b"a", b"RANK", b"0", b"COUNT", b"-1"];
+        let reply = cmd_lpos(&mut store, 0, NOW, &req(&rank));
+        assert!(err_line(&reply).starts_with("-ERR RANK can't be zero"));
+        let count = [&b"LPOS"[..], b"k", b"a", b"COUNT", b"-1", b"RANK", b"0"];
+        let reply = cmd_lpos(&mut store, 0, NOW, &req(&count));
+        assert_eq!(err_line(&reply), "-ERR COUNT can't be negative");
     }
 
     // ---- Fix 5: list integer args use the strict (string2ll) parser. ----

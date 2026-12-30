@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod figures;
 pub mod made_up;
 pub mod made_up_waits;
+pub mod odd_arguments;
 pub mod others;
 pub mod processes;
 pub mod tracking;

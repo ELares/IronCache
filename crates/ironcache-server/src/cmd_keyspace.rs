@@ -18,7 +18,7 @@
 //! keys on two shards and SWAPDB are taken apart there too: one shard hands out a whole value and the
 //! other takes it in, and every shard swaps its own part of the two databases.
 
-use crate::cmd_util::parse_i64;
+use crate::cmd_util::{parse_database, parse_i64};
 use crate::dispatch::ServerContext;
 use crate::glob::glob_match;
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
@@ -427,10 +427,7 @@ pub fn parse_copy(ctx: &ServerContext, db: u32, req: &Request) -> Result<(u32, b
         match crate::cmd_util::ascii_upper(option).as_slice() {
             b"DB" => {
                 let number = options.next().ok_or_else(ErrorReply::syntax_error)?;
-                dst_db = match parse_i64(number).ok_or_else(ErrorReply::not_an_integer)? {
-                    n if n >= 0 && n < i64::from(ctx.databases) => n as u32,
-                    _ => return Err(ErrorReply::select_out_of_range()),
-                };
+                dst_db = parse_database(number, ctx.databases)?;
             }
             b"REPLACE" => replace = true,
             _ => return Err(ErrorReply::syntax_error()),
@@ -457,13 +454,10 @@ pub fn cmd_move<S: Store + Keyspace>(
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("move"));
     }
-    let Some(dst) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
+    let dst_db = match parse_database(&req.args[2], ctx.databases) {
+        Ok(number) => number,
+        Err(error) => return Value::error(error),
     };
-    if dst < 0 || dst >= i64::from(ctx.databases) {
-        return Value::error(ErrorReply::select_out_of_range());
-    }
-    let dst_db = dst as u32;
     // MOVE to the SAME db is an error in Redis ("source and destination objects are
     // the same").
     if dst_db == db {
@@ -516,13 +510,14 @@ pub fn parse_swapdb(ctx: &ServerContext, req: &Request) -> Result<(u32, u32), Er
     if ctx.info.cluster_enabled {
         return Err(ErrorReply::err("SWAPDB is not allowed in cluster mode"));
     }
-    // `invalid first DB index` / `invalid second DB index` are ONLY for a non-integer
-    // PARSE failure (Redis getIntFromObjectOrReply with the per-position message).
-    let first = parse_i64(first).ok_or_else(|| ErrorReply::err("invalid first DB index"))?;
-    let second = parse_i64(second).ok_or_else(|| ErrorReply::err("invalid second DB index"))?;
-    // An out-of-range (but integer) index returns `DB index is out of range` (Redis
-    // dbSwapDatabases -> C_ERR), NOT the per-position parse message.
-    let in_range = |index: i64| {
+    // `invalid first DB index` / `invalid second DB index` are ONLY for what is no number of
+    // 32 bits (Redis getIntFromObjectOrReply with the per-position message).
+    let number = |word| parse_i64(word).and_then(|number| i32::try_from(number).ok());
+    let first = number(first).ok_or_else(|| ErrorReply::err("invalid first DB index"))?;
+    let second = number(second).ok_or_else(|| ErrorReply::err("invalid second DB index"))?;
+    // Any other number that is not the one of a database returns `DB index is out of range`
+    // (Redis dbSwapDatabases -> C_ERR), NOT the per-position parse message.
+    let in_range = |index: i32| {
         u32::try_from(index)
             .ok()
             .filter(|&index| index < ctx.databases)

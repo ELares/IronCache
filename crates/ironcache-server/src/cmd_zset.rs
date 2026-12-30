@@ -48,7 +48,7 @@
 //!
 //! The handlers here are for keys that are all on one shard. When they are not, the coordinator
 //! (COORDINATOR.md) has each shard read or write its own keys with the parts the handlers are made of:
-//! [`RangeToStore`], [`store_zset`].
+//! [`ZRange`], [`store_zset`].
 //!
 //! [`ZSetValue`]: ironcache_storage::ZSetValue
 //! [`OccupiedEntryMut::as_zset_mut`]: ironcache_storage::OccupiedEntryMut::as_zset_mut
@@ -56,7 +56,8 @@
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_list::parse_mpop_args;
 use crate::cmd_util::{
-    ascii_upper, look_at, parse_i64, parse_lex_bound, parse_score, parse_score_bound, pick_random,
+    ascii_upper, look_at, parse_i64, parse_lex_bound, parse_picks, parse_pop_count, parse_score,
+    parse_score_bound, pick_random,
 };
 use crate::names::Scored;
 use crate::replies::{Allowance, length_as_bulk};
@@ -158,18 +159,19 @@ pub fn cmd_zadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         }
         i += 1;
     }
-    // Validate the flag combinations (Redis order: NX+XX is a generic syntax error; the
-    // GT/LT/NX trio is the dedicated incompatibility error).
-    if flags.nx && flags.xx {
-        return Value::error(ErrorReply::syntax_error());
-    }
-    if (flags.gt && flags.lt) || (flags.nx && (flags.gt || flags.lt)) {
-        return Value::error(ErrorReply::zadd_gt_lt_nx_incompatible());
-    }
-    // The remaining args must be score/member pairs (an even count, at least one pair).
+    // The remaining args must be score/member pairs (an even count, at least one pair). In Redis this comes
+    // before the flags that do not go together.
     let rest = &req.args[i..];
     if rest.is_empty() || rest.len() % 2 != 0 {
         return Value::error(ErrorReply::syntax_error());
+    }
+    if flags.nx && flags.xx {
+        return Value::error(ErrorReply::err(
+            "XX and NX options at the same time are not compatible",
+        ));
+    }
+    if (flags.gt && flags.lt) || (flags.nx && (flags.gt || flags.lt)) {
+        return Value::error(ErrorReply::zadd_gt_lt_nx_incompatible());
     }
     let pair_count = rest.len() / 2;
     if incr && pair_count != 1 {
@@ -674,235 +676,187 @@ pub fn cmd_zlexcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Re
 // aliases. All resolve to the same range vocabulary on the ZSetValue view.
 // ===========================================================================
 
-/// What kind of range a (parsed) ZRANGE request selects.
+/// What a range goes by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    Rank,
+    Score,
+    Lex,
+}
+
+/// The two ends of a range, the lower one first.
 #[derive(Debug, Clone)]
-enum RangeKind {
-    /// By index/rank: signed start/stop.
+enum Ends {
+    /// Signed ranks: a negative one counts from the end.
     Rank(i64, i64),
-    /// By score: min/max score bounds.
     Score(ScoreBound, ScoreBound),
-    /// By lex: min/max lex bounds.
     Lex(LexBound, LexBound),
 }
 
-/// A fully-parsed ZRANGE-family request: the range kind, the REV flag, an optional
-/// `(offset, count)` LIMIT, and the WITHSCORES flag.
-struct RangeSpec {
-    kind: RangeKind,
-    rev: bool,
+/// What a command of the `ZRANGE` family asks for.
+#[derive(Debug, Clone)]
+pub struct ZRange {
+    ends: Ends,
+    /// From the highest score to the lowest one.
+    is_reversed: bool,
+    /// How many members to leave out, and how many to take after them (all if this is negative).
     limit: Option<(i64, i64)>,
     with_scores: bool,
 }
 
-/// Evaluate a [`RangeSpec`] against the zset under `key`, replying with the member array
-/// (or WITHSCORES pairs). A missing key is an empty array; WRONGTYPE on a non-zset.
-fn eval_range<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    key: &[u8],
-    spec: &RangeSpec,
-) -> Value {
-    look_at(store, db, now, key, ValueRef::as_zset).map_or_else(Value::error, |zset| {
-        let range = |zset: &dyn ZSetValue| match &spec.kind {
-            RangeKind::Rank(s, e) => zset.range_by_rank(*s, *e, spec.rev),
-            RangeKind::Score(min, max) => zset.range_by_score(*min, *max, spec.rev, spec.limit),
-            RangeKind::Lex(min, max) => zset
-                .range_by_lex(min, max, spec.rev, spec.limit)
-                .into_iter()
-                // Lex ranges never carry scores in the reply, but WITHSCORES is
-                // illegal with BYLEX (rejected at parse); fill 0.0 defensively.
-                .map(|m| (m, 0.0))
-                .collect(),
-        };
-        members_reply(zset.map_or_else(Vec::new, range), spec.with_scores)
-    })
-}
-
-/// `ZRANGE key start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES]` -- the
-/// unified Redis 6.2 range command. Parses the mode + options, then evaluates. LIMIT is
-/// only valid with BYSCORE/BYLEX; WITHSCORES is illegal with BYLEX. Byte-exact errors for
-/// a bad score/lex bound and for a misused option.
-pub fn cmd_zrange<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() < 4 {
-        return Value::error(ErrorReply::wrong_arity("zrange"));
-    }
-    let mut by_score = false;
-    let mut by_lex = false;
-    let mut rev = false;
-    let mut limit: Option<(i64, i64)> = None;
-    let mut with_scores = false;
-    let mut i = 4;
-    while i < req.args.len() {
-        match ascii_upper(&req.args[i]).as_slice() {
-            b"BYSCORE" => by_score = true,
-            b"BYLEX" => by_lex = true,
-            b"REV" => rev = true,
-            b"WITHSCORES" => with_scores = true,
-            b"LIMIT" => {
-                if i + 2 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                let (Some(off), Some(cnt)) =
-                    (parse_i64(&req.args[i + 1]), parse_i64(&req.args[i + 2]))
-                else {
-                    return Value::error(ErrorReply::not_an_integer());
-                };
-                limit = Some((off, cnt));
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
+impl ZRange {
+    /// Parse the words of `ZRANGESTORE dst src start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count]`.
+    pub fn of_zrangestore(req: &Request) -> Result<Self, ErrorReply> {
+        match req.args.as_slice() {
+            [_, _, _, words @ ..] if words.len() >= 2 => Self::parse(words, None, None, true),
+            _ => Err(ErrorReply::wrong_arity("zrangestore")),
         }
-        i += 1;
     }
-    if by_score && by_lex {
-        return Value::error(ErrorReply::syntax_error());
-    }
-    // WITHSCORES is illegal with BYLEX (a lex range carries no scores) -> the specific
-    // Redis conflict message, NOT the generic syntax error.
-    if with_scores && by_lex {
-        return Value::error(ErrorReply::zrange_withscores_not_with_bylex());
-    }
-    // LIMIT requires BYSCORE or BYLEX (Redis: "syntax error, LIMIT is only supported in
-    // combination with either BYSCORE or BYLEX").
-    if limit.is_some() && !(by_score || by_lex) {
-        return Value::error(ErrorReply::zrange_limit_only_with_byscore_or_bylex());
-    }
-    let (lo, hi) = (&req.args[2], &req.args[3]);
-    // For a REV range the client passes max first then min (ZRANGE REV BYSCORE max min),
-    // so swap the bound argument order before parsing into (min, max).
-    let kind = if by_score {
-        let (min_arg, max_arg) = if rev { (hi, lo) } else { (lo, hi) };
-        let (Some(min), Some(max)) = (parse_score_bound(min_arg), parse_score_bound(max_arg))
-        else {
-            return Value::error(ErrorReply::min_or_max_not_a_float());
+
+    /// Parse the two ends of a range, and the options after them. `by` and `is_reversed` are what the name of
+    /// the command says already, if it does; `stores` is for `ZRANGESTORE`.
+    ///
+    /// As in Redis (src/t_zset.c, `zrangeGenericCommand`), all commands of the family are read in the same way,
+    /// and what is wrong with the options is said before what is wrong with the ends.
+    fn parse(
+        words: &[Bytes],
+        mut by: Option<By>,
+        mut is_reversed: Option<bool>,
+        stores: bool,
+    ) -> Result<Self, ErrorReply> {
+        let [first, last, options @ ..] = words else {
+            return Err(ErrorReply::syntax_error());
         };
-        RangeKind::Score(min, max)
-    } else if by_lex {
-        let (min_arg, max_arg) = if rev { (hi, lo) } else { (lo, hi) };
-        let (Some(min), Some(max)) = (parse_lex_bound(min_arg), parse_lex_bound(max_arg)) else {
-            return Value::error(ErrorReply::min_or_max_not_valid_string_range());
+        let mut with_scores = false;
+        let mut limit = None;
+        let mut options = options;
+        while let [option, rest @ ..] = options {
+            options = rest;
+            match (ascii_upper(option).as_slice(), rest) {
+                (b"WITHSCORES", _) if !stores => with_scores = true,
+                (b"LIMIT", [offset, count, rest @ ..]) => {
+                    let numbers = (parse_i64(offset), parse_i64(count));
+                    let (Some(offset), Some(count)) = numbers else {
+                        return Err(ErrorReply::not_an_integer());
+                    };
+                    limit = Some((offset, count));
+                    options = rest;
+                }
+                (b"REV", _) if is_reversed.is_none() => is_reversed = Some(true),
+                (b"BYSCORE", _) if by.is_none() => by = Some(By::Score),
+                (b"BYLEX", _) if by.is_none() => by = Some(By::Lex),
+                _ => return Err(ErrorReply::syntax_error()),
+            }
+        }
+        let by = by.unwrap_or(By::Rank);
+        let is_reversed = is_reversed.unwrap_or(false);
+        // A count of -1 is what there is without a LIMIT.
+        if by == By::Rank && limit.is_some_and(|(_, count)| count != -1) {
+            return Err(ErrorReply::zrange_limit_only_with_byscore_or_bylex());
+        }
+        if by == By::Lex && with_scores {
+            return Err(ErrorReply::zrange_withscores_not_with_bylex());
+        }
+        // Whoever wants scores or names in reverse order names the higher end first.
+        let (min, max) = if is_reversed && by != By::Rank {
+            (last, first)
+        } else {
+            (first, last)
         };
-        RangeKind::Lex(min, max)
-    } else {
-        let (Some(start), Some(stop)) = (parse_i64(lo), parse_i64(hi)) else {
-            return Value::error(ErrorReply::not_an_integer());
+        let ends = match by {
+            By::Rank => parse_i64(min)
+                .zip(parse_i64(max))
+                .map(|(start, stop)| Ends::Rank(start, stop))
+                .ok_or_else(ErrorReply::not_an_integer),
+            By::Score => parse_score_bound(min)
+                .zip(parse_score_bound(max))
+                .map(|(min, max)| Ends::Score(min, max))
+                .ok_or_else(ErrorReply::min_or_max_not_a_float),
+            By::Lex => parse_lex_bound(min)
+                .zip(parse_lex_bound(max))
+                .map(|(min, max)| Ends::Lex(min, max))
+                .ok_or_else(ErrorReply::min_or_max_not_valid_string_range),
         };
-        RangeKind::Rank(start, stop)
-    };
-    eval_range(
-        store,
-        db,
-        now,
-        &req.args[1],
-        &RangeSpec {
-            kind,
-            rev,
+        Ok(ZRange {
+            ends: ends?,
+            is_reversed,
             limit,
             with_scores,
-        },
-    )
-}
-
-/// `ZREVRANGE key start stop [WITHSCORES]` -> the by-index range in DESCENDING order.
-pub fn cmd_zrevrange<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    if req.args.len() < 4 || req.args.len() > 5 {
-        return Value::error(ErrorReply::wrong_arity("zrevrange"));
+        })
     }
-    let with_scores = parse_trailing_withscores(req, 4);
-    let Some(with_scores) = with_scores else {
-        return Value::error(ErrorReply::syntax_error());
-    };
-    let (Some(start), Some(stop)) = (parse_i64(&req.args[2]), parse_i64(&req.args[3])) else {
-        return Value::error(ErrorReply::not_an_integer());
-    };
-    eval_range(
-        store,
-        db,
-        now,
-        &req.args[1],
-        &RangeSpec {
-            kind: RangeKind::Rank(start, stop),
-            rev: true,
-            limit: None,
-            with_scores,
-        },
-    )
-}
 
-/// Parse an optional trailing `WITHSCORES` starting at arg index `at` (the legacy
-/// ZRANGEBYSCORE/ZREVRANGE forms). Returns `Some(flag)`, or `None` if the trailing token
-/// is present but not WITHSCORES (a syntax error the caller surfaces). When `at` is past
-/// the end, returns `Some(false)`.
-fn parse_trailing_withscores(req: &Request, at: usize) -> Option<bool> {
-    if at >= req.args.len() {
-        return Some(false);
+    /// The members of `zset` that are in this range, in the order that the client wants.
+    fn members_of(&self, zset: &dyn ZSetValue) -> Vec<(Vec<u8>, f64)> {
+        let (is_reversed, limit) = (self.is_reversed, self.limit);
+        match &self.ends {
+            Ends::Rank(start, stop) => zset.range_by_rank(*start, *stop, is_reversed),
+            Ends::Score(min, max) => zset.range_by_score(*min, *max, is_reversed, limit),
+            // These come without their scores.
+            Ends::Lex(min, max) => {
+                let names = zset.range_by_lex(min, max, is_reversed, limit).into_iter();
+                let with_score = |name: Vec<u8>| {
+                    let score = zset.score(&name).unwrap_or_default();
+                    (name, score)
+                };
+                names.map(with_score).collect()
+            }
+        }
     }
-    if ascii_upper(&req.args[at]).as_slice() == b"WITHSCORES" {
-        Some(true)
-    } else {
-        None
+
+    /// Read this range of the sorted set at `key`, in the order of a sorted set also if it is reversed. A key
+    /// that does not exist is empty, anything but a sorted set is an error.
+    pub fn read<S: Store>(
+        &self,
+        store: &mut S,
+        db: u32,
+        now: UnixMillis,
+        key: &[u8],
+    ) -> Result<Scored, ErrorReply> {
+        let Some(zset) = look_at(store, db, now, key, ValueRef::as_zset)? else {
+            return Ok(Scored::default());
+        };
+        let mut members = self.members_of(zset);
+        if self.is_reversed {
+            members.reverse();
+        }
+        Ok(members.into_iter().collect())
     }
 }
 
-/// Shared body for the legacy ZRANGEBYSCORE / ZREVRANGEBYSCORE: `key min max [WITHSCORES]
-/// [LIMIT offset count]`. `rev` selects the direction (and swaps the min/max argument
-/// order for ZREVRANGEBYSCORE, where the client passes max first).
-fn rangebyscore_generic<S: Store>(
+/// Reply with the members in a range of the sorted set at a key. A missing key is an empty array; WRONGTYPE
+/// on a non-zset. See [`ZRange::parse`] for `by` and `is_reversed`.
+fn range_generic<S: Store>(
     store: &mut S,
     db: u32,
     now: UnixMillis,
     req: &Request,
-    rev: bool,
     cmd_name: &str,
+    by: Option<By>,
+    is_reversed: Option<bool>,
 ) -> Value {
     if req.args.len() < 4 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    // ZREVRANGEBYSCORE max min: the larger bound comes first, so swap into (min, max).
-    let (min_arg, max_arg) = if rev {
-        (&req.args[3], &req.args[2])
-    } else {
-        (&req.args[2], &req.args[3])
+    let range = match ZRange::parse(&req.args[2..], by, is_reversed, false) {
+        Ok(range) => range,
+        Err(error) => return Value::error(error),
     };
-    let (Some(min), Some(max)) = (parse_score_bound(min_arg), parse_score_bound(max_arg)) else {
-        return Value::error(ErrorReply::min_or_max_not_a_float());
-    };
-    // Parse the option tail: WITHSCORES and LIMIT offset count, in any order.
-    let mut with_scores = false;
-    let mut limit: Option<(i64, i64)> = None;
-    let mut i = 4;
-    while i < req.args.len() {
-        match ascii_upper(&req.args[i]).as_slice() {
-            b"WITHSCORES" => with_scores = true,
-            b"LIMIT" => {
-                if i + 2 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                let (Some(off), Some(cnt)) =
-                    (parse_i64(&req.args[i + 1]), parse_i64(&req.args[i + 2]))
-                else {
-                    return Value::error(ErrorReply::not_an_integer());
-                };
-                limit = Some((off, cnt));
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-        i += 1;
-    }
-    eval_range(
-        store,
-        db,
-        now,
-        &req.args[1],
-        &RangeSpec {
-            kind: RangeKind::Score(min, max),
-            rev,
-            limit,
-            with_scores,
-        },
-    )
+    look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(Value::error, |zset| {
+        let members = zset.map_or_else(Vec::new, |zset| range.members_of(zset));
+        members_reply(members, range.with_scores)
+    })
+}
+
+/// `ZRANGE key start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES]`: the one for everything,
+/// since Redis 6.2.
+pub fn cmd_zrange<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    range_generic(store, db, now, req, "zrange", None, None)
+}
+
+/// `ZREVRANGE key start stop [WITHSCORES]`.
+pub fn cmd_zrevrange<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
+    let (by, is_reversed) = (Some(By::Rank), Some(true));
+    range_generic(store, db, now, req, "zrevrange", by, is_reversed)
 }
 
 /// `ZRANGEBYSCORE key min max [WITHSCORES] [LIMIT offset count]`.
@@ -912,7 +866,8 @@ pub fn cmd_zrangebyscore<S: Store>(
     now: UnixMillis,
     req: &Request,
 ) -> Value {
-    rangebyscore_generic(store, db, now, req, false, "zrangebyscore")
+    let (by, is_reversed) = (Some(By::Score), Some(false));
+    range_generic(store, db, now, req, "zrangebyscore", by, is_reversed)
 }
 
 /// `ZREVRANGEBYSCORE key max min [WITHSCORES] [LIMIT offset count]`.
@@ -922,67 +877,14 @@ pub fn cmd_zrevrangebyscore<S: Store>(
     now: UnixMillis,
     req: &Request,
 ) -> Value {
-    rangebyscore_generic(store, db, now, req, true, "zrevrangebyscore")
-}
-
-/// Shared body for the legacy ZRANGEBYLEX / ZREVRANGEBYLEX: `key min max [LIMIT offset
-/// count]`. `rev` swaps the min/max argument order for ZREVRANGEBYLEX.
-fn rangebylex_generic<S: Store>(
-    store: &mut S,
-    db: u32,
-    now: UnixMillis,
-    req: &Request,
-    rev: bool,
-    cmd_name: &str,
-) -> Value {
-    if req.args.len() < 4 {
-        return Value::error(ErrorReply::wrong_arity(cmd_name));
-    }
-    let (min_arg, max_arg) = if rev {
-        (&req.args[3], &req.args[2])
-    } else {
-        (&req.args[2], &req.args[3])
-    };
-    let (Some(min), Some(max)) = (parse_lex_bound(min_arg), parse_lex_bound(max_arg)) else {
-        return Value::error(ErrorReply::min_or_max_not_valid_string_range());
-    };
-    let mut limit: Option<(i64, i64)> = None;
-    let mut i = 4;
-    while i < req.args.len() {
-        match ascii_upper(&req.args[i]).as_slice() {
-            b"LIMIT" => {
-                if i + 2 >= req.args.len() {
-                    return Value::error(ErrorReply::syntax_error());
-                }
-                let (Some(off), Some(cnt)) =
-                    (parse_i64(&req.args[i + 1]), parse_i64(&req.args[i + 2]))
-                else {
-                    return Value::error(ErrorReply::not_an_integer());
-                };
-                limit = Some((off, cnt));
-                i += 2;
-            }
-            _ => return Value::error(ErrorReply::syntax_error()),
-        }
-        i += 1;
-    }
-    eval_range(
-        store,
-        db,
-        now,
-        &req.args[1],
-        &RangeSpec {
-            kind: RangeKind::Lex(min, max),
-            rev,
-            limit,
-            with_scores: false,
-        },
-    )
+    let (by, is_reversed) = (Some(By::Score), Some(true));
+    range_generic(store, db, now, req, "zrevrangebyscore", by, is_reversed)
 }
 
 /// `ZRANGEBYLEX key min max [LIMIT offset count]`.
 pub fn cmd_zrangebylex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    rangebylex_generic(store, db, now, req, false, "zrangebylex")
+    let (by, is_reversed) = (Some(By::Lex), Some(false));
+    range_generic(store, db, now, req, "zrangebylex", by, is_reversed)
 }
 
 /// `ZREVRANGEBYLEX key max min [LIMIT offset count]`.
@@ -992,7 +894,8 @@ pub fn cmd_zrevrangebylex<S: Store>(
     now: UnixMillis,
     req: &Request,
 ) -> Value {
-    rangebylex_generic(store, db, now, req, true, "zrevrangebylex")
+    let (by, is_reversed) = (Some(By::Lex), Some(true));
+    range_generic(store, db, now, req, "zrevrangebylex", by, is_reversed)
 }
 
 // ===========================================================================
@@ -1014,22 +917,18 @@ fn pop_generic<S: Store>(
     req: &Request,
     max: bool,
 ) -> Value {
-    if req.args.len() < 2 || req.args.len() > 3 {
+    if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity(pop_event(max)));
     }
-    // The optional count (a negative count is a value-out-of-range error in Redis 7).
-    let count: Option<i64> = if req.args.len() == 3 {
-        match parse_i64(&req.args[2]) {
-            Some(n) if n < 0 => {
-                return Value::error(ErrorReply::err("value is out of range, must be positive"));
-            }
-            Some(n) => Some(n),
-            None => return Value::error(ErrorReply::not_an_integer()),
-        }
-    } else {
-        None
+    if req.args.len() > 3 {
+        return Value::error(ErrorReply::syntax_error());
+    }
+    let count = match req.args.get(2).map(|count| parse_pop_count(count)) {
+        None => None,
+        Some(Ok(count)) => Some(count),
+        Some(Err(error)) => return Value::error(error),
     };
-    let want = count.unwrap_or(1).max(0) as usize;
+    let want = count.unwrap_or(1);
     let key = &req.args[1];
     store.rmw_mut(db, key, now, move |entry| match entry {
         // Missing key: an empty array (Redis ZPOPMIN on a missing key is an empty array,
@@ -1168,25 +1067,12 @@ pub fn cmd_zrandmember<S: Store>(
     req: &Request,
     allowance: &Allowance,
 ) -> Value {
-    if req.args.len() < 2 || req.args.len() > 4 {
+    if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("zrandmember"));
     }
-    let count: Option<i64> = if req.args.len() >= 3 {
-        match parse_i64(&req.args[2]) {
-            Some(n) => Some(n),
-            None => return Value::error(ErrorReply::not_an_integer()),
-        }
-    } else {
-        None
-    };
-    let with_scores = if req.args.len() == 4 {
-        if ascii_upper(&req.args[3]).as_slice() == b"WITHSCORES" {
-            true
-        } else {
-            return Value::error(ErrorReply::syntax_error());
-        }
-    } else {
-        false
+    let (count, with_scores) = match parse_picks(&req.args[2..], "WITHSCORES") {
+        Ok(picks) => picks,
+        Err(error) => return Value::error(error),
     };
     look_at(store, db, now, &req.args[1], ValueRef::as_zset).map_or_else(
         Value::error,
@@ -1270,7 +1156,7 @@ pub fn cmd_zscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 /// members stored at `dst`. An empty result DELETES dst; dst is overwritten otherwise.
 /// WRONGTYPE if src is a non-zset (checked before the dst write).
 pub fn cmd_zrangestore<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    let range = match RangeToStore::parse(req) {
+    let range = match ZRange::of_zrangestore(req) {
         Ok(range) => range,
         Err(error) => return Value::error(error),
     };
@@ -1299,118 +1185,6 @@ pub fn store_zset<S: Store>(
         record(EventClass::Zset, command, dest, db);
     }
     Value::Integer(members.len() as i64)
-}
-
-/// The range of a `ZRANGESTORE`.
-#[derive(Debug, Clone)]
-pub struct RangeToStore {
-    kind: RangeKind,
-    rev: bool,
-    limit: Option<(i64, i64)>,
-}
-
-impl RangeToStore {
-    /// Parse `ZRANGESTORE dst src start stop [BYSCORE|BYLEX] [REV] [LIMIT off cnt]`.
-    pub fn parse(req: &Request) -> Result<Self, ErrorReply> {
-        // At least dst + src + start + stop.
-        if req.args.len() < 5 {
-            return Err(ErrorReply::wrong_arity("zrangestore"));
-        }
-        // Parse the same option grammar as ZRANGE, but offset by one (src at [2], start/stop at
-        // [3]/[4], options from [5]).
-        let mut by_score = false;
-        let mut by_lex = false;
-        let mut rev = false;
-        let mut limit: Option<(i64, i64)> = None;
-        let mut i = 5;
-        while i < req.args.len() {
-            match ascii_upper(&req.args[i]).as_slice() {
-                b"BYSCORE" => by_score = true,
-                b"BYLEX" => by_lex = true,
-                b"REV" => rev = true,
-                b"LIMIT" => {
-                    if i + 2 >= req.args.len() {
-                        return Err(ErrorReply::syntax_error());
-                    }
-                    let (Some(off), Some(cnt)) =
-                        (parse_i64(&req.args[i + 1]), parse_i64(&req.args[i + 2]))
-                    else {
-                        return Err(ErrorReply::not_an_integer());
-                    };
-                    limit = Some((off, cnt));
-                    i += 2;
-                }
-                _ => return Err(ErrorReply::syntax_error()),
-            }
-            i += 1;
-        }
-        // BYSCORE+BYLEX is the generic syntax error; LIMIT without BYSCORE/BYLEX is the same
-        // specific message ZRANGE uses (factored into a shared named constructor).
-        if by_score && by_lex {
-            return Err(ErrorReply::syntax_error());
-        }
-        if limit.is_some() && !(by_score || by_lex) {
-            return Err(ErrorReply::zrange_limit_only_with_byscore_or_bylex());
-        }
-        let (lo, hi) = (&req.args[3], &req.args[4]);
-        let kind = if by_score {
-            let (min_arg, max_arg) = if rev { (hi, lo) } else { (lo, hi) };
-            let (Some(min), Some(max)) = (parse_score_bound(min_arg), parse_score_bound(max_arg))
-            else {
-                return Err(ErrorReply::min_or_max_not_a_float());
-            };
-            RangeKind::Score(min, max)
-        } else if by_lex {
-            let (min_arg, max_arg) = if rev { (hi, lo) } else { (lo, hi) };
-            let (Some(min), Some(max)) = (parse_lex_bound(min_arg), parse_lex_bound(max_arg))
-            else {
-                return Err(ErrorReply::min_or_max_not_valid_string_range());
-            };
-            RangeKind::Lex(min, max)
-        } else {
-            let (Some(start), Some(stop)) = (parse_i64(lo), parse_i64(hi)) else {
-                return Err(ErrorReply::not_an_integer());
-            };
-            RangeKind::Rank(start, stop)
-        };
-        Ok(RangeToStore { kind, rev, limit })
-    }
-
-    /// Read this range of the sorted set at `key`, in the order of a sorted set also with REV. A key that
-    /// does not exist is empty, anything but a sorted set is an error.
-    pub fn read<S: Store>(
-        &self,
-        store: &mut S,
-        db: u32,
-        now: UnixMillis,
-        key: &[u8],
-    ) -> Result<Scored, ErrorReply> {
-        let &RangeToStore {
-            ref kind,
-            rev,
-            limit,
-        } = self;
-        let Some(zset) = look_at(store, db, now, key, ValueRef::as_zset)? else {
-            return Ok(Scored::default());
-        };
-        let mut members = match kind {
-            RangeKind::Rank(s, e) => zset.range_by_rank(*s, *e, rev),
-            RangeKind::Score(min, max) => zset.range_by_score(*min, *max, rev, limit),
-            // This one comes without the scores, so look them up.
-            RangeKind::Lex(min, max) => zset
-                .range_by_lex(min, max, rev, limit)
-                .into_iter()
-                .map(|m| {
-                    let s = zset.score(&m).unwrap_or(0.0);
-                    (m, s)
-                })
-                .collect(),
-        };
-        if rev {
-            members.reverse();
-        }
-        Ok(members.into_iter().collect())
-    }
 }
 
 #[cfg(test)]
@@ -1598,9 +1372,13 @@ mod tests {
             err_line(&zadd(&mut s, &[b"ZADD", b"z", b"GT", b"LT", b"1", b"a"])),
             "-ERR GT, LT, and/or NX options at the same time are not compatible"
         );
-        // NX + XX is the generic syntax error.
         assert_eq!(
             err_line(&zadd(&mut s, &[b"ZADD", b"z", b"NX", b"XX", b"1", b"a"])),
+            "-ERR XX and NX options at the same time are not compatible"
+        );
+        // That something is missing is said before that.
+        assert_eq!(
+            err_line(&zadd(&mut s, &[b"ZADD", b"z", b"NX", b"XX", b"1"])),
             "-ERR syntax error"
         );
         // INCR with multiple pairs.
@@ -2546,6 +2324,86 @@ mod tests {
             )),
             expect
         );
+    }
+
+    /// What the parser says about the words after the key, if the name of the command says `by` and
+    /// `is_reversed`.
+    fn parsed(words: &str, by: Option<By>, is_reversed: Option<bool>) -> Result<ZRange, String> {
+        let words: Vec<Bytes> = words
+            .split(' ')
+            .map(|word| Bytes::copy_from_slice(word.as_bytes()))
+            .collect();
+        ZRange::parse(&words, by, is_reversed, false).map_err(|error| error.line())
+    }
+
+    #[test]
+    fn the_options_of_a_range_are_those_of_redis() {
+        let zrange = |words: &str| parsed(words, None, None);
+        let limit = |words: &str| zrange(words).unwrap().limit;
+        assert_eq!(limit("1 3 BYSCORE"), None);
+        assert_eq!(limit("1 3 BYSCORE LIMIT 0 1"), Some((0, 1)));
+        // The last one counts.
+        assert_eq!(limit("1 3 LIMIT 0 1 byscore LIMIT 2 5"), Some((2, 5)));
+        // -1 is all of them, which is no limit.
+        assert_eq!(limit("1 3 LIMIT 2 -1"), Some((2, -1)));
+
+        for (words, is_reversed, with_scores) in [
+            ("1 3", false, false),
+            ("1 3 REV", true, false),
+            ("1 3 WITHSCORES rev withscores", true, true),
+        ] {
+            let range = zrange(words).unwrap();
+            let found = (range.is_reversed, range.with_scores);
+            assert_eq!(found, (is_reversed, with_scores), "{words}");
+        }
+        for words in ["3 1 BYSCORE REV", "1 3 BYSCORE"] {
+            let ends = zrange(words).unwrap().ends;
+            let expected = (ScoreBound::inclusive(1.0), ScoreBound::inclusive(3.0));
+            assert!(
+                matches!(ends, Ends::Score(min, max) if (min, max) == expected),
+                "{words}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_range_is_said_as_in_redis() {
+        const SYNTAX: &str = "-ERR syntax error";
+        const NO_NUMBER: &str = "-ERR value is not an integer or out of range";
+        const NO_SCORE: &str = "-ERR min or max is not a float";
+        for (words, by, is_reversed, expected) in [
+            // The options come first, and what is wrong with the first of them.
+            ("a b FOO", None, None, SYNTAX),
+            ("a b BYSCORE BYSCORE", None, None, SYNTAX),
+            ("a b BYSCORE BYLEX", None, None, SYNTAX),
+            ("a b REV REV", None, None, SYNTAX),
+            ("a b LIMIT 1", None, None, SYNTAX),
+            ("a b LIMIT x 1 FOO", None, None, NO_NUMBER),
+            ("a b FOO LIMIT x 1", None, None, SYNTAX),
+            // What the name of the command says is no option.
+            ("a b REV", Some(By::Score), Some(false), SYNTAX),
+            ("a b BYSCORE", Some(By::Rank), Some(true), SYNTAX),
+            ("a b BYLEX", Some(By::Lex), Some(false), SYNTAX),
+            // Then come the ends.
+            ("a b", None, None, NO_NUMBER),
+            ("1 b LIMIT 0 -1", None, None, NO_NUMBER),
+            ("a b BYSCORE", None, None, NO_SCORE),
+            ("1 b", Some(By::Score), Some(true), NO_SCORE),
+        ] {
+            let found = parsed(words, by, is_reversed).map(|_| ());
+            assert_eq!(found, Err(expected.to_owned()), "{words}");
+        }
+        let error = |words| parsed(words, None, None).unwrap_err();
+        assert!(error("a b LIMIT 0 1").starts_with("-ERR syntax error, LIMIT is only"));
+        assert!(error("a b BYLEX WITHSCORES").starts_with("-ERR syntax error, WITHSCORES not"));
+        assert_eq!(
+            error("a b BYLEX"),
+            "-ERR min or max not valid string range item"
+        );
+
+        // There is nobody who could get the scores.
+        let stored = req(&[b"ZRANGESTORE", b"d", b"z", b"0", b"-1", b"WITHSCORES"]);
+        assert_eq!(ZRange::of_zrangestore(&stored).unwrap_err().line(), SYNTAX);
     }
 
     // ---- OBJECT ENCODING transition via the store + TYPE. ----

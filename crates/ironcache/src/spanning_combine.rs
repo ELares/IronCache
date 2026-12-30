@@ -33,7 +33,7 @@ use ironcache_server::cmd_bitmap::{parse_bitop, store_bits};
 use ironcache_server::cmd_hll::{count_union, merge_objects, read_hll, store_merged};
 use ironcache_server::cmd_set::{SetOp, parse_limit, parse_sintercard, reply_parts, store_parts};
 use ironcache_server::cmd_string::read_string;
-use ironcache_server::cmd_zset::{RangeToStore, store_zset};
+use ironcache_server::cmd_zset::{ZRange, store_zset};
 use ironcache_server::cmd_zset_combine::{
     AggOp, Aggregation, Elsewhere, Known, Source, scores_of, split_keys,
 };
@@ -73,7 +73,7 @@ pub(crate) async fn combine(
         b"ZUNIONSTORE" => aggregate_and_store(shards, AggOp::Union, request).await,
         b"ZDIFFSTORE" => aggregate_and_store(shards, AggOp::Diff, request).await,
         b"ZRANGESTORE" => {
-            let range = RangeToStore::parse(request)?;
+            let range = ZRange::of_zrangestore(request)?;
             let pairs = shards.read(&args[2], move |here, key| {
                 range.read(here.store, here.db, here.now, key)
             });
