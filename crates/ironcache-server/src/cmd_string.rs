@@ -13,11 +13,12 @@
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
 use crate::cmd_util::{clamp_range, is_backwards, parse_f64, parse_i64};
+use crate::decimal;
 use crate::replies::{Allowance, Values};
 use crate::string_options::{Condition, Of, StringOptions};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
-use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
+use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     DataType, ExpireWrite, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
 };
@@ -622,7 +623,7 @@ pub fn cmd_msetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 // ---------------------------------------------------------------------------
 // Numeric read-modify-write commands (COMMANDS.md strings, ENCODINGS.md int fast
 // path). INCR/DECR/INCRBY/DECRBY operate on the value parsed as a canonical i64 and
-// store the result INT-encoded; INCRBYFLOAT operates on the value as an f64 and
+// store the result INT-encoded; INCRBYFLOAT adds decimal numbers (`decimal.rs`) and
 // stores the result as a STRING (ADR-0019: integer reply for INCR*, bulk-string
 // reply for INCRBYFLOAT). Each is one atomic `rmw` over the frozen waist: the
 // closure observes the old bytes, validates, computes, and returns the write.
@@ -728,7 +729,7 @@ pub fn cmd_decrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// `INCRBYFLOAT key increment` -> the new value as a bulk string (ADR-0019: bulk in
 /// both RESP2 and RESP3).
 ///
-/// Operates on the value parsed as an f64 (absent -> 0). A non-float existing value
+/// An absent value is 0. A non-float existing value
 /// or increment argument is `-ERR value is not a valid float`; a NaN/Infinity
 /// result is `-ERR increment would produce NaN or Infinity`. The checks run in
 /// Redis order (type -> existing value -> increment argument), so a non-string key
@@ -737,9 +738,7 @@ pub fn cmd_decrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// later INCR on an integer-valued result still works), NOT int-encoded
 /// (ENCODINGS.md: the INCRBYFLOAT result is a string). The TTL is left unchanged.
 ///
-/// IronCache uses f64, a documented precision divergence from Redis's 80-bit long
-/// double; the result is formatted with [`format_human_double`] (the ld2string
-/// HUMAN spelling), NOT the RESP3 fpconv double encoder.
+/// See [`decimal::sum`] for how the numbers are added and written.
 pub fn cmd_incrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() != 3 {
         return Value::error(ErrorReply::wrong_arity("incrbyfloat"));
@@ -751,36 +750,29 @@ pub fn cmd_incrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &
     // is WRONGTYPE even with a malformed increment (e.g. `INCRBYFLOAT <list> abc`).
     // (This differs from INCR/INCRBY/DECRBY, where Redis parses the integer increment
     // argument BEFORE checkType, so those keep their parse-first order.)
-    let incr_arg = req.args[2].clone();
+    let increment = &req.args[2];
     store.rmw(db, &req.args[1], now, move |entry| {
-        let current: f64 = match &entry {
-            RmwEntry::Vacant => 0.0,
+        let current = match &entry {
+            RmwEntry::Vacant => &b"0"[..],
             RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
                 return keep_err(ErrorReply::wrong_type());
             }
-            RmwEntry::Occupied(o) => match parse_f64(o.as_bytes()) {
-                Some(n) => n,
-                None => return keep_err(ErrorReply::not_a_valid_float()),
-            },
+            RmwEntry::Occupied(o) => o.as_bytes(),
             // Unreachable: INCRBYFLOAT uses the read-only `rmw`, never `rmw_mut`.
             RmwEntry::OccupiedMut(_) => unreachable!("cmd_incrbyfloat uses rmw, not rmw_mut"),
         };
-        // The increment argument is parsed AFTER the type + existing-value checks
-        // (Redis parses argv[2] last in incrbyfloatCommand).
-        let Some(incr) = parse_f64(&incr_arg) else {
+        if parse_f64(current).is_none() || parse_f64(increment).is_none() {
             return keep_err(ErrorReply::not_a_valid_float());
-        };
-        let result = current + incr;
-        // A NaN/Infinity result is rejected before any write (matching Redis).
-        if result.is_nan() || result.is_infinite() {
-            return keep_err(ErrorReply::increment_nan_or_inf());
         }
+        // A NaN/Infinity result is rejected before any write (matching Redis).
+        let Some(sum) = decimal::sum(current, increment) else {
+            return keep_err(ErrorReply::increment_nan_or_inf());
+        };
         // Store the result as a STRING (the human-formatted decimal). It is
         // classified int/embstr/raw by the store, so an integer-valued result like
         // "5" is int-encoded and a later INCR on it still works (matching Redis,
         // where INCRBYFLOAT then INCR round-trips for integer-valued results).
-        let formatted = format_human_double(result);
-        let bytes = Bytes::from(formatted.into_bytes());
+        let bytes = Bytes::from(sum);
         record(EventClass::String, "incrbyfloat", &req.args[1], db);
         RmwStep {
             action: RmwAction::Replace(NewValueOwned::Bytes(bytes.clone())),

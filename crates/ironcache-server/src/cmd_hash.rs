@@ -36,11 +36,12 @@ use crate::cmd_expire::{ExpireKind, resolve_expire_at};
 use crate::cmd_util::{
     ascii_upper, count_distinct, look_at, parse_f64, parse_i64, parse_picks, pick_random,
 };
+use crate::decimal;
 use crate::replies::{Allowance, Values, length_as_bulk};
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
-use ironcache_protocol::{ErrorReply, Request, Value, format_human_double};
+use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{
     EncodingThresholds, ExpireWrite, HashValue, NewValueOwned, RmwAction, RmwEntry, RmwStep,
     ScanCursor, Store, UnixMillis, ValueRef,
@@ -592,11 +593,11 @@ pub fn cmd_hincrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 }
 
 /// `HINCRBYFLOAT key field increment` -> the new value as a bulk string (the
-/// human-formatted decimal). The field's current value (absent -> 0) is parsed as an
-/// f64; a non-float stored value is `-ERR hash value is not a float`; a non-float
+/// human-formatted decimal). An absent field is 0; a non-float stored value is
+/// `-ERR hash value is not a float`; a non-float
 /// INCREMENT argument is the generic not-a-valid-float error; a NaN/Infinity result is
 /// the NaN-or-Infinity error. Creates the hash/field on a missing key. WRONGTYPE on a
-/// non-hash. Uses [`format_human_double`] (the same human spelling INCRBYFLOAT uses).
+/// non-hash. The numbers are added as for INCRBYFLOAT ([`decimal::sum`]).
 pub fn cmd_hincrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity("hincrbyfloat"));
@@ -604,18 +605,18 @@ pub fn cmd_hincrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: 
     let field = &req.args[2];
     // Redis parses the increment argument FIRST (getLongDoubleFromObjectOrReply); a
     // non-float argument is the generic not-a-valid-float error, before any lookup.
-    let Some(incr) = parse_f64(&req.args[3]) else {
-        return Value::error(ErrorReply::not_a_valid_float());
-    };
-    if incr.is_infinite() {
-        return Value::error(ErrorReply::err("value is NaN or Infinity"));
-    }
-    let add_to = |current: f64| {
-        let result = current + incr;
-        if result.is_nan() || result.is_infinite() {
-            return Err(Value::error(ErrorReply::increment_nan_or_inf()));
+    let increment = &req.args[3];
+    match parse_f64(increment) {
+        None => return Value::error(ErrorReply::not_a_valid_float()),
+        Some(number) if number.is_infinite() => {
+            return Value::error(ErrorReply::err("value is NaN or Infinity"));
         }
-        Ok(format_human_double(result).into_bytes())
+        Some(_) => {}
+    }
+    let add_to = |current: &[u8]| {
+        decimal::sum(current, increment)
+            .map(String::into_bytes)
+            .ok_or_else(|| Value::error(ErrorReply::increment_nan_or_inf()))
     };
     edit_hash(
         store,
@@ -623,15 +624,16 @@ pub fn cmd_hincrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: 
         now,
         &req.args[1],
         &["hincrbyfloat"],
-        || match add_to(0.0) {
+        || match add_to(b"0") {
             Ok(result) => create_with(vec![(field.to_vec(), result.clone())], bulk(result)),
             Err(error) => keep(error),
         },
         |hash, thresholds| {
-            let Some(current) = hash.get(field).map_or(Some(0.0), parse_f64) else {
+            let current = hash.get(field).unwrap_or(b"0");
+            if parse_f64(current).is_none() {
                 let error = ErrorReply::hash_value_not_a_float();
                 return (Value::error(error), false);
-            };
+            }
             match add_to(current) {
                 Ok(result) => {
                     hash.set(field, &result, thresholds);
@@ -2414,6 +2416,18 @@ mod tests {
                 &req(&[b"HINCRBYFLOAT", b"h", b"f", b"0.1"])
             )),
             Some(b"10.6".to_vec())
+        );
+        // An f64 does not have this number.
+        let large = b"100000000000000016.3";
+        cmd_hset(&mut s, 0, NOW, &req(&[b"HSET", b"h", b"large", large]));
+        assert_eq!(
+            bulk_bytes(&cmd_hincrbyfloat(
+                &mut s,
+                0,
+                NOW,
+                &req(&[b"HINCRBYFLOAT", b"h", b"large", b"0.2"])
+            )),
+            Some(b"100000000000000016.5".to_vec())
         );
         // A non-float STORED value is the hash-value-not-a-float error.
         cmd_hset(&mut s, 0, NOW, &req(&[b"HSET", b"h", b"s", b"abc"]));
