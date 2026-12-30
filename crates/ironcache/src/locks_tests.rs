@@ -80,6 +80,16 @@ fn nobody_overtakes_a_request_they_exclude() {
 }
 
 #[test]
+fn a_request_has_its_place_before_anybody_waits_for_it() {
+    let reader = try_take(reads(&["k"])).expect("nobody else is there");
+    let mut writer = pin!(take(writes(&["k"])));
+    assert!(try_take(reads(&["k"])).is_none(), "the writer came first");
+    drop(reader);
+    assert!(poll(writer.as_mut()).is_some());
+    assert_unused();
+}
+
+#[test]
 fn a_request_has_its_turn_once_every_key_is_free() {
     let a = try_take(writes(&["a"])).unwrap();
     let b = try_take(writes(&["b"])).unwrap();

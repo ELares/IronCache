@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::coordinator::{ShardReply, ShardWork};
-use crate::test_shard::{Client, connect_to, on_a_shard, run, until};
+use crate::test_shard::{Client, connect_to, is_writing, on_a_shard, run, until};
 use crate::test_support::{
     PRIMARY, REPLICA, context_of, link_to_primary, one_of_two, one_of_two_at, one_of_two_with_raft,
 };
@@ -657,6 +657,34 @@ fn only_a_command_that_becomes_a_hop_may_follow_parked_hops() {
     assert_eq!(plan(&conn, &[b"AUTH", b"pw"]).refusal, None);
     conn.authenticated = true;
     assert!(joins(&conn, &[b"GET", theirs]));
+}
+
+/// Whoever has the slot now does not tell this node what happens to the key. The transaction itself is about another one.
+#[test]
+fn a_transaction_does_not_run_if_a_key_that_it_watches_has_moved() {
+    on_a_shard(one_of_two_with_raft(PRIMARY).0, |ctx| async move {
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let map = ctx.cluster.clone().unwrap();
+        for command in ["WATCH a", "MULTI", "SET b 1"] {
+            client.ask(command).await;
+        }
+        map.give_slots(&[15495], REPLICA).unwrap();
+        assert_eq!(client.ask("EXEC").await, "*-1");
+
+        // Now it moves while the transaction waits for its turn.
+        map.give_slots(&[15495], PRIMARY).unwrap();
+        for command in ["WATCH a", "MULTI", "SET b 1"] {
+            client.ask(command).await;
+        }
+        let lock = is_writing("b").await;
+        client.send("EXEC").await;
+        assert!(client.has_to_wait().await);
+        map.give_slots(&[15495], REPLICA).unwrap();
+        drop(lock);
+        assert_eq!(client.reply().await, "*-1");
+        assert_eq!(client.ask("EXISTS b").await, ":0");
+    });
 }
 
 /// The watches of a client on other shards end there too, whichever way they end here.

@@ -665,9 +665,11 @@ pub(crate) fn process_shard_work(
     if locks::in_use() {
         let touches = work.touches();
         if locks::blocked(&touches) {
+            // It has its place in the line now, so nothing that comes later overtakes it (`session::wait_for_all`).
+            let turn = locks::take(touches);
             let (ctx, inbox) = (ctx.clone(), inbox.clone());
             ironcache_runtime::TokioRuntime::new().spawn_on_shard(async move {
-                let held = locks::take(touches).await;
+                let held = turn.await;
                 run_shard_work(&ctx, &inbox, shard_index, work, Some(&held), false);
             });
             return;
@@ -868,15 +870,20 @@ pub(crate) fn watch_here(ctx: &ServerContext, db: u32, keys: &[bytes::Bytes]) ->
         .collect()
 }
 
-/// Whether a client's watch on `watched`, keys of this shard, has caught a change. If the slot of a key has moved, that is
-/// one, too: whoever has it now does not tell this node what happens to the key.
+/// Whether the slot of a key that a client watches has moved. That counts as a change: whoever has it now does not tell this
+/// node what happens to the key.
+pub(crate) fn has_moved(ctx: &ServerContext, watched: &[WatchEntry]) -> bool {
+    // Without Raft, whoever moves a slot by hand also removes its keys.
+    let map = ctx.cluster.as_deref().filter(|_| ctx.raft.is_some());
+    map.is_some_and(|map| watched.iter().any(|entry| !map.owns(key_slot(&entry.key))))
+}
+
+/// Whether a client's watch on `watched`, keys of this shard, has caught a change.
 pub(crate) fn has_changed(ctx: &ServerContext, watched: &[WatchEntry]) -> bool {
     if watched.is_empty() {
         return false;
     }
-    // Without Raft, whoever moves a slot by hand also removes its keys.
-    let map = ctx.cluster.as_deref().filter(|_| ctx.raft.is_some());
-    if map.is_some_and(|map| watched.iter().any(|entry| !map.owns(key_slot(&entry.key)))) {
+    if has_moved(ctx, watched) {
         return true;
     }
     let now = UnixMillis(shard_env().borrow().now_unix_millis());

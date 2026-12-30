@@ -411,6 +411,10 @@ impl HomeShard<'_> {
             set
         };
         let turn = coordinator::turn(self.ctx, touches).await?;
+        // The store can only tell what has happened to them here.
+        if coordinator::has_moved(self.ctx, &conn.watch) {
+            return Err(Refused::Changed);
+        }
         self.dispatch(conn, b"EXEC", request, out);
         coordinator::follow_up(self.ctx, self.inbox, self.id.index, turn.as_ref());
         drop(turn);

@@ -82,7 +82,9 @@ them. `EXEC` takes the cheapest way that is enough:
   They wait in one line, first come first served. The shard goes on serving everybody else:
   what has to wait does so in a task of its own. The reply to `CLIENT PAUSE` waits for those who
   are in line, so nothing changes after it. A live upgrade gets in line too, and refuses the
-  writes behind it with `LOADING`.
+  writes behind it with `LOADING`. So does a node of a cluster that gives its place or some of its
+  slots to another one (REPLICATION.md), and it sends whoever is behind it there. That is why a
+  command that had to wait looks once more at which node has the slot of its key.
 - **What it costs others.** While no transaction holds locks on a shard, an ordinary command
   reads one thread-local number to find that out. It does not look at its keys.
 - **Why nobody waits forever.** On one shard, a transaction joins the lines for all its locks
