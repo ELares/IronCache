@@ -51,8 +51,9 @@
 //! plus the 7.4 pre-GA forms 22 / 23) are DECODED into a hash carrying each field's absolute-ms expiry
 //! deadline (a field TTL is never silently dropped): the GA metadata form's ttl is delta-encoded against
 //! a `minExpire` header on save and is undone here, while the listpack_ex form stores the deadline
-//! absolute. The ziplists and zipmaps in which Redis before 7.0 DUMPs its lists, small hashes and small
-//! sorted sets are refused as bad data, like every type that we cannot decode.
+//! absolute. The lists, small hashes and small sorted sets that a Redis before 7.0 DUMPs are ziplists, and we
+//! decode them, too. A type that we cannot decode is refused as bad data. Among these are zipmaps, which only
+//! Redis 2.4 and older versions had, and these did not have `DUMP` yet.
 //!
 //! The reusable RDB codec substrate (the CRC-64 footer, the RDB length + string encodings, and the
 //! container element iterators the aggregate types build on) lives in [`crate::rdb`]; this slice is
@@ -82,12 +83,12 @@ use crate::rdb::{
     DECODE_PREALLOC_CAP, DUMP_RDB_VERSION, HASH_METADATA_RDB_VERSION, LpElem,
     QUICKLIST_NODE_CONTAINER_PACKED, QUICKLIST_NODE_CONTAINER_PLAIN, RDB_TYPE_HASH,
     RDB_TYPE_HASH_LISTPACK, RDB_TYPE_HASH_LISTPACK_EX, RDB_TYPE_HASH_LISTPACK_EX_PRE_GA,
-    RDB_TYPE_HASH_METADATA, RDB_TYPE_HASH_METADATA_PRE_GA, RDB_TYPE_LIST, RDB_TYPE_LIST_QUICKLIST,
-    RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_LIST_ZIPLIST, RDB_TYPE_SET, RDB_TYPE_SET_INTSET,
-    RDB_TYPE_SET_LISTPACK, RDB_TYPE_STRING, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2, RDB_TYPE_ZSET_LISTPACK,
-    RestoreParseError, crc64, intset_iter, listpack_iter, parse_ascii_double,
-    read_rdb_ascii_double, read_rdb_binary_double, read_rdb_len, read_rdb_string, verify_footer,
-    write_rdb_len, write_rdb_string,
+    RDB_TYPE_HASH_METADATA, RDB_TYPE_HASH_METADATA_PRE_GA, RDB_TYPE_HASH_ZIPLIST, RDB_TYPE_LIST,
+    RDB_TYPE_LIST_QUICKLIST, RDB_TYPE_LIST_QUICKLIST_2, RDB_TYPE_LIST_ZIPLIST, RDB_TYPE_SET,
+    RDB_TYPE_SET_INTSET, RDB_TYPE_SET_LISTPACK, RDB_TYPE_STRING, RDB_TYPE_ZSET, RDB_TYPE_ZSET_2,
+    RDB_TYPE_ZSET_LISTPACK, RDB_TYPE_ZSET_ZIPLIST, RestoreParseError, crc64, intset_iter,
+    listpack_iter, parse_ascii_double, read_rdb_ascii_double, read_rdb_binary_double, read_rdb_len,
+    read_rdb_string, verify_footer, write_rdb_len, write_rdb_string, ziplist_iter,
 };
 
 /// A decoded hash's `(field, value)` pairs in stream order (a repeated field is resolved last-wins by
@@ -241,6 +242,21 @@ pub fn serialize_list(elements: &[Vec<u8>]) -> Vec<u8> {
     payload
 }
 
+/// Read the elements of a small collection, or of a part of a list, which is an RDB string with all of them in it: a
+/// listpack, or a ziplist if it comes from a Redis before 7.0.
+fn read_packed(
+    payload: &[u8],
+    pos: &mut usize,
+    is_ziplist: bool,
+) -> Result<Vec<LpElem>, RestoreParseError> {
+    let packed = read_rdb_string(payload, pos)?;
+    if is_ziplist {
+        ziplist_iter(&packed)
+    } else {
+        listpack_iter(&packed)
+    }
+}
+
 /// Parse a DUMP blob (footer-verified) into the STRING value bytes. Rejects a non-string type or
 /// trailing garbage after the value.
 fn deserialize_string(blob: &[u8]) -> Result<Vec<u8>, RestoreParseError> {
@@ -327,13 +343,7 @@ fn deserialize_set(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
                 return Err(RestoreParseError::BadData); // trailing bytes after the listpack string
             }
             let elems = listpack_iter(&body)?;
-            Ok(elems
-                .into_iter()
-                .map(|e| match e {
-                    LpElem::Int(n) => n.to_string().into_bytes(),
-                    LpElem::Str(b) => b.into_vec(),
-                })
-                .collect())
+            Ok(elems.into_iter().map(LpElem::into_bytes).collect())
         }
         // A non-set type reaching here is a routing bug; caller dispatches STRING elsewhere and any
         // other type is a tracked follow-up, refused as BadData (the value cannot be reconstructed).
@@ -346,8 +356,8 @@ fn deserialize_set(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
 /// apply the listpack/hashtable ladder and, via `HashVal::set`, keep the LAST value for a repeated
 /// field -- Redis's last-wins semantics -- so the decoder need not pre-dedup). The returned
 /// [`HashFieldTtls`] is EMPTY for the two non-field-TTL encodings, so the caller builds a plain hash;
-/// a non-empty list means a field carries an expiry, so the caller builds a `HashEx`. Handles all six
-/// RDB hash encodings:
+/// a non-empty list means a field carries an expiry, so the caller builds a `HashEx`. Handles all RDB hash
+/// encodings but the zipmap:
 ///
 /// * `RDB_TYPE_HASH` (4): an RDB length = the field/value PAIR count, then `2*count` RDB strings read
 ///   alternately field, value, field, value. The implied `2*count` string count is bounded against the
@@ -361,6 +371,7 @@ fn deserialize_set(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
 ///   an odd count is a corrupt/hostile blob and is [`RestoreParseError::BadData`]. An [`LpElem::Int`]
 ///   field OR value renders as its DECIMAL ASCII text (`ll2string`, as for a set) and an [`LpElem::Str`]
 ///   is the raw bytes.
+/// * `RDB_TYPE_HASH_ZIPLIST` (13), from a Redis before 7.0: the same with a ziplist ([`ziplist_iter`]).
 /// * `RDB_TYPE_HASH_METADATA` (24) and its pre-GA form (22): an optional `minExpire` header (redis's
 ///   fixed 8-byte LE ms-time, present ONLY in the GA form 24), then a field COUNT, then for each field
 ///   IN ORDER a `ttl` RDB length, the field RDB string, and the value RDB string. `ttl == 0` means the
@@ -388,7 +399,9 @@ fn deserialize_hash(blob: &[u8]) -> Result<HashDecoded, RestoreParseError> {
     // presence of the 8-byte `minExpire` header and the ttl arithmetic) is handled inside each decoder.
     match ty {
         RDB_TYPE_HASH => deserialize_hash_plain(payload, &mut pos),
-        RDB_TYPE_HASH_LISTPACK => deserialize_hash_listpack(payload, &mut pos),
+        RDB_TYPE_HASH_LISTPACK | RDB_TYPE_HASH_ZIPLIST => {
+            deserialize_hash_listpack(payload, &mut pos, ty == RDB_TYPE_HASH_ZIPLIST)
+        }
         RDB_TYPE_HASH_METADATA | RDB_TYPE_HASH_METADATA_PRE_GA => {
             deserialize_hash_metadata(payload, &mut pos, ty == RDB_TYPE_HASH_METADATA)
         }
@@ -455,12 +468,12 @@ fn deserialize_hash_plain(
 fn deserialize_hash_listpack(
     payload: &[u8],
     pos: &mut usize,
+    is_ziplist: bool,
 ) -> Result<HashDecoded, RestoreParseError> {
-    let body = read_rdb_string(payload, pos)?;
+    let elems = read_packed(payload, pos, is_ziplist)?;
     if *pos != payload.len() {
         return Err(RestoreParseError::BadData); // trailing bytes after the listpack string
     }
-    let elems = listpack_iter(&body)?;
     if elems.len() % 2 != 0 {
         return Err(RestoreParseError::BadData);
     }
@@ -468,16 +481,8 @@ fn deserialize_hash_listpack(
     let mut it = elems.into_iter();
     // The even-count check above guarantees `it` yields pairs; the `while let` stops cleanly at
     // exhaustion regardless. An int element renders as decimal ASCII, a string is the raw bytes.
-    while let (Some(f), Some(v)) = (it.next(), it.next()) {
-        let field = match f {
-            LpElem::Int(n) => n.to_string().into_bytes(),
-            LpElem::Str(b) => b.into_vec(),
-        };
-        let value = match v {
-            LpElem::Int(n) => n.to_string().into_bytes(),
-            LpElem::Str(b) => b.into_vec(),
-        };
-        pairs.push((field, value));
+    while let (Some(field), Some(value)) = (it.next(), it.next()) {
+        pairs.push((field.into_bytes(), value.into_bytes()));
     }
     Ok((pairs, Vec::new()))
 }
@@ -604,14 +609,7 @@ fn deserialize_hash_listpack_ex(
     // The multiple-of-3 check guarantees `it` yields whole triplets; the `while let` stops cleanly at
     // exhaustion regardless.
     while let (Some(f), Some(v), Some(t)) = (it.next(), it.next(), it.next()) {
-        let field = match f {
-            LpElem::Int(n) => n.to_string().into_bytes(),
-            LpElem::Str(b) => b.into_vec(),
-        };
-        let value = match v {
-            LpElem::Int(n) => n.to_string().into_bytes(),
-            LpElem::Str(b) => b.into_vec(),
-        };
+        let (field, value) = (f.into_bytes(), v.into_bytes());
         // The ttl element is the ABSOLUTE unix-ms deadline as a listpack integer; a string ttl is a
         // corrupt blob.
         let ttl = match t {
@@ -635,7 +633,7 @@ fn deserialize_hash_listpack_ex(
 /// semantics -- so the decoder need not pre-dedup). A NaN score is rejected as
 /// [`RestoreParseError::BadData`] in ONE place after each score is read, exactly as Redis rejects a
 /// NaN-scored zset element on load (`rdbReportCorruptRDB("Zset with NAN score detected")`) and our own
-/// ZADD refuses a NaN; a +inf/-inf score is a LEGITIMATE value and is preserved. Handles the three RDB
+/// ZADD refuses a NaN; a +inf/-inf score is a LEGITIMATE value and is preserved. Handles all RDB
 /// sorted-set encodings:
 ///
 /// * `RDB_TYPE_ZSET_2` (5): an RDB length = the member count, then `count` x (an [`read_rdb_string`]
@@ -654,6 +652,7 @@ fn deserialize_hash_listpack_ex(
 ///   renders as its DECIMAL ASCII text (`ll2string`, as for a set/hash) and an [`LpElem::Str`] is the
 ///   raw bytes; a score that is an [`LpElem::Int`] is that integer as an `f64`, a score that is an
 ///   [`LpElem::Str`] is the ASCII float text parsed by [`parse_ascii_double`].
+/// * `RDB_TYPE_ZSET_ZIPLIST` (12), from a Redis before 7.0: the same with a ziplist ([`ziplist_iter`]).
 ///
 /// Every declared length is bounds-checked before a slice or allocation (the shared `rdb` discipline),
 /// so a hostile blob is a clean [`RestoreParseError::BadData`], never a panic or an over-allocation.
@@ -703,14 +702,13 @@ fn deserialize_zset(blob: &[u8]) -> Result<ZSetPairs, RestoreParseError> {
             }
             Ok(pairs)
         }
-        RDB_TYPE_ZSET_LISTPACK => {
+        RDB_TYPE_ZSET_LISTPACK | RDB_TYPE_ZSET_ZIPLIST => {
             // Stored AS an RDB string (redis `rdbSaveRawString`); decode the string first (LZF handled
             // for free), then the listpack, whose elements are the flattened member/score pairs.
-            let body = read_rdb_string(payload, &mut pos)?;
+            let elems = read_packed(payload, &mut pos, ty == RDB_TYPE_ZSET_ZIPLIST)?;
             if pos != payload.len() {
                 return Err(RestoreParseError::BadData); // trailing bytes after the listpack string
             }
-            let elems = listpack_iter(&body)?;
             // A zset listpack is member/score PAIRS, so the element count must be EVEN; an odd count is
             // a corrupt/hostile blob (redis never writes one).
             if elems.len() % 2 != 0 {
@@ -723,10 +721,7 @@ fn deserialize_zset(blob: &[u8]) -> Result<ZSetPairs, RestoreParseError> {
             // (matching SET_LISTPACK / HASH_LISTPACK); a score int IS that integer as an f64, a score
             // string is its ASCII float text.
             while let (Some(m), Some(sc)) = (it.next(), it.next()) {
-                let member = match m {
-                    LpElem::Int(n) => n.to_string().into_bytes(),
-                    LpElem::Str(b) => b.into_vec(),
-                };
+                let member = m.into_bytes();
                 let score = match sc {
                     // A listpack int score is that integer as an f64 (the workspace allows the
                     // cast_precision_loss: a real score is a whole number well within f64's exact range).
@@ -749,8 +744,8 @@ fn deserialize_zset(blob: &[u8]) -> Result<ZSetPairs, RestoreParseError> {
 /// Parse a DUMP blob (footer-verified) into the LIST elements in head-to-tail order, ready for
 /// [`NewValueOwned::List`] (which builds the concrete list value and applies the
 /// listpack/quicklist encoding ladder). UNLIKE a set/hash/zset, a list preserves INSERTION ORDER,
-/// so elements are appended in node order, and within a node in element order. Handles the modern
-/// quicklist-2 encoding and the trivial legacy plain list:
+/// so elements are appended in node order, and within a node in element order. Handles all RDB list
+/// encodings:
 ///
 /// * `RDB_TYPE_LIST_QUICKLIST_2` (18, the encoding modern Redis 7.x DUMPs): an RDB length = the
 ///   NODE count, then each node is a container tag (an RDB length: `QUICKLIST_NODE_CONTAINER_PLAIN`
@@ -760,12 +755,11 @@ fn deserialize_zset(blob: &[u8]) -> Result<ZSetPairs, RestoreParseError> {
 ///   DECIMAL ASCII text (redis's `lpAppend` int-encodes a numeric string, so an element that was the
 ///   string "123" comes back as `Int(123)` and MUST render back to "123") and an [`LpElem::Str`] is
 ///   the raw bytes. Any other container tag is a corrupt/hostile blob -> [`RestoreParseError::BadData`].
+/// * `RDB_TYPE_LIST_QUICKLIST` (14), from Redis 3.2 to 6.2: the same, but every node is a ziplist
+///   ([`ziplist_iter`]), and there is no container tag.
+/// * `RDB_TYPE_LIST_ZIPLIST` (10), from older versions: a small list, which is one ziplist.
 /// * `RDB_TYPE_LIST` (1, legacy plain): an RDB length = the element count, then that many RDB strings,
 ///   each one element in order.
-///
-/// The ziplist-based list encodings -- `RDB_TYPE_LIST_QUICKLIST` (14) and `RDB_TYPE_LIST_ZIPLIST` (10) --
-/// are those of Redis before 7.0. The shared `rdb` codec has no decoder for a ziplist yet (only
-/// [`listpack_iter`]), so they are refused as [`RestoreParseError::BadData`] here, never mis-decoded.
 ///
 /// Every declared length is bounds-checked before a slice or allocation (the shared `rdb` discipline),
 /// so a hostile blob is a clean [`RestoreParseError::BadData`], never a panic or an over-allocation.
@@ -775,8 +769,14 @@ fn deserialize_list(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
     let ty = *payload.get(pos).ok_or(RestoreParseError::BadData)?;
     pos += 1;
     match ty {
-        RDB_TYPE_LIST_QUICKLIST_2 => {
-            let (nodes, is_encoded) = read_rdb_len(payload, &mut pos)?;
+        RDB_TYPE_LIST_QUICKLIST_2 | RDB_TYPE_LIST_QUICKLIST | RDB_TYPE_LIST_ZIPLIST => {
+            let is_older = ty != RDB_TYPE_LIST_QUICKLIST_2;
+            let (nodes, is_encoded) = if ty == RDB_TYPE_LIST_ZIPLIST {
+                // The whole list is one node.
+                (1, false)
+            } else {
+                read_rdb_len(payload, &mut pos)?
+            };
             if is_encoded {
                 // A node count is never one of the RDB_ENCVAL special encodings.
                 return Err(RestoreParseError::BadData);
@@ -796,7 +796,12 @@ fn deserialize_list(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
             // up-front buffer; the vec grows naturally as elements are appended.
             let mut out: Vec<Vec<u8>> = Vec::with_capacity(nodes.min(DECODE_PREALLOC_CAP));
             for _ in 0..nodes {
-                let (container, is_encoded) = read_rdb_len(payload, &mut pos)?;
+                let (container, is_encoded) = if is_older {
+                    // There was only this kind of node, so nothing says so.
+                    (QUICKLIST_NODE_CONTAINER_PACKED, false)
+                } else {
+                    read_rdb_len(payload, &mut pos)?
+                };
                 if is_encoded {
                     // A container tag is never one of the RDB_ENCVAL special encodings.
                     return Err(RestoreParseError::BadData);
@@ -811,13 +816,8 @@ fn deserialize_list(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
                         // for free); each listpack element is a list element in order. An int renders
                         // as decimal ASCII (redis int-encodes a numeric string), a string is the raw
                         // bytes.
-                        let body = read_rdb_string(payload, &mut pos)?;
-                        for e in listpack_iter(&body)? {
-                            out.push(match e {
-                                LpElem::Int(n) => n.to_string().into_bytes(),
-                                LpElem::Str(b) => b.into_vec(),
-                            });
-                        }
+                        let elements = read_packed(payload, &mut pos, is_older)?;
+                        out.extend(elements.into_iter().map(LpElem::into_bytes));
                     }
                     // Any other container tag is a corrupt/hostile blob (redis writes only PLAIN /
                     // PACKED); refuse it rather than guess.
@@ -851,12 +851,8 @@ fn deserialize_list(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
             }
             Ok(out)
         }
-        // The ziplist-based list encodings (`RDB_TYPE_LIST_QUICKLIST` = 14 and
-        // `RDB_TYPE_LIST_ZIPLIST` = 10) wrap a ziplist the shared codec cannot decode yet, so they
-        // are refused as BadData, never mis-decoded. Any OTHER type reaching
-        // here is a routing bug (the caller dispatches the decodable types elsewhere); it is likewise
-        // BadData, since the value cannot be reconstructed. The cases share a body, so they collapse
-        // into one wildcard arm.
+        // Any OTHER type reaching here is a routing bug (the caller dispatches the decodable types
+        // elsewhere); it is BadData, since the value cannot be reconstructed.
         _ => Err(RestoreParseError::BadData),
     }
 }
@@ -913,9 +909,7 @@ fn dump_hash(hash: &HashView<'_>) -> Value {
 /// type a `NewValueOwned::ZSet`, and a LIST type a `NewValueOwned::List` (the store dedups
 /// where applicable + applies the encoding ladder), everything else falls to the STRING decoder
 /// (which rejects a non-STRING type as `BadData`). The four field-TTL hash type bytes route to
-/// `deserialize_hash` too (decoded WITH their per-field TTLs), while the two ziplist-based list
-/// type bytes route to `deserialize_list`, which cleanly refuses them as `BadData` (a tracked
-/// follow-up), so no key is created.
+/// `deserialize_hash` too (decoded WITH their per-field TTLs).
 fn deserialize(blob: &[u8]) -> Result<NewValueOwned, RestoreParseError> {
     let value = match blob.first() {
         Some(&RDB_TYPE_SET | &RDB_TYPE_SET_INTSET | &RDB_TYPE_SET_LISTPACK) => {
@@ -924,14 +918,15 @@ fn deserialize(blob: &[u8]) -> Result<NewValueOwned, RestoreParseError> {
         Some(
             &RDB_TYPE_HASH
             | &RDB_TYPE_HASH_LISTPACK
+            | &RDB_TYPE_HASH_ZIPLIST
             | &RDB_TYPE_HASH_LISTPACK_EX
             | &RDB_TYPE_HASH_METADATA
             | &RDB_TYPE_HASH_METADATA_PRE_GA
             | &RDB_TYPE_HASH_LISTPACK_EX_PRE_GA,
         ) => deserialize_hash(blob).map(hash_new_value),
-        Some(&RDB_TYPE_ZSET_2 | &RDB_TYPE_ZSET | &RDB_TYPE_ZSET_LISTPACK) => {
-            deserialize_zset(blob).map(NewValueOwned::ZSet)
-        }
+        Some(
+            &RDB_TYPE_ZSET_2 | &RDB_TYPE_ZSET | &RDB_TYPE_ZSET_LISTPACK | &RDB_TYPE_ZSET_ZIPLIST,
+        ) => deserialize_zset(blob).map(NewValueOwned::ZSet),
         Some(
             &RDB_TYPE_LIST
             | &RDB_TYPE_LIST_QUICKLIST_2
@@ -2875,17 +2870,109 @@ mod tests {
         assert_eq!(deserialize_list(&blob), Err(RestoreParseError::BadData));
     }
 
+    /// A ziplist with a, 1, b, 2, c and 3. A real Redis has written it for a hash, and the same one for a sorted set.
+    const THREE_PAIRS: &str = "20200000001b000000060000016103c0010004016203c0020004016303c00300ff";
+
+    /// The bytes that this text says in hexadecimal digits.
+    fn hex(digits: &str) -> Vec<u8> {
+        let pairs = digits.as_bytes().chunks(2);
+        let byte = |pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+        pairs.map(byte).collect()
+    }
+
     #[test]
-    fn deserialize_list_rejects_the_ziplist_based_encodings() {
-        // The ziplist-based list encodings (RDB_TYPE_LIST_QUICKLIST=14, RDB_TYPE_LIST_ZIPLIST=10) are
-        // a tracked follow-up (no ziplist decoder yet): each must be a clean BadData, never a
-        // mis-decode. Any plausible body is refused on the type byte before decode.
-        for &ty in &[RDB_TYPE_LIST_QUICKLIST, RDB_TYPE_LIST_ZIPLIST] {
-            let blob = set_blob(ty, &[0x00, 0x01, 0x02]);
+    fn what_a_redis_before_7_dumps_is_restored() {
+        // These are from the RDB files with which Redis tests itself. Versions before 7.0 have written them.
+        let text = |text: &str| text.as_bytes().to_vec();
+        let blob = |kind, digits| set_blob(kind, &hex(digits));
+
+        let list = |kind, digits| deserialize_list(&blob(kind, digits)).unwrap();
+        let digits = "303000000025000000080000c0010004c0020004c0030004016103016203016303d0a086010006e0\
+                      00bca06501000000ff";
+        let elements = ["1", "2", "3", "a", "b", "c", "100000", "6000000000"].map(text);
+        assert_eq!(list(RDB_TYPE_LIST_ZIPLIST, digits), elements);
+        let digits = "010d0d0000000a000000010000f8ff";
+        assert_eq!(list(RDB_TYPE_LIST_QUICKLIST, digits), [text("7")]);
+        let digits = "012e2e0000002600000005000005787878787807057878787878070578787878780705787878787807\
+                      057878787878ff";
+        assert_eq!(
+            list(RDB_TYPE_LIST_QUICKLIST, digits),
+            vec![text("xxxxx"); 5]
+        );
+
+        let hash = |digits| deserialize_hash(&blob(RDB_TYPE_HASH_ZIPLIST, digits)).unwrap();
+        let pair = |(field, value)| (text(field), text(value));
+        let pairs = [("a", "1"), ("b", "2"), ("c", "3")].map(pair).to_vec();
+        assert_eq!(hash(THREE_PAIRS), (pairs, vec![]));
+        let digits = "1b1b00000016000000040000026631040276310402663204027632ff";
+        let pairs = [("f1", "v1"), ("f2", "v2")].map(pair).to_vec();
+        assert_eq!(hash(digits), (pairs, vec![]));
+
+        let sorted_set = |digits| deserialize_zset(&blob(RDB_TYPE_ZSET_ZIPLIST, digits)).unwrap();
+        let members = [(text("a"), 1.0), (text("b"), 2.0), (text("c"), 3.0)];
+        assert_eq!(sorted_set(THREE_PAIRS), members);
+        let digits = "191900000016000000040000036f6e6505f2020374776f05f3ff";
+        assert_eq!(sorted_set(digits), [(text("one"), 1.0), (text("two"), 2.0)]);
+    }
+
+    #[test]
+    fn a_list_can_have_several_ziplists() {
+        let mut body = Vec::new();
+        write_rdb_len(&mut body, 3);
+        // [7], one without elements, and [7, 7]
+        push_rdb_string(&mut body, &hex("0d0000000a000000010000f8ff"));
+        push_rdb_string(&mut body, &hex("0b0000000a0000000000ff"));
+        push_rdb_string(&mut body, &hex("0f0000000c000000020000f802f8ff"));
+        let blob = set_blob(RDB_TYPE_LIST_QUICKLIST, &body);
+        assert_eq!(deserialize_list(&blob), Ok(vec![b"7".to_vec(); 3]));
+    }
+
+    #[test]
+    fn a_damaged_ziplist_is_bad_data() {
+        // The numbers 1, 2 and 3, but a pair has two elements.
+        let odd = hex("11110000000e000000030000f202f302f4ff");
+        let mut store = test_store();
+        let mut restore = |kind, body: &[u8]| {
+            let blob = set_blob(kind, body);
+            cmd_restore(
+                &mut store,
+                0,
+                NOW,
+                &req(&[b"RESTORE", b"k", b"0", &blob, b"REPLACE"]),
+            )
+        };
+        let refused = Value::error(ErrorReply::restore_bad_data());
+        for kind in [
+            RDB_TYPE_HASH_ZIPLIST,
+            RDB_TYPE_ZSET_ZIPLIST,
+            RDB_TYPE_LIST_ZIPLIST,
+            RDB_TYPE_LIST_QUICKLIST,
+        ] {
+            // How many there are comes first.
+            let is_quicklist = kind == RDB_TYPE_LIST_QUICKLIST;
+            let begin = if is_quicklist { vec![1] } else { vec![] };
+            let good = [&begin[..], &hex(THREE_PAIRS)].concat();
+            assert_eq!(restore(kind, &good), Value::ok(), "{kind}");
+            // Something comes after it.
             assert_eq!(
-                deserialize_list(&blob),
-                Err(RestoreParseError::BadData),
-                "ziplist-based list type {ty} must be refused as bad data"
+                restore(kind, &[&good[..], &[0]].concat()),
+                refused,
+                "{kind}"
+            );
+            // It says that it is longer than it is.
+            let mut wrong = good;
+            wrong[begin.len() + 1] += 1;
+            assert_eq!(restore(kind, &wrong), refused, "{kind}");
+            let is_list = is_quicklist || kind == RDB_TYPE_LIST_ZIPLIST;
+            let expected = if is_list {
+                Value::ok()
+            } else {
+                refused.clone()
+            };
+            assert_eq!(
+                restore(kind, &[&begin[..], &odd].concat()),
+                expected,
+                "{kind}"
             );
         }
     }
@@ -2893,8 +2980,7 @@ mod tests {
     #[test]
     fn restore_a_hostile_list_blob_errors_and_creates_no_key() {
         // End-to-end: a hostile quicklist-2 blob returns the bad-data error and leaves NO key behind
-        // (no panic, no partial write). Also covers the ziplist-based type through the full command
-        // path (a clean error, no key).
+        // (no panic, no partial write). So does one of the older kind.
         let mut s = test_store();
         let mut body = Vec::new();
         write_rdb_len(&mut body, 0xffff_ffff); // absurd node count
@@ -2910,7 +2996,7 @@ mod tests {
         );
         assert!(s.read(0, b"h", NOW).is_none(), "no key must be created");
 
-        // A ziplist-based list type is likewise refused end to end with no key.
+        // No node, and something after it.
         let zbl = set_blob(RDB_TYPE_LIST_QUICKLIST, &[0x00, 0x01]);
         let err2 = cmd_restore(&mut s, 0, NOW, &req(&[b"RESTORE", b"z", b"0", &zbl]));
         assert_eq!(

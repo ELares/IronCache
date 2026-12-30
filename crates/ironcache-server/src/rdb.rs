@@ -2,7 +2,7 @@
 //! The shared RDB codec substrate for `DUMP` / `RESTORE` (#612).
 //!
 //! This module is the reusable, store-free half of the Redis/Valkey DUMP format: the CRC-64 footer,
-//! the RDB length + string encodings, and the container element iterators (listpack + intset). It
+//! the RDB length + string encodings, and the container element iterators (listpack, ziplist, intset). It
 //! carries NO command wiring and NO knowledge of the value store; `cmd_dump` (the STRING path today,
 //! the aggregate types in the follow-up PRs) builds on these primitives.
 //!
@@ -446,12 +446,22 @@ const LP_HDR_SIZE: usize = 6;
 /// The listpack end-of-listpack marker byte.
 const LP_EOF: u8 = 0xFF;
 
-/// A decoded listpack element: an integer (any of the fixed int encodings) or a raw byte string. The
-/// aggregate decoders in the later PRs interpret these as members / field-value pairs / score pairs.
+/// A decoded element of a listpack or a ziplist: an integer (any of the fixed int encodings) or a raw byte
+/// string. The decoders of the collections read these as members, as fields and values, or as members and scores.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum LpElem {
     Int(i64),
     Str(Box<[u8]>),
+}
+
+impl LpElem {
+    /// The text of this element. Redis keeps a text like "123" as a number, so here it is a text again.
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        match self {
+            LpElem::Int(number) => number.to_string().into_bytes(),
+            LpElem::Str(text) => text.into_vec(),
+        }
+    }
 }
 
 /// Decode a Redis listpack blob into its elements, in order. Rejects a header whose declared
@@ -610,6 +620,93 @@ fn lp_backlen_bytes(entry_len: usize) -> usize {
     } else {
         5
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ziplist (Redis `src/ziplist.c`). Redis before 7.0 had these instead of listpacks. A ziplist is
+// `total_bytes[u32 LE] last_entry[u32 LE] num_elements[u16 LE]`, then the entries, then [`LP_EOF`]. An
+// entry begins with the length of the one before it.
+// ---------------------------------------------------------------------------
+
+/// Decode a ziplist into its elements, in order. Everything in it has to fit together, as in Redis
+/// (`ziplistValidateIntegrity`), or this is a clean [`RestoreParseError::BadData`].
+pub(crate) fn ziplist_iter(bytes: &[u8]) -> Result<Vec<LpElem>, RestoreParseError> {
+    ziplist_elements(bytes).ok_or(RestoreParseError::BadData)
+}
+
+fn ziplist_elements(bytes: &[u8]) -> Option<Vec<LpElem>> {
+    let (total, rest) = bytes.split_first_chunk()?;
+    let (last, rest) = rest.split_first_chunk()?;
+    let (count, mut rest) = rest.split_first_chunk()?;
+    if u32::from_le_bytes(*total) as usize != bytes.len() {
+        return None;
+    }
+    let last = u32::from_le_bytes(*last) as usize;
+    let mut elements = Vec::new();
+    // Where the entry before the next one is, and how long it is. If there is none, it would be right here.
+    let (mut place, mut length) = (bytes.len() - rest.len(), 0);
+    while rest != [LP_EOF] {
+        let (length_before, entry) = match rest.split_first()? {
+            // The end, but there is something after it.
+            (&LP_EOF, _) => return None,
+            // It does not fit into one byte.
+            (&0xFE, rest) => {
+                let (length, rest) = rest.split_first_chunk()?;
+                (u32::from_le_bytes(*length) as usize, rest)
+            }
+            (length, rest) => (usize::from(*length), rest),
+        };
+        if length_before != length {
+            return None;
+        }
+        let (element, after) = ziplist_entry(entry)?;
+        elements.push(element);
+        (place, length) = (bytes.len() - rest.len(), rest.len() - after.len());
+        rest = after;
+    }
+    let count = u16::from_le_bytes(*count);
+    // There can be more of them than the header can say.
+    let is_right = count == u16::MAX || usize::from(count) == elements.len();
+    (is_right && place == last).then_some(elements)
+}
+
+/// Take an entry from the beginning of `bytes`, but for the length of the one before it. This returns what comes
+/// after it, too.
+fn ziplist_entry(bytes: &[u8]) -> Option<(LpElem, &[u8])> {
+    let (&first, rest) = bytes.split_first()?;
+    let (length, rest) = match first {
+        // A string. Its length has 6, 14 or 32 bits, and these are big-endian.
+        0x00..=0x3F => (usize::from(first), rest),
+        0x40..=0x7F => {
+            let (&low, rest) = rest.split_first()?;
+            ((usize::from(first & 0x3F) << 8) | usize::from(low), rest)
+        }
+        0x80..=0xBF => {
+            let (length, rest) = rest.split_first_chunk()?;
+            (u32::from_be_bytes(*length) as usize, rest)
+        }
+        // The numbers from 0 to 12 need no more than this byte.
+        0xF1..=0xFD => return Some((LpElem::Int(i64::from(first - 0xF1)), rest)),
+        // Any other number has 8, 16, 24, 32 or 64 bits, and it is little-endian.
+        0xC0 | 0xD0 | 0xE0 | 0xF0 | 0xFE => {
+            let size = match first {
+                0xFE => 1,
+                0xC0 => 2,
+                0xF0 => 3,
+                0xD0 => 4,
+                _ => 8,
+            };
+            let (number, rest) = rest.split_at_checked(size)?;
+            // It begins at the upper end, so that the sign comes down with it.
+            let mut bits = [0; 8];
+            bits[8 - size..].copy_from_slice(number);
+            let number = i64::from_le_bytes(bits) >> (64 - 8 * size);
+            return Some((LpElem::Int(number), rest));
+        }
+        _ => return None,
+    };
+    let (string, rest) = rest.split_at_checked(length)?;
+    Some((LpElem::Str(string.into()), rest))
 }
 
 // ---------------------------------------------------------------------------
@@ -926,6 +1023,138 @@ mod tests {
         blob.extend_from_slice(&body);
         blob.push(LP_EOF);
         assert_eq!(listpack_iter(&blob), Err(RestoreParseError::BadData));
+    }
+
+    // ---- Ziplists. What real ones of old versions look like is tested in `cmd_dump`. ----
+
+    fn text(length: usize) -> LpElem {
+        LpElem::Str(vec![b'x'; length].into())
+    }
+
+    /// What `ziplist.c` of Redis 6.2 writes for an element, but for the length of the one before it.
+    fn zl_entry(element: &LpElem) -> Vec<u8> {
+        let number = match element {
+            LpElem::Int(number) => *number,
+            LpElem::Str(text) => {
+                let length = text.len();
+                let mut entry = match length {
+                    0..=0x3F => vec![length as u8],
+                    0x40..=0x3FFF => vec![0x40 | (length >> 8) as u8, length as u8],
+                    _ => [&[0x80], &(length as u32).to_be_bytes()[..]].concat(),
+                };
+                entry.extend_from_slice(text);
+                return entry;
+            }
+        };
+        let (kind, size) = match number {
+            0..=12 => (0xF1 + number as u8, 0),
+            -0x80..=0x7F => (0xFE, 1),
+            -0x8000..=0x7FFF => (0xC0, 2),
+            -0x0080_0000..=0x007F_FFFF => (0xF0, 3),
+            -0x8000_0000..=0x7FFF_FFFF => (0xD0, 4),
+            _ => (0xE0, 8),
+        };
+        [&[kind], &number.to_le_bytes()[..size]].concat()
+    }
+
+    /// The ziplist with these elements.
+    fn zl_build(elements: &[LpElem]) -> Vec<u8> {
+        let (mut entries, mut last, mut length) = (Vec::new(), 0, 0);
+        for element in elements {
+            last = entries.len();
+            if length < 254 {
+                entries.push(length as u8);
+            } else {
+                entries.push(0xFE);
+                entries.extend_from_slice(&(length as u32).to_le_bytes());
+            }
+            entries.extend_from_slice(&zl_entry(element));
+            length = entries.len() - last;
+        }
+        let count = u16::try_from(elements.len()).unwrap_or(u16::MAX);
+        let total = (10 + entries.len() + 1) as u32;
+        let last = (10 + last) as u32;
+        [
+            &total.to_le_bytes()[..],
+            &last.to_le_bytes(),
+            &count.to_le_bytes(),
+            &entries,
+            &[LP_EOF],
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_ziplist_has_elements_of_every_size() {
+        let lengths = [0, 1, 63, 64, 251, 252, 253, 16_383, 16_384, 70_000];
+        // Where a number needs more bytes than the one before it.
+        let limits = [0, 12, 0x7F, 0x7FFF, 0x007F_FFFF, 0x7FFF_FFFF, i64::MAX];
+        let numbers = limits
+            .iter()
+            .flat_map(|&n| [n, n.wrapping_add(1), -n, -n - 1]);
+        let mut elements = Vec::new();
+        for (length, number) in lengths.into_iter().cycle().zip(numbers) {
+            elements.extend([LpElem::Int(number), text(length)]);
+        }
+        assert_eq!(ziplist_iter(&zl_build(&elements)), Ok(elements));
+        assert_eq!(ziplist_iter(&zl_build(&[])), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_ziplist_can_have_more_elements_than_it_says() {
+        for count in [65_534, 65_535, 65_536, 100_000] {
+            let elements: Vec<_> = (0..count).map(|n| LpElem::Int(n % 13)).collect();
+            let list = zl_build(&elements);
+            assert!(ziplist_iter(&list) == Ok(elements), "{count}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_ziplist_is_refused() {
+        let elements = [
+            text(3),
+            LpElem::Int(7),
+            text(0),
+            text(260),
+            text(70),
+            text(1),
+        ];
+        for good in [zl_build(&elements), zl_build(&[])] {
+            is_refused_with_any_damage(&good);
+        }
+    }
+
+    fn is_refused_with_any_damage(good: &[u8]) {
+        for at in 0..good.len() {
+            // It ends too early, also with a header that says so.
+            let mut short = good[..at].to_vec();
+            assert_eq!(
+                ziplist_iter(&short),
+                Err(RestoreParseError::BadData),
+                "{at}"
+            );
+            if let Some(total) = short.first_chunk_mut() {
+                *total = (at as u32).to_le_bytes();
+                assert_eq!(
+                    ziplist_iter(&short),
+                    Err(RestoreParseError::BadData),
+                    "{at}"
+                );
+            }
+            for byte in 0..=u8::MAX {
+                let mut bytes = good.to_vec();
+                bytes[at] = byte;
+                // If it still is a ziplist, then one with another text or number.
+                if let Ok(elements) = ziplist_iter(&bytes) {
+                    assert_eq!(zl_build(&elements), bytes, "byte {at} is {byte}");
+                }
+            }
+        }
+        // Something comes after the end.
+        let mut long = [good, &[LP_EOF]].concat();
+        let total = long.len() as u32;
+        long[..4].copy_from_slice(&total.to_le_bytes());
+        assert_eq!(ziplist_iter(&long), Err(RestoreParseError::BadData));
     }
 
     // ---- Intset test builder + goldens. ----

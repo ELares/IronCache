@@ -376,6 +376,8 @@ these three:
   `CLUSTER INFO`.
 - `SHUTDOWN NOW`, `CLIENT UNBLOCK`, `CLIENT REPLY`, `CLIENT GETREDIR`, `CLIENT HELP`,
   `CLIENT LIST TYPE`.
+- `RESTORE` takes what Redis before 7.0 `DUMP`s for a list, a small hash or a small sorted set. These
+  are ziplists, and used to be bad data.
 - ACL rules for the subcommands of `ACL`, `COMMAND`, `HOTKEYS`, `LATENCY`, `MEMORY`, `OBJECT`,
   `PUBSUB` and `SLOWLOG`, like `+slowlog|get` (#367). So a user can be allowed to read everything
   that the console shows, and to change nothing.
