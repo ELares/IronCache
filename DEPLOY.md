@@ -1009,6 +1009,10 @@ a time, so its memory gets free a little later.
 The command answers when the nodes have agreed on what moves, and not when it is there. It can be sent again at any time:
 slots that are on their way count for the node that gets them.
 
+All nodes that `CLUSTER NODES` shows get their share, also one that is down at the moment. Slots that are to go there stay
+where they are until it is back. If it does not come back, `CLUSTER FORGET <id>` calls these moves off, and another
+`CLUSTER REBALANCE APPLY` divides the slots among the nodes that are left.
+
 `CLUSTER MIGRATESLOTS SLOTSRANGE <first> <last> [<first> <last> ...] NODE <dest-id>` moves the slots that you name, as in
 Valkey 9. More `SLOTSRANGE ... NODE ...` for other nodes can follow in the same command. Any node can get it, whoever has the
 slots now (in Valkey, that must be the one that has them). **To take a node out**, give all of its slots to the others in this
@@ -1019,7 +1023,8 @@ fourth node that got its slots with `REBALANCE APPLY`:
 CLUSTER MIGRATESLOTS SLOTSRANGE 0 1364 NODE <a> SLOTSRANGE 5461 6825 NODE <b> SLOTSRANGE 10922 12287 NODE <c>
 ```
 
-`CLUSTER CANCELSLOTMIGRATIONS` calls off all moves of slots that are about to leave the node that gets the command.
+`CLUSTER CANCELSLOTMIGRATIONS` calls off all moves of slots that are about to leave the node that gets the command. If some
+of them have arrived at their new node just before that, it is too late for these, and the reply is an error that names them.
 
 `CLUSTER SETSLOT <slot> MIGRATING <dest-id>` moves a single slot in the same way. Any node can get this
 command, and it answers at once. `CLUSTER SETSLOT <slot> NODE <dest-id>` does the same, but answers when the

@@ -2055,19 +2055,38 @@ impl SlotMap {
         Ok(())
     }
 
-    /// UN-assign `slots`: clear their owner so that NOBODY owns them (the [`ConfigCmd::UnassignSlots`]
-    /// apply; the committed-log analog of `CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS`). So a node
-    /// that owned one of them loses it (`owns()` goes false) and a node that did not is unaffected. Unlike
-    /// [`SlotMap::del_slots`] (the Redis-client mutator, which ERRORS if a slot is already unassigned),
-    /// this is UNCONDITIONAL and IDEMPOTENT: clearing an already-unassigned slot is a no-op, so
-    /// re-applying a committed entry yields the identical map. Always succeeds (no node-id lookup, no
-    /// precondition).
+    /// Nobody has these slots any more, whoever had them (`CLUSTER DELSLOTS` and `DELSLOTSRANGE` in a cluster whose nodes
+    /// decide together). Unlike with [`del_slots`](Self::del_slots), it is no error if nobody had one of them anyway: the
+    /// client may have sent the command twice.
     pub fn clear_slot_owners(&self, slots: &[u16]) {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
+        self.release(&mut table, slots);
+    }
+
+    /// The node `node_id` gives up these slots (`CLUSTER FLUSHSLOTS` in a cluster whose nodes decide together). One that it
+    /// does not have (any more) stays where it is.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotMutError::UnknownNode`] if `node_id` is not in the node table.
+    pub fn release_slots(&self, node_id: &str, slots: &[u16]) -> Result<(), SlotMutError> {
+        let mut table = self.table.lock().expect("slot-map node lock poisoned");
+        let node = table.find(node_id)?;
+        let is_its = |slot: &u16| {
+            let owner = self.owner[*slot as usize].load(Ordering::Acquire);
+            owner != UNASSIGNED && table.is_same(owner as usize, node)
+        };
+        let slots: Vec<u16> = slots.iter().copied().filter(is_its).collect();
+        self.release(&mut table, &slots);
+        Ok(())
+    }
+
+    /// Nobody has these slots any more, and they do not move anywhere. For whoever holds the lock.
+    fn release(&self, table: &mut NodeTable, slots: &[u16]) {
         for &slot in slots {
             self.store_owner(slot as usize, UNASSIGNED, &[]);
         }
-        self.end_moves(&mut table, slots);
+        self.end_moves(table, slots);
     }
 
     /// Whether [`set_primary`](Self::set_primary) with these two nodes would work.
@@ -2221,13 +2240,8 @@ impl SlotMap {
         Ok(())
     }
 
-    /// `CLUSTER FLUSHSLOTS`: release every slot THIS node owns (set them UNASSIGNED). Slots owned
-    /// by OTHER nodes are untouched. Always succeeds.
-    ///
-    /// DOCUMENTED DIVERGENCE from Redis 7.4: Redis errors `DB must be empty to perform CLUSTER
-    /// FLUSHSLOTS.` when the DB is non-empty. IronCache has no per-slot / per-DB key-count index
-    /// yet (the same gap COUNTKEYSINSLOT documents), so it cannot test DB-emptiness and always
-    /// succeeds. The emptiness gate lands with the cross-shard slot index in a later slice.
+    /// `CLUSTER FLUSHSLOTS`, without Raft: this node gives up all slots that it has. With Raft, all nodes have to hear of that:
+    /// see [`release_slots`](Self::release_slots).
     pub fn flush_slots(&self) {
         let _guard = self.table.lock().expect("slot-map node lock poisoned");
         let me = self.self_idx.load(Ordering::Acquire);

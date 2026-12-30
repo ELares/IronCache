@@ -22,7 +22,6 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::split;
 use ironcache_server::{ConnState, LeaderHint, ProposeOutcome, RaftHandle, Request, Value};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -38,9 +37,9 @@ use std::time::Duration;
 ///   * `SETSLOT <slot> NODE <id>`    -> `AddSlots { node: id, slots }` if nobody has the slot. Otherwise
 ///     `MoveSlots` to that node, and the reply comes when it has arrived
 ///   * `SETSLOT <slot> MIGRATING <id>` / `IMPORTING <id>` -> `MoveSlots`
-///   * `SETSLOT <slot> STABLE`       -> `KeepSlots { slots }`
+///   * `SETSLOT <slot> STABLE`       -> `KeepSlots { slots }`. If the slot has arrived a moment before that, the reply says so
 ///   * `MIGRATESLOTS`                -> one `MoveSlots` for all of them, whichever nodes get some
-///   * `CANCELSLOTMIGRATIONS`        -> `KeepSlots { slots }` for all that are about to leave this node
+///   * `CANCELSLOTMIGRATIONS`        -> the same for all that are about to leave this node
 ///   * `REBALANCE APPLY`             -> one `MoveSlots` for all that have to move
 ///   * `MEET <ip> <port> [bus]`      -> `AddNode { id, host, port }`, and the node becomes a member. If the cluster
 ///     knows it at another address, `SetAddress`
@@ -48,8 +47,7 @@ use std::time::Duration;
 ///   * `RECOVER`                     -> no `ConfigCmd`: this node is the only member from now on
 ///   * `SET-CONFIG-EPOCH <epoch>`    -> `SetConfigEpoch(epoch)`
 ///   * `DELSLOTS` / `DELSLOTSRANGE`  -> `UnassignSlots { slots }` (the parsed / range-expanded list)
-///   * `FLUSHSLOTS`                  -> `UnassignSlots { slots }` (every slot THIS node owns in the
-///     committed map; Redis FLUSHSLOTS clears the node's own slots)
+///   * `FLUSHSLOTS`                  -> `ReleaseSlots { node: self_id, slots }` with every slot that this node has
 ///   * `REPLICATE`                   -> `SetPrimary { node, primary }`
 ///   * `FAILOVER [FORCE]`            -> `FailOver { from: the primary, to: self_id }`
 ///
@@ -82,6 +80,10 @@ pub(crate) async fn try_raft_cluster_mutator(
         (b"SETSLOT", [slot, action, node]) if ascii_upper(action) == b"NODE" => {
             bring_slot(ctx, raft, slot, node).await
         }
+        (b"SETSLOT", [slot, action]) if ascii_upper(action) == b"STABLE" => {
+            keep_slot(ctx, raft, slot).await
+        }
+        (b"CANCELSLOTMIGRATIONS", []) => keep_all(ctx, raft).await,
         (sub, args) => match build(ctx, inbox, home, sub, args).await? {
             Ok(cmds) => commit(ctx, raft, introducing_this_node(ctx, cmds)).await,
             // A validation error (bad slot / node id): nothing is proposed.
@@ -145,17 +147,14 @@ async fn build(
         (b"REPLICATE", [primary]) => build_replicate(ctx, inbox, home, primary).await,
         (b"REPLICATE", [node, slots @ ..]) => build_replicate_for(ctx, node, slots),
         (b"FAILOVER", how) => build_failover(ctx, how).await,
-        // DELSLOTS / DELSLOTSRANGE UN-assign the parsed / range-expanded slots (the inverse of
-        // ADDSLOTS / ADDSLOTSRANGE; the SAME slot-parse helpers). FLUSHSLOTS UN-assigns every slot
-        // THIS node owns in the committed map. Each commits an `UnassignSlots` ConfigCmd, so the
-        // slots become owned by nobody on every node (cluster_slots_assigned drops by that many).
+        // Whoever has them.
         (b"DELSLOTS", slots) => parse_slot_list(slots).map(build_unassign),
         (b"DELSLOTSRANGE", ranges) => {
             parse_slot_ranges(ranges, "cluster|delslotsrange").map(build_unassign)
         }
-        (b"FLUSHSLOTS", []) => Ok(build_flushslots(ctx)),
+        // Only those of this node.
+        (b"FLUSHSLOTS", []) => build_flushslots(ctx),
         (b"MIGRATESLOTS", moves) => parse_slot_moves(moves).map(build_migrate),
-        (b"CANCELSLOTMIGRATIONS", []) => build_cancel(ctx),
         // The DRYRUN / default form only shows the plan, which the home dispatch does.
         (b"REBALANCE", [mode]) if ascii_upper(mode) == b"APPLY" => build_rebalance_apply(ctx),
         // Any other subcommand (the introspection set, BUMPEPOCH, HELP, ...) is NOT a
@@ -410,39 +409,29 @@ pub(crate) async fn build_failover(
     }])
 }
 
-/// Build the `UnassignSlots { slots }` ConfigCmd for raft-mode `CLUSTER DELSLOTS` / `DELSLOTSRANGE`
-/// (the inverse of [`build_self_assign`]). UN-assign needs no
-/// `AddNode` prefix (it references no node) and clears the slots on EVERY node (the committed map is
-/// shared), so a single `UnassignSlots` entry is the whole proposal.
+/// `CLUSTER DELSLOTS` / `DELSLOTSRANGE`: nobody has these slots any more, whichever node had them.
 fn build_unassign(slots: Vec<u16>) -> Vec<ConfigCmd> {
     vec![ConfigCmd::UnassignSlots { slots }]
 }
 
-/// Build the `UnassignSlots { slots }` ConfigCmd for raft-mode `CLUSTER FLUSHSLOTS` (Redis clears
-/// the node's OWN slots). The slot set is every slot THIS
-/// node currently owns in the committed map (read via `owns()`), so the proposal UN-assigns exactly
-/// the running node's slots; an empty set (the node owns nothing) is a valid, degenerate batch.
+/// `CLUSTER FLUSHSLOTS`: this node gives up all slots that it has. If one of them has gone to another node by the time the nodes
+/// apply this, it stays there.
 ///
-/// DOCUMENTED DIVERGENCE (same as the static `cluster_flushslots`): Redis errors `DB must be empty
-/// to perform CLUSTER FLUSHSLOTS.` when the keyspace is non-empty; this one proposes
-/// unconditionally.
-pub(crate) fn build_flushslots(ctx: &ServerContext) -> Vec<ConfigCmd> {
-    // The committed map is always installed as ctx.cluster in raft-mode (the caller established
-    // cluster_mode == Raft); collect the slots this node owns. If, defensively, no map is present,
-    // there are no owned slots to clear, so the batch is empty (a harmless no-op proposal).
-    build_unassign(match ctx.cluster.as_deref() {
-        Some(map) => (0..ironcache_protocol::CLUSTER_SLOTS)
-            .filter(|&s| map.owns(s))
-            .collect(),
-        None => Vec::new(),
-    })
+/// In Redis, the node must be empty. Here it may have keys: they stay there, but clients can't reach them any more.
+pub(crate) fn build_flushslots(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
+    let map = slot_map(ctx)?;
+    let slots = (0..ironcache_protocol::CLUSTER_SLOTS).filter(|&slot| map.owns(slot));
+    Ok(vec![ConfigCmd::ReleaseSlots {
+        node: self_node_endpoint(ctx).0,
+        slots: slots.collect(),
+    }])
 }
 
 /// `CLUSTER SETSLOT <slot> ...`:
 /// - `MIGRATING <dest>`: the slot is about to move to that node, from the one that has it.
 /// - `IMPORTING <src>`: it is about to move from that node to this one. If it is known already where it goes, it goes on
 ///   doing that.
-/// - `STABLE`: it stays where it is.
+/// - `STABLE`: see [`keep_slot`].
 /// - `NODE <id>`: see [`bring_slot`].
 ///
 /// In Redis, the first two are notes of one node each, and somebody has to tell both nodes. Here all nodes hear of
@@ -470,7 +459,6 @@ fn build_setslot(
             };
             Ok(move_slot(slot, Some(id(src)), to))
         }
-        (b"STABLE", []) => Ok(ConfigCmd::KeepSlots { slots: vec![slot] }),
         _ => Err(setslot_error()),
     }
 }
@@ -543,14 +531,63 @@ fn build_migrate(moves: Vec<(Vec<u16>, String)>) -> Vec<ConfigCmd> {
     }]
 }
 
+/// `CLUSTER SETSLOT <slot> STABLE`: the slot stays where it is, if it was about to move.
+async fn keep_slot(ctx: &ServerContext, raft: &RaftHandle, slot: &[u8]) -> Result<(), ErrorReply> {
+    let slot = parse_slot_strict(slot)?;
+    let to = slot_map(ctx)?.destination_of(slot);
+    keep(ctx, raft, vec![(slot, to)]).await
+}
+
 /// `CLUSTER CANCELSLOTMIGRATIONS`, as in Valkey 9: all slots that are about to leave this node stay here after all.
-fn build_cancel(ctx: &ServerContext) -> Result<Vec<ConfigCmd>, ErrorReply> {
-    let departures = slot_map(ctx)?.departures().into_values();
-    let slots: Vec<u16> = departures.flat_map(BTreeMap::into_keys).collect();
-    if slots.is_empty() {
+async fn keep_all(ctx: &ServerContext, raft: &RaftHandle) -> Result<(), ErrorReply> {
+    let mut moves = Vec::new();
+    for (to, slots) in slot_map(ctx)?.departures() {
+        moves.extend(slots.into_keys().map(|slot| (slot, Some(to.clone()))));
+    }
+    if moves.is_empty() {
         return Err(ErrorReply::err("No migrations ongoing"));
     }
-    Ok(vec![ConfigCmd::KeepSlots { slots }])
+    moves.sort_unstable();
+    keep(ctx, raft, moves).await
+}
+
+/// These slots stay where they are, as soon as the nodes have agreed on that. Each comes with the id of the node that it is
+/// about to move to, as far as this one knows. If it has arrived there a moment before, it is too late, and the reply says so.
+async fn keep(
+    ctx: &ServerContext,
+    raft: &RaftHandle,
+    moves: Vec<(u16, Option<Box<str>>)>,
+) -> Result<(), ErrorReply> {
+    let slots = moves.iter().map(|&(slot, _)| slot).collect();
+    commit(ctx, raft, vec![ConfigCmd::KeepSlots { slots }]).await?;
+    let map = slot_map(ctx)?;
+    let all = moves.len();
+    let has_arrived = |&(slot, ref to): &(u16, Option<Box<str>>)| {
+        let to = to.as_deref();
+        to.is_some_and(|to| has_slot(map, to, slot)).then_some(slot)
+    };
+    let have_arrived: Vec<u16> = moves.iter().filter_map(has_arrived).collect();
+    if have_arrived.is_empty() {
+        return Ok(());
+    }
+    let mut why = format!(
+        "Too late for slots that have just moved: {}",
+        as_ranges(&have_arrived)
+    );
+    if have_arrived.len() < all {
+        why.push_str(". The others stay where they are");
+    }
+    Err(ErrorReply::err(why))
+}
+
+/// These slots, which are in order, as `CLUSTER NODES` writes them: `0-9 11`.
+fn as_ranges(slots: &[u16]) -> String {
+    let runs = slots.chunk_by(|slot, next| slot + 1 == *next);
+    let runs = runs.map(|run| match run {
+        [first, .., last] => format!("{first}-{last}"),
+        one => one.iter().map(u16::to_string).collect(),
+    });
+    runs.collect::<Vec<_>>().join(" ")
 }
 
 /// `CLUSTER REBALANCE APPLY` (#371): all slots that have to move so that they are divided evenly are about to do so from now on

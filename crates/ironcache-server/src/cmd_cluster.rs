@@ -365,12 +365,9 @@ pub fn setslot_error() -> ErrorReply {
     ErrorReply::err("Invalid CLUSTER SETSLOT action or number of arguments. Try CLUSTER HELP")
 }
 
-/// `CLUSTER FLUSHSLOTS` -> release every slot THIS node owns.
+/// `CLUSTER FLUSHSLOTS`, without Raft: this node gives up all slots that it has.
 ///
-/// DOCUMENTED DIVERGENCE from Redis 7.4: Redis errors `DB must be empty to perform CLUSTER
-/// FLUSHSLOTS.` when the keyspace is non-empty. IronCache has no per-slot / per-DB key-count index
-/// yet (the same gap COUNTKEYSINSLOT documents), so it cannot test DB-emptiness and always returns
-/// `+OK`. The emptiness gate lands with the cross-shard slot index in a later slice.
+/// In Redis, the node must be empty. Here it may have keys: they stay there, but clients can't reach them any more.
 fn cluster_flushslots(ctx: &ServerContext) -> Value {
     let map = match cluster_map(ctx, "FLUSHSLOTS") {
         Ok(m) => m,

@@ -205,17 +205,11 @@ impl ConfigSm {
             ConfigCmd::AddSlots { node, slots } => self.map.add_slots_to(node, slots),
             ConfigCmd::AssignSlots { node, slots } => self.map.give_slots(slots, node),
             ConfigCmd::UnassignSlots { slots } => {
-                // The inverse of AddSlots (the committed analog of CLUSTER DELSLOTS /
-                // DELSLOTSRANGE / FLUSHSLOTS): clear each slot's owner so it is owned by NOBODY.
-                // `clear_slot_owners` sets owner[slot]=UNASSIGNED and mine[slot]=false in LOCKSTEP
-                // (the same invariant set_slot_node keeps), so a node that owned the slot loses it
-                // (owns() -> false) and a node that did not is unaffected. NODE-RELATIVE is
-                // automatic: every node clears the SAME slots from the shared committed map, so no
-                // node id is carried. IDEMPOTENT: clearing an already-unassigned slot is a no-op,
-                // so re-applying a committed entry yields the identical map.
                 self.map.clear_slot_owners(slots);
                 Ok(())
             }
+            // Without effect for slots that somebody else has by now.
+            ConfigCmd::ReleaseSlots { node, slots } => self.map.release_slots(node, slots),
             ConfigCmd::SetPrimary { node, primary } => self.map.set_primary(node, primary),
             ConfigCmd::FailOver { from, to, run, .. } => {
                 // The fence against two owners is exactly this apply: slots change hands in a failover ONLY
@@ -381,6 +375,7 @@ fn has_real_slots(cmd: &ConfigCmd) -> bool {
     match cmd {
         ConfigCmd::AddSlots { slots, .. }
         | ConfigCmd::UnassignSlots { slots }
+        | ConfigCmd::ReleaseSlots { slots, .. }
         | ConfigCmd::KeepSlots { slots }
         | ConfigCmd::HandOverSlots { slots, .. }
         | ConfigCmd::AssignReplica { slots, .. }
@@ -843,7 +838,10 @@ mod tests {
             set_primary(ID2, ID1),
             move_slots(&[4], Some(ID1), ID0),
             move_slots(&[1, 2], None, ID1),
-            ConfigCmd::UnassignSlots { slots: vec![2] },
+            ConfigCmd::ReleaseSlots {
+                node: ID0.to_owned(),
+                slots: vec![2, 3],
+            },
             // Another node copies one of its slots, so it has to say this first.
             serves(ID0, 1),
         ];
@@ -901,6 +899,10 @@ mod tests {
             ConfigCmd::UnassignSlots {
                 slots: vec![slot, u16::MAX],
             },
+            ConfigCmd::ReleaseSlots {
+                node: ID0.to_owned(),
+                slots: vec![0, slot],
+            },
             assign(ID1, &[slot]),
             ConfigCmd::SetSlotOwner {
                 slot,
@@ -917,7 +919,7 @@ mod tests {
         ];
         apply_all(&mut sm, 3, &commands);
         // They only count, like every entry.
-        assert_eq!(map.current_epoch(), 11);
+        assert_eq!(map.current_epoch(), 12);
         assert!(map.serialize_committed()[8..] == before[8..]);
     }
 
@@ -1161,6 +1163,10 @@ mod tests {
             slot,
             node: id(node),
         };
+        let release = |node| ConfigCmd::ReleaseSlots {
+            node: id(node),
+            slots: vec![9],
+        };
         let hand_over = |run| ConfigCmd::HandOverSlots {
             slots: vec![7],
             from: id(ID0),
@@ -1201,6 +1207,8 @@ mod tests {
             // Somebody else has done the same a moment before.
             (fail_over_in(ID0, Some(5), ID2), Ok(())),
             (unassign, Ok(())),
+            (release(ID1), Ok(())),
+            (release("x"), Err(Why::UnknownNode(id("x")))),
             (set_address(ID1, 8001), Ok(())),
             (set_address("x", 8001), Err(Why::UnknownNode(id("x")))),
             // From the logs of older versions.
@@ -1238,11 +1246,7 @@ mod tests {
 
             // Only a node that has to go says something else than the others: it does not forget itself.
             sm.apply(&config_entry(index + 1, remove.clone()));
-            let gone = if me == ID1 {
-                Err(Why::ForgetSelf)
-            } else {
-                Ok(())
-            };
+            let gone = (me != ID1).then_some(()).ok_or(Why::ForgetSelf);
             assert_eq!(outcomes.of(index + 1), Some(gone));
             // A command that no node of this version proposes, and an entry that is not about the slots.
             sm.apply(&config_entry(index + 2, add_slots(ID0, &[CLUSTER_SLOTS])));
