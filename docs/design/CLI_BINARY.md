@@ -31,10 +31,12 @@ into one, following Dragonfly's single self-contained binary
 
 ### Zero-config boot
 
-`ironcache server` with no arguments binds the default port, derives a memory
-ceiling from host RAM with eviction on (ADR-0007), and serves, so install to
-first `GET` is under the Simple-gate bound (ADR-0017). A config file is optional,
-matching Redis [redis-no-config-file-default]; flags and the file are #85.
+`ironcache server` with no arguments binds the default port and serves, so install to
+first `GET` is under the Simple-gate bound (ADR-0017). If it may only use so much memory,
+because it is in a container or in a systemd unit with `MemoryMax=`, it keeps to 70% of
+that and evicts keys (ADR-0007). Otherwise there is no limit until somebody sets
+`maxmemory`. A config file is optional, matching Redis [redis-no-config-file-default];
+flags and the file are #85.
 
 ### Static binary
 
@@ -62,8 +64,8 @@ is #84).
 ## Acceptance and test hooks
 
 - `ironcache server` with no config boots and serves `GET`/`SET`/`PING` within
-  the install-to-first-GET bound (ADR-0017), with eviction + ceiling on
-  (ADR-0007).
+  the install-to-first-GET bound (ADR-0017), and evicts keys before it has used up
+  the memory that its container or unit may have (ADR-0007).
 - One static musl binary per arch, kernel-only at runtime, reproducible
   (byte-identical rebuild) with an embedded SBOM (#84).
 - Each subcommand has a `--help` snapshot test; the `redis-cli` alias forwards to

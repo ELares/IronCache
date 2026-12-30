@@ -108,8 +108,10 @@ It also resolves the RESET semantics #15 left open.
 - The end of the pause is one number for the whole node. Each connection looks at it right
   before each command runs, and nothing can come between the two. When the reply to `CLIENT
   PAUSE` comes, the writes that had passed this point before are done, on all shards. So no
-  client changes anything after it, which failover and live upgrades build on. Keys still
-  expire, and are evicted if there is a memory limit. (Redis puts off both.)
+  client changes anything after it, which failover and live upgrades build on.
+- No key is evicted during a pause, as in Redis. Nobody looks for keys whose time is up,
+  either. A command that still runs may remove some of these (in Redis it does not), but no
+  client could see them any more.
 - A second pause can only add to one that is in force: the later end counts, and `WRITE`
   does not let through what `ALL` holds up.
 - While a client is held up it gets the replies to its earlier commands, and messages if it
