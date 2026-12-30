@@ -379,8 +379,8 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     live.store(true, std::sync::atomic::Ordering::SeqCst);
     handles.opening.has_started();
 
-    // THE SIGNAL LOOP. Only a stop ends it (#139): `wait_for_signal` has then already armed the second-signal
-    // force-exit watcher. A SIGUSR1 (#638) starts a new process that takes over; this one ends as
+    // THE SIGNAL LOOP. Only a stop ends it (#139): from then on `wait_for_signal` has a SIGINT end the process
+    // at once. A SIGUSR1 (#638) starts a new process that takes over; this one ends as
     // soon as that has happened, so `run` only comes back if it has not. A SIGHUP (#563) rotates a soon-to-expire
     // cert after the operator has replaced the configured cert/key files: no restart, no dropped connections.
     let persist = handles.persist.as_ref();

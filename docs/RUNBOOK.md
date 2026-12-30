@@ -482,9 +482,11 @@ indexed below with the file that emits them. Message text is verbatim.
   `shutdown_save_timeout_secs`.
 - ERROR `ironcache: SHUTDOWN: could not save; staying up` (field `error`) -- the client got
   the same error. The server goes on; `SHUTDOWN NOSAVE` ends it without saving.
-- WARN `ironcache: second stop signal -> forcing immediate exit` -- a second SIGTERM/SIGINT
-  during a stop ended the process at once. With `unsaved=true` the save was not done, and
-  the exit code is 1.
+- INFO `ironcache: SIGTERM while the server is stopping already; only SIGINT ends it at once`
+  -- somebody else has stopped the server, too. The save goes on.
+- WARN `ironcache: SIGINT while the server is stopping -> forcing immediate exit` -- a Ctrl-C
+  (SIGINT) during a stop ended the process at once. With `unsaved=true` the save was not done,
+  and the exit code is 1.
 
 ### Live upgrade (`crates/ironcache/src/live_upgrade/`)
 - ERROR `ironcache: no live upgrade, this process goes on as before` (field `why`) -- somebody has sent SIGUSR1,
@@ -756,8 +758,9 @@ the pod. Background: SIGTERM/SIGINT drive an ordered stop (stop admitting, refus
 complete in-flight, drain connections, save) -- see `docs/design/SHUTDOWN.md`. #543 fixed a
 hang in this path.
 1. In the log, find the last shutdown line: `ironcache: shutting down` then either
-   `... -> exit 0` (clean), `STOPPED WITHOUT SAVING`, or the `second stop signal -> forcing
-   immediate exit` WARN. Nothing after `shutting down` means that the supervisor killed it.
+   `... -> exit 0` (clean), `STOPPED WITHOUT SAVING`, or the `SIGINT while the server is
+   stopping -> forcing immediate exit` WARN. Nothing after `shutting down` means that the
+   supervisor killed it.
 2. A primary with replicas gives its place to one of them first. If the log says `a replica can not have the place of this
    node yet`, it has tried that for up to `shutdown_failover_timeout_secs` (default 10). `SHUTDOWN NOW` does not try it.
 3. Otherwise a slow stop is almost always the SAVE that every stop makes if a `data_dir` is
@@ -766,8 +769,8 @@ hang in this path.
    supervisor grants: Kubernetes `terminationGracePeriodSeconds` (which also has to cover the
    preStop sleep), systemd `TimeoutStopSec`, `docker stop -t`. Or stop with `SHUTDOWN NOSAVE`
    when you do not need the snapshot.
-4. If you must stop NOW, a second SIGTERM/SIGINT ends the process at once (the WARN above),
-   with exit code 1 if that cut off the save.
+4. If you must stop NOW, a SIGINT during the stop (`kill -INT`, Ctrl-C) ends the process at once
+   (the WARN above), with exit code 1 if that cut off the save. Another SIGTERM changes nothing.
 5. `STOPPED WITHOUT SAVING` -> its `reason` says why; for a write error see
    [Full-disk SAVE failure](#full-disk-save-failure).
 

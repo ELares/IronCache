@@ -16,7 +16,7 @@ use crate::persist::PersistState;
 /// What a signal asks the server to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalOutcome {
-    /// SIGINT or SIGTERM: stop. A second one ends the process at once.
+    /// SIGINT or SIGTERM: stop. A SIGINT after that ends the process at once.
     Shutdown,
     /// SIGUSR1: start a process that takes over ([`crate::live_upgrade`]). If that does not work the server just
     /// goes on.
@@ -141,9 +141,9 @@ impl Signals {
     }
 }
 
-/// Block the main thread until a signal arrives that the server has to do something about. If that is a stop, a second
-/// signal ends the process at once from then on (SHUTDOWN.md), with a non-zero code if the save of `persist` is not
-/// done. The signal handler itself does not end anything, as in Redis [redis-sigterm-sigint-graceful-shutdown].
+/// Block the main thread until a signal arrives that the server has to do something about. If that is a stop, a SIGINT
+/// ends the process at once from then on (SHUTDOWN.md), with a non-zero code if the save of `persist` is not done. The
+/// signal handler itself does not end anything, as in Redis [redis-sigterm-sigint-graceful-shutdown].
 ///
 /// Without `signals` this is a stop.
 #[must_use]
@@ -157,14 +157,17 @@ pub fn wait_for_signal(
         let persist = persist.cloned();
         let _ = std::thread::Builder::new()
             .name("ironcache-force-stop".to_string())
-            .spawn(move || exit_on_the_next_signal(persist.as_deref()));
+            .spawn(move || exit_on_an_interrupt(persist.as_deref()));
     }
     outcome
 }
 
-/// Wait for another SIGINT or SIGTERM, and then end the process. This has a thread and a runtime of its own, since
-/// the main thread waits for the shards meanwhile.
-fn exit_on_the_next_signal(persist: Option<&PersistState>) {
+/// The server is stopping. Wait for a SIGINT, and then end the process at once: whoever presses Ctrl-C now insists.
+/// Another SIGTERM changes nothing. It comes from somebody who does not know that there has been one already, or from a
+/// wrapper that passes it on, and must not cost the data.
+///
+/// This has a thread and a runtime of its own, since the main thread waits for the shards meanwhile.
+fn exit_on_an_interrupt(persist: Option<&PersistState>) {
     let Ok(rt) = Builder::new_current_thread().enable_all().build() else {
         return;
     };
@@ -175,14 +178,19 @@ fn exit_on_the_next_signal(persist: Option<&PersistState>) {
         ) else {
             return;
         };
-        tokio::select! {
-            _ = interrupt.recv() => {}
-            _ = terminate.recv() => {}
+        loop {
+            tokio::select! {
+                _ = interrupt.recv() => break,
+                _ = terminate.recv() => {}
+            }
+            tracing::info!(
+                "ironcache: SIGTERM while the server is stopping already; only SIGINT ends it at once"
+            );
         }
         let unsaved = persist.is_some_and(|persist| !persist.final_save.is_saved());
         tracing::warn!(
             unsaved,
-            "ironcache: second stop signal -> forcing immediate exit"
+            "ironcache: SIGINT while the server is stopping -> forcing immediate exit"
         );
         std::process::exit(i32::from(unsaved));
     });
