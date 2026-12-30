@@ -341,6 +341,7 @@ fn send_datagram(socket: &OsStr, message: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_upgrade::is_prepared;
     use crate::live_upgrade::wire::introduction;
     use crate::test_support::context_of;
     use ironcache_config::{ClusterMode, Config};
@@ -418,6 +419,9 @@ mod tests {
         };
         assert!(why(Config::default(), Some(&program)).contains("handoff_socket is not set"));
         assert!(why(with_socket(), None).contains("cannot be found"));
+        // `ironcache upgrade` hears whether it is worth trying.
+        assert!(!is_prepared(&Config::default()));
+        assert!(is_prepared(&with_socket()));
         for (cluster_mode, name) in [
             (ClusterMode::ShardOwners, "shard-owners"),
             (ClusterMode::Raft, "raft"),
@@ -427,6 +431,7 @@ mod tests {
                 cluster_mode,
                 ..with_socket()
             };
+            assert!(!is_prepared(&config));
             let why = why(config, Some(&program));
             assert!(why.contains(name), "{why}");
         }

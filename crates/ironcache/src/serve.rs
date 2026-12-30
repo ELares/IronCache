@@ -854,6 +854,7 @@ pub fn run_server_observed(
             run_id,
             cluster_enabled: config.cluster_enabled,
             replication_protocol: ironcache_repl::wire::VERSION,
+            live_upgrade_enabled: live_upgrade::is_prepared(config),
         },
         // The boot-resolved static slot map (None unless cluster mode + a topology). Shared
         // by Arc-clone into every shard's context (immutable after boot in static mode; the

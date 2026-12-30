@@ -54,6 +54,12 @@ fn settings(ctx: &ServerContext) -> Vec<wire::Setting> {
     .to_vec()
 }
 
+/// Whether somebody has prepared a server with this configuration for live upgrades, and they are possible.
+#[must_use]
+pub fn is_prepared(config: &Config) -> bool {
+    config.handoff_socket.is_some() && obstacle(config).is_none()
+}
+
 /// Why a server with this configuration cannot be upgraded live, whatever the new process is.
 fn obstacle(config: &Config) -> Option<&'static str> {
     if config.cluster_mode == ClusterMode::ShardOwners {

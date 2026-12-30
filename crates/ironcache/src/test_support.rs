@@ -95,6 +95,7 @@ pub(crate) fn context_of(boot: Config) -> ironcache_server::dispatch::ServerCont
             run_id: NO_ID,
             cluster_enabled: boot.cluster_enabled,
             replication_protocol: 1,
+            live_upgrade_enabled: false,
         },
         cluster: None,
         raft: None,

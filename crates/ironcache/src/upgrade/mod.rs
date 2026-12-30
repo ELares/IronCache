@@ -80,6 +80,8 @@ pub struct UpgradeArgs {
     pub allow_same: bool,
     /// Do not hold up the writes. What the old server still acknowledges after its SAVE is lost then.
     pub no_freeze: bool,
+    /// Restart the server even if it is prepared for live upgrades.
+    pub restart: bool,
 }
 
 /// Why there is no new version. In every case but the last two that are about the new one ([`Self::HealthGate`],
@@ -137,9 +139,35 @@ pub enum UpgradeError {
         /// What is there.
         reason: String,
     },
+    /// It is another server that would say whether the new version is ready.
+    #[error(
+        "the server at {address} is process {process_id}, but the /readyz at {readyz_addr} is that \
+         of process {other}. --readyz-addr has to be the `--metrics-addr` in the unit's ExecStart. \
+         Nothing was changed"
+    )]
+    OtherReadyz {
+        /// Where the server serves its clients.
+        address: String,
+        /// The number of its process.
+        process_id: u32,
+        /// `--readyz-addr`.
+        readyz_addr: String,
+        /// The number of the process there.
+        other: u32,
+    },
     /// The server does not say who it is, so nobody could say whether the new version runs.
     #[error("the running server does not answer `INFO`. Nothing was changed: {0}")]
     NoInfo(AskError),
+    /// Whoever has prepared a server for live upgrades does not want it to stop for one.
+    #[error(
+        "the server at {address} has a handoff_socket, so it can be upgraded without a restart, but \
+         not by this command. \"Live upgrade\" in docs/UPGRADE.md says how. If a restart is all \
+         right, add --restart. Nothing was changed"
+    )]
+    Live {
+        /// Where the server serves its clients.
+        address: String,
+    },
     /// To restart this unit would not restart the server, but do something else that nobody wants.
     #[error(
         "the server at {address} does not belong to the unit {unit}. --unit has to be the one that \
@@ -300,7 +328,7 @@ fn run_with_verifier<V: Verifier>(
     let deps = UpgradeDeps {
         source: LocalFile::new(args.binary.clone()),
         verifier,
-        service: SystemdManager::default(),
+        service: SystemdManager::new(args.save_timeout),
         probe: LoopbackProbe,
         saver: LoopbackSaver,
         pauser: LoopbackPauser,
@@ -514,13 +542,26 @@ fn look_at_the_server<P: HealthProbe, M: ServiceManager>(
         addr: args.readyz_addr.clone(),
         reason: e.to_string(),
     };
-    probe.preflight(&args.readyz_addr).map_err(no_readyz)?;
+    let answers = probe.preflight(&args.readyz_addr).map_err(no_readyz)?;
     let runs = probe.who_runs(&args.server).map_err(UpgradeError::NoInfo)?;
     let (unit, process_id) = (args.unit.clone(), runs.process_id());
+    let address = args.server.address.clone();
+    if let Some(other) = answers.filter(|other| *other != process_id) {
+        let readyz_addr = args.readyz_addr.clone();
+        return Err(UpgradeError::OtherReadyz {
+            address,
+            process_id,
+            readyz_addr,
+            other,
+        });
+    }
+    if runs.is_prepared_for_live_upgrades() && !args.restart {
+        return Err(UpgradeError::Live { address });
+    }
     match service.has_process(&unit, process_id) {
         Ok(true) => Ok(runs),
         Ok(false) => Err(UpgradeError::OtherUnit {
-            address: args.server.address.clone(),
+            address,
             process_id,
             unit,
         }),
@@ -943,6 +984,7 @@ mod tests {
                 yes: false,
                 allow_same: false,
                 no_freeze: false,
+                restart: false,
             };
             change(&mut args);
             let deps = UpgradeDeps {
@@ -1038,9 +1080,15 @@ mod tests {
     }
 
     impl HealthProbe for &Machine {
-        fn preflight(&self, readyz_addr: &str) -> Result<(), health::ProbeError> {
+        fn preflight(&self, readyz_addr: &str) -> Result<Option<u32>, health::ProbeError> {
             assert_eq!(readyz_addr, "127.0.0.1:1");
-            self.may("readyz").map_err(health::ProbeError)
+            self.may("readyz").map_err(health::ProbeError)?;
+            let number = self.process.borrow().as_ref().map(|(number, _)| *number);
+            Ok(if self.may("its own readyz").is_ok() {
+                number
+            } else {
+                Some(7)
+            })
         }
 
         fn who_runs(&self, _: &Server) -> Result<Running, AskError> {
@@ -1267,6 +1315,10 @@ mod tests {
         for (fails, why) in [
             ("checksum", "could not check"),
             ("readyz", "there is no /readyz at 127.0.0.1:1"),
+            (
+                "its own readyz",
+                "127.0.0.1:1 is process 1, but the /readyz at 127.0.0.1:1 is that of process 7. ",
+            ),
             ("info", "does not answer `INFO`"),
             (
                 "systemctl",

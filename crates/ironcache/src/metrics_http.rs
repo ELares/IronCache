@@ -67,6 +67,10 @@ const MAX_CONCURRENT_CONNS: usize = 128;
 /// version, so it has to stay as it is.
 pub const LOADING: &str = "load-on-boot incomplete";
 
+/// Every answer has the number of this process in this header, the `process_id` of `INFO`. `ironcache upgrade` sees by it
+/// whether it has been given the address of the right server.
+pub const PROCESS_ID: &str = "X-IronCache-Process-Id";
+
 /// The shared state the metrics HTTP handler reads at scrape time. Cloned (`Arc` inside) into the
 /// accept loop and each connection task. Every field is a cheap, lock-free read; the heavy
 /// `RaftHandle`/`PersistState` are the same handles the serve layer already shares by `Arc`.
@@ -431,13 +435,15 @@ impl MetricsState {
     }
 }
 
-/// Build a complete HTTP/1.1 response: status line, `Content-Type`, `Content-Length`,
+/// Build a complete HTTP/1.1 response: status line, `Content-Type`, `Content-Length`, [`PROCESS_ID`],
 /// `Connection: close` (we serve one request per connection), and the body.
 fn http_response(code: u16, reason: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(body.len() + 128);
+    let mut out = Vec::with_capacity(body.len() + 192);
     let header = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+         {PROCESS_ID}: {}\r\nConnection: close\r\n\r\n",
+        body.len(),
+        std::process::id()
     );
     out.extend_from_slice(header.as_bytes());
     out.extend_from_slice(body);
@@ -721,6 +727,15 @@ mod tests {
         });
         let answer = answer.expect("the port is free, so the endpoint should be there");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    #[test]
+    fn the_upgrade_command_hears_which_process_it_is() {
+        use crate::upgrade::health::{HealthProbe as _, LoopbackProbe};
+        let addr = format!("127.0.0.1:{}", ironcache_runtime::test_ports::free_port());
+        spawn_metrics_server(&addr, test_state().0).unwrap();
+        let process = LoopbackProbe.preflight(&addr).unwrap();
+        assert_eq!(process, Some(std::process::id()));
     }
 
     #[test]

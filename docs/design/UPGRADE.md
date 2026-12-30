@@ -126,6 +126,11 @@ rejected. The new process must, within a bounded `--health-timeout`:
    comes back up.
 3. Say that it is ready (`/readyz`), which it only does when it has loaded its data.
 
+The two answers come from two ports, and both addresses are typed in by the operator. So every
+answer of the metrics endpoint says which process it comes from (`X-IronCache-Process-Id`), and
+that has to be the `process_id` in `INFO`. If the old server says it, too, a wrong
+`--readyz-addr` is found before anything has changed.
+
 Accepting connections on an empty cache is not a successful upgrade, and `/readyz` does not
 tell: a server that finds nothing in its `data_dir` is ready at once. After a start, `INFO`
 has the time of the snapshot that was loaded (`rdb_last_save_time`). It has to be the one
@@ -194,7 +199,8 @@ A rollback does not touch the `data_dir`. The old version loads what is there: t
 restart, or one that the new version has written since.
 
 This takes as long as saving and loading take. A live upgrade (LIVE_UPGRADE.md) has no such gap, but the
-command does not use it yet.
+command does not use it yet. So it leaves a server alone that is prepared for one (`live_upgrade_enabled` in
+`INFO`), unless the operator says that a restart is all right (`--restart`).
 
 ## Open questions
 

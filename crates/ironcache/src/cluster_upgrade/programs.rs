@@ -8,7 +8,8 @@ use super::inventory::Target;
 /// The program that gives a node the new version. It must end with 0 only when the node runs with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Installer {
-    /// `ssh <ssh_target> ironcache upgrade <upgrade_source> --yes`.
+    /// `ssh <ssh_target> ironcache upgrade <upgrade_source> --yes`. A connection that is dead ends after a minute, and does
+    /// not hold up the upgrade for ever.
     Ssh,
     /// The words of a command. In each of them `{id}`, `{source}` and `{target}` stand for the `id`, the
     /// `upgrade_source` and the `ssh_target` of the node.
@@ -27,7 +28,9 @@ impl Installer {
     fn words(&self, node: &Target) -> Vec<String> {
         match self {
             Self::Ssh => {
-                let words = ["ssh", &node.ssh_target, "ironcache", "upgrade"].into_iter();
+                let ssh = ["ssh", "-o", "ServerAliveInterval=15"].into_iter();
+                let ssh = ssh.chain(["-o", "ServerAliveCountMax=4", &node.ssh_target]);
+                let words = ssh.chain(["ironcache", "upgrade"]);
                 let words = words.chain(node.upgrade_source.split_whitespace());
                 words.chain(["--yes"]).map(str::to_owned).collect()
             }
@@ -77,7 +80,8 @@ mod tests {
         let words = |installer: &Installer| installer.words(&node()).join("|");
         assert_eq!(
             words(&Installer::Ssh),
-            "ssh|deploy@host|ironcache|upgrade|--to|v2|--yes"
+            "ssh|-o|ServerAliveInterval=15|-o|ServerAliveCountMax=4|deploy@host|ironcache|upgrade|\
+             --to|v2|--yes"
         );
         let command = "run  --wait {id} {source} x-{id}-{target}\n";
         assert_eq!(

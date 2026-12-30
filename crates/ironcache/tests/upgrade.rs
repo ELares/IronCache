@@ -18,7 +18,10 @@ use ironcache::upgrade::{
 use ironcache_runtime::tls_for;
 use std::cell::{Cell, RefCell};
 use std::fs::{File, Permissions};
+use std::io::Write as _;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,6 +220,7 @@ impl Service {
             yes: false,
             allow_same: false,
             no_freeze: false,
+            restart: false,
         };
         change(&mut args);
         let deps = UpgradeDeps {
@@ -455,6 +459,50 @@ fn the_unit_of_another_server_is_left_alone() {
     assert_eq!(service.process_id(), process);
     assert_eq!(service.version_of("ironcache"), "1.0.0");
     service.is_as_before();
+}
+
+/// If somebody has prepared a server for live upgrades, they do not want it to stop for one.
+#[test]
+fn a_server_that_can_be_upgraded_live_is_not_restarted_unasked() {
+    let service = Service::new("live");
+    let new = service.write_version("new", "0.1.0", true);
+    let config = File::options()
+        .append(true)
+        .open(service.dir.join("config.toml"));
+    let socket = service.dir.join("socket");
+    writeln!(config.unwrap(), "handoff_socket = '{}'", socket.display()).unwrap();
+    service.stop();
+    service.start();
+    service.until_ready();
+    let process = service.process_id();
+    let refused = service.upgrade(&new, |args| args.yes = true).unwrap_err();
+    assert!(matches!(refused, UpgradeError::Live { .. }), "{refused}");
+    assert_eq!(service.process_id(), process);
+    assert_eq!(service.version_of("ironcache"), "1.0.0");
+    service.is_as_before();
+
+    let upgraded = service.upgrade(&new, |args| args.restart = true).unwrap();
+    assert_eq!(upgraded.installed_version, "0.1.0");
+    assert_ne!(service.process_id(), process);
+    service.is_as_before();
+}
+
+/// The terminal may be gone when the command has something to say. It goes on, and only the exit code tells how it has ended.
+#[test]
+fn nobody_has_to_read_what_the_command_says() {
+    let (ours, nobody_reads) = UnixStream::pair().unwrap();
+    drop(ours);
+    let missing = "/nowhere/ironcache-1.0.0-linux-amd64-musl.tar.gz";
+    let ended = Command::new(PROGRAM)
+        .args(["upgrade", "--binary", missing])
+        .args(["--sha256sums", "/nowhere/SHA256SUMS"])
+        .stdout(OwnedFd::from(nobody_reads))
+        .output()
+        .unwrap();
+    let error = String::from_utf8(ended.stderr).unwrap();
+    assert_eq!(ended.status.code(), Some(1), "{error}");
+    let why = "Error: unpacking the release archive";
+    assert!(error.starts_with(why), "{error}");
 }
 
 #[test]
