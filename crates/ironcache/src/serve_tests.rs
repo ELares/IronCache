@@ -1111,7 +1111,7 @@ async fn save_as_a_shard(
         crc: 0,
     };
     let _ = reply.send(ShardReply {
-        value: encode_save_reply(&SaveReply::Base(entry)),
+        value: encode_save_reply(&SaveReply::Base(entry), 0),
         deltas: ironcache_observe::CounterDeltas::default(),
     });
 }

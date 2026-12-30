@@ -662,10 +662,11 @@ repo (`deploy/ironcache.example.toml`, compose, Helm, raw k8s) all configure
 ungraceful crash of a single node; tighten the interval for a smaller RPO at the
 cost of more I/O.
 
-A graceful shutdown (SIGTERM, SIGINT, `SHUTDOWN`) performs a final save. From its
-start the node refuses writes with `-LOADING`, so whatever was acknowledged is in the
-snapshot. The save may take `shutdown_save_timeout_secs` (default 45). If it fails or
-takes longer, the process logs `STOPPED WITHOUT SAVING` and exits with code 1. In a cluster,
+A graceful shutdown (SIGTERM, SIGINT, `SHUTDOWN`) performs a final save, unless nothing
+has changed since the last one. Before that the node begins to refuse writes with
+`-LOADING`, so whatever was acknowledged is in the snapshot. The save may take
+`shutdown_save_timeout_secs` (default 45). If it fails or takes longer, the process logs
+`STOPPED WITHOUT SAVING` and exits with code 1. In a cluster,
 a primary with replicas first gives its place to one of them, so nobody has to wait and
 nothing is lost while it is away. For that it has `shutdown_failover_timeout_secs`
 (default 10), but mostly it takes some milliseconds. The

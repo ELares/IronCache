@@ -121,6 +121,16 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
 - Save-on-exit is not a new persistence mechanism. When the resolved save decision is "save", the stop
   sequence writes the same snapshot as a `SAVE` (PERSISTENCE.md), without a `fork()`, and waits until
   the files are on the disk before it reports success.
+- If nothing has changed since the last save, that one is just as good, and there is no other. So whoever saves
+  right before the stop, as `ironcache upgrade` does, does not wait for the same files twice. This is decided when all
+  writes are over, and three things have to be the same as after that save:
+  - the number of changes: every shard counts its own (REPLICATION.md), and a save notes how many there were when it froze
+    the tables. A key that goes because its time is up does not count, since no start loads it;
+  - what the snapshot says how far the node is (PERSISTENCE.md, "Every save has its own files");
+  - the files: the content of the manifest, and the inode, the length and the time of each file that it names. So a stop
+    saves again if somebody has deleted or replaced one.
+
+  Only a save of this process counts, not the snapshot with which it has started.
 - If that fails, the stop reports it with a non-zero exit code (below) rather than exiting 0 over an
   unwritten snapshot, so an orchestrator does not record a clean stop that lost data.
 
@@ -166,8 +176,8 @@ shard 0 may still be busy with a slow command when they have nothing left to do.
 
 - On a default (ephemeral, no save point) deployment, a bare `SHUTDOWN` exits
   without writing any artifact, and `SHUTDOWN SAVE` is an error; with a `data_dir`
-  both write a snapshot, with or without a save interval, and `SHUTDOWN NOSAVE` never
-  does [redis-shutdown-save-nosave-default].
+  both write a snapshot, with or without a save interval, unless the last one has
+  everything already, and `SHUTDOWN NOSAVE` never does [redis-shutdown-save-nosave-default].
 - SIGTERM and SIGINT each drive the full graceful sequence (not an in-handler
   exit), and resolve the same save default as a bare `SHUTDOWN`. During a stop, another
   SIGTERM changes nothing, and a SIGINT ends the process at once

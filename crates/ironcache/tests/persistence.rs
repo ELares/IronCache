@@ -1325,6 +1325,168 @@ async fn stopping_the_shards_saves_without_a_save_command() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// What the disk has already is not saved again when the server stops. Everything else is, whatever has changed. (Every save
+/// has files of its own.)
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_only_saves_what_is_not_saved_yet() {
+    // `a` and `b` are on different shards.
+    const DATA: [&str; 9] = [
+        "SET a old",
+        "SET b old",
+        "SET volatile v EX 1000",
+        "RPUSH list 1 2 3",
+        "SADD set 1 2 3",
+        "ZADD zset 1 one",
+        "HSET hash field old",
+        "PFADD hll 1 2 3",
+        "SETRANGE long 100000 x",
+    ];
+    // What a client does after a save, whether the stop has to save that, and a question about it after the next start.
+    let cases = [
+        ("PING", false, "GET a", "$3\r\nold\r\n"),
+        ("GET a", false, "GET a", "$3\r\nold\r\n"),
+        ("HGETALL hash", false, "GET b", "$3\r\nold\r\n"),
+        ("DEL nothing", false, "DBSIZE", ":9\r\n"),
+        ("EXPIRE nothing 10", false, "DBSIZE", ":9\r\n"),
+        ("SET a new", true, "GET a", "$3\r\nnew\r\n"),
+        ("SET b new", true, "GET b", "$3\r\nnew\r\n"),
+        ("SET new v", true, "DBSIZE", ":10\r\n"),
+        ("DEL a", true, "EXISTS a", ":0\r\n"),
+        ("GETDEL b", true, "EXISTS b", ":0\r\n"),
+        ("APPEND a er", true, "GET a", "$5\r\nolder\r\n"),
+        (
+            "SETRANGE long 100000 y",
+            true,
+            "GETRANGE long 100000 -1",
+            "$1\r\ny\r\n",
+        ),
+        ("SETBIT long 0 1", true, "GETBIT long 0", ":1\r\n"),
+        ("PFADD hll 4", true, "PFCOUNT hll", ":4\r\n"),
+        ("PERSIST volatile", true, "TTL volatile", ":-1\r\n"),
+        (
+            "EXPIREAT a 9999999999",
+            true,
+            "EXPIRETIME a",
+            ":9999999999\r\n",
+        ),
+        (
+            "GETEX a EXAT 9999999999",
+            true,
+            "EXPIRETIME a",
+            ":9999999999\r\n",
+        ),
+        ("LPOP list", true, "LLEN list", ":2\r\n"),
+        ("LSET list 0 x", true, "LINDEX list 0", "$1\r\nx\r\n"),
+        ("SREM set 1", true, "SCARD set", ":2\r\n"),
+        ("ZINCRBY zset 1 one", true, "ZSCORE zset one", "$1\r\n2\r\n"),
+        (
+            "HSET hash field new",
+            true,
+            "HGET hash field",
+            "$3\r\nnew\r\n",
+        ),
+        ("HINCRBY hash number 1", true, "HLEN hash", ":2\r\n"),
+        ("RENAME a b", true, "DBSIZE", ":8\r\n"),
+        ("COPY a copy", true, "GET copy", "$3\r\nold\r\n"),
+        ("MOVE a 1", true, "DBSIZE", ":8\r\n"),
+        ("SWAPDB 0 1", true, "DBSIZE", ":0\r\n"),
+        ("FLUSHDB", true, "DBSIZE", ":0\r\n"),
+        ("FLUSHALL", true, "DBSIZE", ":0\r\n"),
+    ];
+    for (command, has_to_save, question, answer) in cases {
+        let words = |command: &'static str| command.split(' ').collect::<Vec<_>>();
+        let dir = temp_data_dir("stop-again");
+        let port = free_port();
+        let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+        let mut c = connect_retry(port).await;
+        for write in DATA {
+            let reply = cmd(&mut c, &words(write)).await;
+            assert!(!reply.starts_with(b"-"), "{write}: {reply:?}");
+        }
+        assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+        let saved = files_in(&dir);
+        let reply = cmd(&mut c, &words(command)).await;
+        assert!(!reply.starts_with(b"-"), "{command}: {reply:?}");
+        drop(c);
+        server.shutdown_and_join().unwrap();
+        assert_eq!(files_in(&dir) != saved, has_to_save, "{command}");
+
+        let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+        let mut c = connect_retry(port).await;
+        let reply = cmd(&mut c, &words(question)).await;
+        assert_eq!(String::from_utf8(reply).unwrap(), answer, "{command}");
+        drop(c);
+        server.shutdown_and_join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A key whose time is up is in the last snapshot. But no start loads it, so this is no reason for another one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_does_not_save_because_keys_have_expired() {
+    let dir = temp_data_dir("stop-expired");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    set(&mut c, "stays", "v").await;
+    for i in 0..20 {
+        let reply = cmd(&mut c, &["SET", &format!("goes:{i}"), "v", "PX", "300"]).await;
+        assert_eq!(reply, b"+OK\r\n");
+    }
+    assert_eq!(cmd1(&mut c, "SAVE").await, b"+OK\r\n");
+    let saved = files_in(&dir);
+    while cmd1(&mut c, "DBSIZE").await != b":1\r\n" {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    assert_eq!(files_in(&dir), saved);
+
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    assert_eq!(cmd1(&mut c, "DBSIZE").await, b":1\r\n");
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A save has what was there when it began. What clients write while it goes on is left for the stop.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stop_saves_what_was_written_during_the_last_save() {
+    let dir = temp_data_dir("stop-during");
+    let port = free_port();
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    // Something for both shards to write, so that it takes a while.
+    for key in ["long:a", "long:b", "long:c", "long:d"] {
+        let reply = cmd_line(&mut c, &["SETRANGE", key, "50000000", "x"]).await;
+        assert_eq!(reply, b":50000001\r\n");
+    }
+    assert!(cmd1(&mut c, "BGSAVE").await.starts_with(b"+"));
+    let mut written = 0;
+    while info_field(&mut c, "rdb_bgsave_in_progress").await == "1" {
+        written += 1;
+        for counter in ["a", "b"] {
+            let reply = cmd(&mut c, &["INCR", counter]).await;
+            assert_eq!(reply, format!(":{written}\r\n").into_bytes());
+        }
+    }
+    assert!(written > 1, "the save was too quick");
+    let saved = files_in(&dir);
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    assert_ne!(files_in(&dir), saved);
+
+    let server = run_persist_server_for_test(port, 2, dir.clone(), 0, 0);
+    let mut c = connect_retry(port).await;
+    for counter in ["a", "b"] {
+        assert_eq!(get_raw(&mut c, counter).await, bulk(&written.to_string()));
+    }
+    drop(c);
+    server.shutdown_and_join().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The names of the files in `dir`, sorted.
 fn files_in(dir: &std::path::Path) -> Vec<String> {
     let entries = std::fs::read_dir(dir).unwrap();
