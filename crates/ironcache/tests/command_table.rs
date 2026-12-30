@@ -54,7 +54,9 @@ fn there_is_an_answer_to_everything_in_the_tables() {
             // Some of them end the connection, or change what it may do.
             let mut client = Client::connect(port).await;
             let reply = client.ask(request).await;
-            assert!(!reply.starts_with("-ERR unknown "), "{request}: {reply}");
+            for unknown in ["-ERR unknown command", "-ERR unknown subcommand"] {
+                assert!(!reply.starts_with(unknown), "{request}: {reply}");
+            }
         }
         server.shutdown_and_join().unwrap();
         cluster.shutdown_and_join().unwrap();

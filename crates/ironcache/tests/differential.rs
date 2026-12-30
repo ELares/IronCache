@@ -726,6 +726,91 @@ fn corpus() -> Vec<Step> {
         ask(wrong);
     }
 
+    // ----- TIMES TO LIVE -----
+    // Options that make sense, and others. After each command both servers say what is there, and whether it
+    // has a time to live. (There is no `PX 9223372036854775807`: Redis adds that up without a look whether it
+    // fits.)
+    let mut ask = |command: &str| {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        v.push(s(&words, Exact));
+    };
+    for options in [
+        "",
+        "EX 100",
+        "EX 0",
+        "EX -1",
+        "PX -1",
+        "EXAT 1",
+        "EXAT 0",
+        "PXAT 99999999999999",
+        "EX x",
+        "PX 1e3",
+        "EX",
+        "EX 9223372036854776",
+        "EX 100 EX 200",
+        "EX x EX 100",
+        "EX 100 EX x",
+        "EX 100 PX 100",
+        "EX 0 NO",
+        "KEEPTTL",
+        "KEEPTTL KEEPTTL",
+        "KEEPTTL EX 100",
+        "EX 100 KEEPTTL",
+        "PERSIST",
+        "PERSIST PERSIST",
+        "PERSIST EX x",
+        "NX",
+        "NX NX",
+        "XX EX 100 XX",
+        "NX XX",
+        "GET GET",
+        "XX GET EX 0",
+    ] {
+        for key in ["ttl:s", "ttl:l", "ttl:none"] {
+            for start in [format!("GETEX {key}"), format!("SET {key} new")] {
+                ask("DEL ttl:s ttl:l ttl:none");
+                ask("SET ttl:s text EX 1000");
+                ask("RPUSH ttl:l a");
+                ask(&format!("{start} {options}"));
+                ask(&format!("TYPE {key}"));
+                ask(&format!("PERSIST {key}"));
+            }
+        }
+    }
+    ask("HSET ttl:h f 1");
+    for key in ["ttl:s", "ttl:h", "ttl:none"] {
+        for command in ["EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT"] {
+            for arguments in [
+                "x",
+                "x NO",
+                "x NX XX",
+                "x GT LT",
+                "x NX",
+                "9223372036854775807 NO",
+                "99999999999 GT GT",
+                "99999999999 NX NX",
+            ] {
+                ask(&format!("{command} {key} {arguments}"));
+                ask(&format!("PERSIST {key}"));
+            }
+        }
+        for (command, arguments) in [
+            ("HEXPIRE", "x FIELDS 1 f"),
+            ("HPEXPIRE", "-1 FIELDS 1 f"),
+            ("HEXPIREAT", "99999999999 FIELDS 1 f"),
+            ("HPEXPIREAT", "100 FIELDS 0 f"),
+            ("HPEXPIREAT", "100 NO 1 f"),
+            ("HTTL", "FIELDS 0 f"),
+            ("HPTTL", "FIELDS 2 f"),
+            ("HEXPIRETIME", "NO 1 f"),
+            ("HPEXPIRETIME", "FIELDS x f"),
+            ("HPERSIST", "FIELDS 2 f"),
+            ("HPERSIST", "NO 1 f"),
+        ] {
+            ask(&format!("{command} {key} {arguments}"));
+        }
+    }
+
     // ----- BITMAPS -----
     v.push(s(&["SETBIT", "bit:1", "7", "1"], Exact));
     v.push(s(&["GETBIT", "bit:1", "7"], Exact));

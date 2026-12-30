@@ -146,33 +146,48 @@ fn wrong_arguments_get_the_errors_of_redis() {
     let greater = "-ERR Parameter `numFields` should be greater than 0";
     let matching = "-ERR The `numfields` parameter must match the number of arguments";
     let negative = "-ERR invalid expire time, must be >= 0";
+    let no_number = "-ERR value is not an integer or out of range";
+    let too_short = "-ERR wrong number of arguments for 'hgetex' command";
+    let hsetex_arity = "-ERR wrong number of arguments for 'hsetex' command";
+    let hsetex_number = "-ERR invalid number of fields";
+    let hsetex_condition = "-ERR Only one of FXX or FNX arguments can be specified";
+    let hsetex_time = "-ERR Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified";
     for (command, error) in [
         ("HEXPIRE h 10 NOPE 1 a", position),
         ("HEXPIRE h 10 NX XX FIELDS 1 a", position),
         ("HTTL h NOPE 1 a", position),
         ("HPERSIST h NOPE 1 a", position),
-        ("HGETEX h EX 10 a", position),
-        ("HSETEX h FNX KEEPTTL a 1", position),
+        ("HGETEX h EX 10 a", too_short),
+        ("HGETEX h EX 10 a 1 b", position),
+        ("HSETEX h FNX KEEPTTL a 1", "-ERR unknown argument: a"),
         ("HEXPIRE h 10 FIELDS 0 a", greater),
         ("HPEXPIREAT h 10 FIELDS x a", greater),
         ("HTTL h FIELDS 0 a", positive),
         ("HPERSIST h FIELDS -1 a", positive),
         ("HGETDEL h FIELDS x a", positive),
-        ("HGETEX h EX 10 FIELDS", positive),
-        ("HSETEX h EX 10 FIELDS 0", positive),
+        ("HGETEX h EX 10 FIELDS", too_short),
+        ("HGETEX h EX 10 FIELDS 0 a", positive),
+        ("HSETEX h EX 10 FIELDS 0", hsetex_arity),
+        ("HSETEX h FNX FIELDS x a", hsetex_arity),
+        ("HSETEX h FIELDS 0 a 1", hsetex_number),
+        ("HSETEX h FIELDS x a 1", hsetex_number),
         ("HEXPIRE h 10 FIELDS 2 a", matching),
         ("HEXPIRE h 10 FIELDS 1 a b", matching),
         ("HTTL h FIELDS 9223372036854775807 a", matching),
-        ("HSETEX h FIELDS 2 a 1", matching),
-        ("HSETEX h FIELDS 9223372036854775807 a 1", matching),
+        ("HSETEX h FIELDS 2 a 1", hsetex_arity),
+        ("HSETEX h FIELDS 1 a 1 b", hsetex_arity),
+        ("HSETEX h FIELDS 2147483647 a 1", hsetex_arity),
+        ("HSETEX h FIELDS 9223372036854775807 a 1", hsetex_number),
+        ("HSETEX h FNX FNX FIELDS 1 a 1", hsetex_condition),
+        ("HSETEX h FNX EX 10 FXX FIELDS 1 a 1", hsetex_condition),
+        ("HSETEX h EX 10 EX 10 FIELDS 1 a 1", hsetex_time),
+        ("HSETEX h KEEPTTL PX 10 FIELDS 1 a 1", hsetex_time),
+        ("HSETEX h EX x KEEPTTL FIELDS 1 a 1", no_number),
         ("HEXPIRE h -1 FIELDS 1 a", negative),
         ("HPEXPIREAT h -1 FIELDS 1 a", negative),
         ("HGETEX h EX -1 FIELDS 1 a", negative),
         ("HSETEX h PXAT -1 FIELDS 1 a 1", negative),
-        (
-            "HEXPIRE h x FIELDS 1 a",
-            "-ERR value is not an integer or out of range",
-        ),
+        ("HEXPIRE h x FIELDS 1 a", no_number),
         // One millisecond later than any deadline can be, and more than there are.
         (
             "HPEXPIREAT h 70368744177664 FIELDS 1 a",
@@ -188,6 +203,60 @@ fn wrong_arguments_get_the_errors_of_redis() {
         // Nothing has happened to the hash.
         assert_eq!(server.ask("HMGET h a b"), "[5 1]", "{command}");
         assert_eq!(server.ask("HPTTL h FIELDS 2 a b"), "[10 -1]", "{command}");
+    }
+}
+
+#[test]
+fn something_else_than_a_hash_is_an_error_whatever_the_arguments_are() {
+    for command in [
+        "HEXPIRE KEY x FIELDS 1 a",
+        "HPEXPIRE KEY -1 FIELDS 1 a",
+        "HEXPIREAT KEY 10 NO 1 a",
+        "HPEXPIREAT KEY 10 FIELDS 0 a",
+        "HTTL KEY NO 1 a",
+        "HPTTL KEY FIELDS 0 a",
+        "HEXPIRETIME KEY FIELDS 2 a",
+        "HPEXPIRETIME KEY FIELDS x a",
+        "HPERSIST KEY FIELDS 2 a",
+        "HGETDEL KEY FIELDS 0 a",
+        "HGETEX KEY EX x FIELDS 1 a",
+        "HGETEX KEY FIELDS 2 a",
+        "HGETEX KEY EX 10 FIELDS",
+    ] {
+        let mut server = Server::new();
+        assert_eq!(server.ask("SET text 1"), "OK");
+        let mut ask = |key| server.ask(&command.replace("KEY", key));
+        assert_eq!(
+            ask("text"),
+            "-WRONGTYPE Operation against a key holding the wrong kind of value",
+            "{command}"
+        );
+        // With a hash, or without a key, it is about the arguments.
+        assert!(ask("h").starts_with("-ERR "), "{command}");
+        assert_eq!(ask("h"), ask("none"), "{command}");
+    }
+    // HSETEX is the other way round.
+    let mut server = Server::new();
+    assert_eq!(server.ask("SET text 1"), "OK");
+    let error = "-ERR invalid number of fields";
+    assert_eq!(server.ask("HSETEX text FIELDS 0 a 1"), error);
+}
+
+#[test]
+fn the_options_of_hsetex_may_come_in_any_order() {
+    for (options, answer, left) in [
+        ("FNX EX 7", "1", "7"),
+        ("ex 7 fnx", "1", "7"),
+        ("KEEPTTL FNX", "1", "-1"),
+        ("PX 7000 FXX", "0", "-2"),
+        ("FXX PXAT 1", "0", "-2"),
+        ("PXAT 1 FNX", "1", "-2"),
+    ] {
+        let mut server = Server::new();
+        let command = format!("HSETEX h {options} FIELDS 2 c 1 d 2");
+        assert_eq!(server.ask(&command), answer, "{command}");
+        let expected = format!("[{left} {left}]");
+        assert_eq!(server.ask("HTTL h FIELDS 2 c d"), expected, "{command}");
     }
 }
 

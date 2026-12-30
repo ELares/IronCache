@@ -48,6 +48,7 @@ pub mod replication;
 pub mod replies;
 pub mod route;
 mod scan_options;
+mod string_options;
 pub mod subcommands;
 pub mod tracking;
 

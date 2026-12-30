@@ -20,6 +20,7 @@
 
 use crate::cmd_string::record_set;
 use crate::cmd_util::{ascii_upper, parse_i64};
+use crate::string_options::{Of, StringOptions, Ttl};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -31,8 +32,9 @@ use ironcache_storage::{
 // The EXPIRE family: EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT with NX/XX/GT/LT.
 // ---------------------------------------------------------------------------
 
-/// Which absolute-deadline basis an EXPIRE-family command uses.
-#[derive(Debug, Clone, Copy)]
+/// Which absolute-deadline basis an EXPIRE-family command uses, or one of the options `EX`, `PX`, `EXAT` and
+/// `PXAT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpireKind {
     /// EXPIRE: argument is seconds RELATIVE to `now`.
     Seconds,
@@ -42,6 +44,39 @@ pub(crate) enum ExpireKind {
     SecondsAt,
     /// PEXPIREAT: argument is an ABSOLUTE unix time in milliseconds.
     MillisAt,
+}
+
+impl ExpireKind {
+    /// The one that this option of a command stands for, if it is one of the four (in upper case).
+    pub(crate) fn of_option(option: &[u8]) -> Option<Self> {
+        match option {
+            b"EX" => Some(Self::Seconds),
+            b"PX" => Some(Self::Millis),
+            b"EXAT" => Some(Self::SecondsAt),
+            b"PXAT" => Some(Self::MillisAt),
+            _ => None,
+        }
+    }
+
+    /// The deadline that `command` gives a string together with its value, or when it reads it: SET, SETEX,
+    /// PSETEX, MSETEX and GETEX.
+    ///
+    /// For them the number has to be greater than 0, whatever it stands for. For the EXPIRE family it need not
+    /// be: there it is a deadline that has passed, so the key goes.
+    pub(crate) fn deadline(
+        self,
+        number: &[u8],
+        now: UnixMillis,
+        command: &str,
+    ) -> Result<UnixMillis, ErrorReply> {
+        let number = parse_i64(number).ok_or_else(ErrorReply::not_an_integer)?;
+        Some(number)
+            .filter(|&number| number > 0)
+            .and_then(|number| resolve_expire_at(self, number, now).ok())
+            .and_then(|at| u64::try_from(at).ok())
+            .map(UnixMillis)
+            .ok_or_else(|| ErrorReply::invalid_expire_time(command))
+    }
 }
 
 /// The Redis 7 conditional flags on an EXPIRE-family command, parsed as the RAW set
@@ -154,9 +189,7 @@ fn expire_generic<S: Store>(
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    let Some(n) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
-    };
+    // As in Redis, the options come first, and the number after them.
     let cond = match parse_expire_cond(&req.args[3..]) {
         Ok(c) => c,
         Err(ExpireCondError::NxWithOther) => {
@@ -166,6 +199,9 @@ fn expire_generic<S: Store>(
         Err(ExpireCondError::Unsupported(opt)) => {
             return Value::error(ErrorReply::expire_unsupported_option(&opt));
         }
+    };
+    let Some(n) = parse_i64(&req.args[2]) else {
+        return Value::error(ErrorReply::not_an_integer());
     };
     let Ok(deadline_ms) = resolve_expire_at(kind, n, now) else {
         return Value::error(ErrorReply::invalid_expire_time(cmd_name));
@@ -331,40 +367,18 @@ pub fn cmd_persist<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 // GETEX: read the value, optionally changing the TTL.
 // ---------------------------------------------------------------------------
 
-/// The TTL effect a GETEX option requests.
-#[derive(Debug, Clone, Copy)]
-enum GetexTtl {
-    /// No option: do NOT change the TTL (bare GETEX is a pure read, unlike SET).
-    Unchanged,
-    /// EX/PX/EXAT/PXAT resolved to a STRICTLY-FUTURE absolute deadline.
-    Set(UnixMillis),
-    /// EXAT/PXAT resolved to an absolute deadline already at or before `now`
-    /// (`deadline <= now`, the Redis `checkAlreadyExpired` command-time boundary): the
-    /// key is read (the value is returned) and then DELETED, like an EXPIREAT in the
-    /// past. Only the absolute forms reach this; a non-positive relative EX/PX is the
-    /// `invalid expire time` error instead.
-    SetPast,
-    /// PERSIST: clear any TTL.
-    Persist,
-}
-
 /// `GETEX key [EX s | PX ms | EXAT ts | PXAT tms | PERSIST]`.
 ///
-/// Returns the value (nil if absent; WRONGTYPE if non-string). Bare GETEX does NOT
-/// change the TTL. EX/PX/EXAT/PXAT set the TTL; PERSIST clears it. An invalid expire
-/// (<= 0 / overflow) is `-ERR invalid expire time in 'getex' command`; conflicting
-/// options are a syntax error. GETEX is NOT denyoom (it never grows memory).
+/// Returns the value (nil if absent; WRONGTYPE if non-string). Bare GETEX does NOT change the TTL.
+/// EX/PX/EXAT/PXAT set the TTL; PERSIST clears it. An EXAT/PXAT that has passed already returns the value and
+/// deletes the key. GETEX is NOT denyoom (it never grows memory).
 pub fn cmd_getex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("getex"));
     }
-    let ttl = match parse_getex_ttl(&req.args[2..], now) {
-        Ok(t) => t,
-        Err(GetexParseError::Syntax) => return Value::error(ErrorReply::syntax_error()),
-        Err(GetexParseError::NotInteger) => return Value::error(ErrorReply::not_an_integer()),
-        Err(GetexParseError::InvalidExpire) => {
-            return Value::error(ErrorReply::invalid_expire_time("getex"));
-        }
+    let ttl = match StringOptions::parse(Of::Getex, &req.args[2..]) {
+        Ok(options) => options.ttl,
+        Err(error) => return Value::error(error),
     };
 
     store.rmw(db, &req.args[1], now, |entry| match entry {
@@ -373,91 +387,34 @@ pub fn cmd_getex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
             keep_value(Value::error(ErrorReply::wrong_type()))
         }
         RmwEntry::Occupied(o) => {
-            let value = Value::BulkString(Some(Bytes::copy_from_slice(o.as_bytes())));
-            // A past absolute deadline (EXAT/PXAT with `deadline <= now`) returns the
-            // value and DELETES the key (Redis checkAlreadyExpired command-time
-            // boundary); every other case keeps the key and adjusts the TTL.
             let (action, expire) = match ttl {
-                GetexTtl::Unchanged => (RmwAction::Keep, ExpireWrite::Unchanged),
-                GetexTtl::Set(at) => {
-                    record(EventClass::Generic, "expire", &req.args[1], db);
-                    (RmwAction::Keep, ExpireWrite::Set(at))
-                }
-                GetexTtl::Persist => {
+                Ttl::Unsaid | Ttl::Keep => (RmwAction::Keep, ExpireWrite::Unchanged),
+                Ttl::Remove => {
                     if o.expire_at().is_some() {
                         record(EventClass::Generic, "persist", &req.args[1], db);
                     }
                     (RmwAction::Keep, ExpireWrite::Clear)
                 }
-                GetexTtl::SetPast => (RmwAction::Delete, ExpireWrite::Unchanged),
+                // As in Redis, the number only matters if there is a string that it can be about.
+                Ttl::Set(kind, number) => match kind.deadline(number, now, "getex") {
+                    Err(error) => return keep_value(Value::error(error)),
+                    // Only EXAT and PXAT can have passed (Redis `checkAlreadyExpired`: `when <= now`).
+                    Ok(at) if at <= now => (RmwAction::Delete, ExpireWrite::Unchanged),
+                    Ok(at) => {
+                        record(EventClass::Generic, "expire", &req.args[1], db);
+                        (RmwAction::Keep, ExpireWrite::Set(at))
+                    }
+                },
             };
             RmwStep {
                 action,
                 expire,
-                reply: value,
+                reply: Value::BulkString(Some(Bytes::copy_from_slice(o.as_bytes()))),
             }
         }
         // Unreachable: GETEX uses the read-only `rmw`, never `rmw_mut`.
         RmwEntry::OccupiedMut(_) => unreachable!("getex uses rmw, not rmw_mut"),
     })
-}
-
-/// Why parsing the GETEX option tail failed (the three Redis error classes, as for
-/// SET: syntax / not-an-integer / invalid-expire).
-#[derive(Debug, PartialEq, Eq)]
-enum GetexParseError {
-    Syntax,
-    NotInteger,
-    InvalidExpire,
-}
-
-/// Parse the GETEX option tail (at most one of EX/PX/EXAT/PXAT/PERSIST). Bare (empty)
-/// resolves to [`GetexTtl::Unchanged`].
-fn parse_getex_ttl(args: &[Bytes], now: UnixMillis) -> Result<GetexTtl, GetexParseError> {
-    if args.is_empty() {
-        return Ok(GetexTtl::Unchanged);
-    }
-    let opt = ascii_upper(&args[0]);
-    match opt.as_slice() {
-        b"PERSIST" => {
-            if args.len() != 1 {
-                return Err(GetexParseError::Syntax);
-            }
-            Ok(GetexTtl::Persist)
-        }
-        kw @ (b"EX" | b"PX" | b"EXAT" | b"PXAT") => {
-            // Exactly one argument after the keyword, and nothing more.
-            if args.len() != 2 {
-                return Err(GetexParseError::Syntax);
-            }
-            let n = parse_i64(&args[1]).ok_or(GetexParseError::NotInteger)?;
-            let (kind, absolute) = match kw {
-                b"EX" => (ExpireKind::Seconds, false),
-                b"PX" => (ExpireKind::Millis, false),
-                b"EXAT" => (ExpireKind::SecondsAt, true),
-                _ => (ExpireKind::MillisAt, true),
-            };
-            // A non-positive / overflowing RELATIVE expire (EX/PX) is invalid and the
-            // option is rejected outright (Redis does NOT delete the key for it). The
-            // ABSOLUTE forms (EXAT/PXAT) only reject a non-positive timestamp; an
-            // in-the-past-but-positive absolute deadline DELETES the key (handled below
-            // via SetPast, the checkAlreadyExpired command-time boundary).
-            let abs =
-                resolve_expire_at(kind, n, now).map_err(|()| GetexParseError::InvalidExpire)?;
-            if abs <= 0 {
-                return Err(GetexParseError::InvalidExpire);
-            }
-            // checkAlreadyExpired command-time boundary (`deadline <= now`): a resolved
-            // ABSOLUTE deadline at or before now expires the key on this command. EX/PX
-            // resolve against `now`, so a positive relative value is always strictly
-            // future and never hits this; only EXAT/PXAT can.
-            if absolute && abs <= now.0 as i64 {
-                return Ok(GetexTtl::SetPast);
-            }
-            Ok(GetexTtl::Set(UnixMillis(abs as u64)))
-        }
-        _ => Err(GetexParseError::Syntax),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -475,33 +432,17 @@ fn setex_generic<S: Store>(
     db: u32,
     now: UnixMillis,
     req: &Request,
-    millis: bool,
+    kind: ExpireKind,
     cmd_name: &str,
 ) -> Value {
     if req.args.len() != 4 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    let Some(n) = parse_i64(&req.args[2]) else {
-        return Value::error(ErrorReply::not_an_integer());
+    // Redis checks this before the write.
+    let expire = match kind.deadline(&req.args[2], now, cmd_name) {
+        Ok(at) => ExpireWrite::Set(at),
+        Err(error) => return Value::error(error),
     };
-    // SETEX/PSETEX require a STRICTLY positive timeout (a zero or negative timeout is
-    // an invalid expire time; nothing is written). Redis checks this before the write.
-    if n <= 0 {
-        return Value::error(ErrorReply::invalid_expire_time(cmd_name));
-    }
-    let kind = if millis {
-        ExpireKind::Millis
-    } else {
-        ExpireKind::Seconds
-    };
-    let Ok(deadline_ms) = resolve_expire_at(kind, n, now) else {
-        return Value::error(ErrorReply::invalid_expire_time(cmd_name));
-    };
-    // A positive timeout added to `now` is always positive, but guard the cast.
-    if deadline_ms <= 0 {
-        return Value::error(ErrorReply::invalid_expire_time(cmd_name));
-    }
-    let expire = ExpireWrite::Set(UnixMillis(deadline_ms as u64));
     store.upsert(db, &req.args[1], NewValue::Bytes(&req.args[3]), expire, now);
     record_set(&req.args[1], db, expire);
     Value::ok()
@@ -509,12 +450,12 @@ fn setex_generic<S: Store>(
 
 /// `SETEX key seconds value`.
 pub fn cmd_setex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    setex_generic(store, db, now, req, false, "setex")
+    setex_generic(store, db, now, req, ExpireKind::Seconds, "setex")
 }
 
 /// `PSETEX key milliseconds value`.
 pub fn cmd_psetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
-    setex_generic(store, db, now, req, true, "psetex")
+    setex_generic(store, db, now, req, ExpireKind::Millis, "psetex")
 }
 
 // ---------------------------------------------------------------------------

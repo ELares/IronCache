@@ -819,14 +819,9 @@ const NOT_A_NUMBER_OF_FIELDS: &str = "Number of fields must be a positive intege
 /// What Redis says instead in HEXPIRE, HPEXPIRE, HEXPIREAT and HPEXPIREAT.
 const NOT_A_NUMFIELDS: &str = "Parameter `numFields` should be greater than 0";
 
-/// Parse the `FIELDS numfields field [field ...]` at the end of a command, and return what comes after the
-/// number: `parts` arguments for each field. The texts are those of Redis (src/t_hash.c); `not_a_number` is
-/// the one for the number.
-fn parse_fields<'a>(
-    block: &'a [Bytes],
-    parts: usize,
-    not_a_number: &str,
-) -> Result<&'a [Bytes], ErrorReply> {
+/// Parse the `FIELDS numfields field [field ...]` at the end of a command, and return the fields. The texts are
+/// those of Redis (src/t_hash.c); `not_a_number` is the one for the number.
+fn parse_fields<'a>(block: &'a [Bytes], not_a_number: &str) -> Result<&'a [Bytes], ErrorReply> {
     if block
         .first()
         .is_none_or(|word| !word.eq_ignore_ascii_case(b"FIELDS"))
@@ -840,15 +835,25 @@ fn parse_fields<'a>(
         return Err(ErrorReply::err(not_a_number));
     };
     let fields = &block[2..];
-    let expected = usize::try_from(number)
-        .ok()
-        .and_then(|number| number.checked_mul(parts));
-    if expected != Some(fields.len()) {
+    if usize::try_from(number) != Ok(fields.len()) {
         return Err(ErrorReply::err(
             "The `numfields` parameter must match the number of arguments",
         ));
     }
     Ok(fields)
+}
+
+/// Answer a command whose arguments make no sense. Redis looks at the key before it reads them, so if there is
+/// something else than a hash, that is the error. (`HSETEX` reads its arguments first.)
+fn refuse<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    error: ErrorReply,
+) -> Value {
+    let hash = look_at(store, db, now, key, ValueRef::as_hash);
+    Value::error(hash.err().unwrap_or(error))
 }
 
 /// The deadline that a command gives its fields. Unlike the one of a key it cannot be negative.
@@ -897,7 +902,7 @@ fn hexpire_generic<S: Store>(
     }
     let deadline = match parse_deadline(&req.args[2], kind, now, cmd_name) {
         Ok(deadline) => deadline,
-        Err(error) => return Value::error(error),
+        Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
     // An OPTIONAL single condition token precedes the FIELDS block.
     let mut idx = 3;
@@ -922,9 +927,9 @@ fn hexpire_generic<S: Store>(
         // No condition: the FIELDS-block parser validates the next token.
         _ => {}
     }
-    let fields = match parse_fields(&req.args[idx..], 1, NOT_A_NUMFIELDS) {
+    let fields = match parse_fields(&req.args[idx..], NOT_A_NUMFIELDS) {
         Ok(fields) => fields,
-        Err(error) => return Value::error(error),
+        Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
     edit_hash(
         store,
@@ -1004,9 +1009,9 @@ fn httl_generic<S: Store>(
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity(cmd_name));
     }
-    let fields = match parse_fields(&req.args[2..], 1, NOT_A_NUMBER_OF_FIELDS) {
+    let fields = match parse_fields(&req.args[2..], NOT_A_NUMBER_OF_FIELDS) {
         Ok(fields) => fields,
-        Err(error) => return Value::error(error),
+        Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
     read_hash(store, db, now, &req.args[1], |hash| {
         let times = fields.iter().map(|field| {
@@ -1055,9 +1060,9 @@ pub fn cmd_hpersist<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Req
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity("hpersist"));
     }
-    let fields = match parse_fields(&req.args[2..], 1, NOT_A_NUMBER_OF_FIELDS) {
+    let fields = match parse_fields(&req.args[2..], NOT_A_NUMBER_OF_FIELDS) {
         Ok(fields) => fields,
-        Err(error) => return Value::error(error),
+        Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
     edit_hash(
         store,
@@ -1100,9 +1105,9 @@ pub fn cmd_hgetdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity("hgetdel"));
     }
-    let fields = match parse_fields(&req.args[2..], 1, NOT_A_NUMBER_OF_FIELDS) {
+    let fields = match parse_fields(&req.args[2..], NOT_A_NUMBER_OF_FIELDS) {
         Ok(fields) => fields,
-        Err(error) => return Value::error(error),
+        Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
     edit_hash(
         store,
@@ -1158,20 +1163,22 @@ impl FieldTtl {
     }
 }
 
-/// The deadline of an `EX`, `PX`, `EXAT` or `PXAT` with its time, if `args` starts with one.
-fn parse_time_option(
-    args: &[Bytes],
-    now: UnixMillis,
-    cmd_name: &str,
-) -> Result<Option<UnixMillis>, ErrorReply> {
-    let kind = match ascii_upper(&args[0]).as_slice() {
-        b"EX" => ExpireKind::Seconds,
-        b"PX" => ExpireKind::Millis,
-        b"EXAT" => ExpireKind::SecondsAt,
-        b"PXAT" => ExpireKind::MillisAt,
-        _ => return Ok(None),
+/// Parse what comes after the key of `HGETEX`, at least three words. Returns what becomes of the deadlines, and
+/// the fields.
+fn parse_hgetex(words: &[Bytes], now: UnixMillis) -> Result<(FieldTtl, &[Bytes]), ErrorReply> {
+    let option = ascii_upper(&words[0]);
+    let (ttl, block) = match ExpireKind::of_option(option.as_slice()) {
+        Some(kind) => {
+            let deadline = parse_deadline(&words[1], kind, now, "hgetex")?;
+            (FieldTtl::Set(deadline), &words[2..])
+        }
+        None if option.as_slice() == b"PERSIST" => (FieldTtl::Remove, &words[1..]),
+        None => (FieldTtl::Keep, words),
     };
-    parse_deadline(&args[1], kind, now, cmd_name).map(Some)
+    if block.len() < 2 {
+        return Err(ErrorReply::wrong_arity("hgetex"));
+    }
+    Ok((ttl, parse_fields(block, NOT_A_NUMBER_OF_FIELDS)?))
 }
 
 /// `HGETEX key [EX sec | PX ms | EXAT unix-sec | PXAT unix-ms | PERSIST] FIELDS numfields
@@ -1189,18 +1196,9 @@ pub fn cmd_hgetex<S: Store>(
     if req.args.len() < 5 {
         return Value::error(ErrorReply::wrong_arity("hgetex"));
     }
-    let options = &req.args[2..];
-    let (ttl, block) = match parse_time_option(options, now, "hgetex") {
-        Ok(Some(at)) => (FieldTtl::Set(at), &options[2..]),
-        Ok(None) if options[0].eq_ignore_ascii_case(b"PERSIST") => {
-            (FieldTtl::Remove, &options[1..])
-        }
-        Ok(None) => (FieldTtl::Keep, options),
-        Err(error) => return Value::error(error),
-    };
-    let fields = match parse_fields(block, 1, NOT_A_NUMBER_OF_FIELDS) {
-        Ok(fields) => fields,
-        Err(error) => return Value::error(error),
+    let (ttl, fields) = match parse_hgetex(&req.args[2..], now) {
+        Ok(parsed) => parsed,
+        Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
     edit_hash(
         store,
@@ -1227,6 +1225,83 @@ pub fn cmd_hgetex<S: Store>(
     )
 }
 
+/// What `HSETEX` sets, and how.
+struct FieldsToSet<'a> {
+    /// `FNX`: only if none of the fields exists.
+    fnx: bool,
+    /// `FXX`: only if all of them exist.
+    fxx: bool,
+    ttl: FieldTtl,
+    /// The fields and their values, in turn.
+    pairs: &'a [Bytes],
+}
+
+impl<'a> FieldsToSet<'a> {
+    /// Parse what comes after the key: the options, in any order, and at the end the fields. The texts are those
+    /// of Redis 8.4 (src/t_hash.c, `hsetexParseArgs`).
+    fn parse(words: &'a [Bytes], now: UnixMillis) -> Result<Self, ErrorReply> {
+        let mut words = words.iter();
+        let (mut fnx, mut fxx, mut ttl) = (false, false, None);
+        while let Some(word) = words.next() {
+            match ascii_upper(word).as_slice() {
+                b"FIELDS" => {
+                    return Ok(FieldsToSet {
+                        fnx,
+                        fxx,
+                        ttl: ttl.unwrap_or(FieldTtl::Remove),
+                        pairs: parse_pairs(words.as_slice())?,
+                    });
+                }
+                b"FNX" | b"FXX" if fnx || fxx => {
+                    return Err(ErrorReply::err(
+                        "Only one of FXX or FNX arguments can be specified",
+                    ));
+                }
+                b"FNX" => fnx = true,
+                b"FXX" => fxx = true,
+                option => {
+                    let kind = ExpireKind::of_option(option);
+                    if kind.is_none() && option != b"KEEPTTL" {
+                        let word = String::from_utf8_lossy(word);
+                        return Err(ErrorReply::err(format!("unknown argument: {word}")));
+                    }
+                    if ttl.is_some() {
+                        return Err(ErrorReply::err(
+                            "Only one of EX, PX, EXAT, PXAT or KEEPTTL arguments can be specified",
+                        ));
+                    }
+                    ttl = Some(match kind {
+                        None => FieldTtl::Keep,
+                        Some(kind) => {
+                            let time = words
+                                .next()
+                                .ok_or_else(|| ErrorReply::err("missing expire time"))?;
+                            FieldTtl::Set(parse_deadline(time, kind, now, "hsetex")?)
+                        }
+                    });
+                }
+            }
+        }
+        // Not reached: a command of six words or more has something else than options in it.
+        Err(ErrorReply::wrong_arity("hsetex"))
+    }
+}
+
+/// Parse the `numfields field value [field value ...]` of `HSETEX`, and return what comes after the number.
+fn parse_pairs(words: &[Bytes]) -> Result<&[Bytes], ErrorReply> {
+    let Some((number, pairs)) = words.split_first().filter(|(_, pairs)| pairs.len() >= 2) else {
+        return Err(ErrorReply::wrong_arity("hsetex"));
+    };
+    let number = parse_i64(number)
+        .and_then(|number| i32::try_from(number).ok())
+        .filter(|&number| number > 0)
+        .ok_or_else(|| ErrorReply::err("invalid number of fields"))?;
+    if pairs.len() % 2 != 0 || usize::try_from(number) != Ok(pairs.len() / 2) {
+        return Err(ErrorReply::wrong_arity("hsetex"));
+    }
+    Ok(pairs)
+}
+
 /// `HSETEX key [FNX|FXX] [EX sec | PX ms | EXAT unix-sec | PXAT unix-ms | KEEPTTL] FIELDS
 /// numfields field value [field value ...]` -> `1` if the fields were set, `0` if the FNX/FXX
 /// condition was not met. FNX sets only when EVERY field is absent; FXX only when EVERY field
@@ -1237,19 +1312,13 @@ pub fn cmd_hsetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() < 6 {
         return Value::error(ErrorReply::wrong_arity("hsetex"));
     }
-    // Optional FNX/FXX existence condition over the whole field set.
-    let fnx = req.args[2].eq_ignore_ascii_case(b"FNX");
-    let fxx = req.args[2].eq_ignore_ascii_case(b"FXX");
-    let options = &req.args[2 + usize::from(fnx || fxx)..];
-    let (ttl, block) = match parse_time_option(options, now, "hsetex") {
-        Ok(Some(at)) => (FieldTtl::Set(at), &options[2..]),
-        Ok(None) if options[0].eq_ignore_ascii_case(b"KEEPTTL") => (FieldTtl::Keep, &options[1..]),
-        Ok(None) => (FieldTtl::Remove, options),
-        Err(error) => return Value::error(error),
-    };
-    // The FIELDS block for HSETEX carries field-VALUE pairs (2*numfields args).
-    let pairs = match parse_fields(block, 2, NOT_A_NUMBER_OF_FIELDS) {
-        Ok(pairs) => pairs,
+    let FieldsToSet {
+        fnx,
+        fxx,
+        ttl,
+        pairs,
+    } = match FieldsToSet::parse(&req.args[2..], now) {
+        Ok(fields) => fields,
         Err(error) => return Value::error(error),
     };
     let events = ["hset", ttl.event(now)];

@@ -273,6 +273,10 @@ these three:
   the range) could stop the server. They are errors now, as in Redis. So could a `SORT` with many
   `GET`s, or one that finds the same large value again and again: what its patterns find may take
   512 MB now.
+- `GETEX` with a time to live of 0 or less (`EX 0`, `PX -1`) deleted the key. It is an error now
+  that leaves the key alone, as in Redis. `SET`, `GETEX`, `MSETEX`, `HSETEX`, the `EXPIRE` family
+  and the commands for the time to live of hash fields accept and refuse the same options as Redis,
+  with the same errors: `HSETEX` takes them in any order, for example, and an option may come again.
 - `MGET`, `HMGET`, `HGETEX`, `COMMAND INFO`, `CLIENT LIST`, and `SRANDMEMBER`, `HRANDFIELD` and
   `ZRANDMEMBER` with a negative count return an error if their reply would be longer than
   `output-buffer-limit` allows. All of it was in memory first, and then the connection was closed.

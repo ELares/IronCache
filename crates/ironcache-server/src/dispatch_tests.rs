@@ -11,6 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "client_command_tests.rs"]
 mod client_command;
+#[path = "expire_time_tests.rs"]
+mod expire_times;
 #[path = "extreme_arguments_tests.rs"]
 mod extreme_arguments;
 #[path = "hash_deadline_tests.rs"]
