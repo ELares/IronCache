@@ -3,7 +3,7 @@
 //! `PING` of a client that listens. They are here in the serve layer and not in the dispatcher, because they need
 //! what only the connection has ([`Listener`]), the table of its shard ([`ShardPubSub`]), or the other shards.
 
-use super::{ShardState, encode_into, shard_pubsub};
+use super::{ShardState, encode_into, redirect_channels, shard_pubsub};
 use crate::coordinator;
 use crate::keyspace_events::change_listeners;
 use crate::locks::LockSet;
@@ -41,16 +41,23 @@ pub(crate) async fn try_handle_pubsub(
     match cmd_upper {
         b"SUBSCRIBE" => Kind::Channels.subscribe(inbox, here, conn, listener, request, out),
         b"PSUBSCRIBE" => Kind::Patterns.subscribe(inbox, here, conn, listener, request, out),
-        b"SSUBSCRIBE" => Kind::ShardChannels.subscribe(inbox, here, conn, listener, request, out),
         b"UNSUBSCRIBE" => Kind::Channels.unsubscribe(inbox, here, conn, listener, request, out),
         b"PUNSUBSCRIBE" => Kind::Patterns.unsubscribe(inbox, here, conn, listener, request, out),
-        b"SUNSUBSCRIBE" => {
-            Kind::ShardChannels.unsubscribe(inbox, here, conn, listener, request, out);
-        }
-        // The next three ask other shards.
+        // These two ask other shards, and so does a `SPUBLISH`.
         b"PUBSUB" => handle_pubsub(ctx, conn, inbox, home, request, out).await,
         b"PUBLISH" => handle_publish(ICPUBLISH, conn, inbox, home, request, out).await,
-        b"SPUBLISH" => handle_publish(ICSPUBLISH, conn, inbox, home, request, out).await,
+        b"SSUBSCRIBE" | b"SUNSUBSCRIBE" | b"SPUBLISH" => {
+            let kind = Kind::ShardChannels;
+            if let Some(error) = redirect_channels(ctx, home, cmd_upper, request) {
+                encode_into(out, &Value::error(error), conn.proto);
+            } else if cmd_upper == b"SPUBLISH" {
+                handle_publish(ICSPUBLISH, conn, inbox, home, request, out).await;
+            } else if cmd_upper == b"SSUBSCRIBE" {
+                kind.subscribe(inbox, here, conn, listener, request, out);
+            } else {
+                kind.unsubscribe(inbox, here, conn, listener, request, out);
+            }
+        }
         b"PING" if conn.is_subscriber() && conn.proto == ProtoVersion::Resp2 => {
             // Like `cmd_ping`, but with the `["pong", <arg>]` array shape instead of `+PONG`.
             let reply = if request.args.len() <= 2 {
@@ -154,14 +161,14 @@ impl Kind {
             Kind::Patterns => "punsubscribe",
             Kind::ShardChannels => "sunsubscribe",
         };
-        let names = match &request.args[1..] {
-            [] => self.names(conn).iter().cloned().collect(),
-            names => names.to_vec(),
-        };
         change_listeners(inbox, home, |table| {
             // Some may have come while the connection was sending the ones before. After the confirmation the client does
             // not expect them, and without RESP3 it would take them for replies.
-            listener.pass_on(usize::MAX, out, usize::MAX, conn.proto);
+            listener.pass_on(usize::MAX, out, usize::MAX, conn);
+            let names = match &request.args[1..] {
+                [] => self.names(conn).iter().cloned().collect(),
+                names => names.to_vec(),
+            };
             if names.is_empty() {
                 self.confirm(word, None, conn, out);
             }
@@ -352,4 +359,251 @@ pub(crate) fn deregister_all_subscriptions(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::build_inboxes;
+    use crate::test_shard::{Client, on_a_shard, request};
+    use crate::test_support::{PRIMARY, REPLICA, one_of_two, one_of_two_with_raft};
+    use ironcache_config::{Config, RuntimeConfig};
+    use ironcache_observe::{ClientHandle, ShardCounters};
+    use ironcache_server::EXPIRE_CYCLE_INTERVAL;
+    use tokio::time::sleep;
+
+    /// The slot of `a`, and those of the other names.
+    const A: u16 = 15495;
+    const B: u16 = 3300;
+    const C: u16 = 7365;
+
+    async fn says(client: &mut Client, command: &str, words: usize) -> String {
+        client.send(command).await;
+        client.words(words).await
+    }
+
+    /// All who listen to one have to be at the same node, or they would not hear each other. The other channels can be
+    /// anywhere.
+    #[test]
+    fn a_sharded_channel_is_at_the_node_with_its_slot() {
+        const ELSEWHERE: &str = "-MOVED 3300 10.0.0.5:7005";
+        const NOWHERE: &str = "-CLUSTERDOWN Hash slot not served";
+        const SEVERAL: &str = "-CROSSSLOT Keys in request don't hash to the same slot";
+
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let map = ctx.cluster.clone().unwrap();
+            map.give_slots(&[B], REPLICA).unwrap();
+            map.del_slots(&[C]).unwrap();
+            let inbox = build_inboxes(1).0;
+            let mut client = Client::connect(&ctx, &inbox).await;
+            for (command, expected) in [
+                ("SSUBSCRIBE b", ELSEWHERE),
+                ("SUNSUBSCRIBE b", ELSEWHERE),
+                ("SPUBLISH b x", ELSEWHERE),
+                ("SSUBSCRIBE c", NOWHERE),
+                ("SPUBLISH c x", NOWHERE),
+                ("SSUBSCRIBE a b", SEVERAL),
+                ("SUNSUBSCRIBE b a", SEVERAL),
+                ("SPUBLISH a x", ":0"),
+                ("PUBLISH b x", ":0"),
+            ] {
+                assert_eq!(client.ask(command).await, expected, "{command}");
+            }
+
+            let mut listener = Client::connect(&ctx, &inbox).await;
+            let said = says(&mut listener, "SSUBSCRIBE a {a}2", 6).await;
+            assert_eq!(said, "ssubscribe a :1 ssubscribe {a}2 :2");
+            let said = says(&mut listener, "SUBSCRIBE a b", 6).await;
+            assert_eq!(said, "subscribe a :1 subscribe b :2");
+            assert_eq!(client.ask("SPUBLISH a one").await, ":1");
+            assert_eq!(listener.words(3).await, "smessage a one");
+            assert_eq!(client.ask("PUBLISH b two").await, ":1");
+            assert_eq!(listener.words(3).await, "message b two");
+            assert_eq!(listener.ask("SUNSUBSCRIBE b").await, ELSEWHERE);
+            let said = says(&mut listener, "SUNSUBSCRIBE a", 3).await;
+            assert_eq!(said, "sunsubscribe a :1");
+            for (gone, words) in [("{a}2 ", 3), ("", 2)] {
+                let said = says(&mut listener, "SUNSUBSCRIBE", words).await;
+                assert_eq!(said, format!("sunsubscribe {gone}:0"));
+            }
+        });
+    }
+
+    /// Some of it has already happened when the client hears that a command in the middle belongs to another node. So it
+    /// hears of that before.
+    #[test]
+    fn a_transaction_only_publishes_what_belongs_here() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let map = ctx.cluster.clone().unwrap();
+            map.give_slots(&[B], REPLICA).unwrap();
+            let inbox = build_inboxes(1).0;
+            let mut listener = Client::connect(&ctx, &inbox).await;
+            says(&mut listener, "SSUBSCRIBE a", 3).await;
+            says(&mut listener, "SUBSCRIBE b", 3).await;
+            let mut client = Client::connect(&ctx, &inbox).await;
+            for (command, expected) in [
+                ("MULTI", "+OK"),
+                ("SPUBLISH a one", "+QUEUED"),
+                ("PUBLISH b two", "+QUEUED"),
+                ("EXEC", "*2"),
+            ] {
+                assert_eq!(client.ask(command).await, expected, "{command}");
+            }
+            assert_eq!(client.words(2).await, ":1 :1");
+            assert_eq!(listener.words(6).await, "smessage a one message b two");
+
+            for (command, expected) in [
+                ("MULTI", "+OK"),
+                ("SPUBLISH a three", "+QUEUED"),
+                ("SPUBLISH b x", "-MOVED 3300 10.0.0.5:7005"),
+                (
+                    "EXEC",
+                    "-EXECABORT Transaction discarded because of previous errors.",
+                ),
+                ("MULTI", "+OK"),
+                ("SPUBLISH a four", "+QUEUED"),
+            ] {
+                assert_eq!(client.ask(command).await, expected, "{command}");
+            }
+            map.give_slots(&[A], REPLICA).unwrap();
+            assert_eq!(client.ask("EXEC").await, "-MOVED 15495 10.0.0.5:7005");
+            assert_eq!(client.ask("PUBLISH b five").await, ":1");
+            let mut heard = listener.words(3).await;
+            if heard == "sunsubscribe a :0" {
+                heard = listener.words(3).await;
+            }
+            assert_eq!(heard, "message b five");
+        });
+    }
+
+    /// It does not hear of what is published at its primary. (In Redis it does.)
+    #[test]
+    fn a_replica_has_no_sharded_channels() {
+        on_a_shard(one_of_two(REPLICA), |ctx| async move {
+            let inbox = build_inboxes(1).0;
+            let mut client = Client::connect(&ctx, &inbox).await;
+            assert_eq!(client.ask("READONLY").await, "+OK");
+            for command in ["SSUBSCRIBE a", "SUNSUBSCRIBE a", "SPUBLISH a x"] {
+                let reply = client.ask(command).await;
+                assert_eq!(reply, "-MOVED 15495 10.0.0.1:7001", "{command}");
+            }
+            assert_eq!(client.ask("PUBLISH a x").await, ":0");
+            assert_eq!(says(&mut client, "SUBSCRIBE a", 3).await, "subscribe a :1");
+        });
+    }
+
+    /// As in Redis. Nobody keeps a message, so another node that takes the place of this one can't lack it later.
+    #[test]
+    fn a_node_that_is_cut_off_still_has_its_sharded_channels() {
+        let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+        on_a_shard(ctx, |ctx| async move {
+            let inbox = build_inboxes(1).0;
+            raft.cut_off_for_test(true);
+            let mut client = Client::connect(&ctx, &inbox).await;
+            let mut listener = Client::connect(&ctx, &inbox).await;
+            assert_eq!(
+                client.ask("GET a").await,
+                "-CLUSTERDOWN The cluster is down"
+            );
+            assert_eq!(
+                says(&mut listener, "SSUBSCRIBE a", 3).await,
+                "ssubscribe a :1"
+            );
+            assert_eq!(client.ask("SPUBLISH a x").await, ":1");
+            assert_eq!(client.ask("MULTI").await, "+OK");
+            assert_eq!(client.ask("SPUBLISH a y").await, "+QUEUED");
+            assert_eq!(client.ask("EXEC").await, "*1");
+            assert_eq!(client.reply().await, ":1");
+            assert_eq!(listener.words(6).await, "smessage a x smessage a y");
+        });
+    }
+
+    /// The client has not been told yet that a channel is gone. It gets one confirmation for each, and the last one says
+    /// that there is nothing left.
+    #[test]
+    fn a_channel_that_is_gone_is_not_left_once_more() {
+        for (command, expected) in [
+            ("SUNSUBSCRIBE", "sunsubscribe a 1 sunsubscribe b 0"),
+            ("SUNSUBSCRIBE b", "sunsubscribe a 1 sunsubscribe b 0"),
+        ] {
+            let client = Arc::new(ClientHandle::new(1, String::new(), String::new(), 7, 0));
+            let runtime = RuntimeConfig::from_config(&Config::default());
+            let listener = Listener::new(client, runtime, ShardCounters::default());
+            let mut conn =
+                ConnState::new(1, ProtoVersion::Resp2, false, String::new(), String::new());
+            let inbox = build_inboxes(1).0;
+            let mut out = Vec::new();
+            let subscribe = request("SSUBSCRIBE a b");
+            Kind::ShardChannels.subscribe(&inbox, 0, &mut conn, &listener, &subscribe, &mut out);
+            out.clear();
+            change_listeners(&inbox, 0, |table| table.let_go(|slot| slot != A));
+
+            let request = request(command);
+            Kind::ShardChannels.unsubscribe(&inbox, 0, &mut conn, &listener, &request, &mut out);
+            let said = String::from_utf8(out).unwrap();
+            let words = said
+                .split("\r\n")
+                .filter(|line| !line.starts_with(['*', '$']));
+            let said = words.collect::<Vec<_>>().join(" ").replace(':', "");
+            assert_eq!(said.trim_end(), expected, "{command}");
+            assert!(!conn.is_subscriber());
+        }
+    }
+
+    /// Somebody moves slots by hand, in a cluster whose nodes do not decide together.
+    #[test]
+    fn clients_hear_it_if_a_slot_goes() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let inbox = build_inboxes(1).0;
+            let mut listener = Client::connect(&ctx, &inbox).await;
+            for (at, name) in ["a", "b", "{b}2"].iter().enumerate() {
+                let said = says(&mut listener, &format!("SSUBSCRIBE {name}"), 3).await;
+                assert_eq!(said, format!("ssubscribe {name} :{}", at + 1));
+            }
+            let mut waiting = Client::connect(&ctx, &inbox).await;
+            waiting.send("BLPOP a 0").await;
+            let mut copies = Client::with_copies(&ctx, &inbox).await;
+            for key in ["a", "b"] {
+                assert_eq!(copies.ask(&format!("EXISTS {key}")).await, ":0");
+            }
+
+            // None of them has to do with these.
+            let mut operator = Client::connect(&ctx, &inbox).await;
+            for command in [
+                format!("CLUSTER SETSLOT {A} MIGRATING {REPLICA}"),
+                format!("CLUSTER SETSLOT 5 NODE {REPLICA}"),
+                "CLUSTER DELSLOTS 6 7".to_owned(),
+            ] {
+                assert_eq!(operator.ask(&command).await, "+OK", "{command}");
+            }
+            sleep(3 * EXPIRE_CYCLE_INTERVAL).await;
+            for client in [&listener, &waiting, &copies] {
+                assert!(client.has_to_wait().await);
+            }
+
+            let command = format!("CLUSTER SETSLOT {A} NODE {REPLICA}");
+            assert_eq!(operator.ask(&command).await, "+OK");
+            assert_eq!(listener.words(3).await, "sunsubscribe a :2");
+            assert_eq!(waiting.reply().await, "-MOVED 15495 10.0.0.5:7005");
+            assert_eq!(copies.has_to_forget().await, "a");
+
+            assert_eq!(operator.ask("MULTI").await, "+OK");
+            let command = format!("CLUSTER DELSLOTS {B}");
+            assert_eq!(operator.ask(&command).await, "+QUEUED");
+            assert_eq!(operator.ask("EXEC").await, "*1");
+            let gone = listener.words(6).await;
+            let in_any_order = [
+                "sunsubscribe b :1 sunsubscribe {b}2 :0",
+                "sunsubscribe {b}2 :1 sunsubscribe b :0",
+            ];
+            assert!(in_any_order.contains(&gone.as_str()), "{gone}");
+            assert_eq!(copies.has_to_forget().await, "b");
+            // It does not listen to anything any more. Otherwise this would be a list.
+            assert_eq!(listener.ask("PING").await, "+PONG");
+            sleep(3 * EXPIRE_CYCLE_INTERVAL).await;
+            for client in [&listener, &copies] {
+                assert!(client.has_to_wait().await);
+            }
+        });
+    }
 }

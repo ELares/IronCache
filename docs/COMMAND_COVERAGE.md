@@ -137,6 +137,11 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   the keys of the slot. As long as a slot is on its way, `FLUSHALL` and `FLUSHDB` at the destination leave its
   keys alone, because they are still those of the owner. So whoever wants to empty a whole cluster does that when no
   slot is on its way.
+- **Pub/Sub in a cluster.** A sharded channel (`SSUBSCRIBE`, `SPUBLISH`) is at the primary that has its slot, and
+  the other nodes answer with `-MOVED`, also the replicas, unlike in Redis. Whoever listens gets a `sunsubscribe` when
+  the slot goes to another node. An ordinary channel is at every node, but a `PUBLISH` only reaches the clients of the
+  node that it is sent to. (In Redis it reaches those of all nodes.) So in a cluster use sharded channels, or
+  let everybody use the same node.
 - **Commands that change a cluster with Raft** are sent to one node, and all nodes hear of it. If the reply is
   `-CLUSTERDOWN`, it is not certain whether it has happened. Then the same command can be sent again: a
   `CLUSTER ADDSLOTS`, for example, may name slots that the node has already, unlike in Redis.

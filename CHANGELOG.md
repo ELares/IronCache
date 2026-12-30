@@ -177,6 +177,9 @@ these three:
   logs.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
   exist in the `cluster_topology` crashed every node at each start.
+- Every node took `SSUBSCRIBE` and `SPUBLISH` for every sharded channel, so clients at different nodes
+  did not hear each other. Now a channel is at the node with its slot, and the others answer with
+  `-MOVED`, as in Redis. Whoever listens gets a `sunsubscribe` when the slot goes to another node.
 - `CLUSTER ADDSLOTS` took slots away from other nodes without a word, `CLUSTER SETSLOT` said `OK` to
   the id of a node that nobody knows, `CLUSTER MEET` made up an id for a node that did not answer,
   and `CLUSTER FORGET` could take away so many votes that the whole cluster stopped. All four are

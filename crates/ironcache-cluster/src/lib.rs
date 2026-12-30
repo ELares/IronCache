@@ -424,6 +424,8 @@ pub struct SlotMap {
     role: AtomicU64,
     /// Whether this node has replicas ([`is_copied`](Self::is_copied)). Written with `table`.
     is_copied: AtomicBool,
+    /// How many slots this node has lost ([`slots_lost`](Self::slots_lost)). Written with `mine`.
+    lost: AtomicU64,
     /// The index into `table.nodes` of THIS node. An atomic because FORGET can shift indices.
     /// Used ONLY on the cold projection / MOVED / mutation paths; [`owns`](Self::owns) does not
     /// read it (it reads `mine` instead).
@@ -976,6 +978,7 @@ impl SlotMap {
             left_over: new_change_array(),
             role: AtomicU64::new(0),
             is_copied: AtomicBool::new(false),
+            lost: AtomicU64::new(0),
             self_idx: AtomicU16::new(self_idx_u16),
             my_epoch: AtomicU64::new(0),
             current_epoch: AtomicU64::new(0),
@@ -1020,6 +1023,7 @@ impl SlotMap {
             left_over: new_change_array(),
             role: AtomicU64::new(0),
             is_copied: AtomicBool::new(false),
+            lost: AtomicU64::new(0),
             self_idx: AtomicU16::new(0),
             my_epoch: AtomicU64::new(0),
             current_epoch: AtomicU64::new(0),
@@ -1051,6 +1055,14 @@ impl SlotMap {
     #[must_use]
     pub fn copies(&self, slot: u16) -> bool {
         self.copied[slot as usize].load(Ordering::Acquire)
+    }
+
+    /// How many times this node has lost a slot since it was started, to another node or to none. Whoever has something to do
+    /// when that happens only has to look at this: if it is a new number, [`owns`](Self::owns) has the new answer already.
+    /// One lock-free load as well.
+    #[must_use]
+    pub fn slots_lost(&self) -> u64 {
+        self.lost.load(Ordering::Acquire)
     }
 
     // ----- COLD PATH (node-lock-taking accessors; owned clones) -----
@@ -1844,8 +1856,13 @@ impl SlotMap {
             self.left_over[slot].store(NEVER, Ordering::Release);
         }
         self.owner[slot].store(owner, Ordering::Release);
-        self.mine[slot].store(share == Share::Mine, Ordering::Release);
+        let is_mine = share == Share::Mine;
+        let was_mine = self.mine[slot].swap(is_mine, Ordering::AcqRel);
         self.copied[slot].store(share == Share::Copied, Ordering::Release);
+        if was_mine && !is_mine {
+            // This comes last ([`Self::slots_lost`]).
+            self.lost.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Works out again what each slot is to this node, after a change of the nodes or their primaries. For
@@ -3269,6 +3286,47 @@ mod tests {
         // The replicas of a node that becomes a replica itself go with it.
         map.set_primary(ID1, ID0).unwrap();
         assert_eq!(primaries(&map), ["-", ID0, ID0, ID0]);
+    }
+
+    #[test]
+    fn a_slot_that_has_gone_is_counted() {
+        let map = four_nodes(ID0);
+        // Whatever leaves this node what it has does not count.
+        map.give_slots(&[0, 1, 2, 3, 4, 5], ID0).unwrap();
+        map.give_slots(&[0, 1], ID0).unwrap();
+        map.give_slots(&[100], ID1).unwrap();
+        map.give_slots(&[100], ID2).unwrap();
+        map.del_slots(&[100]).unwrap();
+        map.set_migrating(0, ID1).unwrap();
+        map.set_committed_epoch(7);
+        map.set_primary(ID1, ID0).unwrap();
+        assert_eq!(map.slots_lost(), 0);
+
+        map.give_slots(&[0, 1], ID3).unwrap();
+        assert_eq!(map.slots_lost(), 2);
+        map.del_slots(&[2]).unwrap();
+        assert_eq!(map.slots_lost(), 3);
+        // It is gone each time.
+        map.give_slots(&[0], ID0).unwrap();
+        map.give_slots(&[0], ID3).unwrap();
+        assert_eq!(map.slots_lost(), 4);
+        // Its replica has the three others now, so this node still has a copy of them.
+        let before = map.serialize_committed();
+        map.fail_over(ID0, ID1, None).unwrap();
+        assert!(map.copies(3) && !map.owns(3));
+        assert_eq!(map.slots_lost(), 7);
+
+        // The same if it hears of all that at once.
+        let map = four_nodes(ID0);
+        map.restore_committed(&before);
+        assert_eq!((map.slots_assigned(), map.slots_lost()), (5, 0));
+        assert!(map.owns(3));
+        let other = four_nodes(ID0);
+        map.restore_committed(&other.serialize_committed());
+        assert_eq!((map.slots_assigned(), map.slots_lost()), (0, 3));
+        map.give_slots(&[0, 1], ID0).unwrap();
+        map.flush_slots();
+        assert_eq!(map.slots_lost(), 5);
     }
 
     #[test]

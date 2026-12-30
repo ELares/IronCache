@@ -313,6 +313,15 @@ fn an_idle_shard_evicts_nothing_because_of_an_old_figure() {
     assert_eq!(store.borrow().len(), 1_000);
 }
 
+/// What was on its way to the shard at the first time is there at the second one.
+#[test]
+fn a_shard_looks_twice_for_each_slot_that_has_gone() {
+    let mut seen = SlotsLost::default();
+    let looks = [0, 0, 3, 3, 3, 4, 5, 5, 5].map(|lost| seen.is_new(lost));
+    let expected = [false, false, true, true, false, true, true, true, false];
+    assert_eq!(looks, expected);
+}
+
 #[test]
 fn spawn_expire_task_drains_an_idle_shard_via_the_timer_seam() {
     // Wiring smoke for the SPAWNED async task: run it on a current-thread LocalSet

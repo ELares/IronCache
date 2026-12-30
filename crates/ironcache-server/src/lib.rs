@@ -84,7 +84,7 @@ pub use cmd_sort::{sort_patterns_stay, sort_reads_unnamed_keys};
 // `route` (its legacy path) below.
 pub use command_spec::{
     Arity, CommandSpec, ICCOUNTKEYSINSLOT, ICEXISTS, ICGETKEYSINSLOT, ICINFOKEYSPACE, ICPUBLISH,
-    ICSPUBLISH, KeySpecKind, check, is_write, request_is_write_for_pause, spec_of,
+    ICSPUBLISH, KeySpecKind, check, is_write, request_is_write_for_pause, request_writes, spec_of,
 };
 pub use command_stats::{command_number, was_refused};
 pub use conn::{ConnState, with_its_own_memory};

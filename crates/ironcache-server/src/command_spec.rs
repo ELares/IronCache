@@ -189,7 +189,7 @@ pub enum KeySpecKind {
     /// `SORT_RO` has no STORE, so it always yields just the source key.
     SortKeys,
     /// No key, but `args[1]` is the channel of a sharded message (SPUBLISH). A cluster client finds the node
-    /// for it as it does for a key, so `COMMAND` shows where it is.
+    /// for it as it does for a key, so `COMMAND` shows where it is ([`crate::route::shard_channels`]).
     ShardChannel,
     /// The same with a channel in each of `args[1..]` (SSUBSCRIBE/SUNSUBSCRIBE).
     ShardChannels,
@@ -240,44 +240,37 @@ pub fn is_write(cmd_upper: &[u8]) -> bool {
     spec_of(cmd_upper).is_none_or(|s| s.is_write)
 }
 
-/// Whether the command `cmd_upper` (UPPERCASE token) counts as a WRITE for the purpose of
-/// `CLIENT PAUSE WRITE` -- i.e. whether the serve loop must HOLD it while a write-pause is active so
-/// that a write is never executed (or acked) during the lossless upgrade write-freeze. This is the
-/// per-command write classifier used by the serve-loop pause gate; it is consulted ONLY when a pause
-/// is already armed (never on the default hot path).
+/// Whether `cmd_upper` may change a key now ([`is_write`]). In a transaction (`in_multi`) it is only queued, and an `EXEC`
+/// runs all that is `queued`.
+#[must_use]
+pub fn request_writes(cmd_upper: &[u8], in_multi: bool, queued: &[Request]) -> bool {
+    runs_one_of_those(cmd_upper, in_multi, queued, is_write)
+}
+
+/// Whether `cmd_upper` has to wait while a `CLIENT PAUSE WRITE` is on, so that nobody changes anything: whether it
+/// may do that now ([`request_writes`]). A `PUBLISH` and an `SPUBLISH` change no key, but they wait as well, as in Redis.
 ///
-/// It extends [`is_write`] with the two transaction cases the bare command token does not capture:
-///
-/// * `EXEC` is a write iff the staged transaction (`queued`) contains ANY write command -- an `EXEC`
-///   that runs a write must be held under a WRITE pause (otherwise a `MULTI; SET; EXEC` would slip a
-///   write through). An EXEC of a read-only / empty transaction is NOT a write, so it proceeds.
-/// * `in_multi` (a command being QUEUED inside an open `MULTI`, other than the control verbs) does
-///   NOT execute now -- it only stages -- so it is NOT held here; the write is held at its `EXEC`.
-///   The control verbs (MULTI/EXEC/DISCARD/WATCH/...) are handled by their own arms; EXEC is gated
-///   above, and the rest are non-writes.
-///
-/// * `PUBLISH` and `SPUBLISH` change no key, but a pause holds them as in Redis.
-///
-/// CONSERVATIVE by construction: an UNKNOWN command is a write via [`is_write`], and EXEC is treated
-/// as a write whenever its queue holds even one write, so no write slips past a WRITE pause.
+/// ACL is not one of them: an administrator must be able to lock somebody out during a pause.
 #[must_use]
 pub fn request_is_write_for_pause(cmd_upper: &[u8], in_multi: bool, queued: &[Request]) -> bool {
     let is_held = |cmd: &[u8]| is_write(cmd) || matches!(cmd, b"PUBLISH" | b"SPUBLISH");
-    // EXEC: a write iff the staged batch holds any write. spec_of(EXEC).control == true, so EXEC is
-    // reached here even while `in_multi`.
+    runs_one_of_those(cmd_upper, in_multi, queued, is_held)
+}
+
+/// Whether a command that `is_one` runs now, because `cmd_upper` is one, or because it is an `EXEC` and one is `queued`.
+fn runs_one_of_those(
+    cmd_upper: &[u8],
+    in_multi: bool,
+    queued: &[Request],
+    is_one: impl Fn(&[u8]) -> bool,
+) -> bool {
     if cmd_upper == b"EXEC" {
-        return queued
+        let mut commands = queued
             .iter()
-            .any(|q| is_held(&q.command().to_ascii_uppercase()));
+            .map(|request| request.command().to_ascii_uppercase());
+        return commands.any(|command| is_one(&command));
     }
-    // A command being QUEUED inside an open MULTI does not execute now (only EXEC runs the batch), so
-    // it is not held here. The transaction-control verbs (which bypass queueing) are non-writes and
-    // fall through to `is_held` below as false.
-    if in_multi {
-        return false;
-    }
-    // ACL is not one: an administrator must be able to lock somebody out during a pause.
-    is_held(cmd_upper)
+    !in_multi && is_one(cmd_upper)
 }
 
 /// Whether `request` can run at all: there is such a command, and such a subcommand if it needs one, and the
@@ -2481,8 +2474,8 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         // -- Sharded Pub/Sub (#410; also SERVE-layer routed, NOT `dispatch_inner`). SSUBSCRIBE
         // (arity Min 2) / SUNSUBSCRIBE (arity Min 1, zero-channel unsubscribe-all) register the
         // per-shard `shard_channels` table; SPUBLISH (arity Exact 3) fans out via the coordinator.
-        // AlwaysHome on a single node (the channel-slot -> owner-node routing is a cluster-mode
-        // follow-up; node-local delivery is already confined since pub/sub does not cross nodes).
+        // AlwaysHome: whichever shard has the client's connection can run them. In a cluster the node
+        // has to have the slot of the channel (`route::shard_channels`).
         // In the registry so arity validates + `classify` returns AlwaysHome; intercepted in the
         // serve loop, so NO `dispatch_inner` arm. --
         b"SSUBSCRIBE" => &CommandSpec {
@@ -2870,9 +2863,17 @@ mod tests {
         for publish in [&b"PUBLISH"[..], b"SPUBLISH"] {
             assert!(!is_write(publish));
             assert!(request_is_write_for_pause(publish, false, &[]));
+            assert!(!request_writes(publish, false, &[]));
             let queued = [req(&[publish, b"c", b"m"])];
             assert!(request_is_write_for_pause(b"EXEC", true, &queued));
+            assert!(!request_writes(b"EXEC", true, &queued));
         }
+        // Everything else is the same for both.
+        assert!(request_writes(b"SET", false, &[]));
+        assert!(!request_writes(b"SET", true, &[]));
+        assert!(!request_writes(b"GET", false, &[]));
+        assert!(request_writes(b"EXEC", true, &write_batch));
+        assert!(!request_writes(b"EXEC", true, &read_batch));
     }
 
     /// COMMAND-TABLE CONSISTENCY (#158): every name in [`CLIENT_COMMAND_NAMES`] is a real registry

@@ -73,11 +73,16 @@ routing (#147).
 
 ### Sharded Pub/Sub routing
 
-- SPUBLISH and SSUBSCRIBE route by the same CRC16/XMODEM slotting as keys
-  [redis-cluster-crc16-xmodem], so a channel and a same-named key resolve to one
-  shard. Sharded Pub/Sub confines a message to its owning shard rather than
-  broadcasting cluster-wide [sharded-pubsub-7.0], reusing the server-push channel;
-  channel-to-shard and key-to-shard routing therefore agree by construction.
+- `SPUBLISH`, `SSUBSCRIBE` and `SUNSUBSCRIBE` with names route by the same CRC16/XMODEM slotting as
+  keys [redis-cluster-crc16-xmodem], so a channel is at the node that has the key of the same name, and
+  a message stays there [sharded-pubsub-7.0]. A node without the slot answers `-MOVED`, nobody has it:
+  `-CLUSTERDOWN Hash slot not served`, names of several slots: `-CROSSSLOT`. In a transaction an
+  `SPUBLISH` is checked when it is queued and again at `EXEC`, like a key.
+- When a slot leaves a node, each client that listens there to a channel of the slot gets what came
+  before and then a push `sunsubscribe <channel> <how many it still has>`, as in Redis. So it knows that
+  it has to look for the channel elsewhere. The node looks every 100 ms. (If the node is lost, the
+  connection is, too.)
+- `SUBSCRIBE`, `PSUBSCRIBE` and `PUBLISH` have nothing to do with slots, and any node takes them.
 
 ## With and without a cluster
 
@@ -98,6 +103,10 @@ What is different from Redis:
 - `CLUSTER FLUSHSLOTS` also works if there are still keys. In Redis that is an error.
 - `CLUSTER RESET` does not exist (`-ERR CLUSTER RESET is not supported`).
 - With Raft there is no `ASK` (above), and `CLUSTER SHARDS` leaves out nodes without slots.
+- `PUBLISH` only reaches those who listen at the same node. In Redis it reaches the clients of all nodes.
+- A replica sends whoever asks for a sharded channel to its primary. In Redis one can listen there, too.
+- A transaction may have keys and sharded channels of several slots, if the node has all of them. In Redis
+  its `EXEC` is refused with `-CROSSSLOT`.
 
 `CLUSTER INFO` and `CLUSTER NODES` are verbatim strings (`txt`) in RESP3, as in Redis.
 
@@ -115,7 +124,9 @@ What is different from Redis:
   retry.
 - CLUSTER SLOTS / CLUSTER SHARDS always render exactly 16384 slots regardless of
   the internal partition granularity (ADR-0025).
-- SPUBLISH to a channel reaches an SSUBSCRIBE on the channel's owning shard only.
+- `SSUBSCRIBE` and `SPUBLISH` only work at the node with the slot of the channel, and whoever listens hears it when
+  the slot goes to another one (`crates/ironcache/src/serve_pubsub_cmd.rs`, `crates/ironcache/tests/replicas.rs`,
+  `shard_owners_mode.rs`).
 
 ## References
 

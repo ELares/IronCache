@@ -377,7 +377,7 @@ pub(crate) fn add_news(
         return Some(0);
     }
     // Whatever was published after the rights of the client had changed comes after that change here, too.
-    acl_resolve_if_stale(ctx, conn).then(|| listener.pass_on(due, out, PORTION, conn.proto))
+    acl_resolve_if_stale(ctx, conn).then(|| listener.pass_on(due, out, PORTION, conn))
 }
 
 /// Whether a connection must not wait any longer, for whatever it is. It has to be closed if the user of the

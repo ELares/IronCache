@@ -45,12 +45,17 @@ client-visible cluster contract (#70, the slot-math reference here).
   to any sharded channel. Each shard says that in a flag that all can read
   (`crates/ironcache/src/keyspace_events.rs`, `Feed::may_want`). It is set before the client gets
   the reply to its SUBSCRIBE, so whoever has heard from that client reaches it.
-- Sharded Pub/Sub confines a message to the shard owning the channel's slot [sharded-pubsub-7.0].
+- Sharded Pub/Sub confines a message to the node that has the channel's slot [sharded-pubsub-7.0].
   SSUBSCRIBE and SPUBLISH route by the same CRC16/XMODEM-over-16384 slotting with hash-tag
   co-location as keys [redis-cluster-crc16-xmodem-rrc][redis-cluster-hash-tag-rule][redis-cluster-hash-slots-16384],
-  so a sharded channel and a same-tagged key resolve to one shard and no cross-shard fan-out
-  occurs. The slot function and CROSSSLOT contract are owned by CLUSTER_CONTRACT.md; this spec
-  reuses them by reference.
+  so a sharded channel and a same-tagged key are at one node. Which node that is, and what it answers for
+  the others, is in CLUSTER_CONTRACT.md. A client is served by the shard that has its connection, whatever
+  it listens to. So within the node an SPUBLISH goes to all shards with such clients, like a PUBLISH.
+- When a slot leaves the node, each shard takes the channels of this slot out of its table and leaves a note for
+  every client that listens to one, behind the messages that came before. The connection takes the channel
+  out of its own list when it sends the note as `sunsubscribe channel count`. So the count is right,
+  whatever else the client has asked for in the meantime. The cluster's map counts the slots that the node
+  has lost, and each shard looks at that number every 100 ms.
 
 ### Keyspace notifications (off by default)
 
@@ -132,7 +137,8 @@ client-visible cluster contract (#70, the slot-math reference here).
 
 - Per-DB versus single cross-DB namespace for keyspace notifications, pending the SELECT
   decision.
-- Sharded Pub/Sub fan-out to a shard's replicas versus master-only delivery.
+- A `PUBLISH` does not reach the clients of the other nodes of a cluster, as it does in Redis.
+- Whether replicas should also have sharded channels, as in Redis. For now only the primary has them.
 
 ## Acceptance and test hooks
 
@@ -144,8 +150,8 @@ client-visible cluster contract (#70, the slot-math reference here).
   `crates/ironcache/src/keyspace_events.rs`).
 - Keyspace notifications default off and activate only via the config flag string
   [keyspace-notifications-off-by-default].
-- SSUBSCRIBE and a key write to the same hash tag resolve to one shard via CRC16, with no
-  cross-shard fan-out [redis-cluster-crc16-xmodem-rrc][redis-cluster-hash-tag-rule].
+- SSUBSCRIBE and a key write to the same hash tag resolve to one node via CRC16
+  [redis-cluster-crc16-xmodem-rrc][redis-cluster-hash-tag-rule] (`crates/ironcache/src/serve_pubsub_cmd.rs`).
 - A push caused by a command arrives after that command's reply on the same connection
   (per-connection FIFO).
 - A client that does not read is cut off when the limit is reached, and is seen before that. Whoever

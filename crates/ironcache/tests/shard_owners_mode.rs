@@ -159,6 +159,48 @@ async fn owner_port_serves_locally_and_a_misrouted_key_gets_moved() {
     }
 }
 
+/// Whatever anybody does to the map of the cluster: which shard has which slots always stays the same here.
+#[tokio::test(flavor = "current_thread")]
+async fn a_sharded_channel_is_at_the_port_with_its_slot() {
+    const N: usize = 4;
+    let (_node, base) = run_shard_owners_node_for_test(N);
+    let mut listeners = Vec::new();
+    for owner in 0..N {
+        let mut names = (0..).map(|n: u32| format!("news-{n}"));
+        let channel = names.find(|name| owner_shard(name, N) == owner).unwrap();
+        let channel = channel.as_str();
+        let slot = ironcache_protocol::key_slot(channel.as_bytes());
+        let port = base + owner as u16;
+        let mut stranger = connect_retry(base + (owner as u16 + 1) % N as u16).await;
+        let moved = format!("-MOVED {slot} 127.0.0.1:{port}\r\n");
+        for command in [
+            &["SSUBSCRIBE", channel][..],
+            &["SUNSUBSCRIBE", channel],
+            &["SPUBLISH", channel, "x"],
+        ] {
+            let reply = send_read(&mut stranger, &cmd(command)).await;
+            assert_eq!(String::from_utf8_lossy(&reply), moved, "{command:?}");
+        }
+        let mut listener = connect_retry(port).await;
+        let reply = send_read(&mut listener, &cmd(&["SSUBSCRIBE", channel])).await;
+        assert!(reply.ends_with(b":1\r\n"), "{reply:?}");
+        listeners.push((channel.to_owned(), port, listener));
+    }
+
+    let mut client = connect_retry(base).await;
+    let reply = send_read(&mut client, &cmd(&["CLUSTER", "DELSLOTS", "1"])).await;
+    assert_eq!(&reply, b"+OK\r\n");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    for (channel, port, listener) in &mut listeners {
+        let mut client = connect_retry(*port).await;
+        let reply = send_read(&mut client, &cmd(&["SPUBLISH", channel, "news"])).await;
+        assert_eq!(&reply, b":1\r\n", "{channel}");
+        let mut heard = vec![0; 4096];
+        let count = listener.read(&mut heard).await.unwrap();
+        assert!(heard[..count].ends_with(b"$4\r\nnews\r\n"), "{channel}");
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cluster_info_reflects_the_n_shard_projection() {
     // The projection makes the node a healthy N-node cluster (was 1 node owning all slots pre-PR4).

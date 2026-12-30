@@ -23,11 +23,15 @@ const LIMIT: u64 = 16 * MIB;
 struct Client(BufReader<TcpStream>);
 
 impl Client {
+    /// Connect to a server and wait for its first reply. It listens before it has loaded its data, but it answers nobody
+    /// until then.
     fn connect(port: u16) -> Client {
         for _ in 0..250 {
             if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)) {
                 stream.set_nodelay(true).unwrap();
-                return Client(BufReader::new(stream));
+                let mut client = Client(BufReader::new(stream));
+                client.run(1, b"*1\r\n$4\r\nPING\r\n");
+                return client;
             }
             std::thread::sleep(Duration::from_millis(20));
         }

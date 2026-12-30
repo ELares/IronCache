@@ -474,6 +474,22 @@ pub(crate) async fn redirect_elsewhere(
     Some(refusal.into_error())
 }
 
+/// The same for the commands about sharded channels, which have slots as if they were keys. As in Redis, the node with the slot
+/// of a channel has everybody who listens to it, and it is no matter whether that node has any contact with the others.
+///
+/// A replica takes none of them, because it does not hear of what is published at its primary. (In Redis it does.)
+pub(crate) fn redirect_channels(
+    ctx: &ServerContext,
+    home: ShardId,
+    cmd_upper: &[u8],
+    request: &Request,
+) -> Option<ErrorReply> {
+    let map = ctx.cluster.as_deref()?;
+    let channels = route::shard_channels(cmd_upper, request);
+    let names = channels.iter().map(|name| &name[..]);
+    redirect_for_keys(map, names, None, None, shard_owner_home(ctx, home))
+}
+
 /// The same for a command with keys, if all that counts is who has their slots.
 async fn redirect_by_slots(
     here: HomeShard<'_>,
@@ -495,6 +511,10 @@ async fn redirect_by_slots(
             route::KeySpec::Many(keys) => keys,
         };
         return redirect_for_keys(map, keys, None, None, shard_owner_home(ctx, home));
+    }
+    if cmd_upper == b"SPUBLISH" {
+        // Only in a transaction: otherwise it has been dealt with before this.
+        return redirect_channels(ctx, home, cmd_upper, request);
     }
     // While an operator moves a slot by hand (COORDINATOR.md #107), each key of it is served by the node that
     // has it, so this node has to know which it has. A key may be on another shard; ask that shard before the
@@ -587,11 +607,7 @@ impl RoutePlan {
     /// `None` if this command writes nothing, or if no other node can take the place of this one.
     pub(crate) fn writes_as(&self, ctx: &ServerContext, conn: &ConnState) -> Option<u64> {
         ctx.raft.as_ref()?;
-        let writes = ironcache_server::request_is_write_for_pause(
-            &self.cmd_upper,
-            conn.in_multi,
-            &conn.queued,
-        );
+        let writes = ironcache_server::request_writes(&self.cmd_upper, conn.in_multi, &conn.queued);
         let map = ctx.cluster.as_ref().filter(|_| writes)?;
         Some(map.role_number())
     }
@@ -866,7 +882,7 @@ pub(crate) async fn route_and_dispatch(
     if cmd_upper == b"RESET" && conn.is_subscriber() {
         deregister_all_subscriptions(conn, inbox, home.index);
         // What was published until then still comes before the reply.
-        listener.pass_on(usize::MAX, out, usize::MAX, conn.proto);
+        listener.pass_on(usize::MAX, out, usize::MAX, conn);
     }
 
     // What a client listens to is kept here, in the serve layer (SERVER_PUSH.md). In a MULTI these commands are queued
