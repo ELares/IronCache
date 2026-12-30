@@ -64,7 +64,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
 - **Transactions**: MULTI/EXEC/DISCARD with WATCH/UNWATCH dirty-CAS, on any keys of a
   node.
 - **Pub/Sub**: SUBSCRIBE/PSUBSCRIBE/UNSUBSCRIBE/PUNSUBSCRIBE, PUBLISH, PUBSUB
-  introspection, fanned out across shards by a cross-shard coordinator.
+  introspection, fanned out across shards by a cross-shard coordinator, and in a raft
+  cluster to the clients of all nodes.
 - **Keyspace notifications**: the Redis `notify-keyspace-events` keyspace and
   keyevent events (including `expired` / `evicted`), delivered through the same
   Pub/Sub fan-out. Disabled by default; the write hot path pays nothing until a flag

@@ -1699,6 +1699,75 @@ fn a_cluster_whose_nodes_all_stop_at_once_loses_nothing() {
     });
 }
 
+/// Publish `message` again and again until `listener` has heard it.
+async fn until_heard(publisher: &mut Client, listener: &mut Client, message: &str) {
+    let command = format!("PUBLISH news {message}");
+    let expected = format!("[$message $news ${message}]");
+    let repeat = async {
+        loop {
+            publisher.ask(&command).await;
+            let wait = async { while listener.reply().await != expected {} };
+            if timeout(Duration::from_millis(20), wait).await.is_ok() {
+                return;
+            }
+        }
+    };
+    let is_there = timeout(AGREEMENT, repeat).await;
+    is_there.expect("it does not hear it");
+}
+
+/// Nobody waits until all nodes have got what is published. One that hangs misses something, and hears again what comes later.
+#[test]
+fn a_node_that_hangs_keeps_nobody_from_publishing() {
+    const LOST: &str = "clients of another node do not hear what is published here";
+    run(async {
+        let nodes: [(usize, &[[u16; 2]]); 3] = [(2, ALL), (1, &[]), (2, &[])];
+        let mut cluster = Processes::new("published", "", &nodes);
+        cluster.start().await;
+        let mut publisher = cluster.nodes[0].client().await;
+        let mut listeners = Vec::new();
+        for node in &cluster.nodes {
+            let mut client = node.client().await;
+            client.ask_well("SUBSCRIBE news").await;
+            listeners.push(client);
+        }
+        for listener in &mut listeners {
+            until_heard(&mut publisher, listener, "begin").await;
+        }
+
+        cluster.nodes[2].freeze();
+        // This is more than the connection takes, together with what may wait here.
+        publisher
+            .ask_well("CONFIG SET pubsub-output-buffer-limit 1048576")
+            .await;
+        let long = "x".repeat(1_000_000);
+        for number in 0..30 {
+            let reply = publisher.ask(format!("PUBLISH news {number}-{long}"));
+            let reply = timeout(Duration::from_secs(3), reply).await;
+            assert_eq!(reply.expect("somebody waits for the node"), ":1");
+            let expected = format!("[$message $news ${number}-{long}]");
+            for listener in &mut listeners[..2] {
+                let mut message = listener.reply().await;
+                while message == "[$message $news $begin]" {
+                    message = listener.reply().await;
+                }
+                assert!(message == expected, "{number}");
+            }
+        }
+        assert!(cluster.log(0).contains(LOST));
+        cluster.nodes[2].thaw();
+        until_heard(&mut publisher, &mut listeners[2], "again").await;
+
+        // Now it is somewhere else.
+        cluster.nodes[2].stop();
+        cluster.moves(2);
+        cluster.nodes[2].start();
+        let mut listener = cluster.nodes[2].client().await;
+        listener.ask_well("SUBSCRIBE news").await;
+        until_heard(&mut publisher, &mut listener, "here").await;
+    });
+}
+
 #[test]
 fn a_replica_that_stands_still_does_not_get_the_place_of_a_primary() {
     run(async {

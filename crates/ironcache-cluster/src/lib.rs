@@ -1403,6 +1403,20 @@ impl SlotMap {
         table.nodes.clone()
     }
 
+    /// All other nodes. If one is known under two ids, it is there with only one of them.
+    #[must_use]
+    pub fn others(&self) -> Vec<NodeEntry> {
+        let table = self.table.lock().expect("slot-map node lock poisoned");
+        let mut known = vec![self.self_idx.load(Ordering::Acquire) as usize];
+        for node in 0..table.nodes.len() {
+            if !known.iter().any(|&other| table.is_same(node, other)) {
+                known.push(node);
+            }
+        }
+        let others = known.iter().skip(1);
+        others.map(|&node| table.nodes[node].clone()).collect()
+    }
+
     /// The number of known nodes (for `CLUSTER INFO cluster_known_nodes`).
     #[must_use]
     pub fn known_nodes(&self) -> usize {
@@ -3633,6 +3647,31 @@ mod tests {
         map.fail_over(made_up_1, ID0, None).unwrap();
         assert!(map.owns(5) && map.owns(6));
         assert_eq!(map.primary_of(made_up_1).as_deref(), Some(ID0));
+    }
+
+    #[test]
+    fn the_others_are_each_there_once() {
+        let others = |map: &SlotMap| -> Vec<String> {
+            let others = map.others().into_iter();
+            others.map(|node| node.id.to_string()).collect()
+        };
+        let map = four_nodes(ID1);
+        assert_eq!(others(&map), [ID0, ID2, ID3]);
+        // Both of these are there already.
+        for (host, port) in [("h1", 7001), ("h2", 7002)] {
+            map.meet(node(&made_up_id(host, port), host, port));
+        }
+        assert_eq!(map.known_nodes(), 6);
+        assert_eq!(others(&map), [ID0, ID2, ID3]);
+
+        map.forget(ID0).unwrap();
+        assert_eq!(others(&map), [ID2, ID3]);
+        map.set_address(ID3, "elsewhere", 1).unwrap();
+        assert_eq!(map.others()[1], node(ID3, "elsewhere", 1));
+        for id in [ID2, ID3, &*made_up_id("h2", 7002)] {
+            map.forget(id).unwrap();
+        }
+        assert_eq!(others(&map), [""; 0]);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use crate::coordinator;
 use crate::keyspace_events::change_listeners;
 use crate::locks::LockSet;
 use crate::pubsub::{Listener, Listeners, ShardPubSub};
+use crate::replication::messages;
 use crate::shards::{Here, Keys, Shards};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, encode_bulk_ref};
@@ -45,13 +46,13 @@ pub(crate) async fn try_handle_pubsub(
         b"PUNSUBSCRIBE" => Kind::Patterns.unsubscribe(inbox, here, conn, listener, request, out),
         // These two ask other shards, and so does a `SPUBLISH`.
         b"PUBSUB" => handle_pubsub(ctx, conn, inbox, home, request, out).await,
-        b"PUBLISH" => handle_publish(ICPUBLISH, conn, inbox, home, request, out).await,
+        b"PUBLISH" => handle_publish(ctx, ICPUBLISH, conn, inbox, home, request, out).await,
         b"SSUBSCRIBE" | b"SUNSUBSCRIBE" | b"SPUBLISH" => {
             let kind = Kind::ShardChannels;
             if let Some(error) = redirect_channels(ctx, home, cmd_upper, request) {
                 encode_into(out, &Value::error(error), conn.proto);
             } else if cmd_upper == b"SPUBLISH" {
-                handle_publish(ICSPUBLISH, conn, inbox, home, request, out).await;
+                handle_publish(ctx, ICSPUBLISH, conn, inbox, home, request, out).await;
             } else if cmd_upper == b"SSUBSCRIBE" {
                 kind.subscribe(inbox, here, conn, listener, request, out);
             } else {
@@ -309,9 +310,11 @@ fn pubsub_help() -> Value {
     help("PUBSUB", &lines)
 }
 
-/// `PUBLISH channel message`, or `SPUBLISH` for a sharded channel. The reply is how many clients get the message. `verb`
-/// says which of them it is: see [`coordinator::fan_out_publish`].
+/// `PUBLISH channel message`, or `SPUBLISH` for a sharded channel. `verb` says which of them it is: see
+/// [`coordinator::fan_out_publish`]. The reply is how many clients of this node get the message. In a cluster, a `PUBLISH` is
+/// for those of the other nodes as well ([`crate::replication::messages`]), but nobody waits until they have got it.
 pub(crate) async fn handle_publish(
+    ctx: &ServerContext,
     verb: &'static [u8],
     conn: &ConnState,
     inbox: &coordinator::Inbox,
@@ -320,6 +323,9 @@ pub(crate) async fn handle_publish(
     out: &mut Vec<u8>,
 ) {
     let [channel, message] = [&request.args[1], &request.args[2]];
+    if verb == ICPUBLISH {
+        messages::pass_on(ctx, inbox, channel, message);
+    }
     let count = coordinator::fan_out_publish(inbox, verb, channel, message, home.index).await;
     encode_into(out, &Value::Integer(count), conn.proto);
 }

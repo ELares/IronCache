@@ -14,7 +14,8 @@
 //! **If the connection breaks,** this shard remembers for a while how far the other one is ([`Session`]). When it
 //! comes back, it gets what it has missed, and not everything from scratch.
 //!
-//! The answers to the questions of other nodes ([`Question`]) come from here, too.
+//! The answers to the questions of other nodes ([`Question`]) come from here, too, but for what their clients publish see
+//! [`messages`].
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -50,8 +51,8 @@ use tokio::time::{sleep, timeout};
 use super::hand_over::hand_over;
 use super::listener::Connection;
 use super::{
-    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, closed, copy_of, in_time, read_block, unix_now,
-    unknown,
+    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, closed, copy_of, in_time, messages, read_block,
+    unix_now, unknown,
 };
 use crate::coordinator::{Inbox, this_shards_store};
 use crate::locks::{self, Access, Held, LockSet};
@@ -313,6 +314,12 @@ impl Source {
                         total: self.ctx.shards,
                     };
                     hand_over(&self.ctx, &self.inbox, home, &replica, stream).await
+                }
+                Question::Messages { asked, from } => {
+                    drop(connection.beginning);
+                    let home = self.index as usize;
+                    let who = (&*asked, from);
+                    messages::receive(&self.map, &self.inbox, home, who, stream).await
                 }
             };
         }

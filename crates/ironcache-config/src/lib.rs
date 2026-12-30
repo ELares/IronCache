@@ -493,6 +493,8 @@ pub struct Config {
     /// How many bytes of messages may wait for a client that listens to channels (`SUBSCRIBE` and its relatives, so
     /// keyspace events, too). Its connection is closed if there are more: it does not keep up, or it does not read at
     /// all. 0 is no limit. In Redis this is the hard limit of the class `pubsub` of `client-output-buffer-limit`.
+    ///
+    /// No more than that waits for another node of a cluster either. Its clients miss what comes then.
     pub pubsub_output_buffer_limit: u64,
     /// The #515 ZERO-COPY GET size floor in bytes: the minimum present String value size for a home
     /// GET on the io_uring datapath to be SPLICED straight from the store into the socket write

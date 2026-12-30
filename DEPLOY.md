@@ -45,7 +45,7 @@ values without rewriting the file.
 | --- | --- | --- |
 | `6379` | client RESP listener | `port` / `IRONCACHE_PORT` / `--port` |
 | `16379` | Raft cluster-bus (`RAFTMSG`) | `port + 10000` (raft mode only) |
-| `26379` | replication data plane | `port + 20000` (raft mode only) |
+| `26379` | replication data plane, and what clients `PUBLISH` for those at other nodes | `port + 20000` (raft mode only) |
 | `127.0.0.1:9091` (default) | HTTP `/metrics` + `/livez` + `/readyz` | `--metrics-addr <ip:port>` |
 
 The cluster-bus and replication ports are DERIVED from the client port in code
@@ -72,7 +72,7 @@ pass `--metrics-addr off`.
 | `timeout` | `IRONCACHE_TIMEOUT` | disconnect a client after this many seconds without a command, or without taking anything of its replies (default 0 = never) |
 | `tcp_keepalive_secs` | `IRONCACHE_TCP_KEEPALIVE` | SO_KEEPALIVE idle interval (default 300; 0 = off) |
 | `output_buffer_limit` | `IRONCACHE_OUTPUT_BUFFER_LIMIT` | how many bytes of replies may be ready for a client at once, before its connection is closed. It takes a very large reply to get there, not a long pipeline (default 1 GiB; at least 1 MiB; 0 = unbounded) |
-| `pubsub_output_buffer_limit` | `IRONCACHE_PUBSUB_OUTPUT_BUFFER_LIMIT` | how many bytes of messages may wait for a client that listens to channels, before its connection is closed (default 32 MiB; at least 1 MiB; 0 = unbounded) |
+| `pubsub_output_buffer_limit` | `IRONCACHE_PUBSUB_OUTPUT_BUFFER_LIMIT` | how many bytes of messages may wait for a client that listens to channels, before its connection is closed, and for another node of a cluster, before some are left out (default 32 MiB; at least 1 MiB; 0 = unbounded) |
 | `query_buffer_limit` | `IRONCACHE_QUERY_BUFFER_LIMIT` | how many bytes a client may have sent that have not run yet (default 1 GiB; at least 1 MiB; 0 = unbounded; at most 1 MiB until it has logged in) |
 | `notify_keyspace_events` | `IRONCACHE_NOTIFY_KEYSPACE_EVENTS` | keyspace-notification flags, e.g. `"KEA"` (default `""` = off) |
 | `databases` | (TOML only) | logical database count (default 16) |

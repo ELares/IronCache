@@ -180,6 +180,8 @@ these three:
 - Every node took `SSUBSCRIBE` and `SPUBLISH` for every sharded channel, so clients at different nodes
   did not hear each other. Now a channel is at the node with its slot, and the others answer with
   `-MOVED`, as in Redis. Whoever listens gets a `sunsubscribe` when the slot goes to another node.
+- A `PUBLISH` only reached clients of the same node. In a raft cluster it reaches those of all nodes now,
+  as in Redis.
 - `CLUSTER ADDSLOTS` took slots away from other nodes without a word, `CLUSTER SETSLOT` said `OK` to
   the id of a node that nobody knows, `CLUSTER MEET` made up an id for a node that did not answer,
   and `CLUSTER FORGET` could take away so many votes that the whole cluster stopped. All four are
@@ -389,7 +391,8 @@ these three:
   that the console shows, and to change nothing.
 - Settings: `shutdown_save_timeout_secs` (45), `shutdown_failover_timeout_secs` (10),
   `failover_max_age_secs` (60), `tracking-table-max-keys` (1,000,000),
-  `pubsub-output-buffer-limit` (32 MiB, how much may wait for a client that listens to channels).
+  `pubsub-output-buffer-limit` (32 MiB, how much may wait for a client that listens to channels, or for
+  another node of the cluster).
 - `CLIENT LIST` shows how many messages wait for a client, and how much memory they take (`oll`,
   `omem`). `INFO stats` counts the clients that were cut off because they did not read
   (`client_output_buffer_limit_disconnections`).

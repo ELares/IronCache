@@ -593,8 +593,12 @@ impl HomeShard<'_> {
     ) {
         let (ctx, id, inbox) = (self.ctx, self.id, self.inbox);
         match cmd_upper {
-            b"PUBLISH" => return handle_publish(ICPUBLISH, conn, inbox, id, request, out).await,
-            b"SPUBLISH" => return handle_publish(ICSPUBLISH, conn, inbox, id, request, out).await,
+            b"PUBLISH" => {
+                return handle_publish(ctx, ICPUBLISH, conn, inbox, id, request, out).await;
+            }
+            b"SPUBLISH" => {
+                return handle_publish(ctx, ICSPUBLISH, conn, inbox, id, request, out).await;
+            }
             b"PUBSUB" => return handle_pubsub(ctx, conn, inbox, id, request, out).await,
             b"ACL" => return handle_acl_command(ctx, conn, self.env, request, out),
             _ => {}

@@ -279,7 +279,13 @@ fn fail_over(setting: impl Fn(&mut Config)) {
         let discarded = "-EXECABORT Transaction discarded because of: READONLY You can't write against a read only replica.";
         assert_eq!(emptying.ask("EXEC").await, discarded);
 
-        drop((nodes, waiting, queueing, emptying, copying));
+        // What clients publish goes from node to node in the same way.
+        let mut listener = Client::connect(cluster.ports[2]).await;
+        listener.ask_well("SUBSCRIBE news").await;
+        assert_eq!(nodes[0].ask("PUBLISH news hello").await, ":0");
+        assert_eq!(listener.reply().await, "[$message $news $hello]");
+
+        drop((nodes, waiting, queueing, emptying, copying, listener));
         cluster.stop();
     });
 }
@@ -900,6 +906,68 @@ fn clients_follow_a_sharded_channel() {
         }
 
         drop((nodes, listeners));
+        cluster.stop();
+    });
+}
+
+/// Whoever listens hears what clients publish at any node, and in the same order. Nothing comes twice.
+#[test]
+fn what_is_published_reaches_the_clients_of_all_nodes() {
+    run(async {
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 3, 1])).await;
+        let mut nodes = cluster.clients().await;
+        // This one is a replica. The next one has no slots at all.
+        change(&mut nodes[2], format!("CLUSTER REPLICATE {}", id(0))).await;
+        let mut listeners = Vec::new();
+        for port in cluster.ports.repeat(4) {
+            let mut client = Client::connect(port).await;
+            let reply = client.ask("SUBSCRIBE news").await;
+            assert_eq!(reply, "[$subscribe $news :1]");
+            listeners.push(client);
+        }
+
+        // All at the same time.
+        for (node, publisher) in nodes.iter_mut().enumerate() {
+            let commands = (0..100).map(|number| format!("PUBLISH news {node}-{number}"));
+            publisher.send(commands).await;
+        }
+        for publisher in &mut nodes {
+            for _ in 0..100 {
+                // As in Redis, these are only the clients of the same node.
+                assert_eq!(publisher.reply().await, ":4");
+            }
+        }
+        for listener in &mut listeners {
+            let mut next = [0; 3];
+            while next != [100; 3] {
+                let message = listener.reply().await;
+                let is_from = |&node: &usize| {
+                    let number = next[node];
+                    message == format!("[$message $news ${node}-{number}]")
+                };
+                next[(0..3).find(is_from).expect(&message)] += 1;
+            }
+        }
+
+        // One after the other. These clients are on different shards of their node.
+        let mut publishers = Vec::new();
+        for _ in 0..8 {
+            publishers.push(Client::connect(cluster.ports[1]).await);
+        }
+        for number in 0..400 {
+            let publisher = &mut publishers[number % 8];
+            let publish = format!("PUBLISH news {number}");
+            assert_eq!(publisher.ask(publish).await, ":4");
+        }
+        for listener in &mut listeners {
+            for number in 0..400 {
+                let expected = format!("[$message $news ${number}]");
+                assert_eq!(listener.reply().await, expected);
+            }
+        }
+
+        drop((nodes, listeners, publishers));
         cluster.stop();
     });
 }
