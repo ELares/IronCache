@@ -29,6 +29,9 @@ Wants=network-online.target
 # If only the service is stopped, the next client starts it again.
 Wants=ironcache.socket
 After=ironcache.socket
+# Only for a server whose data_dir is on a volume of its own (DEPLOY.md): it does not start if that is not mounted.
+# Otherwise it would start without its data, and save to the disk below. In a file of your own.
+# RequiresMountsFor=/var/lib/private/ironcache
 
 [Service]
 Type=simple

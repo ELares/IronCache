@@ -243,6 +243,20 @@ then `systemctl restart ironcache`, and `redis-cli SAVE` has to say `OK`. Also s
 cadence (`IRONCACHE_SAVE_INTERVAL_SECS` / `IRONCACHE_SAVE_MIN_CHANGES`, or the TOML
 keys) -- the built-in periodic-save default is OFF (section 8).
 
+**If the data is on a volume of its own,** mount it at `/var/lib/private/ironcache`:
+that is where systemd really has the folder of a service without a user of its own,
+and `/var/lib/ironcache` is only a link to it. And let the service wait for it:
+
+```ini
+[Unit]
+RequiresMountsFor=/var/lib/private/ironcache
+```
+
+Otherwise the server also starts if the volume is not there, for example after a power
+cut. It has no data then, takes writes, and saves them to the disk below. With this
+line it does not start, and `systemctl start ironcache` tries to mount the volume again.
+(systemd has to know the volume, from `/etc/fstab` or from a unit of its own.)
+
 **Memory.** Give the server a limit, or it takes what it gets until Linux ends it.
 That can be its own (`maxmemory`), or one of the unit:
 
