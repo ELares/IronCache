@@ -1047,7 +1047,7 @@ pub(crate) async fn route_and_dispatch(
             if request_is_client_pause(&cmd_upper, request) {
                 // No other command begins now. Once the client has the reply it counts on it that
                 // nothing changes any more, so those that have begun have to be done by then.
-                crate::session::wait_for_all(ctx, home, inbox).await;
+                drop(crate::session::wait_for_all(ctx, home, inbox).await);
             }
             close
         }

@@ -7,7 +7,8 @@
 //!
 //! 1. It waits until the other node has everything up to now. So what is missing after that is not much.
 //! 2. It holds up all writes. As soon as those that have begun are done, there is nothing new any more, and it waits until
-//!    the other node has the rest. Then it holds up all other commands as well.
+//!    the other node has the rest. Then it holds up all other commands as well. When they are done, it has the locks that
+//!    keep everybody from writing. Should something have been written since it asked the other node, that one gets it now.
 //! 3. It does nothing with these slots any more, and tells clients that keep copies of their keys to forget them. Then it
 //!    has the nodes agree that the slots belong to the other node now ([`ConfigCmd::HandOverSlots`]).
 //! 4. When the other node has heard of that, the clients go on. Whoever wants something of these slots is sent there.
@@ -34,7 +35,7 @@ use tokio::time::{sleep, timeout};
 
 use super::hand_over::{AGREEMENT, CATCH_UP, NO_LEADER};
 use super::{LOOK, SIGN_OF_LIFE, Shard, copies};
-use crate::session::wait_for_all;
+use crate::session::{Refusal, Session, wait_for_all};
 
 /// At every switch all clients of this node have to wait for a moment. So as soon as one slot could go, it waits for so
 /// long for the others that move to the same node.
@@ -181,14 +182,19 @@ impl Switch<'_> {
         let hold = hold.ok_or("this node holds up its clients for something else already")?;
         let began = replication.now();
         let has_the_rest = async {
-            self.wait_for_all().await;
+            drop(self.wait_for_all().await);
             // It may be gone since it has said that it has everything, so it has to say that again.
-            let changes = self.has_everything(replication.wait_for_signs()).await;
+            let mut changes = self.has_everything(replication.wait_for_signs()).await;
             hold.hold_all();
-            self.wait_for_all().await;
-            changes
+            let nobody_writes = self.wait_for_all().await;
+            // What was written since it was asked is written for good: those clients have been told so. But if it has begun its
+            // copy again, nobody waits for that.
+            if nobody_writes.is_ok() && changes.have_come_to(&self.names, &self.slots) {
+                changes = self.has_everything(replication.wait_for_acks()).await;
+            }
+            (changes, nobody_writes)
         };
-        let Ok(changes) = timeout(limit, has_the_rest).await else {
+        let Ok((changes, nobody_writes)) = timeout(limit, has_the_rest).await else {
             return Err(format!(
                 "it still lacked something after {limit:?} without new writes"
             ));
@@ -196,15 +202,19 @@ impl Switch<'_> {
         // From here on this node does nothing with the slots. And the other one does not begin its copy again: if it did,
         // it might have only a part of it when it gets them ([`super::source`]).
         replication.unsettle(self.slots.keys().copied().collect());
-        if let Err(why) = self.check(&changes) {
-            replication.settle();
-            return Err(why.to_owned());
-        }
+        let nobody_writes = nobody_writes.map_err(|_| "a shard of this node has stopped already");
+        let nobody_writes = match self.check(&changes).and(nobody_writes) {
+            Ok(nobody_writes) => nobody_writes,
+            Err(why) => {
+                replication.settle();
+                return Err(why.to_owned());
+            }
+        };
         drop(changes);
         let slots = self.slots.keys().copied().collect();
         copies::forget(ctx, self.home(), &self.shard.inbox, Some(slots)).await;
 
-        let mut hold = Some(hold);
+        let mut hold = Some((nobody_writes, hold));
         let mut is_certain = pin!(self.agree());
         if timeout(AGREEMENT, &mut is_certain).await.is_err() {
             tracing::warn!(
@@ -246,10 +256,10 @@ impl Switch<'_> {
         }
     }
 
-    /// Wait until all commands that have begun are done.
-    async fn wait_for_all(&self) {
+    /// Wait until all commands that have begun are done. Nobody can write anything until the result is gone.
+    async fn wait_for_all(&self) -> Result<Session, Refusal> {
         let Shard { ctx, inbox, .. } = self.shard;
-        wait_for_all(ctx, self.home(), inbox).await;
+        wait_for_all(ctx, self.home(), inbox).await
     }
 
     /// Wait until the other node has all of this in its copy of the slots.
@@ -335,12 +345,15 @@ mod tests {
     use super::super::made_up::shard_of;
     use super::super::source::tests::Target;
     use super::*;
+    use crate::coordinator::build_inboxes;
     use crate::locks::{self, Access, LockSet};
-    use crate::test_shard::{self, Client, is_writing, on_a_shard, until};
+    use crate::test_shard::{self, Client, Sent, is_writing, on_a_shard, until};
     use crate::test_support::{PRIMARY, REPLICA, one_of_two};
     use bytes::Bytes;
+    use ironcache_protocol::Value;
     use ironcache_raft::{EntryPayload, NodeId};
     use ironcache_server::RaftHandle;
+    use ironcache_server::dispatch::ServerContext;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio::task::{JoinHandle, spawn_local};
@@ -642,6 +655,69 @@ mod tests {
         }
     }
 
+    /// The other node has confirmed everything, and then somebody is done with something that has begun long before.
+    #[test]
+    fn the_other_node_gets_what_has_ended_last() {
+        with_slots_that_move(Others::Agree, async |node| {
+            let mut target = node.target(&[A, B]).await;
+            let switch = node.until_held_up(&mut target).await;
+            while !target.take_next().await {}
+            let goes_on = is_writing("b").await;
+            assert_eq!(target.confirm().await, ["0 a"]);
+            until(|| node.is_holding_up() == Some("all")).await;
+            let set = test_shard::run(&node.shard.ctx, 0, "SET b 1");
+            assert_eq!(set, Some(true));
+            drop(goes_on);
+            sleep(LOOK).await;
+            assert_eq!(node.has_asked(), 0);
+            target.left = 0;
+            assert_eq!(target.changes().await, ["0 b"]);
+            target.go_on_until(|| switch.is_finished()).await;
+            assert_eq!(switch.await.unwrap(), Ok(()));
+        });
+    }
+
+    /// It has begun before the node has held up its clients, but arrives only now.
+    #[test]
+    fn nobody_can_write_while_the_nodes_decide() {
+        with_slots_that_move(Others::Silent, async |node| {
+            let mut target = node.target(&[A, B]).await;
+            let switch = node.switches();
+            target.go_on_until(|| node.has_asked() > 0).await;
+            let Shard { ctx, inbox, .. } = &*node.shard;
+            let writes = |command| Sent::arrives(ctx, inbox, command);
+            let (mut a, mut c) = (writes("SET a 1"), writes("SET c 1"));
+            sleep(LOOK).await;
+            assert!(a.waits() && c.waits());
+            *node.others.lock().unwrap() = Others::Agree;
+            target.left = 0;
+            target.go_on_until(|| switch.is_finished()).await;
+            assert_eq!(switch.await.unwrap(), Ok(()));
+            assert_eq!(a.reply().await, Err(A_MOVED.to_owned()));
+            assert_eq!(c.reply().await, Ok(Value::ok()));
+        });
+    }
+
+    #[test]
+    fn nothing_moves_if_a_shard_is_gone() {
+        with_slots_that_move(Others::Agree, async |node| {
+            let mut target = node.target(&[A, B]).await;
+            let mut ends = shard_of(ServerContext {
+                shards: 2,
+                ..node.shard.ctx.clone()
+            });
+            ends.inbox = build_inboxes(2).0;
+            let goes_on = std::mem::replace(&mut node.shard, Rc::new(ends));
+            let switch = node.switches();
+            target.go_on_until(|| switch.is_finished()).await;
+            let why = "a shard of this node has stopped already";
+            assert_eq!(switch.await.unwrap(), Err(why.to_owned()));
+            assert_eq!(node.has_asked(), 0);
+            node.shard = goes_on;
+            node.goes_on().await;
+        });
+    }
+
     /// Something else happens before the other node has everything.
     #[test]
     fn nothing_moves_if_it_is_not_right_any_more() {
@@ -700,7 +776,12 @@ mod tests {
 
             target.is_in_contact = true;
             target.left = 0;
-            assert_eq!(target.changes().await, ["0 a", "0 b"]);
+            // They may come together, or one after the other.
+            let mut news = target.changes().await;
+            while news.len() < 2 {
+                news.extend(target.changes().await);
+            }
+            assert_eq!(news, ["0 a", "0 b"]);
             let names = node.shard.map.names_of(REPLICA);
             until(|| node.shard.replication.is_in_contact(&names)).await;
             let switch = node.switches();

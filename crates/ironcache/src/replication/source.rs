@@ -817,11 +817,12 @@ impl Service {
         store.changed_keys(self.session.follower).is_some()
     }
 
-    /// Wait until nobody is halfway through a transaction or a command on several shards. As long as the answer is
-    /// there, nobody else changes anything.
-    async fn turn(&self, line: &Line) -> Held {
+    /// Wait until nobody is halfway through a transaction or a command on several shards. What is done then must not wait for
+    /// anything, as if it was a command. So those who only wait for a lock themselves do not matter ([`locks::turn`]): they
+    /// may have to wait until the other shard has everything ([`super::hand_over`]).
+    async fn turn(&self, line: &Line) -> Option<Held> {
         let began = self.now();
-        let mut turn = pin!(locks::take(LockSet::whole(Access::Read)));
+        let mut turn = pin!(locks::turn(LockSet::whole(Access::Read)));
         loop {
             // This must not wait for anything else: when the turn has come, everybody waits for the end of it.
             if let Ok(turn) = timeout(SIGN_OF_LIFE, &mut turn).await {
@@ -1667,6 +1668,20 @@ pub(super) mod tests {
             send(&ctx, "SET b 1");
             drop(transaction);
             assert_eq!(target.changes().await, ["0 a", "0 b"]);
+        });
+    }
+
+    /// This node is about to give its place away, so nobody may write any more, and somebody already waits until that is over.
+    #[test]
+    fn a_unit_does_not_wait_for_those_who_wait() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            target.unit().await;
+            send(&ctx, "SET a 1");
+            let _nobody_writes = locks::take(LockSet::whole(Access::Read)).await;
+            let _waits = locks::take(LockSet::whole(Access::Write));
+            assert_eq!(target.changes().await, ["0 a"]);
         });
     }
 

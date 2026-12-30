@@ -19,7 +19,7 @@ use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
 
 use super::SIGN_OF_LIFE;
-use crate::locks::{Access, LockSet};
+use crate::locks::{self, Access, LockSet};
 use crate::serve::moved_if_unowned;
 use crate::session::Refusal;
 
@@ -116,9 +116,13 @@ pub(crate) fn is_uncertain(ctx: &ServerContext) -> bool {
 
 /// Whether something that `touches` this may happen on this shard now, or why not. The router has looked at the slots
 /// already, and those of a primary only move while no such thing is on its way.
+///
+/// But whoever had to wait for a lock may have waited for the end of such a move. It has the lock now, so this looks again if
+/// anybody has one. (Without Raft, slots only move by hand, and the router knows better who may use one meanwhile.)
 pub(crate) fn check(ctx: &ServerContext, touches: impl FnOnce() -> LockSet) -> Result<(), Refusal> {
     let is_certain = !is_uncertain(ctx) && !ctx.is_replica();
-    if is_certain {
+    let may_have_waited = ctx.raft.is_some() && locks::in_use();
+    if is_certain && !may_have_waited {
         return Ok(());
     }
     check_slots(ctx, &touches())
@@ -145,7 +149,11 @@ pub(crate) fn check_slots(ctx: &ServerContext, touches: &LockSet) -> Result<(), 
         let slot = key_slot(key);
         let may_read = |slot| access == Access::Read && may_read(ctx, slot);
         if let Some(error) = moved_if_unowned(map, slot, may_read, None) {
-            return Err(Refusal::Elsewhere(error));
+            return Err(match access {
+                // The transaction itself is not about it, so its client has nothing to look for there.
+                Access::Watch => Refusal::Changed,
+                Access::Read | Access::Write => Refusal::Elsewhere(error),
+            });
         }
         let may_have_moved = is_down || unsettled.as_ref().is_some_and(|slots| slots.has(slot));
         if may_have_moved && !map.copies(slot) {
@@ -163,7 +171,6 @@ pub(crate) fn check_slots(ctx: &ServerContext, touches: &LockSet) -> Result<(), 
 mod tests {
     use super::*;
     use crate::coordinator::turn;
-    use crate::locks;
     use crate::test_shard::{on_a_shard, request};
     use crate::test_support::{
         PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
@@ -264,29 +271,65 @@ mod tests {
         assert_says(&ctx, &["GET b", "SET b v", "FLUSHALL"], "nothing");
     }
 
+    /// What this node says to `commands` that had to wait for a lock, while something `happens`.
+    async fn says_later<const N: usize>(
+        ctx: &ServerContext,
+        commands: [&str; N],
+        happens: impl FnOnce(&SlotMap),
+    ) -> Vec<Option<String>> {
+        let transaction = locks::take(LockSet::whole(Access::Write)).await;
+        let waiting = commands.map(|command| {
+            let (ctx, request) = (ctx.clone(), request(command));
+            spawn_local(async move {
+                let turn = turn(&ctx, || LockSet::of_all([&request])).await;
+                turn.err().map(|refusal| refusal.into_error().line())
+            })
+        });
+        yield_now().await;
+        assert!(waiting.iter().all(|command| !command.is_finished()));
+        happens(ctx.cluster.as_ref().unwrap());
+        drop(transaction);
+        let mut said = Vec::new();
+        for command in waiting {
+            said.push(command.await.unwrap());
+        }
+        said
+    }
+
     #[test]
     fn a_command_that_had_to_wait_does_not_change_anything_in_the_new_role() {
         on_a_shard(one_of_two(PRIMARY), |ctx| async move {
-            let transaction = locks::take(LockSet::whole(Access::Write)).await;
-            let waiting = ["SET a v", "GET a", "FLUSHALL", "DBSIZE"].map(|command| {
-                let (ctx, request) = (ctx.clone(), request(command));
-                spawn_local(async move {
-                    let turn = turn(&ctx, || LockSet::of_all([&request])).await;
-                    turn.err().map(|refusal| refusal.into_error().line())
-                })
+            let commands = ["SET a v", "GET a", "FLUSHALL", "DBSIZE"];
+            let said = says_later(&ctx, commands, |map| {
+                map.fail_over(PRIMARY, REPLICA, None).unwrap();
             });
-            yield_now().await;
-            assert!(waiting.iter().all(|command| !command.is_finished()));
-            let map = ctx.cluster.as_ref().unwrap();
-            map.fail_over(PRIMARY, REPLICA, None).unwrap();
-            drop(transaction);
-            let mut said = Vec::new();
-            for command in waiting {
-                said.push(command.await.unwrap());
-            }
             let moved = Some("-MOVED 15495 10.0.0.5:7005".to_owned());
             let expected = [moved.clone(), moved, Some(READ_ONLY.to_owned()), None];
-            assert_eq!(said, expected);
+            assert_eq!(said.await, expected);
+        });
+    }
+
+    #[test]
+    fn a_command_that_had_to_wait_looks_for_its_slot_again() {
+        on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
+            ctx.raft = Some(RaftHandle::for_test(NodeId(1), Some(NodeId(1))));
+            let commands = ["SET a v", "GET a", "SET b v", "FLUSHALL", "DBSIZE"];
+            let said = says_later(&ctx, commands, |map| {
+                map.give_slots(&[15495], REPLICA).unwrap();
+            });
+            let moved = Some("-MOVED 15495 10.0.0.5:7005".to_owned());
+            assert_eq!(said.await, [moved.clone(), moved, None, None, None]);
+        });
+    }
+
+    /// The router may have let it in because of an `ASKING`.
+    #[test]
+    fn slots_that_move_by_hand_are_up_to_the_router() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let said = says_later(&ctx, ["SET a v"], |map| {
+                map.give_slots(&[15495], REPLICA).unwrap();
+            });
+            assert_eq!(said.await, [None]);
         });
     }
 

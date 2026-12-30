@@ -126,7 +126,7 @@ impl Session {
         inbox: &Inbox,
         parts: BTreeMap<usize, Part>,
     ) -> Result<Session, Refusal> {
-        let session = Self::try_open(ctx, home, inbox, parts).await;
+        let session = Self::try_open(ctx, Some(home.index), inbox, parts).await;
         if session.is_err() {
             // There is something to tell if keys were evicted to make room for it.
             coordinator::follow_up(ctx, inbox, home.index, None);
@@ -134,9 +134,11 @@ impl Session {
         session
     }
 
+    /// The same without what may follow from it. This takes the locks on the shard `here` itself, and asks all others for
+    /// theirs, through their queues.
     async fn try_open(
         ctx: &ServerContext,
-        home: ShardId,
+        here: Option<usize>,
         inbox: &Inbox,
         parts: BTreeMap<usize, Part>,
     ) -> Result<Session, Refusal> {
@@ -150,7 +152,7 @@ impl Session {
         let mut asked = Vec::with_capacity(parts.len());
         let mut answers = Vec::with_capacity(parts.len());
         for (&shard, part) in &parts {
-            if shard == home.index {
+            if Some(shard) == here {
                 answers.push(session.sit_down_here(ctx, part, locks::try_take(part.locks.clone())));
             } else {
                 asked.push(session.ask(inbox, shard, part.clone(), false).await);
@@ -173,7 +175,7 @@ impl Session {
         drop(session);
         let mut session = Seats::new(inbox.len());
         for (shard, part) in parts {
-            let answer = if shard == home.index {
+            let answer = if Some(shard) == here {
                 let held = locks::take(part.locks.clone()).await;
                 session.sit_down_here(ctx, &part, Some(held))
             } else {
@@ -196,20 +198,28 @@ impl Session {
     }
 }
 
-/// Wait until every command that has begun on any shard is done, also if it still waits for locks. It
-/// may have to go from one shard to another first, and that is why this goes round twice.
-pub(crate) async fn wait_for_all(ctx: &ServerContext, home: ShardId, inbox: &Inbox) {
+/// Wait until every command that has begun on any shard is done, also if it still waits for locks. As long as the result
+/// is there, nobody can write anything. That is refused only if a shard is gone, or by a replica that has just a part of
+/// its keys yet: nobody can write there either.
+///
+/// A command may have to go from one shard to another first. When all shards have answered, it is in the queue there, so
+/// this goes round twice. That goes for the shard `home` as well, unless there is no other one that could send it anything.
+pub(crate) async fn wait_for_all(
+    ctx: &ServerContext,
+    home: ShardId,
+    inbox: &Inbox,
+) -> Result<Session, Refusal> {
     let part = Part {
         locks: LockSet::whole(Access::Read),
         ..Part::default()
     };
-    for _ in 0..2 {
+    let here = (home.total == 1).then_some(home.index);
+    let everywhere = async || {
         let parts = (0..home.total).map(|shard| (shard, part.clone()));
-        // It cannot be refused: it writes nothing. If a shard is gone, so are its commands.
-        if let Ok(session) = Session::open(ctx, home, inbox, parts.collect()).await {
-            session.end(ctx, inbox, home);
-        }
-    }
+        Session::try_open(ctx, here, inbox, parts.collect()).await
+    };
+    drop(everywhere().await);
+    everywhere().await
 }
 
 /// A session that is being opened.
@@ -318,4 +328,151 @@ pub(crate) fn join(ctx: &ServerContext, inbox: &Inbox, shard_index: usize, join:
         coordinator::follow_up(&ctx, &inbox, shard_index, Some(&held));
         drop(held);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coordinator::{ShardReply, build_inboxes, process_shard_work, this_shards_store};
+    use crate::test_shard::{on_a_shard, request};
+    use crate::test_support::{PRIMARY, REPLICA, context_of, one_of_two_with_raft};
+    use ironcache_config::Config;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use tokio::task::spawn_local;
+    use tokio::time::timeout;
+
+    /// A shard that the test plays.
+    struct Other(mpsc::Receiver<ShardWork>);
+
+    impl Other {
+        /// Somebody asks it to take part in a session.
+        async fn is_asked(&mut self) -> Join {
+            match self.0.recv().await {
+                Some(ShardWork::Session(join)) => *join,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// It takes part in all sessions. Nothing else is going on there.
+        fn agrees(mut self) {
+            spawn_local(async move {
+                loop {
+                    let answered = self.is_asked().await.answer.send(Answer::Ready);
+                    answered.unwrap();
+                }
+            });
+        }
+    }
+
+    /// The first shard of three. The test plays the others.
+    fn with_two_others<F: Future<Output = ()>>(
+        test: impl FnOnce(ServerContext, Inbox, [Other; 2]) -> F + Send + 'static,
+    ) {
+        let config = Config {
+            shards: 3,
+            ..Config::default()
+        };
+        on_a_shard(context_of(config), |ctx| async move {
+            let (inbox, queues) = build_inboxes(3);
+            let mut queues = queues.into_iter();
+            let mut own = queues.next().unwrap();
+            let others = [Other(queues.next().unwrap()), Other(queues.next().unwrap())];
+            let its = (ctx.clone(), inbox.clone());
+            spawn_local(async move {
+                while let Some(work) = own.recv().await {
+                    process_shard_work(&its.0, &its.1, 0, work);
+                }
+            });
+            test(ctx, inbox, others).await;
+        });
+    }
+
+    const HOME: ShardId = ShardId { index: 0, total: 3 };
+
+    fn write() -> (ShardWork, oneshot::Receiver<ShardReply>) {
+        let (reply, replied) = oneshot::channel();
+        let work = ShardWork::Single {
+            request: request("SET a 1"),
+            db: 0,
+            reply,
+        };
+        (work, replied)
+    }
+
+    fn changes(ctx: &ServerContext) -> u64 {
+        let changes = this_shards_store(ctx).borrow().changes();
+        changes.load(Ordering::Relaxed)
+    }
+
+    /// A client of the last shard was a moment faster. What it sends here arrives just before that shard says that nothing
+    /// is going on there, and the other one has said so already.
+    #[test]
+    fn what_is_on_its_way_to_this_shard_is_done_as_well() {
+        with_two_others(|ctx, inbox, [mut second, mut third]| async move {
+            let its = (ctx.clone(), inbox.clone());
+            let waits = spawn_local(async move {
+                let _nobody_writes = wait_for_all(&its.0, HOME, &its.1).await;
+                changes(&its.0)
+            });
+            let (a, b) = (second.is_asked().await, third.is_asked().await);
+            a.answer.send(Answer::Ready).unwrap();
+            inbox[0].try_send(write().0).unwrap();
+            b.answer.send(Answer::Ready).unwrap();
+            second.agrees();
+            third.agrees();
+            assert_eq!(waits.await.unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn nobody_can_write_until_the_result_is_gone() {
+        with_two_others(|ctx, inbox, others| async move {
+            for other in others {
+                other.agrees();
+            }
+            let nobody_writes = wait_for_all(&ctx, HOME, &inbox).await.unwrap();
+            let (write, mut replied) = write();
+            inbox[0].try_send(write).unwrap();
+            let while_ = Duration::from_millis(50);
+            assert!(timeout(while_, &mut replied).await.is_err());
+            assert_eq!(changes(&ctx), 0);
+            drop(nobody_writes);
+            replied.await.unwrap();
+            assert_eq!(changes(&ctx), 1);
+        });
+    }
+
+    /// The router has let it in, but it had to begin from scratch before it got its locks, and the slot has moved since.
+    #[test]
+    fn a_session_looks_for_its_slots_again() {
+        on_a_shard(one_of_two_with_raft(PRIMARY).0, |ctx| async move {
+            let home = ShardId { index: 0, total: 1 };
+            let inbox = build_inboxes(1).0;
+            let opens = async || {
+                let part = Part {
+                    locks: LockSet::of_all([&request("SET a 1")]),
+                    ..Part::default()
+                };
+                let session = Session::open(&ctx, home, &inbox, BTreeMap::from([(0, part)]));
+                session.await.err().map(Refusal::into_error)
+            };
+            assert_eq!(opens().await, None);
+            let map = ctx.cluster.as_ref().unwrap();
+            map.give_slots(&[15495], REPLICA).unwrap();
+            let moved = ErrorReply::moved(15495, "10.0.0.5:7005");
+            assert_eq!(opens().await, Some(moved));
+        });
+    }
+
+    /// If that shard still did something, nobody would know.
+    #[test]
+    fn whoever_waits_hears_if_a_shard_is_gone() {
+        with_two_others(|ctx, inbox, [second, third]| async move {
+            second.agrees();
+            drop(third);
+            let waited = wait_for_all(&ctx, HOME, &inbox).await;
+            assert_eq!(waited.err(), Some(Refusal::Unavailable));
+        });
+    }
 }

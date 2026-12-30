@@ -20,11 +20,13 @@ use ironcache_storage::{Keyspace as _, UnixMillis};
 use ironcache_store::{Entry, KvObj};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, JoinSet, LocalSet, spawn_local, yield_now};
 use tokio::time::{sleep, timeout};
 
 use crate::coordinator::{
-    Inbox, ShardWork, build_inboxes, process_shard_work, run_transaction, this_shards_store,
+    Inbox, ShardReply, ShardWork, build_inboxes, process_shard_work, run_transaction,
+    this_shards_store,
 };
 use crate::locks::{self, Access, LockSet};
 use crate::serve::{ShardStoreImpl, is_shard_closed, serve_connection};
@@ -127,6 +129,37 @@ pub(crate) fn request(command: &str) -> Request {
 pub(crate) fn run(ctx: &ServerContext, db: u32, command: &str) -> Option<bool> {
     let replies = run_transaction(ctx, &[], db, &[request(command)], None, false).ok()?;
     Some(!matches!(replies[0], Value::Error(_)))
+}
+
+/// A command that somebody has sent to the only shard from another one, as if there was one.
+pub(crate) struct Sent(oneshot::Receiver<ShardReply>);
+
+impl Sent {
+    /// It arrives now. It runs at once, unless it has to wait for a lock.
+    pub(crate) fn arrives(ctx: &ServerContext, inbox: &Inbox, command: &str) -> Self {
+        let (reply, replied) = oneshot::channel();
+        let work = ShardWork::Single {
+            request: request(command),
+            db: 0,
+            reply,
+        };
+        process_shard_work(ctx, inbox, 0, work);
+        Sent(replied)
+    }
+
+    /// Whether it still has to wait.
+    pub(crate) fn waits(&mut self) -> bool {
+        self.0.try_recv().is_err()
+    }
+
+    /// Wait for what comes of it. Returns the error if it is one.
+    pub(crate) async fn reply(self) -> Result<Value, String> {
+        let reply = timeout(LONG, self.0).await;
+        match reply.expect("it still waits").unwrap().value {
+            Value::Error(error) => Err(error.line()),
+            value => Ok(value),
+        }
+    }
 }
 
 /// A server with two shards, for [`on_two_shards`].

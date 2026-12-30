@@ -41,6 +41,8 @@ use tokio::sync::oneshot;
 /// What a request wants to do with a key, or with the whole shard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Access {
+    /// Only find out whether somebody has changed it (`WATCH`). Others may read it.
+    Watch,
     /// Others may read too.
     Read,
     /// Nobody else may touch it.
@@ -114,7 +116,7 @@ impl LockSet {
     /// Add the keys a client watches: until its transaction is done nobody may change them.
     pub(crate) fn add_watched(&mut self, watched: &[WatchEntry]) {
         for entry in watched {
-            self.add_key(Bytes::copy_from_slice(&entry.key), Access::Read);
+            self.add_key(Bytes::copy_from_slice(&entry.key), Access::Watch);
         }
     }
 
@@ -181,7 +183,7 @@ impl LockSet {
     fn shard_mode(&self) -> Mode {
         match self.whole {
             Some(Access::Write) => Mode::Exclusive,
-            Some(Access::Read) => Mode::Shared,
+            Some(Access::Watch | Access::Read) => Mode::Shared,
             None if self.writes_a_key() => Mode::IntentExclusive,
             None => Mode::IntentShared,
         }
@@ -259,7 +261,7 @@ impl Mode {
 impl From<Access> for Mode {
     fn from(access: Access) -> Self {
         match access {
-            Access::Read => Mode::Shared,
+            Access::Watch | Access::Read => Mode::Shared,
             Access::Write => Mode::Exclusive,
         }
     }
@@ -501,18 +503,20 @@ pub(crate) fn try_take(set: LockSet) -> Option<Held> {
     })
 }
 
-/// Take every lock in `set`, waiting in line for them. Giving up on this future gives up the place in
-/// the line.
-pub(crate) async fn take(set: LockSet) -> Held {
+/// Take every lock in `set`, waiting in line for them. The place in the line is there when this returns, before anybody
+/// waits for the future. Giving up on that gives up the place.
+pub(crate) fn take(set: LockSet) -> impl Future<Output = Held> {
     let set = set.settle();
     let (request, turn) = TABLE.with_borrow_mut(|table| table.join(&set));
     REQUESTS.set(REQUESTS.get() + 1);
     let held = Held { request, set };
-    if let Some(turn) = turn {
-        // The other end stays in the table until every place is granted, so this cannot fail.
-        let _ = turn.await;
+    async move {
+        if let Some(turn) = turn {
+            // The other end stays in the table until every place is granted, so this cannot fail.
+            let _ = turn.await;
+        }
+        held
     }
-    held
 }
 
 /// Wait until a command that touches `set` may run. Keep the answer until it HAS run: a command that

@@ -194,7 +194,10 @@ asks the primary, on the port from which it copies, and that one does the rest:
    agree to it. Then it waits until the replica has everything that has changed by now. Clients do not notice either of the
    two. If this takes longer than 5 seconds, the replica takes nothing at the moment, and the primary refuses.
 2. It holds up all commands that write, waits until those are done that have begun, and until the replica has the rest. If
-   it still lacks something after 5 seconds, everybody goes on. Otherwise the primary holds up all other commands, too.
+   it still lacks something after 5 seconds, everybody goes on. Otherwise the primary holds up all other commands, too. When
+   those are done, it has a lock on all of its data that keeps everybody from writing (TRANSACTIONS.md), and keeps that
+   until the end. If something has been written since it asked the replica, that one gets it now. A write that is even
+   later has to wait for the lock, and then its client is sent to the new primary.
 3. From now on it does nothing with its keys: it counts as cut off (see below). Clients that keep copies of keys have to
    forget them (CLIENT_TRACKING.md). Then it proposes the entry `FailOver`, and the replica may have its place, whether
    this node hears of it or not. So it stays cut off until it knows what has come of the entry. If nobody can say that, it
@@ -398,7 +401,8 @@ over" above):
 
 1. It waits until the new node has everything that has changed up to now. Nobody has to wait for that.
 2. It holds up all writes. When those that have begun are done, nothing changes any more. It waits until the new node has
-   the rest, and has said so after this moment. Then it holds up all other commands as well.
+   the rest, and has said so after this moment. Then it holds up all other commands as well, and has the lock on all of its
+   data until the end. If something has been written since it asked the new node, that one gets it now.
 3. From now on it does nothing with these slots, and clients that keep copies of their keys have to forget them. Then it
    proposes an entry that gives the slots away (`HandOverSlots`), with the numbers of their moves and its own run. So
    nothing comes of it if somebody has called a move off in the meantime, if the owner was started again, or if a replica

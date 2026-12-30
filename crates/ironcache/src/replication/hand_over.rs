@@ -5,9 +5,10 @@
 //!
 //! 1. It waits until the replica has everything up to now. So what is missing after that is not much.
 //! 2. It holds up all writes. As soon as those that have begun are done, it has everything that there will be, and waits
-//!    until the replica has that, too.
-//! 3. It holds up all other commands as well, and does nothing with its keys any more. It tells clients that keep copies of
-//!    them to forget them. Then it has the nodes agree that the replica has its place now.
+//!    until the replica has that, too. Then it holds up all other commands as well. When they are done, it has the locks that
+//!    keep everybody from writing. Should something have been written since it asked the replica, that one gets it now.
+//! 3. It does nothing with its keys any more, and tells clients that keep copies of them to forget them. Then it has the
+//!    nodes agree that the replica has its place now.
 //! 4. When the replica knows that, it closes the connection. The primary, which is a replica now, lets its clients go on,
 //!    and tells them where the slots are.
 //!
@@ -36,7 +37,7 @@ use super::{LOOK, PATIENCE, SIGN_OF_LIFE, copies, dial, in_time, read_block};
 use crate::coordinator::Inbox;
 use crate::raft_boot::build_cluster_security;
 use crate::serve::just_changed;
-use crate::session::wait_for_all;
+use crate::session::{Session, wait_for_all};
 
 /// So long the clients of the primary may have to wait until the replica has everything. It is the same in Redis. And so
 /// long it has time for that before they have to wait.
@@ -97,7 +98,8 @@ pub(super) struct Ready<'a> {
     inbox: &'a Inbox,
     home: ShardId,
     to: String,
-    hold: Hold<'a>,
+    /// What has begun can not write anything any more, and nothing else begins.
+    hold: (Session, Hold<'a>),
     /// The number of the role in which this is so.
     role: u64,
 }
@@ -141,23 +143,31 @@ impl<'a> Ready<'a> {
         let role = map.role_number();
         check(ctx, to)?;
         let has_the_rest = async {
-            wait_for_all(ctx, home, inbox).await;
+            drop(wait_for_all(ctx, home, inbox).await);
             has_everything(replication, to).await;
             // Those who only read would hear in a moment that the cluster is down.
             hold.hold_all();
-            wait_for_all(ctx, home, inbox).await;
+            let nobody_writes = wait_for_all(ctx, home, inbox).await;
+            // What was written since the replica was asked is written for good: those clients have been told so. But if it has
+            // begun its copy again, nobody waits for that.
+            if nobody_writes.is_ok() && is_complete(replication, to) {
+                has_everything(replication, to).await;
+            }
+            nobody_writes
         };
-        if timeout(limit, has_the_rest).await.is_err() {
+        let Ok(nobody_writes) = timeout(limit, has_the_rest).await else {
             hold.hold_only_writes();
             return Ok(Err(hold));
-        }
+        };
         check(ctx, to)?;
+        let nobody_writes =
+            nobody_writes.map_err(|_| "a shard of the primary has stopped already")?;
         Ok(Ok(Ready {
             ctx,
             inbox,
             home,
             to: to.to_owned(),
-            hold,
+            hold: (nobody_writes, hold),
             role,
         }))
     }
@@ -366,7 +376,7 @@ pub(super) mod tests {
     use super::*;
     use crate::coordinator::{build_inboxes, this_shards_store};
     use crate::locks::{self, Access, LockSet};
-    use crate::test_shard::{Client, LONG, on_a_shard, run, until};
+    use crate::test_shard::{Client, LONG, Sent, is_writing, on_a_shard, run, until};
     use crate::test_support::{PRIMARY, REPLICA, one_of_two};
     use ironcache_cluster::{NodeEntry, SlotMap};
     use ironcache_raft::{EntryPayload, NodeId};
@@ -588,6 +598,72 @@ pub(super) mod tests {
             assert_eq!(pair.asked.load(Ordering::Relaxed), 0);
             assert_eq!(pair.replica.changes().await, ["0 a"]);
             until(|| pair.map.is_replica()).await;
+        });
+    }
+
+    /// The replica has confirmed everything, and then somebody is done with something that has begun long before.
+    #[test]
+    fn the_replica_gets_what_has_ended_last() {
+        with_a_replica(Others::Agree, async |pair| {
+            let _stream = pair.until_held_up().await;
+            while !pair.replica.take_next().await {}
+            let goes_on = is_writing("b").await;
+            assert_eq!(pair.replica.confirm().await, ["0 a"]);
+            until(|| pair.is_holding_up() == Some("all")).await;
+            assert_eq!(run(&pair.ctx, 0, "SET b 1"), Some(true));
+            drop(goes_on);
+            sleep(LOOK).await;
+            assert_eq!(pair.asked.load(Ordering::Relaxed), 0);
+            assert_eq!(pair.replica.changes().await, ["0 b"]);
+            until(|| pair.map.is_replica()).await;
+        });
+    }
+
+    /// The replica has confirmed everything, but does not have that any more when the primary is ready.
+    #[test]
+    fn nobody_waits_for_a_replica_that_begins_again() {
+        with_a_replica(Others::Agree, async |pair| {
+            let mut stream = pair.until_held_up().await;
+            while !pair.replica.take_next().await {}
+            let goes_on = is_writing("b").await;
+            assert_eq!(pair.replica.confirm().await, ["0 a"]);
+            until(|| pair.is_holding_up() == Some("all")).await;
+            let mut again = Target::new(&pair.ctx, 0, 1);
+            assert_eq!(again.connect().await, Ok(false));
+            drop(goes_on);
+            let why = "the replica does not have everything from the primary yet";
+            assert_eq!(objection(&mut stream).await, why);
+            assert_eq!(pair.asked.load(Ordering::Relaxed), 0);
+            pair.goes_on().await;
+        });
+    }
+
+    /// It has begun before the primary has held up its clients, but arrives only now.
+    #[test]
+    fn nobody_can_write_while_the_nodes_decide() {
+        with_a_replica(Others::Silent, async |pair| {
+            let stream = wants_the_place(&pair.ctx, REPLICA).await;
+            until(|| pair.asked.load(Ordering::Relaxed) > 0).await;
+            let mut write = Sent::arrives(&pair.ctx, &pair.inbox, "SET a 1");
+            sleep(LOOK).await;
+            assert!(write.waits());
+            *pair.others.lock().unwrap() = Others::Agree;
+            until(|| pair.map.is_replica()).await;
+            drop(stream);
+            assert_eq!(write.reply().await, Err(MOVED.to_owned()));
+        });
+    }
+
+    #[test]
+    fn a_primary_that_ends_keeps_its_place() {
+        with_a_replica(Others::Agree, async |pair| {
+            // Nobody is there for the second shard any more.
+            let home = ShardId { index: 0, total: 2 };
+            let inbox = build_inboxes(2).0;
+            let ready = Ready::for_replica(&pair.ctx, &inbox, home, REPLICA).await;
+            let why = "a shard of the primary has stopped already";
+            assert_eq!(ready.err().as_deref(), Some(why));
+            pair.goes_on().await;
         });
     }
 
