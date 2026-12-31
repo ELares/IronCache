@@ -56,6 +56,30 @@ fn plant_expired(store: &Rc<RefCell<ShardStoreImpl>>, key: &[u8]) {
     );
 }
 
+/// A command is in the slow log if it took as long as the limit says or longer. For `LATENCY` it is an event from a
+/// millisecond on, whatever the limit of the slow log is.
+#[test]
+fn a_command_is_slow_from_the_limit_on() {
+    let env = shard_env();
+    let (conn, request) = (test_conn(), rreq(&[b"GET", b"k"]));
+    for (micros, limit, is_slow, is_event) in [
+        (0, 0, true, false),
+        (199, 200, false, false),
+        (200, 200, true, false),
+        (999, 10_000, false, false),
+        (1_000, 10_000, false, true),
+        (10_000, 10_000, true, true),
+    ] {
+        let ctx = guardrail_ctx(0, 0);
+        record_slow_command(&ctx, &env, &conn, &request, micros, limit);
+        let slow = ctx.slowlog.get(None).into_iter().map(|entry| entry.micros);
+        assert!(slow.eq(is_slow.then_some(micros)), "{micros} {limit}");
+        let events = ctx.latency.latest().into_iter().map(|event| event.2);
+        let expected = is_event.then_some(micros / 1_000);
+        assert!(events.eq(expected), "{micros} {limit}");
+    }
+}
+
 /// Whoever waits for that line in the log may use everything from then on, the metrics endpoint as well.
 #[test]
 fn a_server_is_ready_when_it_has_started_and_loaded() {

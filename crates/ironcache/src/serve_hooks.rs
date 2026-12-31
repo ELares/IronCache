@@ -109,35 +109,31 @@ pub(crate) fn record_hotkeys(
     ctx.hotkeys.record(&keys, cmd_elapsed_us, net_bytes, now_ms);
 }
 
-/// Record a command into the SLOWLOG ring + the LATENCY `command` event IF it met the threshold
-/// (PROD-7). Called ONLY when the SLOWLOG was enabled at the start of the command (the hot-path hook
-/// short-circuits otherwise), so the elapsed-time read + the threshold compare are the only cost on
-/// a fast command, and the ring/monitor locks are touched ONLY for a genuinely slow command (rare).
+/// Record a command that took `elapsed_us` microseconds into the SLOWLOG ring if that is as long as
+/// `threshold_micros` or more, and as the LATENCY `command` event if it is a meaningful spike (PROD-7).
 ///
-/// `start` is the monotonic instant captured before dispatch; the elapsed micros are measured here
-/// through the SAME Env clock seam (ADR-0003). The unix TIMESTAMP for the entry is read from the Env
-/// wall clock. The args + this connection's addr/name are copied into the entry (capped by the ring
-/// builder). The LATENCY `command` event samples the same elapsed time in milliseconds, gated on a
-/// fixed floor so the monitor only records meaningful spikes.
+/// Every command gets here unless there is no SLOWLOG (then the caller does not ask). So a quick one costs two
+/// comparisons: the caller has measured the time already, for INFO COMMANDSTATS, and nobody needs the date.
+/// The locks of the ring and the monitor are only taken for a command that really was slow (rare).
+///
+/// The args + this connection's addr/name are copied into the entry (capped by the ring builder).
 pub(crate) fn record_slow_command(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     conn: &ConnState,
     request: &Request,
-    start: ironcache_env::Monotonic,
+    elapsed_us: u64,
     threshold_micros: i64,
 ) {
-    // Read the clock ONCE (monotonic now + wall unix) under a single short borrow.
-    let (elapsed, unix_secs) = {
-        let e = env.borrow();
-        let elapsed = e.now().saturating_duration_since(start);
-        let unix_secs = e.now_unix_millis() / 1000;
-        (elapsed, unix_secs)
-    };
-    let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
-    // Threshold compare: `threshold_micros` is >= 0 here (the caller gated on enabled). `0` logs
-    // everything; a positive value logs only commands at/above it.
-    if micros >= u64::try_from(threshold_micros).unwrap_or(0) {
+    // `0` logs everything; a positive value logs only commands at/above it.
+    let is_slow = elapsed_us >= u64::try_from(threshold_micros).unwrap_or(0);
+    // The fixed floor of the always-tracked event; subsystem events are a follow-up.
+    let is_spike = elapsed_us >= ironcache_observe::LATENCY_COMMAND_FLOOR_MICROS;
+    if !(is_slow || is_spike) {
+        return;
+    }
+    let unix_secs = env.borrow().now_unix_millis() / 1000;
+    if is_slow {
         let raw_args: Vec<Vec<u8>> = request.args.iter().map(|a| a.to_vec()).collect();
         // SECRET-LEAK FIX: SLOWLOG entries are readable by any @admin via `SLOWLOG GET`, and with
         // `slowlog-log-slower-than 0` EVERY command (including auth) is logged. Redact the secret
@@ -147,17 +143,14 @@ pub(crate) fn record_slow_command(
         let raw_args = redact_args_for_slowlog(&cmd_upper, raw_args);
         ctx.slowlog.record(
             unix_secs,
-            micros,
+            elapsed_us,
             &raw_args,
             conn.client.addr.clone(),
             conn.client.names().name.clone(),
         );
     }
-    // LATENCY `command` event (PROD-7): sample this command's elapsed time in MILLISECONDS, gated on
-    // a fixed floor so only meaningful spikes are recorded (a sub-millisecond command is never a
-    // latency event). This is the always-tracked event; subsystem events are a follow-up.
-    if micros >= ironcache_observe::LATENCY_COMMAND_FLOOR_MICROS {
-        ctx.latency.record("command", unix_secs, micros / 1000);
+    if is_spike {
+        ctx.latency.record("command", unix_secs, elapsed_us / 1000);
     }
 }
 
