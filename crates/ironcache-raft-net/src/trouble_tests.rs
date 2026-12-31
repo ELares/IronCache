@@ -747,6 +747,25 @@ impl Made {
         }
     }
 
+    /// Whoever leads the cluster knows how much was decided, and who its members are.
+    fn as_of_now(&self) -> (u64, BTreeSet<NodeId>) {
+        let leaders = self.leaders();
+        let leader = leaders.first().map(|leader| &self.nodes[leader]);
+        leader.map_or_else(Default::default, |leader| {
+            (leader.last_applied(), leader.members().all().collect())
+        })
+    }
+
+    /// Nothing has gone wrong for a while, but the cluster always has something to do. Whoever was a member some time ago, and
+    /// still is one, has to know what was `decided` by then.
+    fn has_brought_up_to_date(&self, (decided, members): &(u64, BTreeSet<NodeId>)) {
+        let (_, now) = self.as_of_now();
+        for member in members.intersection(&now) {
+            let has = self.nodes[member].last_applied();
+            assert!(has >= *decided, "{member:?} has {has} of {decided}");
+        }
+    }
+
     /// Nothing goes wrong any more, and there is nothing to do. Everybody has to know everything by now. Returns how much
     /// was decided.
     fn has_come_to_rest(&self) -> u64 {
@@ -885,7 +904,12 @@ fn live_through(clusters: &mut [Made]) -> u64 {
     for made in &mut *clusters {
         made.has_trouble = false;
     }
-    go_on(clusters, 20);
+    go_on(clusters, 15);
+    let before: Vec<_> = clusters.iter().map(Made::as_of_now).collect();
+    go_on(clusters, 5);
+    for (made, before) in clusters.iter().zip(&before) {
+        made.has_brought_up_to_date(before);
+    }
     for made in &mut *clusters {
         made.is_at_work = false;
     }

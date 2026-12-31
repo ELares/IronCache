@@ -144,17 +144,30 @@ struct SnapshotRx {
     data: Vec<u8>,
 }
 
-/// The piece of a snapshot that a leader has sent to another node, and that this one has not confirmed yet. Snapshots can
-/// be large and links slow, so there is only one on its way at a time.
+/// What another node gets from its leader if the entries that it needs are not in the log any more: first the snapshot, one
+/// piece after the other, and then what comes after it in the log. That can be a lot, and links can be slow, so there is only
+/// one of these parts on its way at a time. This is the one that the node has not confirmed yet.
 #[derive(Debug, Clone, Copy)]
-struct Piece {
+struct Part {
     /// The last entry that the snapshot stands for.
     last_included_index: u64,
-    /// Where in the snapshot it begins.
-    offset: u64,
+    what: What,
     /// When it was sent.
     sent: Monotonic,
 }
+
+/// What is in a [`Part`].
+#[derive(Debug, Clone, Copy)]
+enum What {
+    /// The piece of the snapshot that begins here.
+    Piece(u64),
+    /// All entries after the snapshot, at least up to this one.
+    Entries(u64),
+}
+
+/// While another node gets the last snapshot, or what comes after it, a leader puts off the next one, until its log is so many
+/// times as long as usual.
+const LONGEST_LOG: u64 = 16;
 
 /// A single Raft node: the pure step engine.
 ///
@@ -267,9 +280,9 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     applied_count: u64,
     /// Whether the state machine has been told that it is up to date ([`StateMachine::caught_up`]).
     has_caught_up: bool,
-    /// Which piece of the snapshot is on its way to whom. Only a leader has any. A new one begins with every node at the
+    /// Which part of what they lack is on its way to whom. Only a leader has any. A new one begins with every node at the
     /// beginning: what it has saved for the same state need not be the same, byte for byte, as what the one before has.
-    pieces: BTreeMap<NodeId, Piece>,
+    parts: BTreeMap<NodeId, Part>,
     /// PROD-9 chunked InstallSnapshot, FOLLOWER state: the in-progress receive buffer for a
     /// snapshot arriving in chunks (Raft Figure 13). `None` when no chunked transfer is in
     /// flight; `Some` while one is being reassembled. Replaced by a fresh first chunk
@@ -361,7 +374,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             last_applied,
             next_index: BTreeMap::new(),
             match_index: BTreeMap::new(),
-            pieces: BTreeMap::new(),
+            parts: BTreeMap::new(),
             snapshot_rx: None,
             // The apply witness counts entries applied THIS process; a restore from a
             // snapshot did not stream entries through `apply`, so it starts at 0 (it is
@@ -1157,7 +1170,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             let new_commit = leader_commit.min(last_new_index);
             if new_commit > self.commit_index {
                 self.commit_index = new_commit;
-                self.apply_committed();
+                self.apply_committed(now);
             }
         }
         // A new leader does not know yet which of the older entries are committed. It does once it has committed one
@@ -1249,13 +1262,13 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         self.quorum_contact.insert(from, now);
         if success {
             self.note_match(now, from, match_index, out);
-            // It has answered what was sent long after the piece, but not the piece. So that is lost, or the answer to
+            // It has answered what was sent long after this part, but not the part. So that is lost, or the answer to
             // it is.
-            let is_late = |piece: &Piece| {
-                now.saturating_duration_since(piece.sent) >= self.config.election_timeout_base
+            let is_late = |part: &Part| {
+                now.saturating_duration_since(part.sent) >= self.config.election_timeout_base
             };
-            if let Some(piece) = self.piece_on_its_way(from).filter(is_late) {
-                self.send_piece_to(from, piece.offset, now, out);
+            if let Some(part) = self.part_on_its_way(from).filter(is_late) {
+                self.send_part_to(from, part.what, now, out);
             }
         } else {
             // It has less than it had confirmed. So its log is gone, or an older one is in its place, and nothing of
@@ -1383,7 +1396,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // Drop leader-only volatile state (reinitialized on the next election).
             self.next_index.clear();
             self.match_index.clear();
-            self.pieces.clear();
+            self.parts.clear();
             if was_leader {
                 out.cancel_timer(HEARTBEAT);
             }
@@ -1419,7 +1432,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // leader-only; drop it so a later re-election re-seeds it fresh.
         self.next_index.clear();
         self.match_index.clear();
-        self.pieces.clear();
+        self.parts.clear();
         self.quorum_contact.clear();
     }
 
@@ -1476,7 +1489,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         let next = self.storage.last_log_index() + 1;
         self.next_index.clear();
         self.match_index.clear();
-        self.pieces.clear();
+        self.parts.clear();
         for peer in self.members.all() {
             if peer != self.id {
                 self.next_index.insert(peer, next);
@@ -1541,47 +1554,85 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// term_at(prev_log_index)`, `entries = entries_from(nextIndex)`, `leader_commit
     /// = commit_index`. Only meaningful while `role == Leader`.
     ///
-    /// If the entries that `peer` needs are not in the log any more, it gets the snapshot instead, one piece after the
-    /// other. While a piece is on its way, all it gets is an empty message that fits any log. So it knows that there is a
-    /// leader, and the leader learns that it is there.
+    /// If the entries that `peer` needs are not in the log any more, it gets the snapshot instead, one [`Part`] after the
+    /// other. While one is on its way, all it gets is an empty message that fits any log. So it knows that there is a
+    /// leader, and the leader learns that it is there. (Any other message says where the log of the leader ends.)
     fn send_append_entries_to(&mut self, peer: NodeId, now: Monotonic, out: &mut Effects) {
-        let term = self.storage.current_term();
-        let mut next = self.next_index.get(&peer).copied().unwrap_or(1);
-        let mut entries = Vec::new();
-        // The entry before `next` has to be known, too, and the snapshot still says that for its last one.
-        let snapshot = self.storage.load_snapshot();
-        if snapshot.is_none_or(|(meta, _)| next > meta.last_included_index) {
-            self.pieces.remove(&peer);
-            entries = self.storage.entries_from(next);
-        } else if self.piece_on_its_way(peer).is_some() {
-            next = 1;
+        let next = self.next_index.get(&peer).copied().unwrap_or(1);
+        if self.part_on_its_way(peer).is_some() {
+            self.send_entries_to(peer, 1, vec![], out);
+        } else if next > self.last_in_snapshot() {
+            // The entry before `next` has to be known, too, and the snapshot still says that for its last one.
+            self.parts.remove(&peer);
+            self.send_entries_to(peer, next, self.storage.entries_from(next), out);
         } else {
-            self.send_piece_to(peer, 0, now, out);
-            return;
+            self.send_part_to(peer, What::Piece(0), now, out);
         }
+    }
 
+    /// Send `peer` these entries, the first of which is the one with the index `next`.
+    fn send_entries_to(&self, peer: NodeId, next: u64, entries: Vec<LogEntry>, out: &mut Effects) {
         let prev_log_index = next.saturating_sub(1);
-        let prev_log_term = self.storage.term_at(prev_log_index);
         out.send(
             peer,
             RaftMsg::AppendEntries {
-                term,
+                term: self.storage.current_term(),
                 leader: self.id,
                 prev_log_index,
-                prev_log_term,
+                prev_log_term: self.storage.term_at(prev_log_index),
                 entries,
                 leader_commit: self.commit_index,
             },
         );
     }
 
-    /// The piece of the snapshot that is on its way to `peer`. `None`: there is none, or it is of no use any more, since
-    /// there is a newer snapshot or `peer` does not need one.
-    fn piece_on_its_way(&self, peer: NodeId) -> Option<Piece> {
-        let last_included_index = self.storage.load_snapshot()?.0.last_included_index;
-        let is_needed = *self.next_index.get(&peer)? <= last_included_index;
-        let piece = *self.pieces.get(&peer)?;
-        (is_needed && piece.last_included_index == last_included_index).then_some(piece)
+    /// The last entry that the snapshot stands for. None of the entries up to there is in the log any more. 0: there is no
+    /// snapshot.
+    fn last_in_snapshot(&self) -> u64 {
+        let snapshot = self.storage.load_snapshot();
+        snapshot.map_or(0, |(meta, _)| meta.last_included_index)
+    }
+
+    /// The part of what `peer` lacks that is on its way to it. `None`: there is none, or it is of no use any more, since
+    /// there is a newer snapshot or `peer` does not need it.
+    fn part_on_its_way(&self, peer: NodeId) -> Option<Part> {
+        let (next, gone) = (*self.next_index.get(&peer)?, self.last_in_snapshot());
+        let part = *self.parts.get(&peer)?;
+        let is_needed = match part.what {
+            What::Piece(_) => next <= gone,
+            What::Entries(until) => next > gone && next <= until,
+        };
+        (is_needed && part.last_included_index == gone).then_some(part)
+    }
+
+    /// Send `peer` the next part of what it lacks, or the same one again.
+    fn send_part_to(&mut self, peer: NodeId, what: What, now: Monotonic, out: &mut Effects) {
+        let part = Part {
+            last_included_index: self.last_in_snapshot(),
+            what,
+            sent: now,
+        };
+        self.parts.insert(peer, part);
+        match what {
+            What::Piece(offset) => self.send_piece_to(peer, offset, out),
+            What::Entries(_) => {
+                let next = self.next_index.get(&peer).copied().unwrap_or(1);
+                self.send_entries_to(peer, next, self.storage.entries_from(next), out);
+            }
+        }
+    }
+
+    /// Whether another node that is there gets the last snapshot from this leader, or what comes after it. With a newer
+    /// one it would have to begin again, and if there are enough changes, it would never get to the end.
+    fn somebody_catches_up(&self, now: Monotonic) -> bool {
+        // On a slow link nothing else gets through meanwhile, so it can be silent for a while.
+        let patience = 2 * self.longest_election_timeout();
+        let is_there = |peer: &NodeId| {
+            let last = self.quorum_contact.get(peer);
+            last.is_some_and(|&last| now.saturating_duration_since(last) < patience)
+        };
+        let mut others = self.members.all().filter(is_there);
+        others.any(|peer| self.part_on_its_way(peer).is_some())
     }
 
     /// Send `peer` ONE piece of the snapshot (Raft Figure 13), the one that begins at `offset`: at most
@@ -1590,7 +1641,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///
     /// The other node says where it wants to go on, which is never past the end. If it were, it would get an empty last
     /// piece.
-    fn send_piece_to(&mut self, peer: NodeId, offset: u64, now: Monotonic, out: &mut Effects) {
+    fn send_piece_to(&self, peer: NodeId, offset: u64, out: &mut Effects) {
         let Some((meta, data)) = self.storage.load_snapshot() else {
             return;
         };
@@ -1618,12 +1669,6 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // end-of-stream case `start == end == total` is `done` too, so a zero-length
         // snapshot installs in a single empty `done` chunk).
         let done = end >= total;
-        let piece = Piece {
-            last_included_index: meta.last_included_index,
-            offset,
-            sent: now,
-        };
-        self.pieces.insert(peer, piece);
 
         out.send(
             peer,
@@ -1701,7 +1746,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             // The others hear of it now, and not only with the next heartbeat. This has to come first: what one of them has
             // not confirmed yet may be in the snapshot afterwards, and not in the log any more.
             self.broadcast_heartbeat(now, out);
-            self.apply_committed();
+            self.apply_committed(now);
             // That was an entry of this term, so there is no older one above it.
             self.note_caught_up();
         }
@@ -1788,7 +1833,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// `last_applied` never exceeds `commit_index` and never moves backward, so an
     /// entry is applied EXACTLY ONCE, which is what keeps the state machine a
     /// faithful image of the committed prefix.
-    fn apply_committed(&mut self) {
+    fn apply_committed(&mut self, now: Monotonic) {
         while self.last_applied < self.commit_index {
             let next = self.last_applied + 1;
             // Fetch the committed entry to apply. It MUST exist: `commit_index` never
@@ -1812,7 +1857,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             self.applied_count += 1;
         }
         // Raft section 7: once the applied prefix is large enough, snapshot + compact.
-        self.maybe_compact();
+        self.maybe_compact(now);
     }
 
     /// Everything that was committed before this node started has been applied: the state machine gets to know that,
@@ -1830,28 +1875,26 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     /// `last_included_index`), serialize the state machine at `last_applied`, persist
     /// the snapshot, and compact the log to `last_applied`.
     ///
-    /// DETERMINISM: this reads no clock and no RNG and emits no [`Effects`]; the
-    /// decision is a pure function of the log length, the applied prefix, and the
-    /// constant threshold, so two nodes (or two replays) driven through the SAME
-    /// committed sequence compact at the SAME points. It is therefore safe inside the
-    /// engine step and does not perturb the DST trace (which compares Effects, not
-    /// storage internals); with the default `snapshot_threshold == 0` it never fires,
-    /// so every existing scenario is byte-identical.
+    /// While another node gets the last snapshot from this one, or what comes after it
+    /// ([`somebody_catches_up`](RaftNode::somebody_catches_up)), there is no newer one, until the log is
+    /// [`LONGEST_LOG`] times as long as usual.
+    ///
+    /// DETERMINISM: this reads no clock and no RNG and emits no [`Effects`]; the decision is a
+    /// pure function of the log length, the applied prefix, the constant threshold, and, at a
+    /// leader, of what the others have answered until `now`. So two replays compact at the SAME
+    /// points. With the default `snapshot_threshold == 0` it never fires.
     ///
     /// SAFETY: it snapshots only `last_applied`, which is `<= commit_index`, i.e. a
     /// COMMITTED, durable prefix; compacting at-or-below it can never drop an entry the
     /// node still needs to apply, and the snapshot it leaves is a faithful image of a
     /// committed prefix.
-    fn maybe_compact(&mut self) {
+    fn maybe_compact(&mut self, now: Monotonic) {
         let threshold = self.config.snapshot_threshold;
         if threshold == 0 {
             // Compaction disabled (the default): the log grows unbounded as before.
             return;
         }
-        let snap_index = self
-            .storage
-            .load_snapshot()
-            .map_or(0, |(meta, _)| meta.last_included_index);
+        let snap_index = self.last_in_snapshot();
         // Nothing new applied since the last snapshot: nothing to compact to.
         if self.last_applied <= snap_index {
             return;
@@ -1860,6 +1903,10 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         // APPLIED watermark, so we only ever compact committed-and-applied state.
         let above_snapshot = self.last_applied - snap_index;
         if above_snapshot <= threshold {
+            return;
+        }
+        let is_too_long = above_snapshot > threshold.saturating_mul(LONGEST_LOG);
+        if !is_too_long && self.somebody_catches_up(now) {
             return;
         }
         // Snapshot the state machine at `last_applied` and persist it with the matching
@@ -2189,18 +2236,27 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         if !installed {
             // It says where it wants to go on. If a piece from there is on its way already, this is the answer to another
             // copy of the one before.
-            let is_new = |piece: &Piece| {
-                piece.last_included_index == installed_index && piece.offset != next_offset
+            let is_new = |part: &Part| {
+                part.last_included_index == installed_index
+                    && matches!(part.what, What::Piece(offset) if offset != next_offset)
             };
-            if self.piece_on_its_way(from).filter(is_new).is_some() {
-                self.send_piece_to(from, next_offset, now, out);
+            if self.part_on_its_way(from).filter(is_new).is_some() {
+                self.send_part_to(from, What::Piece(next_offset), now, out);
             }
             return;
         }
+        let was_last_piece = self.part_on_its_way(from).is_some_and(|part| {
+            part.last_included_index == installed_index && matches!(part.what, What::Piece(_))
+        });
         // It has everything up to the entry that it names, and only that, also if there is a newer snapshot by now.
         self.note_match(now, from, installed_index, out);
         // Go on with what comes after the snapshot at once.
-        self.send_append_entries_to(from, now, out);
+        if was_last_piece {
+            let until = self.storage.last_log_index();
+            self.send_part_to(from, What::Entries(until), now, out);
+        } else {
+            self.send_append_entries_to(from, now, out);
+        }
     }
 
     /// Accept a client proposal on a leader: append an opaque entry at the current
@@ -2252,12 +2308,12 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             self.recompute_config_from_log();
             // Seed the replication markers of a newly-introduced peer (voter or learner), so the
             // very next broadcast ships it the log from the start. It may have been here before,
-            // but what it had then does not count: maybe it comes back with nothing.
+            // but what it had then, or was on its way to it, does not count: maybe it comes back
+            // with nothing.
             let next = self.storage.last_log_index() + 1;
             for peer in self.members.all().filter(|peer| !before.contains(peer)) {
                 self.next_index.insert(peer, next);
                 self.match_index.insert(peer, 0);
-                self.pieces.remove(&peer);
             }
         }
         // Replicate at once so a quiet cluster does not wait a heartbeat interval,

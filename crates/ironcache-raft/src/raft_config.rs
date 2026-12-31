@@ -25,8 +25,9 @@ pub struct RaftConfig {
     pub heartbeat_interval: Duration,
     /// The log-compaction threshold (Raft section 7): once the number of log entries
     /// ABOVE the last snapshot exceeds this, the node snapshots its state machine at
-    /// `last_applied` and compacts the log to there. A function of the applied prefix +
-    /// this constant, so it is fully DETERMINISTIC (no time / RNG) and replays
+    /// `last_applied` and compacts the log to there. A leader puts that off while another node
+    /// gets the last snapshot, until it has 16 times as many entries. All that counts is the log and
+    /// what has come from the others until then, so it is fully DETERMINISTIC and replays
     /// identically. `0` DISABLES compaction (the log grows unbounded, the pre-3c
     /// behaviour), which keeps every existing DST scenario byte-identical: they all use
     /// [`RaftConfig::default`], whose value is below.

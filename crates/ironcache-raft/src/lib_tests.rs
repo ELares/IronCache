@@ -6264,6 +6264,200 @@ fn a_newer_snapshot_goes_over_from_its_beginning() {
     );
 }
 
+/// The same leader, which gets on without node 2: there is a node 3 that has everything. After more than two entries there is a
+/// new snapshot. (Node 2 has just answered that it lacks almost everything.)
+fn busy_leader_with_a_snapshot() -> RaftNode<MemStorage> {
+    let mut leader = leader_with_a_snapshot();
+    leader.config.snapshot_threshold = 2;
+    leader.members = Members::of((1..=3).map(NodeId).collect());
+    has_a_snapshot(&mut leader, 6);
+    leader.quorum_contact.insert(NodeId(2), Monotonic::ZERO);
+    leader.next_index.insert(NodeId(3), 7);
+    leader.match_index.insert(NodeId(3), 6);
+    leader
+}
+
+/// What goes to node 2, in short.
+fn in_short(sent: &[RaftMsg]) -> Vec<String> {
+    let short = sent.iter().map(|msg| match msg {
+        RaftMsg::InstallSnapshot {
+            last_included_index: index,
+            offset,
+            ..
+        } => format!("snapshot {index} from {offset}"),
+        RaftMsg::AppendEntries {
+            prev_log_index: before,
+            entries,
+            ..
+        } => format!("{} entries after {before}", entries.len()),
+        other => panic!("{other:?}"),
+    });
+    short.collect()
+}
+
+/// Something is decided with the vote of node 3. Returns what goes to node 2 meanwhile.
+fn decides(leader: &mut RaftNode<MemStorage>, after: u64) -> Vec<String> {
+    decides_on(leader, after, EntryPayload::Noop)
+}
+
+fn decides_on(leader: &mut RaftNode<MemStorage>, after: u64, payload: EntryPayload) -> Vec<String> {
+    let sent = sends(leader, after, |leader, now, out| {
+        let index = leader.propose(payload, now, &mut ZeroRng, out);
+        let answer = has(index.unwrap());
+        leader.on_message(now, &mut ZeroRng, NodeId(3), answer, out);
+    });
+    assert_eq!(leader.last_applied(), leader.storage.last_log_index());
+    in_short(&sent)
+}
+
+/// It has the whole snapshot up to the entry `index`.
+fn has_snapshot(index: u64) -> RaftMsg {
+    RaftMsg::InstallSnapshotResp {
+        term: 3,
+        last_included_index: index,
+        installed: true,
+        next_offset: 0,
+    }
+}
+
+#[test]
+fn there_is_no_newer_snapshot_before_a_node_is_up_to_date_with_the_last_one() {
+    let leader = &mut busy_leader_with_a_snapshot();
+    // Any other empty message would say that the log of the leader ends there.
+    let only_a_sign = ["0 entries after 0"];
+    assert_eq!(in_short(&sends(leader, 0, beats)), ["snapshot 6 from 0"]);
+    for (after, next) in [(10, 4), (20, 8)] {
+        for at in 0..5 {
+            assert_eq!(decides(leader, after + at), [only_a_sign; 2].concat());
+        }
+        let sent = sends(leader, after + 5, answers(goes_on(6, next)));
+        assert_eq!(in_short(&sent), [format!("snapshot 6 from {next}")]);
+    }
+
+    // It has the snapshot. What comes after it is only sent once, like any other part.
+    let sent = sends(leader, 30, answers(has_snapshot(6)));
+    assert_eq!(in_short(&sent), ["10 entries after 6"]);
+    assert_eq!(decides(leader, 40), [only_a_sign; 2].concat());
+    let sent = sends(leader, 50, answers(has_snapshot(6)));
+    assert_eq!(in_short(&sent), only_a_sign);
+    assert_eq!(sends(leader, 60, answers(has(0))), []);
+
+    // It is late, but maybe it takes long. If the node has answered something else meanwhile, it was lost.
+    let late = 30 + 150;
+    let sent = sends(leader, late, beats);
+    assert_eq!(in_short(&sent), only_a_sign);
+    let sent = sends(leader, late, answers(has(0)));
+    assert_eq!(in_short(&sent), ["11 entries after 6"]);
+    assert_eq!(sends(leader, late + 149, answers(has(0))), []);
+    assert_eq!(decides(leader, late + 149), [only_a_sign; 2].concat());
+    assert_eq!(leader.storage.log_start_index(), 7);
+
+    // It has all that was there when it had got the snapshot. That is enough: from now on it is like the others.
+    assert_eq!(sends(leader, 400, answers(has(16))), []);
+    assert_eq!(leader.storage.log_start_index(), 7);
+    let sent = decides(leader, 410);
+    assert_eq!(sent, ["3 entries after 16"; 2]);
+    assert_eq!(leader.storage.log_start_index(), 20);
+}
+
+#[test]
+fn a_node_that_is_up_to_date_gets_new_entries_at_once() {
+    let leader = &mut busy_leader_with_a_snapshot();
+    assert_eq!(in_short(&sends(leader, 0, beats)), ["snapshot 6 from 0"]);
+    // Nothing has come after the snapshot, so nothing is on its way any more.
+    let sent = sends(leader, 10, answers(has_snapshot(6)));
+    assert_eq!(in_short(&sent), ["0 entries after 6"]);
+    assert_eq!(decides(leader, 20), ["1 entries after 6"; 2]);
+}
+
+/// Maybe it comes back with nothing. So it does not count what it had got before.
+#[test]
+fn a_node_that_was_a_member_before_gets_the_snapshot_from_its_beginning() {
+    let leader = &mut busy_leader_with_a_snapshot();
+    assert_eq!(in_short(&sends(leader, 0, beats)), ["snapshot 6 from 0"]);
+    let sent = sends(leader, 10, answers(goes_on(6, 4)));
+    assert_eq!(in_short(&sent), ["snapshot 6 from 4"]);
+    for change in [
+        MembershipChange::RemoveVoter(NodeId(2)),
+        MembershipChange::AddLearner(NodeId(2)),
+    ] {
+        decides_on(leader, 20, EntryPayload::ConfigChange(change));
+    }
+    let sent = sends(leader, 30, answers(lacks_that(0)));
+    assert_eq!(in_short(&sent), ["snapshot 6 from 0"]);
+}
+
+/// These answers have been on their way for long.
+#[test]
+fn an_older_snapshot_does_not_count_any_more() {
+    let leader = &mut leader_with_a_snapshot();
+    leader.commit_index = 12;
+    for index in 7..=12 {
+        leader.storage.append(noop(3, index));
+    }
+    has_a_snapshot(leader, 9);
+    assert_eq!(in_short(&sends(leader, 0, beats)), ["snapshot 9 from 0"]);
+    let sent = sends(leader, 10, answers(goes_on(9, 4)));
+    assert_eq!(in_short(&sent), ["snapshot 9 from 4"]);
+    for answer in [has_snapshot(6), goes_on(6, 8)] {
+        let sent = in_short(&sends(leader, 20, answers(answer)));
+        assert!(
+            !sent.iter().any(|sent| sent.contains("snapshot")),
+            "{sent:?}"
+        );
+    }
+    let sent = sends(leader, 30, answers(goes_on(9, 8)));
+    assert_eq!(in_short(&sent), ["snapshot 9 from 8"]);
+}
+
+#[test]
+fn a_leader_does_not_wait_for_ever_with_a_new_snapshot() {
+    // The other node has gone in the middle of it.
+    let leader = &mut busy_leader_with_a_snapshot();
+    assert_eq!(in_short(&sends(leader, 0, beats)), ["snapshot 6 from 0"]);
+    assert_eq!(sends(leader, 100, answers(goes_on(6, 4))).len(), 1);
+    let patience = 2 * (150 + 150);
+    for after in [100, 200, 300, 100 + patience - 1] {
+        decides(leader, after);
+        assert_eq!(leader.storage.log_start_index(), 7);
+    }
+    decides(leader, 100 + patience);
+    assert_eq!(leader.storage.log_start_index(), 12);
+    let sent = sends(leader, 750, beats);
+    assert_eq!(in_short(&sent), ["snapshot 11 from 0"]);
+
+    // It is there, but it does not get on.
+    let leader = &mut busy_leader_with_a_snapshot();
+    sends(leader, 0, beats);
+    for after in 1..=32 {
+        decides(leader, after);
+        sends(leader, after, answers(has(0)));
+        assert_eq!(leader.storage.log_start_index(), 7);
+    }
+    decides(leader, 33);
+    assert_eq!(leader.storage.log_start_index(), 6 + 33 + 1);
+
+    // It is not a member any more.
+    let leader = &mut busy_leader_with_a_snapshot();
+    assert_eq!(in_short(&sends(leader, 0, beats)), ["snapshot 6 from 0"]);
+    let removal = MembershipChange::RemoveVoter(NodeId(2));
+    decides_on(leader, 1, EntryPayload::ConfigChange(removal));
+    for after in 2..=3 {
+        assert_eq!(leader.storage.log_start_index(), 7);
+        decides(leader, after);
+    }
+    assert_eq!(leader.storage.log_start_index(), 10);
+
+    // Nobody who has everything is waited for, or who never had to get a snapshot.
+    let leader = &mut busy_leader_with_a_snapshot();
+    leader.next_index.insert(NodeId(2), 7);
+    assert_eq!(sends(leader, 0, answers(has(6))), []);
+    for after in 1..=3 {
+        decides(leader, after);
+    }
+    assert_eq!(leader.storage.log_start_index(), 10);
+}
+
 #[test]
 fn a_new_leader_sends_a_snapshot_from_its_beginning() {
     let leader = &mut leader_with_a_snapshot();
