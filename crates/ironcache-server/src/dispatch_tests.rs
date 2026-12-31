@@ -1554,8 +1554,8 @@ fn admission_gate_counts_what_only_the_allocator_sees() {
 fn no_write_is_refused_because_of_an_old_figure() {
     static USED: AtomicU64 = AtomicU64::new(50_000);
     let gauge = ironcache_observe::ProcessMemoryGauge::new();
-    let gauge = gauge.asking(|| (USED.load(Ordering::Relaxed), 0));
-    gauge.read(1_000, 0);
+    let gauge = gauge.asking(|| (USED.load(Ordering::Relaxed), 0), 0);
+    gauge.read(0, 1_000, 0);
     let mut c = ctx_full(None, 10_000, "noeviction");
     c.process_memory = Arc::new(gauge);
     let mut s = state(&c);

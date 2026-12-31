@@ -179,3 +179,29 @@ looks every 100 ms often finds one of them three times in a row, and takes that 
 that stays. With one shard, keys had to go for it 66 times a minute, with two shards 30 times,
 and with 8 every other minute, although each of them asked, and at different moments. Now that
 did not happen once in 300 minutes, neither with one shard nor with 128.
+
+## Amendment (2026-12-31): what a long command needs does not count
+
+The decision stands, but the overhead is no longer simply the lowest reading of 300 to 600 ms.
+
+That was meant for what a command needs while it runs: it is gone before it counts. But a
+command can take longer than that. On a laptop, a `ZUNIONSTORE` with 4 million members takes
+1.3 s, and until its end it keeps a list of these members, which takes more than 120 MB. For the
+other shards, this list had been there for long enough. When the result was complete, its shard
+counted it a moment before the list was gone. If another shard looked just then, and there was
+no room for both, it evicted keys. In an experiment that happened in 4 of 20 rounds, and cost
+3,577 keys, although there was room for the result.
+
+- **A round is over when every shard has come by since it began**, and the allocator is asked
+  then. A shard does its background work between two commands, never in the middle of one. So a
+  command is there at the end of one round, or of two, and only what is there at the end of four
+  rounds in a row counts. As long as no shard is busy, a round takes 100 ms, as before.
+- **After a second, a round is over in any case.** Otherwise a shard that is stuck would keep the
+  others from noticing what they need themselves. So what a command needs does not count for
+  three seconds. The price is that if a shard is busy with one long command after the other,
+  buffers that grow count only after 3 to 8 seconds.
+- **The figure for `INFO` does not wait for the end of a round.** If it is older than 100 ms,
+  whoever comes by asks for a new one. Such a reading can only lower the overhead.
+
+After that, none of 20 rounds cost a key. Redis does not evict anything for what a command needs
+either, because it does nothing else meanwhile.

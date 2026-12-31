@@ -14,7 +14,7 @@ use ironcache_runtime::{ShardId, TokioRuntime};
 use ironcache_server::dispatch::Fate;
 use ironcache_server::{CounterDeltas, Value};
 use ironcache_storage::{Admit, ExpireWrite, NewValue, Store};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::task::spawn_local;
@@ -331,7 +331,7 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
 fn an_idle_shard_evicts_nothing_because_of_an_old_figure() {
     static USED: AtomicU64 = AtomicU64::new(0);
     let gauge = ironcache_observe::ProcessMemoryGauge::new();
-    let gauge = Arc::new(gauge.asking(|| (USED.load(Ordering::Relaxed), 0)));
+    let gauge = Arc::new(gauge.asking(|| (USED.load(Ordering::Relaxed), 0), 0));
     adopt_process_memory_gauge(&gauge);
     let (env, _, state) = timer_fixtures();
     let store = Rc::new(RefCell::new(fresh_shard_store(16, "allkeys-lru")));
@@ -344,7 +344,7 @@ fn an_idle_shard_evicts_nothing_because_of_an_old_figure() {
     }
     let data = store.borrow().node_memory();
     USED.store(data + 100_000, Ordering::Relaxed);
-    gauge.read(env.borrow().now_unix_millis() - 100, 0);
+    gauge.read(0, env.borrow().now_unix_millis() - 100, 0);
     let mut ctx = context_of(ironcache_config::Config::default());
     ctx.process_memory = gauge;
     ctx.runtime.set_policy_name("allkeys-lru");
@@ -361,10 +361,11 @@ fn an_idle_shard_evicts_nothing_because_of_an_old_figure() {
 fn time_until_it_has_asked(count: u64, shard: usize, shards: usize, limit: u64) -> Duration {
     static ASKED: AtomicU64 = AtomicU64::new(0);
     ASKED.store(0, Ordering::Relaxed);
-    let gauge = ironcache_observe::ProcessMemoryGauge::new().asking(|| {
+    let ask = || {
         let is_first = ASKED.fetch_add(1, Ordering::Relaxed) == 0;
         (if is_first { 1_000 } else { 50_000_000 }, 0)
-    });
+    };
+    let gauge = ironcache_observe::ProcessMemoryGauge::new().asking(ask, 0);
     let mut ctx = context_of(ironcache_config::Config {
         shards,
         maxmemory: limit,
@@ -407,6 +408,46 @@ fn the_shards_take_turns() {
         let time = time_until_it_has_asked(2, shard, shards, 0).as_millis();
         assert!((180..800).contains(&time), "{shard} of {shards}: {time} ms");
     }
+}
+
+/// The node suddenly needs 50 MB. That counts once it has stayed for three rounds, and a round is only over when every shard
+/// has said that it was there. If they did not say which ones they are, it would take three seconds.
+#[test]
+fn every_shard_says_that_it_was_there() {
+    static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+    let ask = || {
+        let is_first = !HAS_BEGUN.swap(true, Ordering::Relaxed);
+        (if is_first { 1_000 } else { 50_000_000 }, 0)
+    };
+    let gauge = ironcache_observe::ProcessMemoryGauge::new().asking(ask, 3);
+    let mut ctx = context_of(ironcache_config::Config {
+        shards: 3,
+        ..ironcache_config::Config::default()
+    });
+    ctx.process_memory = Arc::new(gauge);
+    let times = std::thread::scope(|scope| {
+        let shards = [0, 1, 2].map(|shard| {
+            let ctx = ctx.clone();
+            let (tell, time) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                on_a_shard(ctx, move |ctx| async move {
+                    let (inbox, _queues) = coordinator::build_inboxes(3);
+                    let begun = shard_env().borrow().now();
+                    ensure_shard_started(&ctx, &inbox, shard);
+                    until(|| ctx.process_memory.overhead() > 1_000).await;
+                    let now = shard_env().borrow().now();
+                    tell.send(now.saturating_duration_since(begun)).unwrap();
+                });
+            });
+            time
+        });
+        shards.map(|time| time.recv().unwrap().as_millis())
+    });
+    let expected = 250..2_000;
+    assert!(
+        times.iter().all(|time| expected.contains(time)),
+        "{times:?}"
+    );
 }
 
 /// What was on its way to the shard at the first time is there at the second one.

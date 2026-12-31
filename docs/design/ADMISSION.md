@@ -39,11 +39,14 @@ single request, this bounds connections and buffers in aggregate.
 - Each shard counts what its data costs the allocator, and passes on every 8 KiB of
   change to a gauge that all shards share (`ProcessMemoryGauge`). The gauge also has
   the overhead: buffers and whatever else no shard counts. It is worked out every
-  100 ms from the allocator's own figure, and is the lowest one of the last 300 to
-  600 ms. So what a command needs for a moment, or what is counted as data a moment
-  later, drives out nothing. Asking the allocator takes longer the more shards there
-  are, so one of them does it for all. If the node would be over its limit with what does
-  not count yet, somebody looks again every 10 ms to see whether that stays.
+  100 ms from the allocator's own figure, and is the lowest one of the last few rounds.
+  A round is over when every shard has come by between two commands. That takes 100 ms,
+  or longer if one of them is busy with a long command, but a second at most. So a rise
+  counts after 300 to 600 ms, but nothing goes for what a single command needs in up to
+  three seconds, or for what is counted as data a moment later. Asking the allocator takes
+  longer the more shards there are, so one of them does it for all. If the node would be
+  over its limit with what does not count yet, somebody looks again every 10 ms to see
+  whether that stays.
 - Before a shard evicts anything or refuses a write, it makes sure that the overhead is
   not out of date: if the last figure is older than 5 ms, the allocator is asked again.
 - While a node loads its snapshot, nothing is evicted and nothing is refused. That

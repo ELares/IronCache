@@ -789,8 +789,9 @@ pub fn run_server_observed(
     // `Arc`. Every shard adds what it counts, and one of them asks the allocator for its figure in the
     // background cycle, OFF the command path. The `maxmemory` gate of all shards decides by it. With
     // `maxmemory == 0` (the default) nothing reads it.
-    let process_memory = ironcache_observe::ProcessMemoryGauge::new();
-    let process_memory = Arc::new(process_memory.asking(ironcache_store::process_memory));
+    let process_memory = ironcache_observe::ProcessMemoryGauge::new()
+        .asking(ironcache_store::process_memory, config.shards);
+    let process_memory = Arc::new(process_memory);
     if persist.is_some() && arrival.is_none() {
         process_memory.begin_to_load();
     }
