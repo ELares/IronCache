@@ -30,7 +30,7 @@
 
 use crate::freeze::FrozenSlot;
 use crate::key_set::KeySet;
-use crate::{ShardStore, slot_index};
+use crate::{Place, ShardStore, slot_index};
 use ironcache_storage::{AccountingHook, EvictionHook};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -400,28 +400,27 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         None
     }
 
-    /// Something has happened to `key` in `db_idx`, or it is gone.
+    /// Something has happened to `key`, or it is gone.
     #[inline]
-    pub(crate) fn tell_followers(&mut self, db_idx: usize, key: &[u8]) {
+    pub(crate) fn tell_followers(&mut self, place: Place, key: &[u8]) {
         self.count_change();
-        self.tell_followers_of_expiry(db_idx, key);
+        self.tell_followers_of_expiry(place, key);
     }
 
-    /// `key` in `db_idx` is gone, because its time was up.
+    /// `key` is gone, because its time was up.
     #[inline]
-    pub(crate) fn tell_followers_of_expiry(&mut self, db_idx: usize, key: &[u8]) {
+    pub(crate) fn tell_followers_of_expiry(&mut self, place: Place, key: &[u8]) {
         // Most stores have none, and then this is all.
         if !self.followers.is_empty() {
-            self.note_change(db_idx, key);
+            self.note_change(place, key);
         }
     }
 
     #[inline(never)]
-    fn note_change(&mut self, db_idx: usize, key: &[u8]) {
-        let place = (db_idx, slot_index(key, self.slots));
+    fn note_change(&mut self, place: Place, key: &[u8]) {
         let most = most_names(self.used);
         for follower in &mut self.followers {
-            follower.note(place, key, most);
+            follower.note((place.db, place.table), key, most);
         }
     }
 

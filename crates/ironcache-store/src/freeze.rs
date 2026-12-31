@@ -338,6 +338,34 @@ mod tests {
         assert!(!store.delete(0, b"k1", NOW));
     }
 
+    /// An edit in place relies on this: it finds out where the entry is before the table may have to be
+    /// copied. `DashIndex` promises it, hashbrown only happens to do it.
+    #[test]
+    fn a_copy_of_a_table_has_every_entry_at_the_same_place() {
+        let mut store = ShardStore::new(1).with_slots_per_db(1);
+        let keys: Vec<String> = (0..1_000).map(|n| format!("k{n}")).collect();
+        for key in &keys {
+            put(&mut store, 0, key, "v");
+        }
+        // The table should have gaps.
+        for key in keys.iter().step_by(3) {
+            assert!(store.delete(0, key.as_bytes(), NOW));
+        }
+        let places = keys.iter().map(|key| {
+            let place = store.place_of(0, key.as_bytes());
+            (place, store.find_alive(place, key.as_bytes(), NOW))
+        });
+        let places: Vec<_> = places.collect();
+
+        let frozen = store.freeze();
+        store.fork_table(0, 0);
+        assert!(!Arc::ptr_eq(&frozen[0].table, &store.dbs[0][0]));
+        for (n, (key, (place, at))) in keys.iter().zip(places).enumerate() {
+            let is_there = at.map(|at| store.entry_at(place, at).key());
+            assert_eq!(is_there, (n % 3 != 0).then_some(key.as_bytes()));
+        }
+    }
+
     /// A key that gets another name takes its value along. The reader still finds it under the old one.
     #[test]
     fn what_is_lent_keeps_a_collection_that_is_renamed() {

@@ -217,7 +217,7 @@ fn expire_to_the_same_deadline_is_dirty() {
 fn lazily_expired_watched_key_dirties_via_version_bump() {
     // A watched LIVE key that lazily expires between WATCH and EXEC reads dirty, and the
     // dirty signal is carried by the VERSION bump (not only the present/absent flip): the
-    // expire_if_due removal now funnels through remove_object, which fires touch_watch.
+    // removal funnels through remove_object, which fires touch_watch.
     // Prove it via the version: after the reap the slot version has advanced past the
     // snapshot, so even if the present/absent comparison agreed, the version alone catches
     // it. We assert the version moved by reading the live slot version through a SECOND

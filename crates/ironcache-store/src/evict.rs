@@ -111,10 +111,7 @@ impl<A: AccountingHook> Admit for ShardStore<Policy, A> {
         if !self.eviction.counts_frequency() {
             return None;
         }
-        let h = self.key_hash(key);
-        self.slot_table(self.db_index(db), key)?
-            .find(h, |e| e.key() == key)
-            .map(Entry::freq)
+        self.peek(db, key).map(Entry::freq)
     }
 }
 
@@ -141,20 +138,15 @@ impl<A: AccountingHook> ShardStore<Policy, A> {
     /// Evict `victim`. Returns false if it is gone, or has earned its place since it was picked.
     fn evict(&mut self, victim: &Victim, now: UnixMillis) -> bool {
         let (db, key) = (victim.db, &*victim.key);
-        let db_idx = self.db_index(db);
-        if !self.expire_if_due(db, db_idx, key, now) {
+        let place = self.place_of(db, key);
+        let Some(at) = self.find_alive(place, key, now) else {
             return false;
-        }
-        let h = self.key_hash(key);
-        let may_go = self
-            .slot_table(db_idx, key)
-            .and_then(|t| t.find(h, |e| e.key() == key))
-            .is_some_and(|entry| {
-                let deadline = entry.expire_at();
-                self.eviction.rank(entry.freq(), deadline) <= victim.rank
-                    && (deadline.is_some() || !self.eviction.volatile_only())
-            });
-        if !may_go || !self.remove_object(db, db_idx, key, Removal::Evicted) {
+        };
+        let entry = self.entry_at(place, at);
+        let deadline = entry.expire_at();
+        let may_go = self.eviction.rank(entry.freq(), deadline) <= victim.rank
+            && (deadline.is_some() || !self.eviction.volatile_only());
+        if !may_go || !self.remove_object(place, key, Removal::Evicted) {
             return false;
         }
         // Costs one flag test unless keyspace notifications are on (PROD-8).
@@ -261,8 +253,7 @@ impl<A: AccountingHook> ShardStore<Policy, A> {
 
         expired.sort_unstable();
         for (db, key) in expired {
-            let db_idx = self.db_index(db);
-            self.expire_if_due(db, db_idx, &key, now);
+            self.find_alive(self.place_of(db, &key), &key, now);
         }
         found
     }
