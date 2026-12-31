@@ -169,20 +169,19 @@ three nodes (`$CHART` is the chart, and `ic` the name of the release):
    helm upgrade ic $CHART -f values.yaml --set replicas=6,cluster.replicasPerPrimary=1
    ```
 
-2. **Let them in.** The image has no `redis-cli`, but another pod can have one:
+2. **Let them in.** (With `tls.enabled`, write `ironcache cli --tls-insecure-skip-verify` here.)
 
    ```sh
-   kubectl run redis-cli -it --rm --restart=Never --image=redis:7-alpine -- sh
-   node() { echo "ic-ironcache-$1.ic-ironcache-headless"; }           # in the same namespace
-   for i in 3 4 5; do redis-cli -h $(node 0) CLUSTER MEET $(node $i).<namespace>.svc.cluster.local 6379; done
+   node() { pod=ic-ironcache-$1; shift; kubectl exec $pod -c ironcache -- ironcache cli "$@"; }
+   for i in 3 4 5; do node 0 CLUSTER MEET ic-ironcache-$i.ic-ironcache-headless.<namespace>.svc.cluster.local 6379; done
    ```
 
 3. **Say whom each of them copies**, on the new node itself. It refuses that if it has slots already, so
    do not send a `REBALANCE APPLY` before:
 
    ```sh
-   for i in 3 4 5; do redis-cli -h $(node $i) CLUSTER REPLICATE $(redis-cli -h $(node $((i - 3))) CLUSTER MYID); done
-   redis-cli -h $(node 0) CLUSTER NODES                               # three of them are a "slave" now
+   for i in 3 4 5; do node $i CLUSTER REPLICATE $(node $((i - 3)) CLUSTER MYID); done
+   node 0 CLUSTER NODES                                               # three of them are a "slave" now
    ```
 
 4. **Only then** raise `cluster.minReplicasToWrite`, if you want that.

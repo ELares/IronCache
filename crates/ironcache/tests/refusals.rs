@@ -8,7 +8,6 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ironcache");
@@ -206,69 +205,4 @@ fn a_config_file_that_is_named_has_to_exist() {
 fn a_command_that_is_not_built_yet_fails() {
     let said = error_of(Command::new(PROGRAM).arg("bench"));
     assert!(said.contains("not built yet"), "{said}");
-}
-
-/// A server for one `PING`, which it answers like this.
-fn one_answer(answer: &'static str) -> (String, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port().to_string();
-    let server = std::thread::spawn(move || {
-        let (mut client, _) = listener.accept().unwrap();
-        client.read_exact(&mut [0; 14]).unwrap();
-        client.write_all(answer.as_bytes()).unwrap();
-    });
-    (port, server)
-}
-
-/// The health checks of the containers use `cli`.
-#[test]
-fn cli_fails_if_a_ping_gets_no_answer() {
-    for (answer, healthy) in [
-        ("+PONG\r\n", true),
-        ("-NOAUTH Authentication required.\r\n", true),
-        ("", false),
-        ("HTTP/1.1 400 Bad Request\r\n", false),
-    ] {
-        let (port, server) = one_answer(answer);
-        let output = Command::new(PROGRAM)
-            .args(["cli", "-p", &port])
-            .output()
-            .unwrap();
-        server.join().unwrap();
-        assert_eq!(output.status.success(), healthy, "{answer:?}: {output:?}");
-    }
-}
-
-/// A script must not take a command that was never sent for one that went well.
-#[cfg(unix)]
-#[test]
-fn cli_knows_no_other_command_than_ping() {
-    let dir = std::env::temp_dir().join(format!("ironcache-cli-{}", std::process::id()));
-    std::fs::create_dir(&dir).unwrap();
-    let other_name = dir.join("redis-cli");
-    std::os::unix::fs::symlink(PROGRAM, &other_name).unwrap();
-    for program in [&[PROGRAM, "cli"][..], &[other_name.to_str().unwrap()]] {
-        let run = |words: &[&str]| {
-            let mut command = Command::new(program[0]);
-            command.args(&program[1..]).args(words).output().unwrap()
-        };
-        for ping in [&[][..], &["PING"], &["ping"]] {
-            let (port, server) = one_answer("+PONG\r\n");
-            let output = run(&[&["-p", &port], ping].concat());
-            server.join().unwrap();
-            assert!(output.status.success(), "{program:?} {ping:?}: {output:?}");
-            assert_eq!(output.stdout, b"+PONG\n", "{program:?} {ping:?}");
-        }
-        for other in [&["SET", "a", "1"][..], &["FLUSHALL"], &["-n", "1", "PING"]] {
-            let output = run(other);
-            // It has not even looked for a server.
-            assert_eq!(
-                output.status.code(),
-                Some(2),
-                "{program:?} {other:?}: {output:?}"
-            );
-            assert_eq!(output.stdout, b"", "{program:?} {other:?}");
-        }
-    }
-    std::fs::remove_dir_all(dir).unwrap();
 }

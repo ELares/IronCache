@@ -19,9 +19,10 @@ design hangs off it.
 ### One binary, six modes
 
 The clap subcommands (ADR-0020) are `server`, `cli`, `bench`, `check`, `config`,
-and `upgrade`. `server` is the daemon; `cli` asks a server whether it answers
-(`PING`), for health checks, also under the name `redis-cli` (an interactive client
-is not built yet); `bench` is the benchmark harness (#8), which is not built yet
+and `upgrade`. `server` is the daemon; `cli` sends one command to a server and prints
+the answer as `redis-cli` does, also under that name, and without a command it asks whether
+the server answers, for health checks (it has no prompt, and does not follow a `MOVED`);
+`bench` is the benchmark harness (#8), which is not built yet
 (the command ends with an error); `check` validates the configuration, the certificates and the
 users; `config`
 reads/edits the config file; `upgrade` self-updates with verified rollback (#83).
@@ -68,8 +69,8 @@ is #84).
   the memory that its container or unit may have (ADR-0007).
 - One static musl binary per arch, kernel-only at runtime, reproducible
   (byte-identical rebuild) with an embedded SBOM (#84).
-- Each subcommand has a `--help` snapshot test; the `redis-cli` alias forwards to
-  `cli` (ADR-0020).
+- `ironcache cli` sends and prints the same as `redis-cli`, also under that name
+  (ADR-0020, `tests/cli.rs`).
 
 ## References
 

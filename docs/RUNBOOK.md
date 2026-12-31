@@ -51,6 +51,11 @@ The ops HTTP endpoint (`/livez`, `/readyz`, `/metrics`) is ON by default at
 disable it with `--metrics-addr off` (see `DEPLOY.md` section 7). The RESP
 introspection commands (`INFO`, `SLOWLOG`, `CLIENT`, ...) work regardless.
 
+Where there is no `redis-cli`, as in the image of the server, `ironcache cli` sends the same
+commands and prints the same answers: `kubectl exec POD -c ironcache -- ironcache cli SLOWLOG GET 10`.
+It logs in with the password of its container. (In version 0.1.0 it can only ask whether the
+server answers.)
+
 ---
 
 ## Probe states

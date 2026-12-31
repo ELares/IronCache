@@ -404,9 +404,8 @@ redis-cli -p 6379 SET hello world   # -> OK
 redis-cli -p 6379 GET hello         # -> "world"
 
 # one binary, six modes: server (default) | cli | check | config | upgrade | bench.
-# `ironcache cli` is a PING-only connectivity smoke check (NOT a REPL); use
-# redis-cli or any Redis client for real commands, as above.
-cargo run -p ironcache -- cli -p 6379   # -> +PONG
+# `cli` sends one command, and prints the answer as redis-cli does (it has no prompt)
+cargo run -p ironcache -- cli -p 6379 GET hello   # -> "world"
 cargo run -p ironcache -- check         # preflight: validate config + self-check
 cargo run -p ironcache -- config        # print the effective configuration
 cargo run -p ironcache -- upgrade --to v1.2.3   # install a signed release from GitHub

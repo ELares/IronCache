@@ -163,18 +163,21 @@ fn the_small_client_makes_sure_that_it_is_the_right_server() {
         ),
         (&[], Some("the server expects TLS")),
     ] {
-        let mut client = Command::new(env!("CARGO_BIN_EXE_ironcache"));
-        let output = client.args(["cli", "-p", &port]).args(options).output();
-        let output = output.unwrap();
-        let (said, errors) = (output.stdout, String::from_utf8_lossy(&output.stderr));
-        if let Some(why) = refused {
-            assert!(
-                !output.status.success() && errors.contains(why),
-                "{options:?}: {errors}"
-            );
-        } else {
-            assert!(output.status.success(), "{options:?}: {errors}");
-            assert_eq!(said, b"+PONG\n", "{options:?}");
+        for (command, answer) in [(&[][..], "+PONG\n"), (&["ECHO", "hello"], "hello\n")] {
+            let mut client = Command::new(env!("CARGO_BIN_EXE_ironcache"));
+            let client = client.args(["cli", "-p", &port]).args(options);
+            let output = client.args(command).output().unwrap();
+            let said = String::from_utf8_lossy(&output.stdout);
+            let errors = String::from_utf8_lossy(&output.stderr);
+            if let Some(why) = refused {
+                assert!(
+                    !output.status.success() && errors.contains(why),
+                    "{options:?}: {errors}"
+                );
+            } else {
+                assert!(output.status.success(), "{options:?}: {errors}");
+                assert_eq!(said, answer, "{options:?}");
+            }
         }
     }
     set.shutdown_and_join().expect("clean shutdown");

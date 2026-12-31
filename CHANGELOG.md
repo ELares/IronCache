@@ -457,8 +457,11 @@ these three:
 - `/readyz` of a replica waits until it has everything from its primary. `/readyz?exclude=copy`, for
   startup probes, does not.
 - `ironcache upgrade` has `--save-timeout`, `--user`, `--tls-ca`, `--tls-name` and
-  `--tls-insecure-skip-verify`, and `--binary` takes a release archive. `ironcache cli` has the
-  options for TLS as well, for health checks.
+  `--tls-insecure-skip-verify`, and `--binary` takes a release archive.
+- `ironcache cli` sends any command, and prints the answer as `redis-cli` does:
+  `ironcache cli CLUSTER NODES`. So far it could only ask whether the server answers, and the image
+  has no other client. It can log in (`--user`, `--auth-file`, or a password in the environment), and
+  has the same options for TLS as `ironcache upgrade`.
 - `ironcache check` reads the certificates and keys, too.
 - Helm chart 0.4.0: `cluster.replicasPerPrimary`. With `replicas: 6` and a 1 there, three nodes share
   the slots, and each has a replica.
@@ -532,7 +535,8 @@ these three:
 - `ironcache upgrade` needs a running server, a `--target` that exists, and a user who may run
   `INFO`.
 - `ironcache bench`, which is not built yet, ends with an error, and so does `ironcache cli` if it
-  gets no answer. A link to the program with the name `redis-cli` only knows `PING`.
+  gets no answer. Under the name `redis-cli` the program sent a `PING` instead of the command that it
+  was given. Now it sends that.
 - The server goes on after a `SIGHUP`, so one that was started in a terminal goes on when that is
   closed.
 - `terminationGracePeriodSeconds` in the chart and the manifests is 75 instead of 60, for a primary

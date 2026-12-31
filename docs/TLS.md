@@ -44,9 +44,6 @@ it, and the plaintext hot path is byte-unchanged when it is off.
   (`crates/ironcache/src/cluster_bus.rs`, `warn_if_unauthenticated`). Either run the
   cluster on a trusted / isolated network, or set `cluster_secret` (and ideally
   `cluster_tls = on`) as below.
-- **`ironcache cli` only asks a server whether it answers (`PING`), for health checks.**
-  For a server with `tls = on` it needs `--tls-ca` (see "Connect a client" below). For
-  all other commands use a Redis-compatible client with TLS, such as `redis-cli --tls`.
 - **The CLIENT listener hot-reloads its cert on `SIGHUP` (#563); the cluster bus does
   not yet.** Replace the configured `tls_cert_path` / `tls_key_path` files and send the
   node `SIGHUP` to rotate the client-listener cert with no restart and no dropped
@@ -148,11 +145,13 @@ redis-cli --tls --cacert server.cert.pem -h my-ironcache -p 6379 -a "$PASSWORD" 
 `ironcache upgrade` ([`docs/UPGRADE.md`](UPGRADE.md)) and `ironcache cli` need to know how to
 recognize the server, too. `--tls-ca` is the file with its certificate, or with that of the
 authority that has signed it. `--tls-name` is the name in the certificate, if that is not the host
-to connect to. `ironcache cli` is what the health check of a container can use, because the image
-has no other client. It ends with an error if the server does not answer:
+to connect to. `ironcache cli` is the only client in the image of the server. Without a command it
+ends with an error if the server does not answer, which is what the health check of a container
+needs:
 
 ```sh
 ironcache cli -p 6379 --tls-ca /etc/ironcache/server.cert.pem --tls-name my-ironcache
+ironcache cli -p 6379 --tls-ca /etc/ironcache/server.cert.pem --tls-name my-ironcache INFO clients
 ```
 
 Version 0.1.0 cannot do that yet.

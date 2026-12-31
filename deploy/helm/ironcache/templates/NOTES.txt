@@ -13,7 +13,12 @@ Health / metrics (per pod, on the metrics port {{ int .Values.metrics.port }}):
 
 Quick checks:
   kubectl -n {{ .Release.Namespace }} get statefulset,pod,pvc -l app.kubernetes.io/instance={{ .Release.Name }}
-  kubectl -n {{ .Release.Namespace }} exec -it {{ include "ironcache.fullname" . }}-0 -c ironcache -- /usr/local/bin/ironcache cli -p {{ int .Values.service.clientPort }}
+{{- /* The client of 0.1.0 has no TLS, and only asks whether somebody is there. */ -}}
+{{- $isFirst := include "ironcache.isFirstRelease" (include "ironcache.image" .) }}
+{{- if not (and $isFirst .Values.tls.enabled) }}
+  kubectl -n {{ .Release.Namespace }} exec {{ include "ironcache.fullname" . }}-0 -c ironcache -- ironcache cli -p {{ int .Values.service.clientPort }}
+{{- if not $isFirst }}{{ if .Values.tls.enabled }} --tls-insecure-skip-verify{{ end }} {{ ternary "CLUSTER NODES" "INFO" .Values.cluster.enabled }}{{ end }}
+{{- end }}
 
 {{- if .Values.cluster.enabled }}
 {{- $primaries := int (include "ironcache.primaries" .) }}

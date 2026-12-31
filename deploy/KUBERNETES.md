@@ -15,6 +15,14 @@ gets. With three to eight nodes it was tried by hand in December 2026, on Kubern
 than that. So 0.1.0 takes no `maxmemory` from the pod's limit (set one in `extraConfig`), goes on saying that it is
 ready while it stops, and a primary does not give its place to a replica.
 
+**To send a command,** use the small client in the image. (It has no `redis-cli`, and no shell.) It logs in with the password
+of its pod, and with `tls.enabled` it needs `--tls-insecure-skip-verify`, which does no harm inside of a pod. That of 0.1.0 can
+only ask whether the server answers.
+
+```sh
+kubectl exec ic-ironcache-0 -c ironcache -- ironcache cli CLUSTER NODES
+```
+
 ## What the chart does
 
 **Who a pod is**
