@@ -32,7 +32,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "ironcache.console.labels" . | nindent 8 }}
+        {{- include "ironcache.console.selectorLabels" . | nindent 8 }}
     spec:
       terminationGracePeriodSeconds: {{ int .Values.terminationGracePeriodSeconds }}
       # The console dials the cache over RESP and scrapes Prometheus over HTTP; it needs no

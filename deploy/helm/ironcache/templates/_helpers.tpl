@@ -19,7 +19,10 @@
 {{- printf "%s-headless" (include "ironcache.fullname" .) | trunc 63 | trimSuffix "-" -}}
 {{- end -}}
 
-{{/* Common labels. */}}
+{{/*
+The labels of the objects themselves. They name the version of the chart, so they are not for the pods (these would all be
+restarted by each new version), and not for the volumes (Kubernetes would refuse each new version).
+*/}}
 {{- define "ironcache.labels" -}}
 app.kubernetes.io/name: {{ include "ironcache.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
@@ -31,6 +34,36 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" }}
 {{- define "ironcache.selectorLabels" -}}
 app.kubernetes.io/name: {{ include "ironcache.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{/* The image of the nodes. */}}
+{{- define "ironcache.image" -}}
+{{- printf "%s:%s" .Values.image.repository (.Values.image.tag | default .Chart.AppVersion) -}}
+{{- end -}}
+
+{{/* Not empty if this image is 0.1.0. */}}
+{{- define "ironcache.isFirstRelease" -}}
+{{- if regexMatch ":v?0\\.1\\.0(@|$)" . -}}yes{{- end -}}
+{{- end -}}
+
+{{/*
+0.1.0 has to stop before it gets a later version. Its nodes do not talk to later ones, so a rolling update of a cluster would
+never get further than its first pod. And what 0.1.0 saves when it is stopped can be incomplete, so somebody has to save before.
+The chart can only see whether there are pods.
+Usage: include "ironcache.checkUpgrade" (dict "ctx" . "running" $running), with the StatefulSet that is there already
+*/}}
+{{- define "ironcache.checkUpgrade" -}}
+{{- $image := include "ironcache.image" .ctx -}}
+{{- $chart := dig "metadata" "labels" "helm.sh/chart" "" .running -}}
+{{- if and (int (dig "spec" "replicas" 0 .running)) (not (include "ironcache.isFirstRelease" $image)) -}}
+{{- range dig "spec" "template" "spec" "containers" (list) .running -}}
+{{- /* The chart of 0.1.0 installs it as "latest". */ -}}
+{{- $isFirst := or (include "ironcache.isFirstRelease" .image) (and (eq $chart "ironcache-0.2.0") (hasSuffix ":latest" .image)) -}}
+{{- if and $isFirst (ne .image $image) -}}
+{{- fail (printf "IronCache 0.1.0 is running here. It has to stop before it gets a later version: its nodes do not talk to later ones, and what it saves when it is stopped can be incomplete. The steps are in docs/UPGRADE.md, \"From 0.1.0\". The last ones are \"kubectl -n %s scale statefulset %s --replicas=0\" and then this command again. Nothing has been changed yet" $.ctx.Release.Namespace (include "ironcache.fullname" $.ctx)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -67,7 +100,7 @@ lowest ordinals have them, and the others are their replicas. Values that can't 
 {{- if gt (int .Values.cluster.minReplicasToWrite) $each -}}
 {{- fail (printf "cluster.minReplicasToWrite=%d would refuse every write, because cluster.replicasPerPrimary=%d" (int .Values.cluster.minReplicasToWrite) $each) -}}
 {{- end -}}
-{{- if regexMatch "^0\\.1\\.0(@|$)" (.Values.image.tag | default .Chart.AppVersion) -}}
+{{- if include "ironcache.isFirstRelease" (include "ironcache.image" .) -}}
 {{- fail "cluster.replicasPerPrimary needs a newer image than 0.1.0, which would start without the replicas: set image.tag" -}}
 {{- end -}}
 {{- end -}}
@@ -95,7 +128,7 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: console
 {{- end -}}
 
-{{/* Console labels: the selector labels PLUS the managed-by / chart / version metadata. */}}
+{{/* The labels of the console's objects, but not of its pods: the selector labels and the version of the chart. */}}
 {{- define "ironcache.console.labels" -}}
 {{ include "ironcache.console.selectorLabels" . }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}

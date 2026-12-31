@@ -31,6 +31,7 @@ peer of `docs/RUNBOOK.md` (symptom-to-action) and `DEPLOY.md` (install / config)
 | A raft cluster (`cluster_mode = raft`) with replicas | replica failover | [HA cluster](#ha-cluster-rolling-upgrade) -- ownership moves off the node before you touch it |
 | A raft cluster with replicas or a `cluster_secret`, of a release before 2026.1224 | none: all nodes stop | [All nodes at once](#from-an-older-release-all-nodes-at-once) |
 | A Kubernetes StatefulSet (the Helm chart) | replica failover with `cluster.replicasPerPrimary`; without it none (each node is away once, one after the other) | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- `helm upgrade` |
+| The same with the image `0.1.0` | none: all pods stop | [From 0.1.0](#from-010) |
 
 `cluster_mode` and `data_dir` are config keys (`Config::cluster_mode` / `Config::data_dir`
 in `crates/ironcache-config/src/lib.rs`; TOML `cluster_mode = "raft"` / `data_dir = "..."`,
@@ -879,19 +880,6 @@ raft-log reload from the **retained** PVC, then `/readyz` passes.
 This is **safe** (no data loss) but **not zero-downtime** for the slots on the pod being
 rolled. For many caches that is acceptable; if it is not, use Case B.
 
-**A release before 2026.1224 cannot be rolled.** The chart gives the nodes a `cluster_secret`, so the
-first new pod would not talk to the old ones ([all nodes at once](#from-an-older-release-all-nodes-at-once)).
-It would never get ready, and the rollout would stand still. Stop all pods instead:
-
-```sh
-# 1. In every pod: the steps by hand ("From an older release, or by hand"), up to the stop.
-# 2. Stop them all. The volumes stay. Take snapshots of them now, in case you want to go back.
-kubectl scale statefulset ironcache --replicas=0
-# 3. Put the new image.tag and a new clusterSecret.value (openssl rand -hex 32) into your values.
-#    This starts all pods again.
-helm upgrade ironcache <chart-ref> -f values.yaml
-```
-
 ### Case B -- with replicas (`cluster.replicasPerPrimary`)
 
 If the primaries have replicas (see [HA cluster](#ha-cluster-rolling-upgrade)), clients need not wait
@@ -930,6 +918,62 @@ the numbers of the pods. The StatefulSet must not replace pods on its own then:
 
 The chart's `preStop` hook only sleeps for a moment, until the Service sends no more clients there. The server
 gives its place away after that.
+
+### From 0.1.0
+
+**All pods with 0.1.0 have to stop before they get a later version**, also a single one. Its nodes do not talk to later ones
+([all nodes at once](#from-an-older-release-all-nodes-at-once)), so a rollout would never get further than its first pod. And
+what it saves when it is stopped [can be incomplete](#from-an-older-release-or-by-hand). As long as there are such pods, the
+chart refuses a later image, and changes nothing. For a cluster of three:
+
+```sh
+# 1. Every pod saves a last time, and takes no more writes. Their image has no shell, so another pod
+#    asks them. Go on only if the last line is "all pods have saved".
+kubectl run saver --rm -i --restart=Never --image=redis:7.4 --command -- sh -ec '
+  for i in 0 1 2; do
+    node="redis-cli -e -h ironcache-$i.ironcache-headless"
+    $node CLIENT PAUSE 600000 WRITE
+    $node SAVE
+    $node CONFIG SET save ""
+  done' && echo "all pods have saved"
+# 2. Stop them all. The volumes stay. Take snapshots of them now, in case you want to go back.
+kubectl scale statefulset ironcache --replicas=0
+kubectl wait --for=delete pod --timeout=2m \
+  -l app.kubernetes.io/instance=ironcache,app.kubernetes.io/name=ironcache
+# 3. Put the new image.tag into your values, and in a cluster also a new clusterSecret.value
+#    (openssl rand -hex 32). This starts all pods again.
+helm upgrade ironcache <chart-ref> -f values.yaml
+```
+
+With `auth.enabled`, the first of these commands needs the password. Put this in front of `--command` (or name your own
+Secret there). With `tls.enabled`, write `redis-cli --tls --insecure` in it.
+
+```sh
+--env="REDISCLI_AUTH=$(kubectl get secret ironcache-secret -o jsonpath='{.data.requirepass}' | base64 -d)"
+```
+
+Do not take only the new chart, and leave the image as it is. That restarts all pods as well, and with 0.1.0 each of them can
+lose what was written since its last save.
+
+### Another version of the chart
+
+A new version of the chart restarts a pod only if something in this pod is different. The version itself is only in the labels
+of the objects around it.
+
+Kubernetes never lets some parts of a StatefulSet change: the volumes that new pods get, and before 1.33 also how many old
+revisions it remembers. The chart looks at the StatefulSet that is there, and leaves these parts as they are. Tools that
+render the chart without asking the cluster (Argo CD, `helm template`) can't do that. There, Kubernetes may refuse the new
+version (`updates to statefulset spec for fields other than ... are forbidden`, or since 1.37 at the latest
+`spec.volumeClaimTemplates: ... field is immutable`). Then delete the StatefulSet once, but not its pods, and apply the new
+one. It takes over the pods and the volumes, and clients do not notice:
+
+```sh
+kubectl delete statefulset ironcache --cascade=orphan
+```
+
+Give `helm upgrade` your own file with values (`-f values.yaml`), or `--reset-then-reuse-values` (Helm 3.14 and later) for those
+that the release has already. With `--reuse-values`, whatever is new in the chart has no value, and Helm stops with `nil pointer
+evaluating interface {}`.
 
 ### RPO knob
 

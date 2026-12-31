@@ -56,6 +56,8 @@ ready while it stops, and a primary does not give its place to a replica.
   only holds up what goes through the eviction API: `kubectl drain`, and an autoscaler that takes machines away.
 - A change of the ConfigMap restarts the pods. A change of a Secret (certificates, passwords) does not: see
   "Rotating a certificate" in [DEPLOY.md](../DEPLOY.md#rotating-a-certificate).
+- A new version of the chart only restarts pods that are different. Whatever Kubernetes never lets change in a
+  StatefulSet stays as it is ([UPGRADE.md](../docs/UPGRADE.md#another-version-of-the-chart)).
 
 **Memory and processors**
 - The server takes 70 % of the pod's memory limit as its `maxmemory`, and evicts keys when it gets there (`allkeys-lru`),
@@ -77,6 +79,7 @@ ready while it stops, and a primary does not give its place to a replica.
 **The volumes**
 - They stay when a pod or the whole release goes (`Retain`, from Kubernetes 1.27 on). So delete those that you don't need
   any more by hand.
+- Another `persistence.size` alone does not make them bigger: Kubernetes refuses it. [SCALING.md](SCALING.md) has the steps.
 - **By default there are no replicas.** Each node has its own part of the keys, and if its volume is lost, they are gone.
   With `replicas: 6` and `cluster.replicasPerPrimary: 1`, each of three nodes has one, which has everything that its primary
   has.

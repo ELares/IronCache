@@ -16,7 +16,8 @@ type: application
 # 0.4.0: replicas (cluster.replicasPerPrimary), ACL users from a Secret (acl.*) and extraEnv. The
 #        console finds the nodes of its own release, also with TLS, shows the cluster, and can keep
 #        history without Prometheus. The ServiceMonitor names the scrape job `ironcache`, which is
-#        what the alert rules look for.
+#        what the alert rules look for. Kubernetes refused each upgrade to another version of the
+#        chart. Now it takes them, and only pods that are different start again.
 version: 0.4.0
 # The IronCache app version this chart targets. Drives the default image tag: the
 # StatefulSet/console templates pull `<repo>:<appVersion>` unless image.tag overrides
