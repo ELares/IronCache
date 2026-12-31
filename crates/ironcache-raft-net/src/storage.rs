@@ -63,12 +63,22 @@
 //! caller until the data is on stable storage; that caller is the single Raft
 //! control-plane task (`ironcache-raft-net`'s run loop), NOT a data-path request, so the
 //! latency is acceptable and is the price of correctness.
+//!
+//! ## If the disk is full
+//!
+//! A node that can't write down what it is about to say must not say it. But it does not have to end: what its shards have
+//! in memory would be lost then, and nobody can save that either while the disk is full. So some room is kept for the log in a
+//! file beside it ([`FileStorage::keep_room`]). When that is used up, too, the node waits until there is room again. For the
+//! others it is the same as if it could not be reached.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::iter::repeat_with;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use ironcache_env::{Clock, Monotonic, Rng, SplitMix64, SystemEnv};
 use ironcache_raft::{LogEntry, Members, NodeId, RaftStorage, SnapshotMeta};
 
 use crate::entry::{
@@ -90,6 +100,19 @@ const FRAME_HEADER_LEN: usize = 8;
 
 /// Of a write that did not come to its end, a disk has some of these, and others not.
 const SECTOR: usize = 512;
+
+/// So much room is kept for a log. Its entries are replaced by a snapshot every now and then, and both are small, so this is
+/// enough for a long time.
+const RESERVE: usize = 1024 * 1024;
+
+/// When that room has been used, nobody tries more often than this to keep some again.
+const TRY_AGAIN: Duration = Duration::from_secs(60);
+
+/// If there is no room at all, a node waits for so long until it tries again.
+const PAUSE: Duration = Duration::from_secs(1);
+
+/// After so many pauses it says once more what it is waiting for.
+const SAY_AGAIN: u32 = 60;
 
 // ---------------------------------------------------------------------------
 // CRC-32 (IEEE 802.3 / zlib polynomial), small and inline.
@@ -365,12 +388,26 @@ impl Mirror {
 /// mirror before returning; every read is served from the mirror.
 #[derive(Debug)]
 pub struct FileStorage {
-    /// The append-only log file, kept open and positioned at the end for appends.
+    /// The append-only log file, kept open for appends.
     file: File,
+    /// Up to here it has records. After that there can only be a part of one, if there was no room for the rest.
+    end: u64,
     /// The path, retained for diagnostics (and so the type is self-describing).
     path: PathBuf,
     /// The in-memory mirror that serves all reads.
     mirror: Mirror,
+    /// `None`: no room is kept for this log.
+    reserve: Option<Reserve>,
+}
+
+/// The room that is kept for a log ([`FileStorage::keep_room`]).
+#[derive(Debug)]
+struct Reserve {
+    /// Whether it is there. If not, it has been used, or there was not enough room for it.
+    is_there: bool,
+    clock: SystemEnv,
+    /// When this node has tried the last time to keep it.
+    tried: Option<Monotonic>,
 }
 
 /// The filesystem suffix for a node's snapshot sidecar file (Raft section 7). The
@@ -398,6 +435,9 @@ const SNAPSHOT_SUFFIX: &str = ".snap";
 /// In 0.1.0 a snapshot did not say who the members are. That was in a file of its own beside it
 /// (`<log>.cfg`), which is still read for such a snapshot, and goes with the next one.
 const OLD_MEMBERS_SUFFIX: &str = ".cfg";
+
+/// The file that keeps room for the log (`<log>.reserve`).
+const RESERVE_SUFFIX: &str = ".reserve";
 
 impl FileStorage {
     /// Open (creating if absent) the record log at `path` and REPLAY it to recover the
@@ -464,10 +504,116 @@ impl FileStorage {
             file.set_len(good_len as u64)?;
             file.sync_all()?;
         }
-        // Position the write cursor at the end (the last good offset) for appends.
-        file.seek(SeekFrom::Start(good_len as u64))?;
+        Ok(FileStorage {
+            file,
+            end: good_len as u64,
+            path,
+            mirror,
+            reserve: None,
+        })
+    }
 
-        Ok(FileStorage { file, path, mirror })
+    /// From now on, keep some room for this log ([`RESERVE`]), so that this node can still take part in the cluster when the
+    /// disk is full.
+    pub fn keep_room(&mut self) {
+        self.reserve = Some(Reserve {
+            is_there: false,
+            clock: SystemEnv::new(),
+            tried: None,
+        });
+        self.look_after_reserve();
+    }
+
+    /// If the room that is kept for this log is not there, try to get it, but not all the time.
+    fn look_after_reserve(&mut self) {
+        let Some(reserve) = self.reserve.as_mut().filter(|it| !it.is_there) else {
+            return;
+        };
+        let now = reserve.clock.now();
+        let is_late = |tried| now.saturating_duration_since(tried) >= TRY_AGAIN;
+        if !reserve.tried.is_none_or(is_late) {
+            return;
+        }
+        reserve.tried = Some(now);
+        let path = beside(&self.path, RESERVE_SUFFIX);
+        if path.exists() {
+            reserve.is_there = true;
+            return;
+        }
+        // For zeros, a file system that compresses its files would not keep any room.
+        let mut random = SplitMix64::new(1);
+        let numbers = repeat_with(|| random.next_u64().to_le_bytes());
+        let bytes: Vec<u8> = numbers.take(RESERVE / 8).flatten().collect();
+        match replace(&path, &bytes) {
+            Ok(()) => {
+                reserve.is_there = true;
+                tracing::info!(
+                    path = %path.display(),
+                    "raft: this file keeps 1 MB free for the cluster's log, for the time when the disk is full"
+                );
+            }
+            Err(why) => tracing::warn!(
+                path = %path.display(),
+                %why,
+                "raft: no room can be kept for the cluster's log, so this node can't take part in the cluster any more when \
+                 the disk is full"
+            ),
+        }
+    }
+
+    /// Give away the room that is kept for this log, so that it can be used. `false`: there is none.
+    fn use_reserve(&mut self) -> bool {
+        let Some(reserve) = self.reserve.as_mut().filter(|it| it.is_there) else {
+            return false;
+        };
+        reserve.is_there = false;
+        reserve.tried = Some(reserve.clock.now());
+        let _ = std::fs::remove_file(beside(&self.path, RESERVE_SUFFIX));
+        tracing::warn!(
+            path = %self.path.display(),
+            "raft: the disk with the cluster's log is full. The log uses the 1 MB now that was kept for it. When that is full as \
+             well, this node can't take part in the cluster any more"
+        );
+        true
+    }
+
+    /// Do `write`, and only come back when that is done, because this node must not say anything that it has not written down.
+    /// If there was no room, `write` is called again, and has to begin anew. So this can take until somebody makes room.
+    ///
+    /// # Panics
+    ///
+    /// If it does not work for another reason. Then nobody knows what is on the disk.
+    fn surely(&mut self, write: impl Fn(&mut Self) -> io::Result<()>) {
+        let mut pauses = 0_u32;
+        while let Err(why) = write(self) {
+            let is_full = matches!(
+                why.kind(),
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+            );
+            let path = self.path.display();
+            assert!(is_full, "can't write the cluster's log '{path}': {why}");
+            if self.use_reserve() {
+                continue;
+            }
+            // Some file systems need a moment until they give away what is free. And if this server is just trying to save what
+            // it has, and there is not enough room for that, it will be free again soon.
+            if pauses % SAY_AGAIN == 1 {
+                tracing::error!(
+                    path = %self.path.display(),
+                    "raft: the disk with the cluster's log is full, so this node can't take part in the cluster until there is \
+                     room again"
+                );
+            }
+            pauses = pauses.wrapping_add(1);
+            std::thread::sleep(PAUSE);
+        }
+        if pauses > 1 {
+            tracing::info!(
+                path = %self.path.display(),
+                "raft: there is room for the cluster's log again"
+            );
+        }
+        self.look_after_reserve();
     }
 
     /// Give the log at `from` another name, together with the files that belong to it. If the machine goes down in between, doing
@@ -478,7 +624,7 @@ impl FileStorage {
     /// If one of them can't be renamed.
     pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
         // The log comes last. So whoever finds it under its new name has everything.
-        for suffix in [OLD_MEMBERS_SUFFIX, SNAPSHOT_SUFFIX, ""] {
+        for suffix in [RESERVE_SUFFIX, OLD_MEMBERS_SUFFIX, SNAPSHOT_SUFFIX, ""] {
             match std::fs::rename(beside(from, suffix), beside(to, suffix)) {
                 Ok(()) => fsync_dir(to),
                 // Not every log has them, or the last time it has come as far as this.
@@ -518,7 +664,10 @@ impl FileStorage {
     ///
     /// If that can't be written down.
     pub fn set_owner(&mut self, node: NodeId) -> io::Result<()> {
-        self.append_record(Record::SetOwner(node))
+        let record = Record::SetOwner(node);
+        self.append_frame(&encode_frame(&record))?;
+        self.mirror.apply(record);
+        Ok(())
     }
 
     /// The path of the underlying record log (for diagnostics / tests).
@@ -537,40 +686,15 @@ impl FileStorage {
     /// in a separate, idempotent step, so a crash between the two is safe (the worst case
     /// is a snapshot plus a log that still holds the snapshotted prefix, which replay
     /// reconciles).
-    fn persist_snapshot(
-        &mut self,
-        meta: SnapshotMeta,
-        members: &Members,
-        data: &[u8],
-    ) -> io::Result<()> {
-        let snap_path = beside(&self.path, SNAPSHOT_SUFFIX);
-        let tmp_path = {
-            let mut p = snap_path.clone().into_os_string();
-            p.push(".tmp");
-            PathBuf::from(p)
-        };
+    fn persist_snapshot(&mut self, meta: SnapshotMeta, members: &Members, data: &[u8]) {
         let frame = encode_snapshot_frame(meta, members, data);
-        {
-            let mut tmp = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            tmp.write_all(&frame)?;
-            tmp.sync_all()?;
-        }
-        std::fs::rename(&tmp_path, &snap_path)?;
-        // Fsync the PARENT DIR so the rename's directory-entry update is durable (a crash right
-        // after a rename can otherwise lose it on some filesystems even though the bytes are
-        // synced).
-        fsync_dir(&snap_path);
+        self.surely(|log| replace(&beside(&log.path, SNAPSHOT_SUFFIX), &frame));
         // What an older version may have left there does not count any more.
         let _ = std::fs::remove_file(beside(&self.path, OLD_MEMBERS_SUFFIX));
         // Mirror the snapshot in memory (reads serve from the mirror).
         self.mirror.snap_meta = Some(meta);
         self.mirror.snap_members = Some(members.clone());
         self.mirror.snap_data = data.to_vec();
-        Ok(())
     }
 
     /// Compact the log to `index` (Raft section 7): drop every entry with index `<=
@@ -582,10 +706,10 @@ impl FileStorage {
     /// `last_included_index`. An `index` below the current start (a stale / duplicate
     /// compaction) is a no-op. The caller persists the snapshot FIRST, so the dropped
     /// prefix is always recoverable from it.
-    fn compact_log_to(&mut self, index: u64) -> io::Result<()> {
+    fn compact_log_to(&mut self, index: u64) {
         let start = self.mirror.start();
         if index < start || index == 0 {
-            return Ok(());
+            return;
         }
         // Drop the prefix from the mirror (entries with index in [start, index]).
         let drop = usize::try_from(index - start + 1).unwrap_or(usize::MAX);
@@ -593,10 +717,13 @@ impl FileStorage {
         self.mirror.log.drain(..drop);
         self.mirror.log_start = index + 1;
 
-        // Rebuild the on-disk log from the surviving mirror state: everything but the entries, then the
-        // surviving ones. This is the ONE place the append-only file is rewritten; it
-        // is safe because the snapshot already holds the dropped prefix and the rewrite
-        // is atomic (tmp + rename).
+        self.surely(Self::rewrite);
+    }
+
+    /// Write the log anew: everything that the mirror knows but the entries, then the entries. This is the ONE place where the
+    /// append-only file is rewritten. That is safe because the snapshot already has what is not in the mirror any more, and
+    /// the rewrite is atomic (tmp + rename).
+    fn rewrite(&mut self) -> io::Result<()> {
         let mut records = vec![
             Record::SetTerm(self.mirror.current_term),
             Record::SetVote(self.mirror.voted_for),
@@ -613,33 +740,10 @@ impl FileStorage {
         for record in &records {
             buf.extend_from_slice(&encode_frame(record));
         }
-
-        let tmp_path = {
-            let mut p = self.path.clone().into_os_string();
-            p.push(".compact.tmp");
-            PathBuf::from(p)
-        };
-        {
-            let mut tmp = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            tmp.write_all(&buf)?;
-            tmp.sync_all()?;
-        }
-        std::fs::rename(&tmp_path, &self.path)?;
-        // Fsync the PARENT DIR so the compacted-log rename's directory-entry update is durable.
-        fsync_dir(&self.path);
-        // Reopen the (now rewritten) log file for appends, positioned at the end.
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&self.path)?;
-        file.seek(SeekFrom::End(0))?;
-        self.file = file;
+        replace(&self.path, &buf)?;
+        // The file that was open until now is gone.
+        self.file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        self.end = buf.len() as u64;
         Ok(())
     }
 
@@ -649,13 +753,42 @@ impl FileStorage {
     /// before this returns, so a crash right after the call cannot lose it. The mirror
     /// is updated AFTER the durable write, so the in-memory view never reflects a
     /// mutation that is not yet durable.
-    fn append_record(&mut self, record: Record) -> io::Result<()> {
+    fn append_record(&mut self, record: Record) {
         let frame = encode_frame(&record);
-        self.file.write_all(&frame)?;
-        self.file.sync_all()?;
+        self.surely(|log| log.append_frame(&frame));
         self.mirror.apply(record);
+    }
+
+    /// Write a frame behind the records. After an error, a part of it may be there. That does not count, and the next one takes
+    /// its place.
+    fn append_frame(&mut self, frame: &[u8]) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.end))?;
+        put(&mut self.file, frame)?;
+        self.end += frame.len() as u64;
         Ok(())
     }
+}
+
+/// Write `bytes` into the file, and only come back when they are on the disk.
+fn put(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    tests::disk::has_room(file, bytes)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Put `bytes` into the file at `path` instead of what is there. If the machine goes down meanwhile, it has the one or the other.
+fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let new = beside(path, ".tmp");
+    if let Err(why) = File::create(&new).and_then(|mut file| put(&mut file, bytes)) {
+        // If there was no room, a part of it would only take away the last of that.
+        let _ = std::fs::remove_file(&new);
+        return Err(why);
+    }
+    std::fs::rename(&new, path)?;
+    // Otherwise the new name can get lost on some file systems if the machine goes down now.
+    fsync_dir(path);
+    Ok(())
 }
 
 /// Replay raw log-file bytes into `mirror` (pre-seeded with the recovered
@@ -854,8 +987,7 @@ impl RaftStorage for FileStorage {
     }
 
     fn set_current_term(&mut self, term: u64) {
-        self.append_record(Record::SetTerm(term))
-            .expect("FileStorage: fsync current_term to stable storage");
+        self.append_record(Record::SetTerm(term));
     }
 
     fn voted_for(&self) -> Option<NodeId> {
@@ -863,8 +995,7 @@ impl RaftStorage for FileStorage {
     }
 
     fn set_voted_for(&mut self, v: Option<NodeId>) {
-        self.append_record(Record::SetVote(v))
-            .expect("FileStorage: fsync voted_for to stable storage");
+        self.append_record(Record::SetVote(v));
     }
 
     fn last_log_index(&self) -> u64 {
@@ -882,8 +1013,7 @@ impl RaftStorage for FileStorage {
     }
 
     fn append(&mut self, entry: LogEntry) {
-        self.append_record(Record::Append(vec![entry]))
-            .expect("FileStorage: fsync appended entry to stable storage");
+        self.append_record(Record::Append(vec![entry]));
     }
 
     fn term_at(&self, index: u64) -> u64 {
@@ -917,15 +1047,13 @@ impl RaftStorage for FileStorage {
     }
 
     fn truncate_from(&mut self, index: u64) {
-        self.append_record(Record::Truncate(index))
-            .expect("FileStorage: fsync truncate to stable storage");
+        self.append_record(Record::Truncate(index));
     }
 
     fn append_entries(&mut self, entries: &[LogEntry]) {
         // One record, one fsync (the AppendEntries RPC's single stable-storage barrier).
         if !entries.is_empty() {
-            self.append_record(Record::Append(entries.to_vec()))
-                .expect("FileStorage: fsync appended entries to stable storage");
+            self.append_record(Record::Append(entries.to_vec()));
         }
     }
 
@@ -939,8 +1067,7 @@ impl RaftStorage for FileStorage {
     }
 
     fn save_snapshot(&mut self, meta: SnapshotMeta, members: &Members, data: &[u8]) {
-        self.persist_snapshot(meta, members, data)
-            .expect("FileStorage: fsync snapshot to stable storage");
+        self.persist_snapshot(meta, members, data);
     }
 
     fn load_snapshot(&self) -> Option<(SnapshotMeta, &[u8])> {
@@ -961,8 +1088,7 @@ impl RaftStorage for FileStorage {
     }
 
     fn set_cluster(&mut self, cluster: u64) {
-        self.append_record(Record::SetCluster(cluster))
-            .expect("FileStorage: fsync the number of the cluster to stable storage");
+        self.append_record(Record::SetCluster(cluster));
     }
 
     fn is_partial(&self) -> bool {
@@ -970,13 +1096,11 @@ impl RaftStorage for FileStorage {
     }
 
     fn set_partial(&mut self, is_partial: bool) {
-        self.append_record(Record::SetPartial(is_partial))
-            .expect("FileStorage: fsync whether something is missing to stable storage");
+        self.append_record(Record::SetPartial(is_partial));
     }
 
     fn compact_to(&mut self, index: u64) {
-        self.compact_log_to(index)
-            .expect("FileStorage: rewrite compacted log to stable storage");
+        self.compact_log_to(index);
     }
 
     fn log_start_index(&self) -> u64 {
@@ -991,9 +1115,110 @@ impl RaftStorage for FileStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironcache_env::{Rng, SplitMix64};
     use ironcache_raft::{ConfigCmd, EntryPayload, MemStorage};
     use std::collections::BTreeSet;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// In a test, a folder can be a disk of its own, which is full after so many bytes.
+    pub(super) mod disk {
+        use super::*;
+        use std::cell::RefCell;
+
+        thread_local! {
+            /// The one on which this thread writes.
+            static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Clone)]
+        pub(super) struct Disk {
+            pub folder: PathBuf,
+            size: Arc<AtomicU64>,
+            /// How often something did not fit.
+            refusals: Arc<AtomicU64>,
+        }
+
+        impl Disk {
+            /// An empty one without a limit.
+            pub fn new(name: &str) -> Disk {
+                let folder = temp_path(name).with_extension("disk");
+                let _ = std::fs::remove_dir_all(&folder);
+                std::fs::create_dir(&folder).unwrap();
+                Disk {
+                    folder,
+                    size: Arc::new(AtomicU64::new(u64::MAX)),
+                    refusals: Arc::default(),
+                }
+            }
+
+            /// From now on, this thread writes on it.
+            pub fn is_mine(&self) {
+                DISK.set(Some(self.clone()));
+            }
+
+            pub fn open(&self) -> FileStorage {
+                FileStorage::open(self.folder.join("log")).unwrap()
+            }
+
+            pub fn files(&self) -> Vec<String> {
+                let files = self.folder.read_dir().unwrap();
+                let names = files.map(|file| file.unwrap().file_name().into_string().unwrap());
+                let mut names: Vec<_> = names.collect();
+                names.sort();
+                names
+            }
+
+            pub fn has_reserve(&self) -> bool {
+                self.files().contains(&"log.reserve".to_owned())
+            }
+
+            /// Another one with the same files.
+            pub fn copy(&self, name: &str) -> Disk {
+                let copy = Disk::new(name);
+                for file in self.files() {
+                    std::fs::copy(self.folder.join(&file), copy.folder.join(file)).unwrap();
+                }
+                copy
+            }
+
+            fn used(&self) -> u64 {
+                let files = self.folder.read_dir().unwrap();
+                files
+                    .map(|file| file.unwrap().metadata().unwrap().len())
+                    .sum()
+            }
+
+            /// There is room for so many more bytes on it.
+            pub fn has_room_for(&self, bytes: usize) {
+                self.size
+                    .store(self.used() + bytes as u64, Ordering::Relaxed);
+            }
+
+            /// How often something did not fit since the last question.
+            pub fn refusals(&self) -> u64 {
+                self.refusals.swap(0, Ordering::Relaxed)
+            }
+        }
+
+        /// Whether `bytes` have enough room at the current place in `file`. If not, those are written that have.
+        pub(in super::super) fn has_room(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+            let Some(disk) = DISK.with_borrow(Clone::clone) else {
+                return Ok(());
+            };
+            let size = disk.size.load(Ordering::Relaxed);
+            // What it has behind this place is written over.
+            let behind = file.metadata()?.len() - file.stream_position()?;
+            let room = size.saturating_sub(disk.used()).saturating_add(behind);
+            let room = usize::try_from(room).unwrap();
+            if bytes.len() <= room {
+                return Ok(());
+            }
+            disk.refusals.fetch_add(1, Ordering::Relaxed);
+            file.write_all(&bytes[..room])?;
+            Err(ErrorKind::StorageFull.into())
+        }
+    }
 
     /// A deterministic temp-file path for a test, derived from the TEST NAME plus this
     /// process's id. NO clock and NO RNG (ADR-0003 / the determinism lint forbid both,
@@ -1021,7 +1246,7 @@ mod tests {
 
     /// Remove the test's files (best-effort cleanup at the end of a test).
     fn cleanup(path: &Path) {
-        for suffix in ["", SNAPSHOT_SUFFIX, OLD_MEMBERS_SUFFIX] {
+        for suffix in ["", SNAPSHOT_SUFFIX, OLD_MEMBERS_SUFFIX, RESERVE_SUFFIX] {
             let _ = std::fs::remove_file(beside(path, suffix));
         }
     }
@@ -1546,8 +1771,9 @@ mod tests {
     fn a_log_gets_another_name_with_all_that_belongs_to_it() {
         let [from, to] =
             ["from", "to"].map(|name| fresh_path(&format!("a_log_gets_another_name_{name}")));
-        for has_come_to in 0..=3 {
+        for has_come_to in 0..=4 {
             let mut storage = FileStorage::open(&from).unwrap();
+            storage.keep_room();
             storage.set_current_term(2);
             for index in 1..=6 {
                 storage.append(LogEntry {
@@ -1565,7 +1791,7 @@ mod tests {
             drop(storage);
             std::fs::write(beside(&from, OLD_MEMBERS_SUFFIX), b"of an older version").unwrap();
             // The machine went down after so many of its files.
-            let suffixes = [OLD_MEMBERS_SUFFIX, SNAPSHOT_SUFFIX, ""];
+            let suffixes = [RESERVE_SUFFIX, OLD_MEMBERS_SUFFIX, SNAPSHOT_SUFFIX, ""];
             for suffix in &suffixes[..has_come_to] {
                 std::fs::rename(beside(&from, suffix), beside(&to, suffix)).unwrap();
             }
@@ -1594,6 +1820,136 @@ mod tests {
         assert!(from.exists() && !to.exists());
         std::fs::remove_dir(beside(&to, SNAPSHOT_SUFFIX)).unwrap();
         cleanup(&from);
+    }
+
+    /// Let it write down everything that a node ever does.
+    fn write_all_kinds(log: &mut FileStorage) {
+        log.set_current_term(3);
+        log.set_voted_for(Some(NodeId(2)));
+        log.set_cluster(77);
+        log.set_partial(true);
+        log.append_entries(&sample_entries());
+        log.append(LogEntry {
+            term: 3,
+            index: 4,
+            payload: EntryPayload::Noop,
+        });
+        log.truncate_from(4);
+        let meta = SnapshotMeta {
+            last_included_index: 2,
+            last_included_term: 2,
+        };
+        log.save_snapshot(meta, &members(&[1, 2], &[3]), b"state");
+        log.compact_to(2);
+    }
+
+    /// Whether `log` has what [`write_all_kinds`] has written.
+    fn has_all_kinds(log: &FileStorage) {
+        assert_eq!((log.current_term(), log.voted_for()), (3, Some(NodeId(2))));
+        assert_eq!((log.cluster(), log.is_partial()), (Some(77), true));
+        assert_eq!(log.entries_from(1), sample_entries()[2..]);
+        assert_eq!(log.load_snapshot().unwrap().1, b"state");
+    }
+
+    #[test]
+    fn a_log_still_has_room_when_the_disk_is_full() {
+        let disk = disk::Disk::new("a_log_still_has_room");
+        disk.is_mine();
+        let mut log = disk.open();
+        log.keep_room();
+        assert!(disk.has_reserve());
+        // A part of the first record would fit.
+        disk.has_room_for(5);
+        write_all_kinds(&mut log);
+        assert!(!disk.has_reserve());
+        has_all_kinds(&log);
+        has_all_kinds(&disk.open());
+
+        // There is room again. But this node has just used what it had, so it does not look for that yet.
+        disk.has_room_for(2 * RESERVE);
+        log.set_partial(false);
+        assert!(!disk.has_reserve());
+        log.reserve.as_mut().unwrap().tried = None;
+        log.set_partial(true);
+        assert!(disk.has_reserve());
+        // And it can be used once more. The node does not try to get it back at once: there can't be enough room for that.
+        disk.has_room_for(0);
+        disk.refusals();
+        log.set_voted_for(Some(NodeId(2)));
+        assert_eq!(disk.refusals(), 1);
+        assert!(!disk.has_reserve());
+        has_all_kinds(&disk.open());
+        std::fs::remove_dir_all(&disk.folder).unwrap();
+    }
+
+    #[test]
+    fn a_node_without_any_room_waits_until_there_is_some() {
+        let disk = disk::Disk::new("a_node_waits");
+        disk.is_mine();
+        let mut log = disk.open();
+        log.set_current_term(3);
+        // There is not enough room to keep it, and nothing is left of the try.
+        disk.has_room_for(RESERVE - 1);
+        log.keep_room();
+        assert_eq!(disk.files(), ["log"]);
+
+        let writes: [fn(&mut FileStorage); 3] = [
+            |log| log.append_entries(&sample_entries()),
+            |log| {
+                let meta = SnapshotMeta {
+                    last_included_index: 2,
+                    last_included_term: 2,
+                };
+                log.save_snapshot(meta, &members(&[1], &[]), b"state");
+            },
+            |log| log.compact_to(2),
+        ];
+        let state = |disk: &disk::Disk| {
+            let log = disk.open();
+            let snapshot = log
+                .load_snapshot()
+                .map(|(meta, data)| (meta, data.to_vec()));
+            format!("{:?} {snapshot:?}", log.entries_from(1))
+        };
+        for write in writes {
+            let before = (disk.files(), state(&disk));
+            // For a part of it.
+            disk.has_room_for(5);
+            let its_disk = disk.clone();
+            let writes = std::thread::spawn(move || {
+                its_disk.is_mine();
+                write(&mut log);
+                log
+            });
+            std::thread::sleep(PAUSE / 2);
+            assert!(!writes.is_finished());
+            // It has not taken the last room for something that is of no use.
+            assert_eq!(disk.files(), before.0);
+            // And if it ended now, that would be as if it had never begun to write this.
+            let copy = disk.copy("a_node_waits_copy");
+            assert_eq!(state(&copy), before.1);
+            std::fs::remove_dir_all(&copy.folder).unwrap();
+
+            disk.has_room_for(1000);
+            log = writes.join().unwrap();
+        }
+        let is_there = disk.open();
+        assert_eq!(is_there.entries_from(1), sample_entries()[2..]);
+        assert_eq!(is_there.entries_from(1), log.entries_from(1));
+        assert_eq!(is_there.load_snapshot(), log.load_snapshot());
+        assert_eq!(disk.files(), ["log", "log.snap"]);
+        std::fs::remove_dir_all(&disk.folder).unwrap();
+    }
+
+    /// If it is not about room, nobody knows what is on the disk now.
+    #[test]
+    fn a_node_ends_if_the_disk_does_not_work() {
+        let disk = disk::Disk::new("a_node_ends");
+        let mut log = disk.open();
+        log.keep_room();
+        std::fs::remove_dir_all(&disk.folder).unwrap();
+        let ends = catch_unwind(AssertUnwindSafe(|| write_all_kinds(&mut log)));
+        assert!(ends.is_err());
     }
 
     #[test]

@@ -237,6 +237,13 @@ mechanics (#75).
 - Everything that a node has told the others is in its log, `ironcache-raft-<port>.log` in its `data_dir`, with the snapshot
   beside it (`.snap`). Whom it has voted for, and what it has confirmed: the others count on that. A node that has lost its log
   has to ask them for it first (ADR-0041).
+- If the disk is full, a node can't write down what it is about to tell the others, so it must not tell it. But it does not end
+  (`crates/ironcache-raft-net/src/storage.rs`): what its shards have in memory would be gone, and nobody can save that either
+  while the disk is full. So in a `data_dir`, a file beside the log (`.reserve`) keeps 1 MB for it, which is used when nothing
+  else is left. That is enough for a long time. Only elections and changes of the cluster are in the log, and a snapshot
+  replaces them every now and then. When this is full as well, the thread with the log waits until there is room. For the other
+  nodes, it is the same as if this one could not be reached: if it is a primary with replicas, it stops, and one of them takes
+  its place.
 - The port in that name is the one of the cluster bus. Without a `data_dir`, the log is in the system's folder for temporary
   files, which all servers of a machine share. In a `data_dir`, there is only one server. So if there is no log with the port
   of the node, but one with another, that is its own, and the node had another port the last time. It gives the log its new
