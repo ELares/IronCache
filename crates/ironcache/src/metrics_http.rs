@@ -782,8 +782,8 @@ mod tests {
     fn metrics_route_returns_prometheus_text() {
         let (state, registry, _live, _ready) = test_state();
         // Drive two shard counters through their registry cells.
-        let mut s0 = ShardCounters::with_cell(registry.shard_cell(0));
-        let mut s1 = ShardCounters::with_cell(registry.shard_cell(1));
+        let s0 = ShardCounters::with_cell(registry.shard_cell(0));
+        let s1 = ShardCounters::with_cell(registry.shard_cell(1));
         for _ in 0..5 {
             s0.on_command();
         }

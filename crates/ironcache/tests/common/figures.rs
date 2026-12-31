@@ -2,7 +2,7 @@
 //! What a server says about itself and its keys: `INFO` and `MEMORY`. All of this is the same for a server
 //! with a single shard, for one with several, and for a real Redis.
 
-use super::{Client, keys_of_each_shard};
+use super::{Client, Reply, keys_of_each_shard};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What clients send, and the errors they get for that.
@@ -43,9 +43,12 @@ const ERRORS: &[(&[&str], &[&str])] = &[
             "CLIENT REPLY OFF",
             "NOSUCH",
             "LPUSH text a",
+            "MULTI",
+            "INCR text",
+            "EXEC",
             "CLIENT REPLY ON",
         ],
-        &["ERR", "WRONGTYPE"],
+        &["ERR", "WRONGTYPE", "ERR"],
     ),
     (&["SUBSCRIBE news", "GET text", "RESET"], &["ERR"]),
 ];
@@ -83,6 +86,115 @@ const COMMANDS: &[(&[&str], &[&str])] = &[
         &["exec 1 0 1", "get 0 1 0", "multi 1 0 0", "save 0 1 0"],
     ),
     (&["EXEC", "EXEC 1"], &["exec 1 1 1"]),
+    // The commands of a transaction count like any other, but only if they run.
+    (
+        &["MULTI", "GET text", "INCR text", "GET text", "EXEC"],
+        &["exec 1 0 0", "get 2 0 0", "incr 1 0 1", "multi 1 0 0"],
+    ),
+    (
+        &["MULTI", "GET text", "DISCARD"],
+        &["discard 1 0 0", "multi 1 0 0"],
+    ),
+    (
+        &["MULTI", "GET text", "GET", "GET text", "EXEC"],
+        &["exec 1 0 1", "get 0 1 0", "multi 1 0 0"],
+    ),
+    (
+        &["WATCH text", "SET text some", "MULTI", "GET text", "EXEC"],
+        &["exec 1 0 0", "multi 1 0 0", "set 1 0 0", "watch 1 0 0"],
+    ),
+    // Wherever each of them runs.
+    (
+        &[
+            "MULTI",
+            "MSET a 1 b 1 c 1 d 1",
+            "LPUSH a x",
+            "LPUSH b x",
+            "LPUSH c x",
+            "LPUSH d x",
+            "MGET a b c d",
+            "SUNION a b c d",
+            "CONFIG GET port",
+            "CONFIG SET nothing 1",
+            "ACL WHOAMI",
+            "PUBLISH news x",
+            "PUBSUB CHANNELS",
+            "EXEC",
+        ],
+        &[
+            "acl|whoami 1 0 0",
+            "config|get 1 0 0",
+            "config|set 1 0 1",
+            "exec 1 0 0",
+            "lpush 4 0 4",
+            "mget 1 0 0",
+            "mset 1 0 0",
+            "multi 1 0 0",
+            "publish 1 0 0",
+            "pubsub|channels 1 0 0",
+            "sunion 1 0 1",
+        ],
+    ),
+];
+
+/// What a client sends, and what the slow log has of that if its limit is 0: every command that has run, one after
+/// the other. An `EXEC` is not among them.
+const LOGGED: &[(&[&str], &[&str])] = &[
+    (
+        &["GET text", "GET", "NOSUCH", "INCR text"],
+        &["GET text", "INCR text"],
+    ),
+    (
+        &["MULTI", "GET text", "INCR text", "EXEC"],
+        &["MULTI", "GET text", "INCR text"],
+    ),
+    (&["MULTI", "GET text", "DISCARD"], &["MULTI", "DISCARD"]),
+    (&["MULTI", "GET", "GET text", "EXEC"], &["MULTI"]),
+    (
+        &["WATCH text", "SET text some", "MULTI", "GET text", "EXEC"],
+        &["WATCH text", "SET text some", "MULTI"],
+    ),
+    // It counts what the limit is when a command has run.
+    (
+        &[
+            "MULTI",
+            "GET text",
+            "CONFIG SET slowlog-log-slower-than 10000000",
+            "GET a",
+            "CONFIG SET slowlog-log-slower-than 0",
+            "GET b",
+            "EXEC",
+        ],
+        &[
+            "MULTI",
+            "GET text",
+            "CONFIG SET slowlog-log-slower-than 0",
+            "GET b",
+        ],
+    ),
+    (
+        &[
+            "MULTI",
+            "SET a 1",
+            "SET b 1",
+            "MGET a b c d",
+            "SET c 1",
+            "PING",
+            "SET d 1",
+            "INCR text",
+            "EXEC",
+        ],
+        &[
+            "MULTI",
+            "SET a 1",
+            "SET b 1",
+            "MGET a b c d",
+            "SET c 1",
+            "PING",
+            "SET d 1",
+            "INCR text",
+        ],
+    ),
 ];
 
 /// Everything in this file, for a server with `shards` shards. One of its own does not know them, so a
@@ -90,6 +202,7 @@ const COMMANDS: &[(&[&str], &[&str])] = &[
 pub async fn check(port: u16, shards: usize) {
     check_errors(port, shards).await;
     check_commands(port, shards).await;
+    check_slow_log(port, shards).await;
     check_databases(port).await;
     check_sections(port).await;
     check_memory(port, shards).await;
@@ -176,18 +289,22 @@ async fn check_commands(port: u16, shards: usize) {
             while client.reply().await != "$done" {}
         }
         let info = observer.ask("INFO commandstats").await;
+        let processed = observer.figure("stats", "total_commands_processed");
+        let processed = processed.await;
         let lines = info.split("\\r\\n");
         let lines = lines.filter_map(|line| line.strip_prefix("cmdstat_"));
+        let mut calls = 0;
         let mut found: Vec<String> = lines
             .map(|line| {
                 let (name, figures) = line.split_once(':').expect("a name");
                 let figure = |wanted: &str| {
                     let mut all = figures.split(',').filter_map(|part| part.split_once('='));
                     let (_, figure) = all.find(|(name, _)| *name == wanted).expect("it is there");
-                    figure.parse::<usize>().expect("a number") / shards
+                    figure.parse::<usize>().expect("a number")
                 };
+                calls += figure("calls");
                 let [ran, refused, failed] =
-                    ["calls", "rejected_calls", "failed_calls"].map(figure);
+                    ["calls", "rejected_calls", "failed_calls"].map(|name| figure(name) / shards);
                 format!("{name} {ran} {refused} {failed}")
             })
             // The ones that this test sends itself.
@@ -199,7 +316,44 @@ async fn check_commands(port: u16, shards: usize) {
             .collect();
         found.sort();
         assert_eq!(found, expected, "{commands:?}");
+        // What was refused is not among them, and the first `INFO` has not said that it ran itself.
+        assert_eq!(processed, calls + 1, "{commands:?}");
     }
+}
+
+/// Every command that has run is in the slow log, if it took long enough, whichever shard the client is on and whether
+/// it came alone or in a transaction.
+async fn check_slow_log(port: u16, shards: usize) {
+    let mut observer = Client::connect(port).await;
+    observer.ask_well("SET text some").await;
+    let limit = "CONFIG SET slowlog-log-slower-than";
+    observer.ask_well(format!("{limit} 0")).await;
+    for &(commands, expected) in LOGGED {
+        for _ in 0..shards {
+            let mut client = Client::connect(port).await;
+            client.ask_well("CLIENT SETNAME me").await;
+            observer.ask_well("SLOWLOG RESET").await;
+            client.send(commands.iter().chain(&["ECHO done"])).await;
+            while client.reply().await != "$done" {}
+            observer.send(["SLOWLOG GET 100"]).await;
+            let Reply::Array(entries) = observer.value().await else {
+                panic!("no log");
+            };
+            // The newest one is the first.
+            let entries = entries.iter().rev().map(ToString::to_string);
+            let of_client = entries.filter(|entry| entry.ends_with(" $me]"));
+            let mut found: Vec<String> = of_client
+                .map(|entry| {
+                    let (_, words) = entry.split_once(" [").expect("a command");
+                    let (words, _) = words.split_once(']').expect("the end of it");
+                    words.replace('$', "")
+                })
+                .collect();
+            assert_eq!(found.pop().as_deref(), Some("ECHO done"));
+            assert_eq!(found, expected, "{commands:?}");
+        }
+    }
+    observer.ask_well(format!("{limit} 10000")).await;
 }
 
 /// All keys of a database count, and all that have a deadline, whichever shard they are on.

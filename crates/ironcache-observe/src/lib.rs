@@ -614,7 +614,7 @@ impl ShardCounters {
     }
 
     /// Record a processed command.
-    pub fn on_command(&mut self) {
+    pub fn on_command(&self) {
         self.cell.commands_processed.fetch_add(1, Ordering::Relaxed);
     }
 

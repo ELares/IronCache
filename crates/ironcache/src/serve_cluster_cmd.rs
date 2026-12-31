@@ -5,7 +5,7 @@
 //! same functions as without Raft (`cmd_cluster`).
 
 use super::serve_members::{forget, meet, recover};
-use super::{ShardState, ascii_upper, encode_into};
+use super::{ascii_upper, encode_into};
 use crate::coordinator::Inbox;
 use crate::whole_keyspace::gather_node_keyspace;
 use bytes::Bytes;
@@ -21,8 +21,6 @@ use ironcache_server::cmd_cluster::{
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::split;
 use ironcache_server::{ConnState, LeaderHint, ProposeOutcome, RaftHandle, Request, Value};
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::time::Duration;
 
 /// Handle a raft-mode `CLUSTER` MUTATOR by proposing the matching [`ConfigCmd`]
@@ -53,14 +51,12 @@ use std::time::Duration;
 ///
 /// Once this node has applied it -> `+OK`; when no leader can be reached -> `-CLUSTERDOWN ...` (the client
 /// tries again). The slot/argument validation mirrors the Redis error shapes the static
-/// `cmd_cluster` mutators use for the common cases. `commands_processed` is bumped exactly once
-/// (matching every other route), regardless of outcome.
+/// `cmd_cluster` mutators use for the common cases.
 pub(crate) async fn try_raft_cluster_mutator(
     ctx: &ServerContext,
     conn: &ConnState,
     inbox: &Inbox,
     home: ShardId,
-    state_rc: &Rc<RefCell<ShardState>>,
     request: &Request,
     out: &mut Vec<u8>,
 ) -> Option<bool> {
@@ -90,8 +86,6 @@ pub(crate) async fn try_raft_cluster_mutator(
             Err(why) => Err(why),
         },
     };
-    // Count the command once (matching the home / remote / fan-out paths).
-    state_rc.borrow_mut().counters.on_command();
     let reply = done.map_or_else(Value::error, |()| Value::ok());
     encode_into(out, &reply, conn.proto);
     // The connection stays open in every case (mirrors the static CLUSTER path).

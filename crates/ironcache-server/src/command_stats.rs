@@ -5,13 +5,17 @@
 //! Each shard counts for itself, in `ironcache_observe`, which doesn't know any names. So every command and
 //! every subcommand has a number here.
 
+use crate::cmd_util::ascii_upper;
 use crate::command_spec::check;
+use crate::dispatch::ServerContext;
+use crate::replies::{Allowance, length_of_reply};
 use crate::subcommands::{everything, full_name, subcommands_of};
 use core::fmt::Write;
 use ironcache_observe::CmdStat;
-use ironcache_protocol::{ErrorCode, Request};
+use ironcache_protocol::{ErrorCode, ProtoVersion, Request, Value, encode_to_vec};
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 struct Numbers {
     /// The name for each number. The first one stands for no command.
@@ -58,10 +62,90 @@ pub fn command_name(number: usize) -> &'static str {
     numbers().names.get(number).map_or("NULL", String::as_str)
 }
 
+/// What has come of a command, as INFO tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It has run, and its reply is no error.
+    Worked,
+    /// It has begun, but its reply is an error.
+    Failed(ErrorCode),
+    /// It has not even begun.
+    Refused(ErrorCode),
+}
+
+impl Outcome {
+    /// `reply` is the encoded reply to `request`.
+    #[must_use]
+    pub fn of(request: &Request, reply: &[u8]) -> Self {
+        match ErrorCode::of(reply) {
+            None => Outcome::Worked,
+            Some(code) if was_refused(&ascii_upper(request.command()), request, reply) => {
+                Outcome::Refused(code)
+            }
+            Some(code) => Outcome::Failed(code),
+        }
+    }
+}
+
+/// A command of a transaction that has run. It counts from then on, not when it is queued, and like any other: with its
+/// own time, and with what has come of it. This is what somebody has to know who counts it, once the transaction is over.
+#[derive(Clone, Debug)]
+pub struct Ran {
+    /// Which command it was ([`command_number`]).
+    pub number: usize,
+    /// So many microseconds it took.
+    pub elapsed_us: u64,
+    pub outcome: Outcome,
+    /// The limit of the slow log when it had run.
+    pub slow_threshold: i64,
+    /// How long its reply is. This is 0 if nobody wants to know it (`HOTKEYS`).
+    pub reply_bytes: u64,
+    /// The command itself. There may be a large value in it, which should not be in memory twice until the transaction is
+    /// over. So this is only here if somebody is going to look at it: it was slow, or `HOTKEYS` wants to know its keys.
+    pub request: Option<Request>,
+}
+
+impl Ran {
+    /// `request` has run for a client with this protocol, and `took` so long. Returns what the client gets as well, which is
+    /// what is kept of `reply` ([`Allowance::keep`]).
+    #[must_use]
+    pub fn new(
+        ctx: &ServerContext,
+        request: Request,
+        reply: Value,
+        took: Duration,
+        allowance: &Allowance,
+        proto: ProtoVersion,
+    ) -> (Value, Self) {
+        let outcome = match &reply {
+            Value::Error(_) => Outcome::of(&request, &encode_to_vec(&reply, proto)),
+            Value::Encoded(encoded) => Outcome::of(&request, encoded),
+            _ => Outcome::Worked,
+        };
+        let reply = allowance.keep(reply, proto);
+        let elapsed_us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        let slow_threshold = ctx.slowlog.log_slower_than_micros();
+        let is_slow = u64::try_from(slow_threshold).is_ok_and(|least| elapsed_us >= least);
+        let wants_keys = ctx.hotkeys.is_active();
+        let ran = Ran {
+            number: command_number(&ascii_upper(request.command()), &request),
+            elapsed_us,
+            outcome,
+            slow_threshold,
+            reply_bytes: if wants_keys {
+                length_of_reply(&reply, proto)
+            } else {
+                0
+            },
+            request: Some(request).filter(|_| is_slow || wants_keys),
+        };
+        (reply, ran)
+    }
+}
+
 /// Whether `error`, which is the reply to `request`, means that the command has not even begun. INFO tells
 /// that apart from one that failed while it ran.
-#[must_use]
-pub fn was_refused(cmd_upper: &[u8], request: &Request, error: &[u8]) -> bool {
+fn was_refused(cmd_upper: &[u8], request: &Request, error: &[u8]) -> bool {
     let means_refused = |code| {
         matches!(
             code,
@@ -198,13 +282,15 @@ mod tests {
     #[test]
     fn a_command_that_did_not_begin_was_refused() {
         let refused = |line, error: ErrorReply| {
-            let request = request(line);
             let reply = format!("{}\r\n", error.line());
-            was_refused(
-                &request.command().to_ascii_uppercase(),
-                &request,
-                reply.as_bytes(),
-            )
+            let outcome = Outcome::of(&request(line), reply.as_bytes());
+            let (is_refused, code) = match outcome {
+                Outcome::Refused(code) => (true, code),
+                Outcome::Failed(code) => (false, code),
+                Outcome::Worked => panic!("{line}: {reply}"),
+            };
+            assert_eq!(code, error.code(), "{line}");
+            is_refused
         };
         assert!(refused("get a", ErrorReply::noauth()));
         assert!(refused("get a", ErrorReply::noperm_command("ann", "get")));
@@ -227,6 +313,11 @@ mod tests {
         assert!(!refused("lpush a b", ErrorReply::wrong_type()));
         assert!(!refused("exec", ErrorReply::exec_abort()));
         assert!(!refused("exec", ErrorReply::exec_without_multi()));
+        // There is no error in these replies, only a value.
+        for reply in ["+OK\r\n", "$4\r\n-ERR\r\n", "*1\r\n-ERR x\r\n", ""] {
+            let outcome = Outcome::of(&request("get a"), reply.as_bytes());
+            assert_eq!(outcome, Outcome::Worked, "{reply}");
+        }
     }
 
     #[test]

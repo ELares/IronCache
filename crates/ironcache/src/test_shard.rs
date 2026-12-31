@@ -127,8 +127,8 @@ pub(crate) fn request(command: &str) -> Request {
 
 /// Run a command. Returns `None` if the shard refuses it, and otherwise whether it is not an error.
 pub(crate) fn run(ctx: &ServerContext, db: u32, command: &str) -> Option<bool> {
-    let replies = run_transaction(ctx, &[], db, &[request(command)], None, false).ok()?;
-    Some(!matches!(replies[0], Value::Error(_)))
+    let done = run_transaction(ctx, &[], db, vec![request(command)], None, false).ok()?;
+    Some(!matches!(done.replies[0], Value::Error(_)))
 }
 
 /// A command that somebody has sent to the only shard from another one, as if there was one.
@@ -172,8 +172,8 @@ pub(crate) fn two_shards() -> ServerContext {
 
 /// The reply to a command if all its keys are on the shard of the client.
 pub(crate) fn on_one_shard(ctx: &ServerContext, command: &str) -> Value {
-    let replies = run_transaction(ctx, &[], 0, &[request(command)], None, false);
-    replies.unwrap().pop().unwrap()
+    let done = run_transaction(ctx, &[], 0, vec![request(command)], None, false);
+    done.unwrap().replies.pop().unwrap()
 }
 
 /// What `run` answers to a command if the client is on the first shard. All keys are on the second one, except for `b`.

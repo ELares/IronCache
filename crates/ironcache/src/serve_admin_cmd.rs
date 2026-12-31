@@ -3,7 +3,7 @@
 //! persistence (#58), the ACL command surface, and the graceful SHUTDOWN path. Behavior-preserving
 //! relocation: the bodies are byte-identical to their former in-`serve.rs` definitions.
 
-use super::{encode_into, shard_env, shard_state};
+use super::{encode_into, shard_env};
 use crate::coordinator;
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_runtime::bootstrap::ShardId;
@@ -13,8 +13,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Handle SAVE / BGSAVE / LASTSAVE when persistence is ENABLED (#58). Bumps `commands_processed`
-/// (matching every other route), then:
+/// Handle SAVE / BGSAVE / LASTSAVE when persistence is ENABLED (#58):
 ///
 /// - `SAVE`: BLOCKS until every shard has dumped its partition AND the manifest is committed (Redis
 ///   parity), then replies `+OK` (or an `-ERR` on a shard / manifest failure). The fan-out is the
@@ -44,7 +43,6 @@ pub(crate) async fn handle_persist_command(
 ) {
     use ironcache_runtime::Runtime;
     use ironcache_server::Value;
-    shard_state().borrow_mut().counters.on_command();
 
     // -- AUTH (H2). The old inline NOAUTH gate that lived here was REMOVED when the gate was hoisted
     // to the single router chokepoint at the top of `route_and_dispatch`: an unauthenticated client
@@ -139,7 +137,6 @@ pub(crate) fn handle_acl_command(
     out: &mut Vec<u8>,
 ) {
     use ironcache_server::{AclSideEffect, Value};
-    shard_state().borrow_mut().counters.on_command();
     let before = ctx.acl.generation();
 
     let (reply, effect) = ironcache_server::dispatch_acl(
@@ -282,7 +279,6 @@ pub(crate) async fn handle_shutdown_command(
     out: &mut Vec<u8>,
 ) {
     use ironcache_server::{Shutdown, ShutdownMode, Value};
-    shard_state().borrow_mut().counters.on_command();
 
     // 1. AUTH. The old inline NOAUTH gate here was REMOVED when the gate was hoisted to the single
     // router chokepoint at the top of `route_and_dispatch`: an unauthenticated client (requirepass

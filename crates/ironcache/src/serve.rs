@@ -138,10 +138,9 @@ pub(crate) use serve_pubsub_cmd::{
 };
 // CLIENT TRACKING.
 pub(crate) use serve_tracking::{add_mail, stop_tracking, tell_shards};
-// #625: the per-command observability hooks (COMMANDSTATS/LATENCY, HOTKEYS, SLOWLOG). `pub(crate)`
-// re-export so the serve loop resolves them unchanged.
+// What there is to do about a command once it is over.
 pub(crate) use serve_hooks::{
-    count_error, hides_reply, note_write, record_command_stats, record_hotkeys, record_slow_command,
+    count_error, hides_reply, is_queued, note_write, record_command, record_transaction,
 };
 // #625: the per-shard core-local state accessors + lifecycle flags. `pub(crate)` re-export so the
 // spine still in `serve` (serve loops, routing), every sibling submodule, and external callers

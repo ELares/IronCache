@@ -91,6 +91,10 @@ fn what_is_refused_does_not_wait_for_the_end_of_a_pause() {
 fn a_web_request_ends_the_connection() {
     run(async {
         let (server, port) = boot(2);
+        let mut operator = Client::connect(port).await;
+        operator
+            .ask_well("CONFIG SET slowlog-log-slower-than 0")
+            .await;
         for (request, replies) in [
             ("POST / HTTP/1.1\r\nHost: localhost\r\n\r\nSET a 1\r\n", 0),
             ("post / HTTP/1.1\r\n\r\nSET a 1\r\n", 0),
@@ -110,9 +114,11 @@ fn a_web_request_ends_the_connection() {
         client.send(["POST /", "SET a 1"]).await;
         assert!(client.is_closed().await);
 
-        let mut client = Client::connect(port).await;
-        assert_eq!(client.ask("DBSIZE").await, ":0");
-        drop(client);
+        assert_eq!(operator.ask("DBSIZE").await, ":0");
+        // Since `CONFIG`, nothing has run but a `MULTI` and the `DBSIZE`.
+        let log = operator.ask("SLOWLOG GET 100").await;
+        assert_eq!(log.matches(" [$").count(), 2, "{log}");
+        drop((client, operator));
         server.shutdown_and_join().unwrap();
     });
 }

@@ -129,7 +129,7 @@ Node-wide series (from `render_prometheus`):
 | Metric | Type | Watch for |
 |--------|------|-----------|
 | `ironcache_command_duration_seconds_bucket{le="..."}` / `_count` / `_sum` | histogram | Command latency (the p99 source, #546). |
-| `ironcache_commands_processed_total` | counter | Throughput (rate = ops/sec). |
+| `ironcache_commands_processed_total` | counter | Throughput (rate = ops/sec), without what was refused. |
 | `ironcache_connections_received_total` | counter | Connection churn. |
 | `ironcache_connected_clients` | gauge | Live connection count (vs `maxclients`). |
 | `ironcache_keyspace_hits_total` / `ironcache_keyspace_misses_total` | counter | Hit ratio. |
@@ -258,8 +258,10 @@ sent. Together with `# Errorstats` that pinpoints WHICH command or WHICH error i
 - `rejected_calls`: how often it was refused before it ran, which is not among the calls. It had the
   wrong number of words, the user has no right to it, the memory is full, the key is on another node.
 
-A command in a transaction is counted when it is queued, and with the time that takes; what it costs to
-run is part of `EXEC`. A command that does not exist only shows up in `# Errorstats`.
+A command in a transaction counts when it runs, with its own time and its own error, and not at all if it
+never does, because of a `DISCARD` or an `EXEC` that gives up. `cmdstat_exec` has the time of the whole
+transaction. A command that waits, like `BLPOP`, counts as soon as it begins to, without the time that it
+waits. One that does not exist only shows up in `# Errorstats`.
 
 ### MEMORY
 `MEMORY USAGE <key> [SAMPLES n]` (what the key and its value count towards `maxmemory` in
@@ -273,7 +275,11 @@ bytes, nil if absent; `SAMPLES` is accepted and has no effect),
 `[id, unix_time, micros, [args...], client_addr, client_name]`), `SLOWLOG LEN`,
 `SLOWLOG RESET`. Defaults: `slowlog-log-slower-than` = 10000 us (10 ms),
 `slowlog-max-len` = 128 (`crates/ironcache-observe/src/ops.rs`). `-1` disables it, `0`
-logs every command. This is the first stop for a p99 spike with a specific slow command.
+logs every command that runs. This is the first stop for a p99 spike with a specific slow command.
+
+Of a transaction it has the commands that were slow, and not the `EXEC`, as in Redis. A transaction can take
+long although none of them does, because it has very many, or has to wait for the keys of another one. That
+shows in `LATENCY HISTORY command` and in the `usec` of `cmdstat_exec`.
 
 ### LATENCY
 `LATENCY LATEST` (`[event, unix_secs, latest_ms, max_ms]`), `LATENCY HISTORY <event>`,

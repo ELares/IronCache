@@ -77,16 +77,12 @@ pub(crate) fn handle_request(
     // channel, so it KEEPS `cmd_get`) -- falls through to the UNCHANGED `dispatch_with_cmd` below.
     // This is a home-path-only diversion of the reply ENCODING; the router already ran the auth /
     // subscribe-mode gates (a GET reaching here is authenticated and is not a blocked subscriber
-    // command), so bypassing dispatch's redundant backstop gates is safe. The `!conn.in_multi`
-    // guard is REQUIRED: `route_in_multi` also funnels through `handle_request` and relies on
-    // dispatch's QUEUE GATE to stage a GET inside a transaction as `+QUEUED` (NOT execute it), so an
-    // in-MULTI GET must fall through to `dispatch_with_cmd` below; only the LIVE (non-queued) home
-    // GET takes the by-ref fast path. A queued GET is replayed by `EXEC` through `dispatch`
-    // (`cmd_get`), so its reply bytes are unchanged.
-    if cmd_upper == b"GET" && request.args.len() == 2 && !conn.in_multi {
+    // command), so bypassing dispatch's redundant backstop gates is safe. A `GET` inside a transaction
+    // does not come by here: it is queued (`route_in_multi`), and `EXEC` runs it through `cmd_get`.
+    debug_assert!(!conn.in_multi);
+    if cmd_upper == b"GET" && request.args.len() == 2 {
         return get_home_by_ref(ctx, conn, env, store_rc, state_rc, &request.args[1], out);
     }
-    state_rc.borrow_mut().counters.on_command();
     dispatch_at_home(
         ctx,
         conn,
@@ -100,9 +96,8 @@ pub(crate) fn handle_request(
     )
 }
 
-/// Run one command through the dispatch, on this shard, and append its encoded reply to `out`. Unlike
-/// [`handle_request`] this does not count the command: those of a transaction were counted when they
-/// were queued.
+/// Run one command through the dispatch, on this shard, and append its encoded reply to `out`. This is
+/// also for the commands of a transaction.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_at_home(
     ctx: &ServerContext,
@@ -215,7 +210,7 @@ pub(crate) fn dispatch_at_home(
         }
     }
     if cmd_upper == b"EXEC" {
-        answer_exec(conn, state_rc, reply, out);
+        answer_exec(conn, reply, out);
     } else {
         encode_into(out, &reply, conn.proto);
     }
@@ -282,7 +277,6 @@ fn get_home_by_ref(
     // `ShardStoreImpl`. Local like the other inner-scope waist-trait uses in this module.
     use ironcache_storage::{DataType, Store};
 
-    state_rc.borrow_mut().counters.on_command();
     let now = UnixMillis(env.borrow().now_unix_millis());
     // Snapshot the live `notify-keyspace-events` flags into this shard's per-command emit gate,
     // EXACTLY as `dispatch_with_cmd` does, so a keyspace `expired` event fired by the lazy TTL

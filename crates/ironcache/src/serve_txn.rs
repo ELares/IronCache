@@ -17,22 +17,23 @@
 use super::{
     PORTION, Place, ShardState, ShardStoreImpl, Spanning, add_parts, ascii_upper, comes_too_late,
     dispatch_at_home, encode_into, handle_acl_command, handle_publish, handle_pubsub,
-    handle_request, info_reply_includes_keyspace, is_cluster_change, is_subscribe_command,
-    node_keyspace, redirect_elsewhere, run_spanning, tell_shards, write_guardrail,
+    info_reply_includes_keyspace, is_cluster_change, is_queued, is_subscribe_command,
+    node_keyspace, record_transaction, redirect_elsewhere, run_spanning, tell_shards,
+    write_guardrail,
 };
-use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
+use crate::coordinator::{self, Inbox, ShardWork, Transacted, shard_unavailable_error};
 use crate::keyspace_events;
 use crate::locks::{self, Access, LockSet};
 use crate::session::{Part, Refusal, Session};
 use crate::shards::Shards;
 use bytes::Bytes;
-use ironcache_env::SystemEnv;
+use ironcache_env::{Clock, Monotonic, SystemEnv};
 use ironcache_protocol::{ErrorCode, ErrorReply};
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_util::UpperToken;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    Allowance, ConnState, ICPUBLISH, ICSPUBLISH, Request, Rest, Value, acl_resolve_if_stale,
+    Allowance, ConnState, ICPUBLISH, ICSPUBLISH, Ran, Request, Rest, Value, acl_resolve_if_stale,
     exec_denies, is_blocking_pop, refuse, route,
 };
 use ironcache_storage::{Watch, WatchEntry};
@@ -95,14 +96,13 @@ pub(crate) async fn route_in_multi(
         write_guardrail(home.ctx, class, cmd_upper, request)
     };
     if let Some(error) = refused {
-        home.state_rc.borrow_mut().counters.on_command();
         let reply = refuse(conn, &mut *home.store_rc.borrow_mut(), cmd_upper, error);
         encode_into(out, &reply, conn.proto);
         return false;
     }
-    let queued = conn.queued.len();
+    let before = out.len();
     let close = home.dispatch(conn, cmd_upper, request, out);
-    if conn.queued.len() > queued && home.is_not_enough_for(cmd_upper, place, request) {
+    if is_queued(conn, &out[before..]) && home.is_not_enough_for(cmd_upper, place, request) {
         conn.txn_leaves_home = true;
     }
     close
@@ -235,20 +235,11 @@ struct Collected {
 
 /// Answer an `EXEC` with `reply`. If that has the replies to the commands of a transaction ([`Allowance::reply_to_exec`]),
 /// only as many of them go into `out` as make a [`PORTION`]. The others stay with the connection ([`Rest`]).
-pub(crate) fn answer_exec(
-    conn: &mut ConnState,
-    state_rc: &RefCell<ShardState>,
-    reply: Value,
-    out: &mut Vec<u8>,
-) {
+pub(crate) fn answer_exec(conn: &mut ConnState, reply: Value, out: &mut Vec<u8>) {
     let Value::Array(Some(replies)) = reply else {
         return encode_into(out, &reply, conn.proto);
     };
     conn.rest = Rest::begin(replies, out);
-    let state = state_rc.borrow();
-    for error in conn.rest.errors() {
-        state.counters.on_error(error as usize);
-    }
     conn.rest.put_next(out, PORTION);
 }
 
@@ -261,7 +252,7 @@ impl HomeShard<'_> {
         request: &Request,
         out: &mut Vec<u8>,
     ) -> bool {
-        handle_request(
+        dispatch_at_home(
             self.ctx,
             conn,
             self.env,
@@ -297,7 +288,9 @@ impl HomeShard<'_> {
             return self.dispatch(conn, b"EXEC", request, out);
         }
         let writes = self.queued_writes(conn);
-        match self.run(conn, request, out).await {
+        let done = self.run(conn, request, out).await;
+        record_transaction(self, conn);
+        match done {
             Ok(()) => {
                 if let Some(persist) = self.persist {
                     (0..writes).for_each(|_| persist.note_write());
@@ -313,7 +306,6 @@ impl HomeShard<'_> {
                     Refused::Because(error) => Value::error(ErrorReply::exec_abort_because(&error)),
                     Refused::Changed => Value::Array(None),
                 };
-                self.state_rc.borrow_mut().counters.on_command();
                 conn.clear_txn();
                 end_watches(self.store_rc, conn);
                 encode_into(out, &reply, conn.proto);
@@ -364,7 +356,6 @@ impl HomeShard<'_> {
         } else {
             self.run_in_session(conn, queued, out).await?;
         }
-        self.state_rc.borrow_mut().counters.on_command();
         Ok(())
     }
 
@@ -430,6 +421,7 @@ impl HomeShard<'_> {
         out: &mut Vec<u8>,
     ) -> Result<(), Refused> {
         let user_is_gone = !acl_resolve_if_stale(self.ctx, conn);
+        let allowance = Arc::new(Allowance::of(self.ctx));
         let mut commands = Vec::with_capacity(queued.len());
         let mut denied = Vec::with_capacity(queued.len());
         for Queued {
@@ -437,13 +429,14 @@ impl HomeShard<'_> {
         } in queued
         {
             let error = exec_denies(conn, user_is_gone, &cmd_upper, &request);
-            if error.is_none() {
+            denied.push(if let Some(error) = error {
+                Some(self.has_run(conn, request, Value::error(error), None, &allowance))
+            } else {
                 commands.push(request);
-            }
-            denied.push(error);
+                None
+            });
         }
         let watched = conn.watch_elsewhere.iter();
-        let allowance = Arc::new(Allowance::of(self.ctx));
         let (reply, transacted) = oneshot::channel();
         let work = ShardWork::Transaction {
             watched: watched.map(|(_, entry)| entry.clone()).collect(),
@@ -454,16 +447,32 @@ impl HomeShard<'_> {
         };
         // If the shard is gone, so is the sending end of the reply.
         let _ = self.inbox.send(shard, work).await;
-        let replies = transacted.await.unwrap_or(Err(Refusal::Unavailable));
-        let mut replies = replies?.into_iter();
+        let done = transacted.await.unwrap_or(Err(Refusal::Unavailable));
+        let Transacted { replies, ran } = done?;
+        let mut done = replies.into_iter().zip(ran);
         end_watches(self.store_rc, conn);
-        let replies = denied.into_iter().filter_map(|denied| match denied {
-            Some(error) => Some(Value::error(error)),
-            None => replies.next(),
-        });
-        let reply = allowance.reply_to_exec(conn, replies.collect());
-        answer_exec(conn, self.state_rc, reply, out);
+        let all = denied.into_iter();
+        let all = all.filter_map(|denied| denied.or_else(|| done.next()));
+        let (replies, ran) = all.unzip();
+        conn.ran = ran;
+        let reply = allowance.reply_to_exec(conn, replies);
+        answer_exec(conn, reply, out);
         Ok(())
+    }
+
+    /// `request`, a command of a transaction, has run since `begin`, or it was not allowed to (`None`). Returns what is kept
+    /// of its reply, and what there is to count.
+    fn has_run(
+        self,
+        conn: &ConnState,
+        request: Request,
+        reply: Value,
+        begin: Option<Monotonic>,
+        allowance: &Allowance,
+    ) -> (Value, Ran) {
+        let took = begin.map(|begin| self.env.borrow().now().saturating_duration_since(begin));
+        let took = took.unwrap_or_default();
+        Ran::new(self.ctx, request, reply, took, allowance, conn.proto)
     }
 
     /// The general case: hold locks on everything, then run the commands wherever they belong.
@@ -483,8 +492,8 @@ impl HomeShard<'_> {
         end_watches(self.store_rc, conn);
         let user_is_gone = !acl_resolve_if_stale(self.ctx, conn);
         let allowance = Arc::new(Allowance::of(self.ctx));
-        // They do not arrive in the order of the commands.
-        let mut replies = vec![Value::Null; queued.len()];
+        // The replies do not arrive in the order of the commands.
+        let mut done = vec![(Value::Null, None); queued.len()];
         let mut collected = Collected::default();
         for (place, command) in queued.into_iter().enumerate() {
             let shard = command.shard(self.id);
@@ -494,7 +503,9 @@ impl HomeShard<'_> {
                 place: runs_at,
             } = command;
             if let Some(error) = exec_denies(conn, user_is_gone, &cmd_upper, &request) {
-                replies[place] = Value::error(error);
+                let (reply, ran) =
+                    self.has_run(conn, request, Value::error(error), None, &allowance);
+                done[place] = (reply, Some(ran));
                 continue;
             }
             if let Some(shard) = shard {
@@ -502,8 +513,9 @@ impl HomeShard<'_> {
                 collected.places.push(place);
                 continue;
             }
-            self.run_collected(&session, conn, &mut collected, &allowance, &mut replies)
+            self.run_collected(&session, conn, &mut collected, &allowance, &mut done)
                 .await;
+            let begin = self.env.borrow().now();
             let mut reply = Vec::new();
             let to = &mut reply;
             if let Place::Spanning(spanning) = runs_at {
@@ -524,13 +536,16 @@ impl HomeShard<'_> {
                 session.inbox.work_for(conn.on_behalf());
             }
             let reply = Value::Encoded(reply.into_boxed_slice().into());
-            replies[place] = allowance.keep(reply, conn.proto);
+            let (reply, ran) = self.has_run(conn, request, reply, Some(begin), &allowance);
+            done[place] = (reply, Some(ran));
         }
-        self.run_collected(&session, conn, &mut collected, &allowance, &mut replies)
+        self.run_collected(&session, conn, &mut collected, &allowance, &mut done)
             .await;
         session.end(self.ctx, self.inbox, self.id);
+        let (replies, ran): (_, Vec<_>) = done.into_iter().unzip();
+        conn.ran = ran.into_iter().flatten().collect();
         let reply = allowance.reply_to_exec(conn, replies);
-        answer_exec(conn, self.state_rc, reply, out);
+        answer_exec(conn, reply, out);
         Ok(())
     }
 
@@ -565,7 +580,7 @@ impl HomeShard<'_> {
         conn: &ConnState,
         collected: &mut Collected,
         allowance: &Arc<Allowance>,
-        replies: &mut [Value],
+        all: &mut [(Value, Option<Ran>)],
     ) {
         let Collected { commands, places } = std::mem::take(collected);
         let shards = Shards {
@@ -575,9 +590,9 @@ impl HomeShard<'_> {
             db: conn.db,
         };
         let kept = (Arc::clone(allowance), conn.proto);
-        let done = shards.run_all(commands, Some(&kept)).await;
-        for (place, reply) in places.into_iter().zip(done) {
-            replies[place] = reply;
+        let done = shards.run_all(commands, &kept).await;
+        for (place, done) in places.into_iter().zip(done) {
+            all[place] = done;
         }
         keyspace_events::publish(self.ctx, self.inbox, self.id.index);
     }

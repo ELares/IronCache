@@ -100,6 +100,7 @@ fn others_see_at_once_what_a_client_does() {
                 ("MULTI", "multi", "0"),
                 ("GET a", "multi", "1"),
                 ("GET a", "flags", "x"),
+                ("CONFIG GET port", "cmd", "config|get"),
                 ("DISCARD", "multi", "-1"),
                 ("PING", "watch", "0"),
                 ("READONLY", "flags", "r"),

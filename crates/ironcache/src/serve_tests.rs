@@ -71,7 +71,7 @@ fn a_command_is_slow_from_the_limit_on() {
         (10_000, 10_000, true, true),
     ] {
         let ctx = guardrail_ctx(0, 0);
-        record_slow_command(&ctx, &env, &conn, &request, micros, limit);
+        serve_hooks::record_slow_command(&ctx, &env, &conn, Some(&request), micros, limit);
         let slow = ctx.slowlog.get(None).into_iter().map(|entry| entry.micros);
         assert!(slow.eq(is_slow.then_some(micros)), "{micros} {limit}");
         let events = ctx.latency.latest().into_iter().map(|event| event.2);
@@ -849,7 +849,10 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
     let (inbox, _queues) = build_inboxes(1);
     let home = ShardId { index: 0, total: 1 };
     let (get, set) = (rreq(&[b"GET", b"k"]), rreq(&[b"SET", b"k", b"v"]));
-    let run = |commands: &[Request]| run_transaction(&ctx, &[], 0, commands, None, false);
+    let run = |commands: &[Request]| {
+        let done = run_transaction(&ctx, &[], 0, commands.to_vec(), None, false);
+        done.map(|done| done.replies)
+    };
     let open = |command: &Request| {
         let part = Part {
             locks: LockSet::of_all([command]),
@@ -895,7 +898,7 @@ async fn a_shard_that_takes_no_writes_refuses_a_transaction_with_one() {
             } else {
                 Err(refusal.clone())
             };
-            assert_eq!(several.await.unwrap(), done);
+            assert_eq!(several.await.unwrap().map(|done| done.replies), done);
         }
     }
 
@@ -915,8 +918,8 @@ async fn a_shard_keeps_no_more_replies_than_the_client_may_have() {
     let ctx = guardrail_ctx(0, 0);
     let kept = (Arc::new(Allowance::new(10)), ProtoVersion::Resp2);
     let run = |commands: &[Request]| {
-        let replies = run_transaction(&ctx, &[], 0, commands, Some(&kept), false);
-        replies.unwrap()
+        let done = run_transaction(&ctx, &[], 0, commands.to_vec(), Some(&kept), false);
+        done.unwrap().replies
     };
     let (set, get) = (rreq(&[b"SET", b"k", b"some"]), rreq(&[b"GET", b"k"]));
     let some = || Value::bulk_str("some");
@@ -924,6 +927,54 @@ async fn a_shard_keeps_no_more_replies_than_the_client_may_have() {
     assert_eq!(first, [Value::ok(), some(), some()]);
     // There is only room for a part of the third one.
     assert_eq!(run(&[get]), [Value::Null]);
+}
+
+/// Whoever counts the commands gets to know from the shard which of them has taken the time, and what has come of each.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shard_says_how_long_each_command_of_a_transaction_took() {
+    use crate::coordinator::{Transacted, run_transaction};
+    use crate::test_shard::LONG;
+    use ironcache_protocol::ErrorCode;
+    use ironcache_server::{Allowance, Outcome, command_number};
+    use std::sync::Arc;
+    let ctx = guardrail_ctx(0, 0);
+    let limit = 1_000;
+    ctx.slowlog.set_log_slower_than_micros(limit);
+    let commands = [
+        rreq(&[b"SET", b"k", b"some"]),
+        rreq(&[b"SETRANGE", b"long", b"50000000", b"x"]),
+        rreq(&[b"INCR", b"k"]),
+    ];
+    let started = SystemEnv::new();
+    // A quick command can take long if the machine is busy, but not each time.
+    loop {
+        let kept = (Arc::new(Allowance::new(0)), ProtoVersion::Resp2);
+        let begin = started.now();
+        let done = run_transaction(&ctx, &[], 0, commands.to_vec(), Some(&kept), false);
+        let took = started.now().saturating_duration_since(begin).as_micros() as u64;
+        let Transacted { replies, ran } = done.unwrap();
+        assert_eq!((replies.len(), ran.len()), (3, 3));
+        let outcomes = ran.iter().map(|ran| ran.outcome);
+        let failed = Outcome::Failed(ErrorCode::Err);
+        assert!(outcomes.eq([Outcome::Worked, Outcome::Worked, failed]));
+        for (ran, command) in ran.iter().zip(&commands) {
+            assert_eq!(ran.number, command_number(command.command(), command));
+            assert_eq!(ran.slow_threshold, limit);
+            // Only the slow log needs more than that, and it only has what was slow.
+            let logged = Some(command).filter(|_| ran.elapsed_us >= 1_000);
+            assert_eq!(ran.request.as_ref(), logged);
+        }
+        let [set, set_range, incr] = [0, 1, 2].map(|i| ran[i].elapsed_us);
+        assert!(set + set_range + incr <= took);
+        if set_range > 10 * (set + incr) {
+            break;
+        }
+        assert!(started.now().since_origin() < LONG, "{ran:?}");
+    }
+    // Somebody who only needs the values gets nothing to count.
+    let done = run_transaction(&ctx, &[], 0, commands.to_vec(), None, false);
+    let Transacted { replies, ran } = done.unwrap();
+    assert_eq!((replies.len(), ran.len()), (3, 0));
 }
 
 /// Over the memory limit, a shard evicts before it lets something in that adds data. It does not wait for
@@ -940,8 +991,8 @@ async fn a_transaction_makes_room_on_the_shards_it_writes_on() {
         ctx.runtime.set_maxmemory(0);
         let set = |i: u32| rreq(&[b"SET", &i.to_be_bytes(), &[b'x'; 100]]);
         let sets: Vec<Request> = (0..400).map(set).collect();
-        let replies = run_transaction(&ctx, &[], 0, &sets, None, false);
-        assert_eq!(replies.unwrap().len(), 400);
+        let done = run_transaction(&ctx, &[], 0, sets, None, false);
+        assert_eq!(done.unwrap().replies.len(), 400);
         let used = store.borrow().used_memory();
         ctx.runtime.set_maxmemory(used / 2);
         used
@@ -952,10 +1003,13 @@ async fn a_transaction_makes_room_on_the_shards_it_writes_on() {
     // The policy is changed at the same time, and no command has told this shard yet.
     fill();
     ctx.runtime.set_policy_name("allkeys-lru");
-    run_transaction(&ctx, &[], 0, &[get.clone(), get], None, false).unwrap();
+    let run = |commands| {
+        assert!(run_transaction(&ctx, &[], 0, commands, None, false).is_ok());
+    };
+    run(vec![get.clone(), get]);
     assert_eq!((store.borrow().len(), evicted()), (400, 0));
     let used = fill();
-    run_transaction(&ctx, &[], 0, &[set.clone(), set.clone()], None, false).unwrap();
+    run(vec![set.clone(), set.clone()]);
     let left = store.borrow().used_memory();
     // A new key may bring a table with it.
     assert!(left <= used / 2 + 3_000, "{left} of {used}");

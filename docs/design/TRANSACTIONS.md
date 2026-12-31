@@ -32,6 +32,11 @@ mechanics themselves (COORDINATOR.md #29).
   refuse a command": unknown command, wrong arity, no right to it, ...), marks the
   transaction dirty; EXEC then refuses the whole batch with an error and applies
   nothing, faithful to Redis. This is distinct from a runtime error below.
+- For the statistics a queued command is a command like any other from the moment on
+  that it runs: `INFO commandstats` has its own time and its own error, the slow log
+  its own entry, and `HOTKEYS` what its keys have cost. If it never runs it counts
+  nowhere. EXEC is one more call, with the time of the whole transaction, but it is not
+  in the slow log, which is to say what was slow. All of this is as in Redis.
 
 ### No rollback on runtime errors
 
@@ -152,6 +157,9 @@ way without a `MULTI` (COORDINATOR.md, "Commands with several keys").
 
 - The queued commands of a connection may take as much memory as its unread input
   (`query-buffer-limit`). The command that goes over it gets an error, and `EXEC` refuses the
+  transaction.
+- A command is gone as soon as it has run, so what a transaction writes is not in the queue and in the
+  store at the same time. Only the slow log and `HOTKEYS` can still ask for it, until the end of the
   transaction.
 - Commands that arrive in one flush are queued in order, so a pipelined `MULTI ... EXEC` is the
   same as one sent step by step.

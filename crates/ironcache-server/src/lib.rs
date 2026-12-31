@@ -86,7 +86,7 @@ pub use command_spec::{
     Arity, CommandSpec, ICEXISTS, ICINFOKEYSPACE, ICPUBLISH, ICSPUBLISH, KeySpecKind, check,
     is_write, request_is_write_for_pause, request_writes, spec_of,
 };
-pub use command_stats::{command_number, was_refused};
+pub use command_stats::{Outcome, Ran, command_number};
 pub use conn::{ConnState, with_its_own_memory};
 pub use dispatch::{
     EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE, MemoryFn,
