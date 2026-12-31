@@ -3,7 +3,8 @@
 //! from another time. Nodes are cut off for a while, or stand still, or go down, also in the middle of something, and start
 //! again, and then their configurations may name other nodes than before. Or they have lost their disks. Whoever has nothing
 //! in its log asks the others first. Meanwhile the leader goes on deciding things, also who belongs to the cluster, and that
-//! may not be itself.
+//! may not be itself. Before all that, somebody may have made a mistake in one of the configurations with which the cluster
+//! is to begin.
 //!
 //! All nodes have to agree on what was decided, and once nothing goes wrong any more, everybody has to get on.
 //!
@@ -40,6 +41,9 @@ const LOST: u64 = 60;
 
 /// The nodes are 1 to 6. The first ones are the voters at the beginning. The others join later, if they are asked to.
 const NODES: u64 = 6;
+
+/// What the nodes are to have in a new cluster ([`IfNew::Begin`]). Everything else is a mistake.
+const RIGHT: u64 = 100;
 
 /// A snapshot is a number, so many times. So one can see whether all its pieces are from the same one.
 const COPIES: usize = 50;
@@ -248,6 +252,10 @@ struct Made {
     blank: BTreeMap<NodeId, LogEnd>,
     /// What the nodes that may have forgotten something know about the others.
     calls: BTreeMap<NodeId, RollCall>,
+    /// What the nodes have in the cluster that this one has begun, or would begin.
+    plans: BTreeMap<NodeId, u64>,
+    /// So many times somebody still writes something wrong about that into a configuration.
+    slips: u64,
     /// What they are waiting for.
     questions: BTreeSet<Question>,
     /// So many disks were lost.
@@ -292,7 +300,6 @@ impl Made {
             first,
             least: 1 + random.gen_below(first.min(3)),
             is_fixed: random.gen_below(3) == 0,
-            random,
             config,
             now: Duration::ZERO,
             agenda: BTreeMap::new(),
@@ -302,6 +309,8 @@ impl Made {
             lives: BTreeMap::new(),
             blank: BTreeMap::new(),
             calls: BTreeMap::new(),
+            plans: BTreeMap::new(),
+            slips: random.gen_below(4),
             questions: BTreeSet::new(),
             wiped: 0,
             helped: 0,
@@ -313,6 +322,7 @@ impl Made {
             refused: 0,
             has_trouble: true,
             is_at_work: true,
+            random,
         };
         for node in 1..=NODES {
             made.start(NodeId(node), MemStorage::new());
@@ -381,8 +391,17 @@ impl Made {
         };
         let node = RaftNode::with_state_machine(id, voters, storage, self.config, applied);
         self.calls.remove(&id);
+        self.plans.remove(&id);
         if !node.is_whole() {
-            let if_new = if may_begin { IfNew::Begin } else { IfNew::Wait };
+            let if_new = if may_begin {
+                let is_wrong = self.slips > 0 && self.one_in(3);
+                self.slips -= u64::from(is_wrong);
+                let plan = if is_wrong { self.slips } else { RIGHT };
+                self.plans.insert(id, plan);
+                IfNew::Begin(plan)
+            } else {
+                IfNew::Wait
+            };
             let call = RollCall::new(&node, configuration, if_new);
             self.calls.insert(id, call);
         }
@@ -488,7 +507,24 @@ impl Made {
     fn who(&self, node: NodeId) -> Vec<u8> {
         let id = format!("{:016x}{:024}", node.0, 0);
         let (raft, call) = (&self.nodes[&node], self.calls.get(&node));
-        Who::new(&id, self.lives[&node], raft, call, |_| None).to_bytes()
+        let plan = self.plans.get(&node).copied();
+        Who::new(&id, self.lives[&node], raft, call, plan, |_| None).to_bytes()
+    }
+
+    /// Somebody has looked at these configurations.
+    fn corrects(&mut self) {
+        let wrong = self.plans.iter().filter(|(_, plan)| **plan != RIGHT);
+        for node in wrong.map(|(node, _)| *node).collect::<Vec<_>>() {
+            self.starts_again(node);
+        }
+    }
+
+    /// Whoever leads a new cluster first may be any of those that have begun it.
+    fn have_begun_the_same(&self) -> bool {
+        let is_new = |node: &&Node| node.is_whole() && node.reached().log == LogEnd::default();
+        let new = self.nodes.values().filter(is_new);
+        let plans: BTreeSet<_> = new.filter_map(|node| self.plans.get(&node.id())).collect();
+        plans.len() < 2
     }
 
     fn hears(&mut self, question: Question, answer: Option<Vec<u8>>) {
@@ -708,6 +744,7 @@ impl Made {
                 }
                 What::Work | What::Trouble => {}
             }
+            assert!(self.have_begun_the_same(), "{:?}", self.plans);
         }
         self.now = end;
     }
@@ -845,6 +882,9 @@ impl Made {
     }
 
     fn trouble(&mut self) {
+        if self.one_in(2) {
+            self.corrects();
+        }
         let node = self.pick();
         match self.random.gen_below(8) {
             0 => self.starts_again(node),
@@ -904,6 +944,8 @@ fn live_through(clusters: &mut [Made]) -> u64 {
     go_on(clusters, 40);
     for made in &mut *clusters {
         made.has_trouble = false;
+        made.slips = 0;
+        made.corrects();
     }
     go_on(clusters, 15);
     let before: Vec<_> = clusters.iter().map(Made::as_of_now).collect();

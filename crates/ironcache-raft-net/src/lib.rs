@@ -556,6 +556,8 @@ where
     asked: Option<u64>,
     /// As long as this node may have forgotten something ([`RaftClusterBusNode::ask_first`]).
     roll_call: Option<RollCall>,
+    /// See [`Who::plan`].
+    plan: Option<u64>,
     /// The proposals that this node, the leader, has added to its log, by the index of the entry. It is not certain yet
     /// whether they count.
     pending: BTreeMap<u64, Pending>,
@@ -677,6 +679,7 @@ where
             strangers: BTreeSet::new(),
             asked: None,
             roll_call: None,
+            plan: None,
             pending: BTreeMap::new(),
             passed_on: BTreeMap::new(),
             next_corr: 0,

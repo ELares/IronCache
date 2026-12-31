@@ -929,6 +929,36 @@ fn a_new_cluster_waits_as_long_as_a_replica_would_lose_its_keys() {
     });
 }
 
+/// Whoever leads a new cluster first decides who has what, for all of its nodes. So if one of them was told something else,
+/// nobody begins anything before somebody has looked at it.
+#[test]
+fn a_new_cluster_waits_until_all_configurations_say_the_same() {
+    run(async {
+        let mut cluster = Processes::new("plans", "", &[(1, LOW), (1, HIGH)]);
+        let right = std::fs::read_to_string(cluster.config(1)).unwrap();
+        cluster.names_only(1, 0..2);
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        let why = "its configuration gives other slots or replicas to the nodes than this one";
+        let waits = async {
+            while !(cluster.log(0).contains(why) && cluster.log(1).contains(why)) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(AGREEMENT, waits).await.expect("nobody says why");
+        for node in &cluster.nodes {
+            let info = node.client().await.ask("CLUSTER INFO").await;
+            assert!(info.contains("cluster_raft_id:none"), "{info}");
+        }
+
+        cluster.nodes[1].stop();
+        std::fs::write(cluster.config(1), right).unwrap();
+        cluster.nodes[1].start();
+        cluster.until("0 has 0-8191, 1 has 8192-16383").await;
+    });
+}
+
 /// Somebody has written two more nodes into all configurations, also into those of the new ones. Together these two would
 /// be the majority.
 #[test]

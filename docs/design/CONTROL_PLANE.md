@@ -87,8 +87,11 @@ mechanics (#75).
   is to join a cluster that is there already. So it asks the others how far they have got, and who belongs to the cluster
   (ADR-0041, `crates/ironcache-raft-net/src/roll_call.rs`): the nodes in its topology, those that they name, and whoever
   writes to it. With the question it tells them where it is, since they may only know an old address.
-  1. All nodes in its topology are there, have nothing in their logs either, and name the same nodes. Then they begin a
-     cluster.
+  1. All nodes in its topology are there, have nothing in their logs either, and have the same topology: the same nodes, and
+     for each of these the same slots and the same primary. Then they begin a cluster. Whoever leads it first has its own
+     topology decided for all of them, so a mistake in one file would count or not, by chance. (With its answer, a node sends
+     a number that stands for the slots and the primaries, `plan` in `crates/ironcache/src/turnkey_bootstrap.rs`. It goes on
+     doing that when it has begun, since others may ask a moment later.)
   2. Somebody has something in its log. Then the one whose log goes on the furthest says who the members are, whatever is in
      the topology. If this node is one of them, whoever leads them tells it everything. If nobody leads them, and all are
      there, it takes part in the election after a while. But it votes only for those who know enough

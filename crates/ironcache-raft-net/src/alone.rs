@@ -138,7 +138,7 @@ where
         let me = self.raft.id();
         let mut others = Others {
             me,
-            own: Who::new("", 0, &self.raft, None, |_| None),
+            own: Who::new("", 0, &self.raft, None, None, |_| None),
             cluster: self.raft.members().cluster,
             said: BTreeMap::new(),
         };
