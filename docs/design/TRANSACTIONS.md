@@ -192,6 +192,8 @@ way without a `MULTI` (COORDINATOR.md, "Commands with several keys").
   (`tests/coordinator_txn.rs`). If there are more replies than `output-buffer-limit` allows, all
   commands have run, and the connection is closed (`tests/conn_limits.rs`). What the client has got of
   a long reply takes no memory any more, and nothing comes in between (`tests/pipelines.rs`).
+- While it runs, a transaction keeps no more replies than that, and none of the values that it writes is
+  in memory twice. Nothing is left of it when it is over (`tests/transaction_memory.rs`).
 
 ## References
 

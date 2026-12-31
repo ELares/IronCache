@@ -451,6 +451,7 @@ mod tests {
     use crate::serve::{ENDLESS, shard_env, shard_state};
     use crate::test_shard::{LONG, connect_to, on_a_shard};
     use crate::test_support::{PRIMARY, REPLICA, context_of, one_of_two_with_raft};
+    use bytes::Bytes;
     use ironcache_config::Config;
     use ironcache_env::{Rng as _, SplitMix64};
     use ironcache_runtime::bootstrap::ShardId;
@@ -458,6 +459,7 @@ mod tests {
     use ironcache_server::dispatch::ServerContext;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpStream;
@@ -817,82 +819,256 @@ mod tests {
         });
     }
 
-    /// The replies of a quick shard have to wait for those of a slow one. They must not become more and more.
+    /// The replies of a quick shard have to wait for those of a slow one. They must not become more and more, whether they are
+    /// long or there are many of them.
     #[test]
     fn a_quick_shard_has_a_break_if_a_slow_one_does_not_keep_up() {
-        const LENGTH: usize = 10_000;
-        const COMMANDS: usize = 500;
+        // So many commands for the slow shard, then so many for the quick one, and all of that so many times.
+        for (slow, quick, times, length) in
+            [(1, 1, 500, 10_000), (4, 1, 50, 1_000_000), (1, 100, 200, 1)]
+        {
+            on_a_shard(of_shards(3), move |ctx| async move {
+                let key = |shard| keys_of(&ctx, shard, 1).remove(0);
+                let (get_slow, get_quick) = (format!("GET {}", key(1)), format!("GET {}", key(2)));
+                let mut served = Served::begin(ctx).await;
+                let mut quick_shard = served.others.pop().unwrap();
+                let mut slow_shard = served.others.pop().unwrap();
+                let slow_ones = Rc::new(Cell::new(0));
+                let have_run = Rc::clone(&slow_ones);
+                spawn_local(async move {
+                    while let Some(asked) = Asked::next(&mut slow_shard).await {
+                        have_run.set(have_run.get() + 1);
+                        asked.answer(numbers([1]));
+                    }
+                });
+                // So much memory the replies take that have to wait.
+                let most_waiting = Rc::new(Cell::new(0));
+                let most = Rc::clone(&most_waiting);
+                spawn_local(async move {
+                    let mut quick_ones = 0;
+                    while let Some(asked) = Asked::next(&mut quick_shard).await {
+                        // It stops at a portion.
+                        let count = asked.commands.len().min(PORTION / length + 1);
+                        quick_ones += count;
+                        let value = Value::bulk_str(&"x".repeat(length));
+                        asked.answer(std::iter::repeat_n(value, count));
+                        // The slow one has had its turn as well by now, or is about to.
+                        let gone_out = (slow_ones.get() + 1) / slow * quick;
+                        let waiting = usize::saturating_sub(quick_ones, gone_out);
+                        let memory = waiting * (length + size_of::<Entry>());
+                        most.set(most.get().max(memory));
+                    }
+                });
+                let mut commands = vec![get_slow.as_str(); slow];
+                commands.extend(vec![get_quick.as_str(); quick]);
+                served.sends(&commands.repeat(times)).await;
+                let mut expected = ":1\r\n".repeat(slow);
+                expected += &bulk(&"x".repeat(length)).repeat(quick);
+                let expected = expected.repeat(times);
+                let mut sent = vec![0; expected.len()];
+                let all = timeout(LONG, served.client.read_exact(&mut sent)).await;
+                all.expect("it does not get any further").unwrap();
+                assert!(sent == expected.as_bytes());
+                // One portion waits, and then there is another one before anybody notices.
+                let most = most_waiting.get();
+                let limit = 9 * PORTION / 4 + length;
+                assert!(most > PORTION / 2 && most < limit, "{length}: {most}");
+            });
+        }
+    }
+
+    /// As long as that is not too much, nobody has to wait for a slow shard.
+    #[test]
+    fn a_quick_shard_goes_on_before_a_slow_one_is_done() {
         on_a_shard(of_shards(3), |ctx| async move {
-            let (slow, quick) = (keys_of(&ctx, 1, COMMANDS), keys_of(&ctx, 2, COMMANDS));
+            let (one, two) = (keys_of(&ctx, 1, 1).remove(0), keys_of(&ctx, 2, 1).remove(0));
+            let (one, two) = (format!("GET {one}"), format!("GET {two}"));
             let mut served = Served::begin(ctx).await;
-            let mut quick_shard = served.others.pop().unwrap();
-            let mut slow_shard = served.others.pop().unwrap();
-            let ahead = Rc::new(Cell::new(0));
-            let most_ahead = Rc::new(Cell::new(0));
-            let is_ahead = Rc::clone(&ahead);
-            spawn_local(async move {
-                while let Some(asked) = Asked::next(&mut slow_shard).await {
-                    is_ahead.set(is_ahead.get() - 1);
-                    asked.answer(numbers([1]));
-                }
-            });
-            let (is_ahead, most) = (Rc::clone(&ahead), Rc::clone(&most_ahead));
-            spawn_local(async move {
-                while let Some(asked) = Asked::next(&mut quick_shard).await {
-                    // It stops at a portion.
-                    let count = asked.commands.len().min(PORTION / LENGTH + 1);
-                    is_ahead.set(is_ahead.get() + count as isize);
-                    most.set(most.get().max(is_ahead.get()));
-                    let value = Value::bulk_str(&"x".repeat(LENGTH));
-                    asked.answer(std::iter::repeat_n(value, count));
-                }
-            });
-            let mut expected = String::new();
-            let mut commands = Vec::new();
-            for (slow, quick) in slow.iter().zip(&quick) {
-                commands.extend([format!("GET {slow}"), format!("GET {quick}")]);
-                expected += ":1\r\n";
-                expected += &bulk(&"x".repeat(LENGTH));
+            served.sends(&[&one, &one, &one, &two, &two]).await;
+            let asked_one = served.asks(1, &[&one, &one, &one]).await;
+            let asked_two = served.asks(2, &[&two, &two]).await;
+            asked_one.answer(numbers([1]));
+            asked_two.answer(numbers([4]));
+            // One of its replies waits.
+            let asked_one = served.asks(1, &[&one, &one]).await;
+            let asked_two = served.asks(2, &[&two]).await;
+            asked_one.answer(numbers([2]));
+            asked_two.answer(numbers([5]));
+            served.asks(1, &[&one]).await.answer(numbers([3]));
+            served.hears(":1\r\n:2\r\n:3\r\n:4\r\n:5\r\n").await;
+        });
+    }
+
+    /// If that makes a portion.
+    #[test]
+    fn the_client_gets_what_is_there_before_anything_else_runs() {
+        on_a_shard(of_shards(3), |ctx| async move {
+            let (one, two) = (keys_of(&ctx, 1, 1).remove(0), keys_of(&ctx, 2, 1).remove(0));
+            let (one, two) = (format!("GET {one}"), format!("GET {two}"));
+            let half = "x".repeat(PORTION / 2);
+            let two_halves = || [Value::bulk_str(&half), Value::bulk_str(&half)];
+            let mut served = Served::begin(ctx).await;
+            served.sends(&[&one, &one, &two, &two, &two, &one]).await;
+            let asked_one = served.asks(1, &[&one, &one, &one]).await;
+            let asked_two = served.asks(2, &[&two, &two, &two]).await;
+            asked_one.answer(two_halves());
+            asked_two.answer(two_halves());
+            // The second portion had to wait for the first one, but for nothing else.
+            served.hears(&bulk(&half).repeat(4)).await;
+            served.asks(1, &[&one]).await.answer(numbers([6]));
+            served.asks(2, &[&two]).await.answer(numbers([5]));
+            served.hears(":5\r\n:6\r\n").await;
+        });
+    }
+
+    /// A pipeline of as many commands as there are `lengths`, for as many shards as there may be `others`, in turn. The replies
+    /// have these lengths. A shard that is sent some commands runs `at_once` of them, or fewer if that makes a portion.
+    /// Returns how many the shards were sent each time.
+    fn sent_each_time(others: usize, lengths: Vec<usize>, at_once: usize) -> Vec<Vec<usize>> {
+        let (tell, told) = std::sync::mpsc::channel();
+        on_a_shard(of_shards(others + 1), move |ctx| async move {
+            // All of these together do not count for the limit, for they go out in portions.
+            ctx.runtime.set_output_buffer_limit(1 << 20);
+            let key = |shard| keys_of(&ctx, shard, 1).remove(0);
+            let gets = (1..=others).map(|shard| format!("GET {}", key(shard)));
+            let gets: Vec<String> = gets.collect();
+            let mut served = Served::begin(ctx).await;
+            let mut logs = Vec::new();
+            for (shard, mut inbox) in std::mem::take(&mut served.others).into_iter().enumerate() {
+                let log = Rc::new(RefCell::new(Vec::new()));
+                logs.push(Rc::clone(&log));
+                let lengths = lengths.iter().copied().skip(shard).step_by(others);
+                let mut lengths = lengths.collect::<VecDeque<_>>();
+                spawn_local(async move {
+                    while let Some(asked) = Asked::next(&mut inbox).await {
+                        log.borrow_mut().push(asked.commands.len());
+                        let (mut values, mut bytes) = (Vec::new(), 0);
+                        for _ in 0..asked.commands.len().min(at_once) {
+                            let length = lengths.pop_front().unwrap();
+                            values.push(Value::bulk_str(&"x".repeat(length)));
+                            bytes += length;
+                            if bytes >= PORTION {
+                                break;
+                            }
+                        }
+                        asked.answer(values);
+                    }
+                });
             }
-            let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
-            served.sends(&commands).await;
+            let commands = (0..lengths.len()).map(|n| gets[n % others].as_str());
+            served.sends(&commands.collect::<Vec<_>>()).await;
+            let expected = lengths.iter().map(|length| bulk(&"x".repeat(*length)));
+            let expected = expected.collect::<String>();
             let mut sent = vec![0; expected.len()];
             let all = timeout(LONG, served.client.read_exact(&mut sent)).await;
             all.expect("it does not get any further").unwrap();
             assert!(sent == expected.as_bytes());
-            // One portion waits, and then there is another one before anybody notices.
-            let most = most_ahead.get().unsigned_abs() * LENGTH;
-            assert!(most > PORTION / 2 && most < 9 * PORTION / 4, "{most}");
+            let logs = logs.iter().map(|log| log.take());
+            tell.send(logs.collect()).unwrap();
         });
+        told.recv().unwrap()
     }
 
     /// Each time it is sent about as much as it gets through with. The rest would be for nothing.
     #[test]
     fn a_shard_is_not_sent_everything_again_and_again() {
         const COMMANDS: usize = 3000;
-        for (length, at_once) in [(1, 100), (1, 5), (5000, PORTION / 5000 + 1)] {
-            on_a_shard(of_shards(2), move |ctx| async move {
+        for (length, at_once) in [(1, 100), (1, 5), (5000, usize::MAX)] {
+            let all = sent_each_time(1, vec![length; COMMANDS], at_once);
+            let sent = all[0].iter().sum::<usize>();
+            // The first time nobody knows how much that is. And a few more are always sent.
+            let rounds = COMMANDS / at_once.min(PORTION / length + 1);
+            let most = MOST + 2 * COMMANDS + LEAST * rounds;
+            assert!(sent < most, "{length}, {at_once}: {sent} of {most}");
+        }
+    }
+
+    /// But if it gets through with more, it is also sent more. That takes few rounds, although there were long replies before.
+    /// There is a limit, because a command that waits takes far more memory than it takes room in the input.
+    #[test]
+    fn a_shard_is_sent_more_again_if_it_gets_through_with_that() {
+        let lengths = [vec![5000; 100], vec![1; 4000]].concat();
+        let all = sent_each_time(1, lengths, usize::MAX);
+        assert!(all[0].len() < 20, "{all:?}");
+        assert_eq!(all[0].iter().max(), Some(&MOST), "{all:?}");
+    }
+
+    /// Together they get what makes one portion, and not each of them. The client cannot have more than one at a time, and the
+    /// others would only be in memory.
+    #[test]
+    fn several_shards_are_not_sent_several_portions() {
+        const SHARDS: usize = 4;
+        const LENGTH: usize = PORTION / LEAST;
+        let all = sent_each_time(SHARDS, vec![LENGTH; 1000], usize::MAX);
+        for sent in all {
+            // The first time nobody knows how long the replies are.
+            assert_eq!(sent[0], 1000 / SHARDS);
+            assert!(sent[1..].iter().all(|n| *n <= LEAST / SHARDS), "{sent:?}");
+        }
+    }
+
+    /// It has run on a quick shard long ago, but the client only hears of it now. By now another node may have the place of
+    /// this one, without that write.
+    #[test]
+    fn nobody_hears_of_a_lost_write_whose_reply_had_to_wait() {
+        for is_cut_off in [false, true] {
+            let (mut ctx, raft) = one_of_two_with_raft(PRIMARY);
+            ctx.shards = 3;
+            raft.cut_off_for_test(false);
+            on_a_shard(ctx, move |ctx| async move {
+                let (one, two) = (keys_of(&ctx, 1, 1).remove(0), keys_of(&ctx, 2, 1).remove(0));
+                let (get, set) = (format!("GET {one}"), format!("SET {two} 1"));
                 let mut served = Served::begin(ctx).await;
-                let mut shard = served.others.pop().unwrap();
-                let sent_there = Rc::new(Cell::new(0));
-                let sent = Rc::clone(&sent_there);
-                spawn_local(async move {
-                    while let Some(asked) = Asked::next(&mut shard).await {
-                        sent.set(sent.get() + asked.commands.len());
-                        let count = asked.commands.len().min(at_once);
-                        let value = Value::bulk_str(&"x".repeat(length));
-                        asked.answer(std::iter::repeat_n(value, count));
-                    }
-                });
-                served.sends(&vec!["GET a"; COMMANDS]).await;
-                let all = COMMANDS * bulk(&"x".repeat(length)).len();
-                let all = timeout(LONG, served.client.read_exact(&mut vec![0; all])).await;
-                all.expect("it does not get any further").unwrap();
-                // The first time nobody knows how much that is. And a few more are always sent.
-                let rounds = COMMANDS / at_once;
-                let most = MOST + 2 * COMMANDS + LEAST * rounds;
-                assert!(sent_there.get() < most, "{} of {most}", sent_there.get());
+                served.sends(&[&get, &get, &set]).await;
+                let asked_one = served.asks(1, &[&get, &get]).await;
+                let asked_two = served.asks(2, &[&set]).await;
+                asked_one.answer(numbers([1]));
+                asked_two.answer([Value::ok()]);
+                let asked_one = served.asks(1, &[&get]).await;
+                raft.cut_off_for_test(is_cut_off);
+                asked_one.answer(numbers([2]));
+                if is_cut_off {
+                    let end = timeout(LONG, served.client.read_u8()).await;
+                    assert!(end.expect("it stays open").is_err());
+                } else {
+                    served.hears(":1\r\n:2\r\n+OK\r\n").await;
+                }
             });
         }
+    }
+
+    /// `CLIENT LIST` says what a client has done last, also if that was on another shard, or if its reply had to wait.
+    #[test]
+    fn others_see_the_last_command_wherever_it_has_run() {
+        on_a_shard(of_shards(3), |ctx| async move {
+            let (one, two) = (keys_of(&ctx, 1, 1).remove(0), keys_of(&ctx, 2, 1).remove(0));
+            let (get, set) = (format!("GET {one}"), format!("SET {two} 1"));
+            let mut served = Served::begin(ctx).await;
+            let clients = Arc::clone(&served.ctx.clients);
+            let last = || clients.snapshot()[0].activity().cmd;
+            let number = |name: &[u8], line: &str| {
+                let words = line
+                    .split(' ')
+                    .map(|word| Bytes::copy_from_slice(word.as_bytes()));
+                let request = Request {
+                    args: words.collect(),
+                };
+                ironcache_server::command_number(name, &request) as u64
+            };
+            let (is_get, is_set) = (number(b"GET", &get), number(b"SET", &set));
+            served.sends(&[&get]).await;
+            served.asks(1, &[&get]).await.answer(numbers([1]));
+            served.hears(":1\r\n").await;
+            assert_eq!(last(), is_get);
+
+            served.sends(&[&get, &get, &set]).await;
+            let asked_one = served.asks(1, &[&get, &get]).await;
+            let asked_two = served.asks(2, &[&set]).await;
+            asked_one.answer(numbers([1]));
+            asked_two.answer([Value::ok()]);
+            served.asks(1, &[&get]).await.answer(numbers([2]));
+            served.hears(":1\r\n:2\r\n+OK\r\n").await;
+            assert_eq!(last(), is_set);
+        });
     }
 }
