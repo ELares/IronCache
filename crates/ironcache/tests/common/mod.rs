@@ -194,10 +194,18 @@ impl Client {
 
     /// One of the figures in a section of `INFO`.
     pub async fn figure(&mut self, section: &str, name: &str) -> usize {
+        let [figure] = self.figures(section, [name]).await;
+        figure
+    }
+
+    /// Some of the figures in a section of `INFO`, which belong together.
+    pub async fn figures<const N: usize>(&mut self, section: &str, names: [&str; N]) -> [usize; N] {
         let info = self.ask(format!("INFO {section}")).await;
-        let (_, count) = info.split_once(&format!("{name}:")).expect("it is there");
-        let digits = count.split(|c: char| !c.is_ascii_digit()).next();
-        digits.unwrap().parse().unwrap()
+        names.map(|name| {
+            let (_, count) = info.split_once(&format!("{name}:")).expect("it is there");
+            let digits = count.split(|c: char| !c.is_ascii_digit()).next();
+            digits.unwrap().parse().unwrap()
+        })
     }
 
     /// One of the figures in `INFO clients`.

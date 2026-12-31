@@ -19,11 +19,12 @@ use bytes::Bytes;
 use ironcache_env::Clock;
 use ironcache_protocol::ErrorReply;
 use ironcache_runtime::bootstrap::ShardId;
+use ironcache_server::cmd_util::count_lookups;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
     Allowance, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, tracking,
 };
-use ironcache_storage::Store;
+use ironcache_storage::{Lookups, Store};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
@@ -71,6 +72,15 @@ impl Keys {
     pub(crate) fn for_each_mention<'a, T>(&self, known: &'a [T]) -> impl Iterator<Item = &'a T> {
         self.mentions.iter().map(|&place| &known[place])
     }
+
+    /// Each of the different ones, and how often the command names it.
+    pub(crate) fn counted(&self) -> Vec<(Bytes, u64)> {
+        let mut times = vec![0; self.different.len()];
+        for &place in &self.mentions {
+            times[place] += 1;
+        }
+        self.different.iter().cloned().zip(times).collect()
+    }
 }
 
 /// What a shard has to work with.
@@ -79,6 +89,16 @@ pub(crate) struct Here<'a> {
     /// The database the client has selected.
     pub(crate) db: u32,
     pub(crate) now: UnixMillis,
+}
+
+impl Here<'_> {
+    /// Do `work`, where each lookup counts `times` times ([`count_lookups`]).
+    pub(crate) fn counting<T>(&mut self, times: u64, work: impl FnOnce(&mut Here<'_>) -> T) -> T {
+        let (db, now) = (self.db, self.now);
+        count_lookups(self.store, times, |store| {
+            work(&mut Here { store, db, now })
+        })
+    }
 }
 
 /// Work for a shard that is not a command: part of a command that needs several shards.
@@ -107,21 +127,27 @@ impl Step {
             db: self.db,
             now,
         });
-        count_expired(&mut store);
+        apply_counts(&mut store);
         tracking::remember(ctx, self.touches.keys());
         reply
     }
 }
 
-/// Count what has turned out to be expired while something else was done with `store`, the store of this
-/// shard.
-pub(crate) fn count_expired(store: &mut ShardStoreImpl) {
-    let expired = store.take_lazy_expired();
-    if expired > 0 {
-        shard_state().borrow_mut().counters.apply(CounterDeltas {
-            expired,
-            ..CounterDeltas::default()
-        });
+/// Take what `store` has counted on the way since the last time: the lookups, and the keys that have turned
+/// out to be expired.
+pub(crate) fn take_counts(store: &mut ShardStoreImpl, deltas: &mut CounterDeltas) {
+    deltas.expired += store.take_lazy_expired();
+    let Lookups { hits, misses } = std::mem::take(store.lookups());
+    deltas.keyspace_hits += hits;
+    deltas.keyspace_misses += misses;
+}
+
+/// Take that from the store of this shard, and add it to what the shard has counted.
+pub(crate) fn apply_counts(store: &mut ShardStoreImpl) {
+    let mut deltas = CounterDeltas::default();
+    take_counts(store, &mut deltas);
+    if deltas != CounterDeltas::default() {
+        shard_state().borrow_mut().counters.apply(deltas);
     }
 }
 
@@ -152,18 +178,6 @@ impl Shards<'_> {
         let reply =
             coordinator::run_on_owner(self.inbox, self.ctx, self.home, owner, request, self.db);
         no_error(reply.await)
-    }
-
-    /// Run a few commands at the same time, each on the shard of the key given with it. If any of them
-    /// fails, the first error is the result.
-    pub(crate) async fn run_few<const N: usize>(
-        self,
-        commands: [(&Bytes, Request); N],
-    ) -> Result<[Value; N], ErrorReply> {
-        let commands = commands.map(|(key, command)| (self.owner(key), command));
-        let replies = self.run_all(commands.into(), None).await.into_iter();
-        let replies: Vec<Value> = replies.map(no_error).collect::<Result<_, _>>()?;
-        Ok(replies.try_into().expect("one reply for each command"))
     }
 
     /// Run each command on the shard given with it. The shards work at the same time, and each runs its
@@ -384,5 +398,7 @@ mod tests {
         assert_eq!(keys.different, <Vec<Bytes>>::from_iter(of(&["b", "a", ""])));
         let known: Vec<&i32> = keys.for_each_mention(&[1, 2, 3]).collect();
         assert_eq!(known, [&1, &2, &1, &3, &2, &1]);
+        let times: Vec<u64> = keys.counted().into_iter().map(|(_, times)| times).collect();
+        assert_eq!(times, [3, 2, 1]);
     }
 }

@@ -153,6 +153,12 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   already is a change, `SADD` of a member that is there already is none. The one difference is `PFCOUNT`.
   In Redis it can be a change, because it stores the count it has worked out with the value. Here it
   never writes.
+- **Keyspace hits and misses** (in `INFO stats` and the metrics) are those of Redis: every look of a command
+  for a key in order to read it is one or the other. So an `MGET` of ten keys counts ten times, and `TTL`,
+  `TYPE` and `EXISTS` count like a `GET`. A key of the wrong type is a hit. Commands that write only count
+  if the client also gets to know what was there (`GETDEL`, `SET` with `GET`), and for the keys that they take
+  their data from (`COPY`, `SUNIONSTORE`). The one difference is `SCAN` with `TYPE`: in Redis, each key whose
+  type it looks at is a hit. Here it does not count, because nobody has asked for these keys.
 - **Hash fields with a TTL.** A field whose time is up is gone for every command from that moment on.
   (Redis 7.4 still counts it in `HLEN`, `HDEL` and `HSET` until its background task has removed it.) A
   replica hides it until the primary has removed it. There is no background task for fields here yet: the

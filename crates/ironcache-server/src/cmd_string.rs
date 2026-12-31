@@ -12,7 +12,7 @@
 //! enters only as the `now` deadline basis (ADR-0003); the command layer converts
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
-use crate::cmd_util::{clamp_range, is_backwards, parse_f64, parse_i64};
+use crate::cmd_util::{clamp_range, is_backwards, parse_f64, parse_i64, read_and_change};
 use crate::decimal;
 use crate::replies::{Allowance, Values};
 use crate::string_options::{Condition, Of, StringOptions};
@@ -162,7 +162,7 @@ pub fn cmd_getdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("getdel"));
     }
-    store.rmw(db, &req.args[1], now, move |entry| match entry {
+    read_and_change(store, db, now, &req.args[1], |entry| match entry {
         RmwEntry::Vacant => RmwStep {
             action: RmwAction::Keep,
             expire: ExpireWrite::Unchanged,
@@ -422,7 +422,7 @@ pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request)
     // The conditional / observing path: one atomic rmw observes the old value,
     // applies the write condition (NX/XX/IFEQ/IFNE), captures GET's old value, and writes.
     let new_val = req.args[2].clone();
-    store.rmw(db, &req.args[1], now, |entry| {
+    let change = |entry: RmwEntry<'_>| {
         let occupied = matches!(entry, RmwEntry::Occupied(_));
         // We must observe the old value only when GET returns it or IFEQ/IFNE compares it.
         // A plain NX/XX SET skips the read (presence alone gates it).
@@ -473,7 +473,12 @@ pub fn cmd_set<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request)
             expire,
             reply,
         }
-    })
+    };
+    if options.get {
+        read_and_change(store, db, now, &req.args[1], change)
+    } else {
+        store.rmw(db, &req.args[1], now, change)
+    }
 }
 
 /// `SETNX key value` -> 1 if set (key was absent), 0 otherwise. An rmw insert-if
@@ -519,7 +524,7 @@ pub fn cmd_getset<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         return Value::error(ErrorReply::wrong_arity("getset"));
     }
     let new_val = req.args[2].clone();
-    store.rmw(db, &req.args[1], now, move |entry| {
+    read_and_change(store, db, now, &req.args[1], |entry| {
         let old = match entry {
             RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
                 return keep_err(ErrorReply::wrong_type());

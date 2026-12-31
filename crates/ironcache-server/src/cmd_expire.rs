@@ -19,7 +19,7 @@
 //! happens when the deadline comes is up to the store ([`ironcache_storage::ActiveExpiry`]).
 
 use crate::cmd_string::record_set;
-use crate::cmd_util::{ascii_upper, parse_i64};
+use crate::cmd_util::{ascii_upper, parse_i64, read_and_change};
 use crate::string_options::{Of, StringOptions, Ttl};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -381,7 +381,7 @@ pub fn cmd_getex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
         Err(error) => return Value::error(error),
     };
 
-    store.rmw(db, &req.args[1], now, |entry| match entry {
+    read_and_change(store, db, now, &req.args[1], |entry| match entry {
         RmwEntry::Vacant => keep_value(Value::Null),
         RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
             keep_value(Value::error(ErrorReply::wrong_type()))

@@ -1676,6 +1676,29 @@ impl AccountingHook for CountingAccounting {
     }
 }
 
+/// How often commands have looked for a key in order to read it: `keyspace_hits` and `keyspace_misses` in
+/// INFO. The store counts ([`Store::read`]), and whoever has run the command takes the numbers
+/// ([`Store::lookups`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Lookups {
+    /// So often the key was there, whatever it held.
+    pub hits: u64,
+    /// So often it was not.
+    pub misses: u64,
+}
+
+impl Lookups {
+    /// Count one more. `is_there` says whether there was such a key.
+    #[inline]
+    pub fn count(&mut self, is_there: bool) {
+        if is_there {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The Store trait: the four primitives + the cheap EXISTS/TYPE backstops +
 // used_memory. The trait is concrete (the impl is generic over the hooks).
@@ -1700,10 +1723,13 @@ pub trait Store {
     /// Every command that only wants to know something takes this one, for collections too. While
     /// another thread reads the table that the key is in, for a save or a replica, [`Self::rmw_mut`]
     /// has to copy that table first, whatever it is asked for.
+    ///
+    /// This counts as a lookup ([`Self::lookups`]).
     fn read(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<ValueRef<'_>>;
 
     /// Borrow the values at all of `keys` at the same time: for each of them what [`Self::read`] says. A
-    /// command that combines several collections does not have to copy one to look at the next.
+    /// command that combines several collections does not have to copy one to look at the next. Each of
+    /// `keys` counts as a lookup.
     fn read_all(&mut self, db: u32, keys: &[Bytes], now: UnixMillis) -> Vec<Option<ValueRef<'_>>>;
 
     /// A set without members, for a command that puts one together. [`Self::put_set`] gives it a key.
@@ -1725,6 +1751,12 @@ pub trait Store {
 
     /// The limits that a collection put together for this store goes by.
     fn encoding_thresholds(&self) -> EncodingThresholds;
+
+    /// The lookups since somebody took them from here. [`Self::read`] and [`Self::read_all`] count, and
+    /// nothing else does. So a command that reads a key in another way counts that itself. One that uses
+    /// `read` but is not there to read (`SMOVE`), or that looks at the same key again, takes back what it
+    /// has added.
+    fn lookups(&mut self) -> &mut Lookups;
 
     /// Whether this store is the copy of another node's data. Then neither keys nor fields of hashes go because
     /// their time is up, only because they are gone in the other one. Until then a reader does not get to see

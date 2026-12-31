@@ -21,8 +21,9 @@ use ironcache_config::notify::{EventClass, record, set_command_flags};
 use ironcache_protocol::ErrorReply;
 use ironcache_server::cmd_keyspace::{parse_copy, parse_swapdb, record_rename};
 use ironcache_server::cmd_list::parse_move;
+use ironcache_server::cmd_util::look_at;
 use ironcache_server::{BlockOp, Request, Value, is_blocking_pop, parse_block};
-use ironcache_storage::{Keyspace, Store};
+use ironcache_storage::{Keyspace, Store, ValueRef};
 
 /// `SMOVE source destination member`.
 pub(crate) async fn move_member(
@@ -32,20 +33,12 @@ pub(crate) async fn move_member(
     let [_, source, destination, member] = request.args.as_slice() else {
         return Err(ErrorReply::wrong_arity("smove"));
     };
-    let looks = [
-        (source, command("SISMEMBER", [source, member])),
-        (source, command("TYPE", [source])),
-        (destination, command("TYPE", [destination])),
-    ];
-    let [is_member, from, to] = shards.run_few(looks).await?;
-    // Without a source it does not matter what the destination is.
-    if is_type(&from, "none") {
-        return Ok(Value::Integer(0));
-    }
-    if !is_type(&to, "set") && !is_type(&to, "none") {
-        return Err(ErrorReply::wrong_type());
-    }
-    if is_member == Value::Integer(0) {
+    let wanted = member.clone();
+    let is_member = look_at_both(shards, source, destination, move |here, key, _| {
+        let set = look_at(here.store, here.db, here.now, key, ValueRef::as_set)?;
+        Ok(set.map(|set| set.contains(&wanted)))
+    });
+    if is_member.await? != Some(true) {
         return Ok(Value::Integer(0));
     }
     let add = command("SADD", [destination, member]);
@@ -73,19 +66,16 @@ pub(crate) async fn move_element(
         parse_move(request)?
     };
     let (source, destination) = (&request.args[1], &request.args[2]);
-    let end = Bytes::from_static(if from_left { b"0" } else { b"-1" });
-    let looks = [
-        (source, command("LINDEX", [source, &end])),
-        (destination, command("TYPE", [destination])),
-    ];
-    let [element, to] = shards.run_few(looks).await?;
-    let Value::BulkString(Some(element)) = element else {
-        // There is no source. Then it does not matter what the destination is.
+    let element = look_at_both(shards, source, destination, move |here, key, is_source| {
+        let list = look_at(here.store, here.db, here.now, key, ValueRef::as_list)?;
+        // Of the destination, it only matters that it is a list.
+        let end = if from_left { 0 } else { -1 };
+        Ok(list.map(|list| is_source.then(|| list.get(end)).flatten()))
+    });
+    let Some(Some(element)) = element.await? else {
         return Ok(Value::Null);
     };
-    if !is_type(&to, "list") && !is_type(&to, "none") {
-        return Err(ErrorReply::wrong_type());
-    }
+    let element = Bytes::from(element);
     let push = if to_left { "LPUSH" } else { "RPUSH" };
     let push = command(push, [destination, &element]);
     shards.run(destination, &push).await?;
@@ -94,9 +84,27 @@ pub(crate) async fn move_element(
     Ok(Value::BulkString(Some(element)))
 }
 
-/// Whether the reply of a `TYPE` is `name`.
-fn is_type(reply: &Value, name: &str) -> bool {
-    matches!(reply, Value::SimpleString(kind) if kind == name)
+/// Look at both keys of a command that is going to move an element. The result is what `look` finds out about
+/// the source. It is `None` if there is no source, and then it does not matter what the destination is.
+/// `look` hears whether it is the source that it looks at.
+///
+/// The client has not asked for what is there, so these are no lookups that count.
+async fn look_at_both<T: Send + 'static>(
+    shards: Shards<'_>,
+    source: &Bytes,
+    destination: &Bytes,
+    look: impl Fn(&mut Here<'_>, &Bytes, bool) -> Result<Option<T>, ErrorReply> + Clone + Send + 'static,
+) -> Result<Option<T>, ErrorReply> {
+    let keys = vec![(source.clone(), true), (destination.clone(), false)];
+    let looks = shards.read_each(keys, move |here, key, &is_source| {
+        here.counting(0, |here| look(here, key, is_source))
+    });
+    let mut looks = looks.await?.into_iter();
+    let found = looks.next().transpose()?.flatten();
+    if found.is_some() {
+        looks.next().transpose()?;
+    }
+    Ok(found)
 }
 
 /// `RENAME`, `RENAMENX` and `COPY`: hand the value of a key to the shard of another one, with its deadline
@@ -120,15 +128,27 @@ pub(crate) async fn hand_over(
     };
     let (source, destination) = (&request.args[1], &request.args[2]);
     if !overwrites {
-        let both = vec![(source.clone(), shards.db), (destination.clone(), to_db)];
-        let exists =
-            |here: &mut Here<'_>, key: &Bytes, db: &u32| here.store.contains(*db, key, here.now);
+        // A client that copies something gets to know whether there is a source. That is a lookup.
+        let source = (source.clone(), (shards.db, copies));
+        let both = vec![source, (destination.clone(), (to_db, false))];
+        let exists = |here: &mut Here<'_>, key: &Bytes, &(db, counts): &(u32, bool)| {
+            let is_there = here.store.contains(db, key, here.now);
+            if counts {
+                here.store.lookups().count(is_there);
+            }
+            is_there
+        };
         if shards.read_each(both, exists).await? == [true, true] {
             return Ok(Value::Integer(0));
         }
     }
-    let value = shards.read(source, |here, key| {
-        here.store.copy_object(here.db, key, here.now)
+    let counts = copies && overwrites;
+    let value = shards.read(source, move |here, key| {
+        let value = here.store.copy_object(here.db, key, here.now);
+        if counts {
+            here.store.lookups().count(value.is_some());
+        }
+        value
     });
     let Some(mut value) = value.await? else {
         return if copies {

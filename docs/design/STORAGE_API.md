@@ -75,6 +75,13 @@ coordinator (#29) into per-shard primitive calls.
 - A command that needs several values at once reads them with one call
   (`read_all`), which lends all of them for the same time. `SINTER` goes through
   the smallest set and looks its members up in the others, where they are.
+- The store counts how often a key was there that somebody wanted to read, and how
+  often not (`keyspace_hits` and `keyspace_misses` in `INFO`): once for each key
+  that `Read` or `read_all` is asked for. A command that finds out in another way
+  what is at a key (`EXISTS`, `GETDEL`) adds that itself (`lookups`). One that
+  reads although nobody has asked for the value (`SMOVE`), or that reads the same
+  key again, takes back what it has added. When the command is done, the shard
+  adds the numbers to its counters.
 - A command whose result is a new collection (`SUNIONSTORE`) gets an empty one
   from the store (`new_set`), fills it, and gives it back with a key (`put_set`).
   This is an `Upsert` that does not have to build the value from a copy of all

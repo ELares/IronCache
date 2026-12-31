@@ -5,7 +5,7 @@ use bytes::Bytes;
 use ironcache_env::{Monotonic, TestEnv};
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_protocol::encode_to_vec;
-use ironcache_storage::CountingAccounting;
+use ironcache_storage::{CountingAccounting, Lookups};
 use ironcache_store::ShardStore;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -170,6 +170,10 @@ fn run_on_deltas(
         &mut deltas,
         &req(parts),
     );
+    // The server takes what the store has counted after each command, too.
+    let Lookups { hits, misses } = std::mem::take(store.lookups());
+    deltas.keyspace_hits += hits;
+    deltas.keyspace_misses += misses;
     (reply, deltas)
 }
 
@@ -2755,52 +2759,189 @@ fn the_same_deadline_again_does_not_need_another_timer() {
     assert_eq!(shard.st.timers(), 5, "one for each key");
 }
 
+/// How many keyspace hits and misses a command counts, and the commands. (`no` is a key that is never there.)
+const LOOKUPS: &[(&str, &[&str])] = &[
+    (
+        "1 hit, 0 misses",
+        &[
+            // A key counts whatever it holds, and whatever the command finds in it.
+            "GET s",
+            "GET l",
+            "STRLEN s",
+            "GETRANGE s 9 9",
+            "HGET h none",
+            "SISMEMBER t none",
+            "ZSCORE z none",
+            "LINDEX l 99",
+            // These only look at what is known of the key.
+            "TYPE s",
+            "TTL s",
+            "PEXPIRETIME s",
+            "OBJECT ENCODING s",
+            "OBJECT IDLETIME s",
+            "OBJECT FREQ s",
+            "DUMP s",
+            // The key changes, but the client also gets to know what was there.
+            "SET s v GET",
+            "SET s v XX GET",
+            "SET l v GET",
+            "GETSET s v",
+            "GETEX s EX 100",
+            "GETEX s EX x",
+            "GETEX l",
+            "GETDEL s",
+            "GETDEL l",
+            "COPY s to",
+            "COPY s l",
+            // The place that the result goes to does not count.
+            "SUNIONSTORE t t",
+            "ZRANGESTORE z z 0 1",
+            "BITOP NOT s s",
+            "SORT t ALPHA STORE l",
+            // Another look at the same key is not counted again.
+            "HGETALL h",
+            "HTTL h FIELDS 1 f",
+            "HTTL h FIELDS x f",
+        ],
+    ),
+    (
+        "0 hits, 1 miss",
+        &[
+            "GET no",
+            "STRLEN no",
+            "HGET no f",
+            "HTTL no FIELDS x f",
+            "LRANGE no 0 -1",
+            "TYPE no",
+            "TTL no",
+            "OBJECT ENCODING no",
+            "OBJECT FREQ no",
+            "DUMP no",
+            "SET no v GET",
+            "SET no v XX GET",
+            "GETSET no v",
+            "GETEX no",
+            "GETDEL no",
+            "COPY no s",
+            "ZRANGESTORE z no 0 1",
+            "PFCOUNT no",
+        ],
+    ),
+    (
+        "2 hits, 1 miss",
+        &[
+            // As often as the client has named it.
+            "MGET s no s",
+            "EXISTS s no l",
+            "TOUCH s no s",
+            "SINTER t no t",
+            "SINTERCARD 3 t no t",
+            "SDIFFSTORE l t t no",
+            "ZUNION 3 z z no",
+            "ZINTERSTORE s 3 z no z",
+            "BITOP AND l s s no",
+            "PFCOUNT p p no",
+            "PFMERGE no p p",
+            "SORT one BY no* GET *",
+        ],
+    ),
+    (
+        "0 hits, 0 misses",
+        &[
+            // Nobody asks what is there: it is about to change.
+            "SET s v",
+            "SET no v XX",
+            "MSETNX s 1 no 2",
+            "APPEND s v",
+            "DEL s no",
+            "EXPIRE s 100",
+            "PERSIST no",
+            "RENAME s no",
+            "MOVE s 1",
+            "SMOVE t other a",
+            "SMOVE no t a",
+            "SMOVE t l a",
+            "LMOVE l l LEFT RIGHT",
+            "LPOP no",
+            "SPOP t",
+            "HSET h f 1",
+            "HEXPIRE h 100 FIELDS 1 f",
+            "HEXPIRE h 100 FIELDS x f",
+            "HPERSIST no FIELDS x f",
+            "HGETDEL h FIELDS x f",
+            "HGETEX h FIELDS x f",
+            "BITFIELD s SET u8 0 1",
+            "PFADD p a",
+            // For those who look after the server.
+            "MEMORY USAGE s",
+            "MEMORY USAGE no",
+            "DEBUG OBJECT s",
+            "DEBUG OBJECT no",
+            "PFDEBUG ENCODING p",
+            "KEYS *",
+            // (In Redis, each key whose type it looks at.)
+            "SCAN 0 TYPE string",
+            "RANDOMKEY",
+            "DBSIZE",
+            "WATCH s no",
+            // The command is refused before it looks at anything.
+            "GET",
+            "SET s v EX x GET",
+            "GETEX s x",
+            "GETRANGE s x 1",
+        ],
+    ),
+];
+
+/// Whoever wants to know how well the cache does its work looks at this. It is the same in Redis.
 #[test]
-fn keyspace_hits_and_misses_are_counted_for_reads() {
-    let c = ctx(None);
-    let mut s = state(&c);
-    let mut st = test_store(c.databases);
-    let t = UnixMillis(0);
-    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
-    // GET hit.
-    let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &[b"GET", b"k"]);
-    assert_eq!((d.keyspace_hits, d.keyspace_misses), (1, 0));
-    // GET miss.
-    let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &[b"GET", b"absent"]);
-    assert_eq!((d.keyspace_hits, d.keyspace_misses), (0, 1));
-    // GETEX is also counted (a real keyspace lookup): a hit on a present key.
-    let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &[b"GETEX", b"k"]);
-    assert_eq!((d.keyspace_hits, d.keyspace_misses), (1, 0));
-    let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &[b"GETEX", b"absent"]);
-    assert_eq!((d.keyspace_hits, d.keyspace_misses), (0, 1));
+fn each_look_at_a_key_for_a_reader_is_a_hit_or_a_miss() {
+    let c = ctx_full(None, 0, "allkeys-lfu");
+    for (expected, commands) in LOOKUPS {
+        for command in *commands {
+            let mut s = state(&c);
+            let mut st = lfu_store(c.databases);
+            let mut run = |command: &str| {
+                let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+                run_on_deltas(&c, &mut s, &mut st, UnixMillis(0), &words)
+            };
+            for setup in [
+                "SET s v",
+                "RPUSH l a b",
+                "SADD t a b",
+                "HSET h f 1 g 2",
+                "ZADD z 1 a 2 b",
+                "PFADD p a b",
+                "RPUSH one s",
+            ] {
+                run(setup);
+            }
+            let (reply, d) = run(command);
+            let noun =
+                |count, one, many| format!("{count} {}", if count == 1 { one } else { many });
+            let found = [
+                noun(d.keyspace_hits, "hit", "hits"),
+                noun(d.keyspace_misses, "miss", "misses"),
+            ];
+            assert_eq!(found.join(", "), *expected, "{command}: {}", text(&reply));
+        }
+    }
 }
 
+/// The fields whose time is up have to go before the hash is read. That is still one look at it.
 #[test]
-fn ttl_family_does_not_count_keyspace_hits_or_misses() {
-    // TTL-family introspection (TTL/PTTL/EXPIRETIME/PEXPIRETIME) uses LOOKUP_NOTOUCH
-    // and must NOT bump keyspace_hits/keyspace_misses (the #8 fix), unlike GET/GETEX.
+fn a_hash_counts_once_also_if_a_field_has_to_go_first() {
     let c = ctx(None);
-    let mut s = state(&c);
-    let mut st = test_store(c.databases);
-    let t = UnixMillis(0);
-    run_on(&c, &mut s, &mut st, t, &[b"SET", b"k", b"v"]);
-    for cmd in [
-        vec![b"TTL".as_slice(), b"k"],
-        vec![b"TTL", b"absent"],
-        vec![b"PTTL", b"k"],
-        vec![b"PTTL", b"absent"],
-        vec![b"EXPIRETIME", b"k"],
-        vec![b"EXPIRETIME", b"absent"],
-        vec![b"PEXPIRETIME", b"k"],
-        vec![b"PEXPIRETIME", b"absent"],
-    ] {
-        let (_r, d) = run_on_deltas(&c, &mut s, &mut st, t, &cmd);
-        assert_eq!(
-            (d.keyspace_hits, d.keyspace_misses),
-            (0, 0),
-            "{cmd:?} must not count keyspace hits/misses (LOOKUP_NOTOUCH)"
-        );
-    }
+    let (mut s, mut st) = (state(&c), test_store(c.databases));
+    let mut run = |now, command: &str| {
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        run_on_deltas(&c, &mut s, &mut st, UnixMillis(now), &words)
+    };
+    run(0, "HSET h f 1 g 2");
+    run(0, "HPEXPIRE h 5 FIELDS 1 f");
+    let (reply, d) = run(10, "HGETALL h");
+    assert_eq!(text(&reply), "[g 2]");
+    assert_eq!((d.keyspace_hits, d.keyspace_misses), (1, 0));
 }
 
 #[test]

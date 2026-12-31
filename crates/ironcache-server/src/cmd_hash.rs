@@ -34,7 +34,8 @@
 
 use crate::cmd_expire::{ExpireKind, resolve_expire_at};
 use crate::cmd_util::{
-    ascii_upper, count_distinct, look_at, parse_f64, parse_i64, parse_picks, pick_random,
+    ascii_upper, count_distinct, count_lookups, look_at, parse_f64, parse_i64, parse_picks,
+    pick_random,
 };
 use crate::decimal;
 use crate::replies::{Allowance, Values, length_as_bulk};
@@ -200,10 +201,13 @@ pub(crate) fn read_hash<S: Store>(
             reply: (),
         }
     });
-    look_at(store, db, now, key, ValueRef::as_hash).map_or_else(Value::error, |hash| {
-        answer(&HashView {
-            hash,
-            leave_out: None,
+    // This has been counted.
+    count_lookups(store, 0, |store| {
+        look_at(store, db, now, key, ValueRef::as_hash).map_or_else(Value::error, |hash| {
+            answer(&HashView {
+                hash,
+                leave_out: None,
+            })
         })
     })
 }
@@ -828,8 +832,9 @@ fn parse_fields<'a>(block: &'a [Bytes], not_a_number: &str) -> Result<&'a [Bytes
     Ok(fields)
 }
 
-/// Answer a command whose arguments make no sense. Redis looks at the key before it reads them, so if there is
-/// something else than a hash, that is the error. (`HSETEX` reads its arguments first.)
+/// Answer a command that would change the hash at `key`, but whose arguments make no sense. Redis looks at the
+/// key before it reads them, so if there is something else than a hash, that is the error. (`HSETEX` reads its
+/// arguments first.)
 fn refuse<S: Store>(
     store: &mut S,
     db: u32,
@@ -837,8 +842,10 @@ fn refuse<S: Store>(
     key: &[u8],
     error: ErrorReply,
 ) -> Value {
-    let hash = look_at(store, db, now, key, ValueRef::as_hash);
-    Value::error(hash.err().unwrap_or(error))
+    count_lookups(store, 0, |store| {
+        let hash = look_at(store, db, now, key, ValueRef::as_hash);
+        Value::error(hash.err().unwrap_or(error))
+    })
 }
 
 /// The deadline that a command gives its fields. Unlike the one of a key it cannot be negative.
@@ -996,7 +1003,8 @@ fn httl_generic<S: Store>(
     }
     let fields = match parse_fields(&req.args[2..], NOT_A_NUMBER_OF_FIELDS) {
         Ok(fields) => fields,
-        Err(error) => return refuse(store, db, now, &req.args[1], error),
+        // Redis looks at the key first, as for the commands that `refuse` is for.
+        Err(error) => return read_hash(store, db, now, &req.args[1], |_| Value::error(error)),
     };
     read_hash(store, db, now, &req.args[1], |hash| {
         let times = fields.iter().map(|field| {

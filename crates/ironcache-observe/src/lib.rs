@@ -717,8 +717,8 @@ impl ShardCounters {
         self.cell.keyspace_misses.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Fold a batch of per-command counter deltas (PR-3b: the eviction / expiry /
-    /// keyspace-hit-miss outputs dispatch accumulates for one command) into this
+    /// Fold a batch of per-command counter deltas (what dispatch and the store have counted
+    /// for one command: evictions, expired keys, keyspace hits and misses) into this
     /// shard's counters. Called once per command after dispatch returns, so the
     /// dynamic counters do not alias the INFO rollup's borrow during dispatch.
     ///
@@ -1112,12 +1112,12 @@ pub fn render_prometheus(counters: CounterSnapshot, gauges: MetricsGauges) -> St
     );
     counter(
         "ironcache_keyspace_hits_total",
-        "Read commands that found a live key.",
+        "Keys that a command looked for in order to read them, and found.",
         counters.keyspace_hits,
     );
     counter(
         "ironcache_keyspace_misses_total",
-        "Read commands that found no live key.",
+        "Keys that a command looked for in order to read them, and did not find.",
         counters.keyspace_misses,
     );
     counter(
@@ -1314,7 +1314,7 @@ pub fn render_prometheus_shards(per_shard: &[CounterSnapshot]) -> String {
     shard_family(
         &mut o,
         "ironcache_shard_keyspace_hits_total",
-        "Read commands that found a live key, per shard.",
+        "Keys that a command looked for in order to read them, and found, per shard.",
         "counter",
         per_shard,
         |s| s.keyspace_hits,
@@ -1322,7 +1322,7 @@ pub fn render_prometheus_shards(per_shard: &[CounterSnapshot]) -> String {
     shard_family(
         &mut o,
         "ironcache_shard_keyspace_misses_total",
-        "Read commands that found no live key, per shard.",
+        "Keys that a command looked for in order to read them, and did not find, per shard.",
         "counter",
         per_shard,
         |s| s.keyspace_misses,
@@ -1489,9 +1489,9 @@ pub struct CounterDeltas {
     pub evicted: u64,
     /// Keys reclaimed by the active TTL drain (and the lazy backstop) this command.
     pub expired: u64,
-    /// Keyspace hits from read commands this command.
+    /// How often this command has looked for a key in order to read it, and the key was there.
     pub keyspace_hits: u64,
-    /// Keyspace misses from read commands this command.
+    /// The same for keys that were not there.
     pub keyspace_misses: u64,
     /// `CONFIG RESETSTAT` (PR-4b): when true, [`ShardCounters::apply`] zeroes the
     /// resettable STAT counters on the serving shard FIRST. The dispatch layer sets this
