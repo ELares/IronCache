@@ -41,7 +41,9 @@ single request, this bounds connections and buffers in aggregate.
   the overhead: buffers and whatever else no shard counts. It is worked out every
   100 ms from the allocator's own figure, and is the lowest one of the last 300 to
   600 ms. So what a command needs for a moment, or what is counted as data a moment
-  later, drives out nothing.
+  later, drives out nothing. Asking the allocator takes longer the more shards there
+  are, so one of them does it for all. If the node would be over its limit with what does
+  not count yet, somebody looks again every 10 ms to see whether that stays.
 - Before a shard evicts anything or refuses a write, it makes sure that the overhead is
   not out of date: if the last figure is older than 5 ms, the allocator is asked again.
 - While a node loads its snapshot, nothing is evicted and nothing is refused. That

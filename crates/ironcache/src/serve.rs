@@ -795,10 +795,10 @@ pub fn run_server_observed(
         Arrival::begin(config, persist.as_ref(), &accept_gate).map_err(anyhow::Error::msg)?;
 
     // What the memory of the node consists of (PROD-SAFETY #1/#2, ADR-0034): ONE per node, shared by
-    // `Arc`. Every shard adds what it counts, and publishes the allocator's figure from its
+    // `Arc`. Every shard adds what it counts, and one of them asks the allocator for its figure in the
     // background cycle, OFF the command path. The `maxmemory` gate of all shards decides by it. With
     // `maxmemory == 0` (the default) nothing reads it.
-    let process_memory = ironcache_observe::ProcessMemoryGauge::with_shards(config.shards);
+    let process_memory = ironcache_observe::ProcessMemoryGauge::new();
     let process_memory = Arc::new(process_memory.asking(ironcache_store::process_memory));
     if persist.is_some() && arrival.is_none() {
         process_memory.begin_to_load();

@@ -288,6 +288,9 @@ these three:
   and a new client had to wait for that. Now it sleeps until somebody comes. On Linux, the first answer
   comes after 0.13 ms instead of 0.7, and an idle server with one shard needs an eighth of the CPU time,
   which is a little less than Redis needs.
+- Ten times a second, every shard asked the allocator how much memory the server uses, and the more
+  shards there were, the longer each of them had to wait for that. An idle server with 128 shards needed a
+  whole core. Now one of them asks for all, and it needs a twentieth of a core.
 
 ### Fixed: commands
 

@@ -256,11 +256,11 @@ fn an_idle_shard_clears_away_the_timers_of_deleted_keys() {
     // A replica has the same to do.
     store.borrow_mut().set_passive(true);
     let before = store.borrow().timers();
-    housekeeping_tick(&env, &store);
+    housekeeping_tick(&store);
     let looked_at = before - store.borrow().timers();
     assert!(looked_at <= TIMERS_PER_CYCLE, "{looked_at} in one turn");
     for _ in 0..5 {
-        housekeeping_tick(&env, &store);
+        housekeeping_tick(&store);
     }
     let left = store.borrow().timers();
     assert!((100..=220).contains(&left), "{left} timers for 100 keys");
@@ -344,7 +344,7 @@ fn an_idle_shard_evicts_nothing_because_of_an_old_figure() {
     }
     let data = store.borrow().node_memory();
     USED.store(data + 100_000, Ordering::Relaxed);
-    gauge.read(1);
+    gauge.read(env.borrow().now_unix_millis() - 100, 0);
     let mut ctx = context_of(ironcache_config::Config::default());
     ctx.process_memory = gauge;
     ctx.runtime.set_policy_name("allkeys-lru");
@@ -354,6 +354,59 @@ fn an_idle_shard_evicts_nothing_because_of_an_old_figure() {
     USED.store(data + 10_000, Ordering::Relaxed);
     assert!(!evict_cycle_tick(&ctx, &env, &store, &state));
     assert_eq!(store.borrow().len(), 1_000);
+}
+
+/// The node suddenly needs 50 MB, and `limit` is its limit. How long does it take until this shard, one of so many, has asked
+/// the allocator for the `count`-th time? Nobody else asks.
+fn time_until_it_has_asked(count: u64, shard: usize, shards: usize, limit: u64) -> Duration {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    ASKED.store(0, Ordering::Relaxed);
+    let gauge = ironcache_observe::ProcessMemoryGauge::new().asking(|| {
+        let is_first = ASKED.fetch_add(1, Ordering::Relaxed) == 0;
+        (if is_first { 1_000 } else { 50_000_000 }, 0)
+    });
+    let mut ctx = context_of(ironcache_config::Config {
+        shards,
+        maxmemory: limit,
+        ..ironcache_config::Config::default()
+    });
+    ctx.process_memory = Arc::new(gauge);
+    let (tell, time) = std::sync::mpsc::channel();
+    on_a_shard(ctx, move |ctx| async move {
+        let (inbox, _queues) = coordinator::build_inboxes(shards);
+        let begun = shard_env().borrow().now();
+        ensure_shard_started(&ctx, &inbox, shard);
+        let asked = ASKED.load(Ordering::Relaxed);
+        assert_eq!(
+            asked, 1,
+            "the limit has to be right from the first write on"
+        );
+        until(|| ASKED.load(Ordering::Relaxed) >= count).await;
+        let now = shard_env().borrow().now();
+        tell.send(now.saturating_duration_since(begun)).unwrap();
+    });
+    time.recv().unwrap()
+}
+
+/// If the 50 MB counted, there would be no room for them. Perhaps they are gone soon, and nobody has to evict anything.
+#[test]
+fn a_shard_looks_again_soon_if_the_node_may_be_over_its_limit() {
+    let time = time_until_it_has_asked(20, 0, 1, 40_000_000);
+    assert!(time < Duration::from_millis(1_200), "{time:?}");
+    // Otherwise it asks ten times a second.
+    for limit in [0, 60_000_000] {
+        let time = time_until_it_has_asked(5, 0, 1, limit);
+        assert!(time >= Duration::from_millis(390), "{limit}: {time:?}");
+    }
+}
+
+/// They do not all come by at once, although they start at the same moment.
+#[test]
+fn the_shards_take_turns() {
+    for (shard, shards) in [(9, 10), (99, 100)] {
+        let time = time_until_it_has_asked(2, shard, shards, 0).as_millis();
+        assert!((180..800).contains(&time), "{shard} of {shards}: {time} ms");
+    }
 }
 
 /// What was on its way to the shard at the first time is there at the second one.

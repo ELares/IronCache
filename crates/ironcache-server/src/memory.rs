@@ -284,7 +284,7 @@ mod tests {
 
     #[test]
     fn the_shared_sum_is_what_the_shards_count() {
-        let gauge = Arc::new(ProcessMemoryGauge::with_shards(2));
+        let gauge = Arc::new(ProcessMemoryGauge::new());
         let mut a = shard(&gauge, "allkeys-lru");
         let mut b = shard(&gauge, "allkeys-lru");
         fill(&mut a, "a", 5_000, true);
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn the_shard_above_its_share_gives_way() {
-        let gauge = Arc::new(ProcessMemoryGauge::with_shards(2));
+        let gauge = Arc::new(ProcessMemoryGauge::new());
         let mut big = shard(&gauge, "allkeys-lru");
         let mut small = shard(&gauge, "allkeys-lru");
         fill(&mut big, "a", 12_000, false);
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn far_over_the_limit_every_shard_gives_way_but_keeps_a_part() {
-        let gauge = Arc::new(ProcessMemoryGauge::with_shards(2));
+        let gauge = Arc::new(ProcessMemoryGauge::new());
         let mut st = shard(&gauge, "allkeys-lru");
         fill(&mut st, "a", 5_000, true);
         let own = st.used_memory();

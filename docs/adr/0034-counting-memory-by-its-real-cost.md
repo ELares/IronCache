@@ -158,3 +158,24 @@ what the other shards had already loaded.
 
 The price is that buffers that grow quickly count 300 to 600 ms later. It was 100 to
 200 ms.
+
+## Amendment (2026-12-30): one shard asks for all of them
+
+The decision stands, but not every shard asks the allocator every 100 ms any more.
+
+To answer, jemalloc adds up what each of its arenas has, and there is about one for each
+thread. So asking took longer the more shards there were, and more of them asked, one after
+the other. A server with 128 shards needed a whole core for that alone, also when it had
+nothing to do.
+
+- **Every 100 ms, the first shard that comes by asks for all of them.** The shards take turns
+  with their background work, instead of doing it at the same moment.
+- **If the node would be over its limit with what does not count yet, the shard that has found
+  this out looks again every 10 ms**, until it is gone, or it counts.
+
+The second part is there for commands that need much memory for a moment, again and again. In
+an experiment they needed 50 MB for 25 to 75 ms each, with pauses of 10 to 30 ms. Whoever
+looks every 100 ms often finds one of them three times in a row, and takes that for something
+that stays. With one shard, keys had to go for it 66 times a minute, with two shards 30 times,
+and with 8 every other minute, although each of them asked, and at different moments. Now that
+did not happen once in 300 minutes, neither with one shard nor with 128.

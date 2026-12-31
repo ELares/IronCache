@@ -31,6 +31,10 @@ use std::time::Duration;
 /// the shard get their turn in between.
 const SHORT_PAUSE: Duration = Duration::from_millis(1);
 
+/// If the node would be over its limit with all that it uses, the shard that has found this out looks again after
+/// so long whether it still does.
+const LOOK_AGAIN: Duration = Duration::from_millis(10);
+
 thread_local! {
     // The shard's core-local state. Created lazily on first use on each shard
     // thread; never shared across threads.
@@ -46,8 +50,7 @@ thread_local! {
         const { RefCell::new(None) };
     // What the memory of the node consists of (PROD-SAFETY #1/#2, ADR-0034): the SHARED node-level
     // `Arc<ProcessMemoryGauge>` from the server context, ADOPTED per shard at boot, BEFORE the store
-    // is built. The store adds what it counts, the background cycle PUBLISHES the allocator's
-    // figure OFF the command hot path, and the `maxmemory` gate reads both (via the context). `None`
+    // is built, which adds what it counts. Everybody else has the gauge from the context. `None`
     // until adopted (the first connection / drain-loop boot adopts it); a store that is built
     // before that, in a test, counts for itself.
     static PROCESS_MEMORY_GAUGE: RefCell<Option<std::sync::Arc<ironcache_observe::ProcessMemoryGauge>>> =
@@ -183,8 +186,8 @@ pub(crate) fn ensure_shard_started(ctx: &ServerContext, inbox: &Inbox, shard: us
 /// ([`EXPIRE_TASK_SPAWNED`]).
 ///
 /// The task sleeps for [`EXPIRE_CYCLE_INTERVAL`], or for [`SHORT_PAUSE`] while there is more to
-/// remove, through the Runtime timer SEAM (NOT `tokio::time` directly, ADR-0003). What it does then
-/// depends on the shard's Env clock (NOT std time).
+/// remove, or until it is time to [`LOOK_AGAIN`], through the Runtime timer SEAM (NOT `tokio::time` directly,
+/// ADR-0003). What it does then depends on the shard's Env clock (NOT std time).
 ///
 /// ## Borrow discipline (critical, ADR-0002/0005)
 ///
@@ -208,8 +211,12 @@ pub(crate) fn spawn_expire_task(
     }
     EXPIRE_TASK_SPAWNED.with(|c| c.set(true));
     // The limit has to be right from the first write on, not only after the first cycle.
-    refresh_process_memory_gauge(env.borrow().now_unix_millis());
+    look_at_memory(&ctx, &env);
+    let turn = EXPIRE_CYCLE_INTERVAL * shard as u32 / ctx.shards.max(1) as u32;
     rt.spawn_on_shard(async move {
+        // The shards start at the same moment. From here on they take turns, so that they do not all want the processor
+        // at once, and that there is always one that comes by soon.
+        rt.timer(turn).await;
         let mut wait = EXPIRE_CYCLE_INTERVAL;
         let mut waited = Duration::ZERO;
         let mut slots_lost = SlotsLost::default();
@@ -220,20 +227,24 @@ pub(crate) fn spawn_expire_task(
             waited += wait;
             if waited >= EXPIRE_CYCLE_INTERVAL {
                 waited = Duration::ZERO;
-                housekeeping_tick(&env, &store_rc);
+                housekeeping_tick(&store_rc);
                 tracking_tick(&ctx);
                 slots_tick(&ctx, &inbox, shard, &mut slots_lost);
             }
+            let looks_again = look_at_memory(&ctx, &env);
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
             ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
             let has_more_to_do = make_way_tick(&ctx, &env, &store_rc, &state_rc);
             // Otherwise this would wait for the next command on this shard.
             crate::coordinator::follow_up(&ctx, &inbox, shard, None);
-            wait = if has_more_to_do {
+            let next = if has_more_to_do {
                 SHORT_PAUSE
+            } else if looks_again {
+                LOOK_AGAIN
             } else {
-                EXPIRE_CYCLE_INTERVAL.saturating_sub(waited)
+                EXPIRE_CYCLE_INTERVAL
             };
+            wait = next.min(EXPIRE_CYCLE_INTERVAL.saturating_sub(waited));
         }
     });
 }
@@ -243,18 +254,11 @@ pub(crate) fn spawn_expire_task(
 ///
 /// This is SYNCHRONOUS, like the other steps of [`spawn_expire_task`], and releases every borrow
 /// before it returns.
-pub(crate) fn housekeeping_tick(
-    env: &Rc<RefCell<SystemEnv>>,
-    store_rc: &Rc<RefCell<ShardStoreImpl>>,
-) {
-    // Find out which tables a save or a live upgrade is done with. The next step asks how much memory
-    // the others take.
-    store_rc.borrow_mut().settle();
-    // What is known of the process's memory comes from here, OFF the command hot path: read the
-    // jemalloc `(allocated, resident)` pair once and publish it, so that the `maxmemory` gate knows
-    // what the node uses beyond what the shards count. A no-op when the gauge is unadopted.
-    refresh_process_memory_gauge(env.borrow().now_unix_millis());
+pub(crate) fn housekeeping_tick(store_rc: &Rc<RefCell<ShardStoreImpl>>) {
     let mut store = store_rc.borrow_mut();
+    // Find out which tables a save or a live upgrade is done with. After this, somebody looks how much memory
+    // the node needs, and has to know how much the others take.
+    store.settle();
     store.trim_timers(TIMERS_PER_CYCLE);
     // THIS shard's live key count for its metrics cell (OBSERVABILITY.md, #152), a GAUGE store OFF
     // the command hot path. A no-op when `/metrics` is disabled (no adopted cell); when enabled the
@@ -462,9 +466,8 @@ fn publish_keyspace_keys(keys: u64) {
 }
 
 /// Adopt THIS shard's reference to the SHARED memory gauge of the node (PROD-SAFETY #1/#2), into
-/// which its store counts and its background cycle publishes the allocator's figure. Idempotent (a
-/// no-op once adopted); MUST run before the store is built. Both the drain-loop boot and the first
-/// connection call it with the node-level gauge from the context.
+/// which its store counts. Idempotent (a no-op once adopted); MUST run before the store is built. Both
+/// the drain-loop boot and the first connection call it with the node-level gauge from the context.
 pub(crate) fn adopt_process_memory_gauge(
     gauge: &std::sync::Arc<ironcache_observe::ProcessMemoryGauge>,
 ) {
@@ -476,15 +479,12 @@ pub(crate) fn adopt_process_memory_gauge(
     });
 }
 
-/// Have the adopted gauge ask the allocator for its latest figures (PROD-SAFETY #1/#2), OFF the
-/// command hot path: when the shard starts, and in its background cycle. A no-op when the gauge is
-/// unadopted (the default path before the first connection).
-fn refresh_process_memory_gauge(now: u64) {
-    PROCESS_MEMORY_GAUGE.with(|c| {
-        if let Some(gauge) = c.borrow().as_ref() {
-            gauge.read(now);
-        }
-    });
+/// Find out how much memory the node uses, unless another shard has just done that (PROD-SAFETY #1/#2), OFF the
+/// command hot path. So the `maxmemory` gate knows what is used beyond what the shards count. Returns whether to
+/// [`LOOK_AGAIN`].
+fn look_at_memory(ctx: &ServerContext, env: &Rc<RefCell<SystemEnv>>) -> bool {
+    let now = env.borrow().now_unix_millis();
+    ctx.process_memory.read(now, ctx.maxmemory())
 }
 
 /// The per-DB store slot count (#570, `store-slots-per-db`) resolved from the boot config,
