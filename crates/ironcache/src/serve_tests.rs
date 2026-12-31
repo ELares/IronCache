@@ -2852,6 +2852,25 @@ fn nobody_hears_of_a_write_that_may_be_lost_by_then() {
     }
 }
 
+/// If a node has had several roles since the client has last heard of something, the first of them counts. What it wrote
+/// then may be gone, whatever it is now.
+#[test]
+fn the_first_write_counts_that_a_client_has_not_heard_of() {
+    let mut conn = test_conn();
+    for (wrote_as, reply, counts) in [
+        (None, "$-1", None),
+        (Some(4), "-ERR no", None),
+        (Some(4), "+OK", Some(4)),
+        (Some(6), "+OK", Some(4)),
+        (None, "$-1", Some(4)),
+        // It has run on another shard, and its reply had to wait.
+        (Some(2), ":1", Some(2)),
+    ] {
+        note_write(&mut conn, wrote_as, reply.as_bytes());
+        assert_eq!(conn.wrote_as, counts, "{wrote_as:?} {reply}");
+    }
+}
+
 /// There is only something to wait for if it has handed over everything.
 #[test]
 fn a_node_knows_what_may_have_become_of_a_write() {

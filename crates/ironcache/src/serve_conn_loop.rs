@@ -538,3 +538,152 @@ pub(crate) async fn serve_connection<C: Connection>(
     // The guard also covers any earlier return / panic, which the prior bare `release()` here did
     // not (a panic would have leaked the slot permanently).
 }
+
+#[cfg(test)]
+mod tests {
+    //! What the loop does with replies that are too long for one go. `tests/pipelines.rs` and `tests/conn_limits.rs` look at
+    //! the same from outside.
+    use super::*;
+    use crate::coordinator::{build_inboxes, this_shards_store};
+    use crate::serve::ENDLESS;
+    use crate::test_shard::{on_a_shard, run};
+    use crate::test_support::context_of;
+    use ironcache_config::Config;
+    use std::cell::Cell;
+    use std::io;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::rc::Rc;
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn one_shard() -> ServerContext {
+        context_of(Config {
+            shards: 1,
+            ..Config::default()
+        })
+    }
+
+    /// The connection of a client that takes everything at once, and leaves when it has got the replies to `commands`. So
+    /// nobody ever waits for it, and the others on the shard only get their turn if it gives way.
+    struct Greedy<F> {
+        /// It has an address, and that is all.
+        socket: TcpStream,
+        commands: Vec<u8>,
+        sent: Rc<Cell<usize>>,
+        /// What the others do then. They also look when something is sent, which is so many bytes.
+        others: F,
+    }
+
+    impl<F> AsFd for Greedy<F> {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.socket.as_fd()
+        }
+    }
+
+    impl<F: FnMut(usize)> Connection for Greedy<F> {
+        const SENDS_FROM_STORE: bool = false;
+
+        async fn receive(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+            let bytes = self.commands.len();
+            buf.append(&mut self.commands);
+            Ok(bytes)
+        }
+
+        async fn send(
+            &mut self,
+            mut out: Vec<u8>,
+            _: LargeValues,
+            _: Meanwhile<'_>,
+        ) -> io::Result<Vec<u8>> {
+            (self.others)(out.len());
+            self.sent.set(self.sent.get() + out.len());
+            out.clear();
+            Ok(out)
+        }
+
+        async fn give_way(&mut self) {
+            (self.others)(0);
+        }
+    }
+
+    /// Such a client comes, and goes again. `sent` is how many bytes it has got so far.
+    async fn serve(
+        ctx: &ServerContext,
+        commands: &str,
+        sent: &Rc<Cell<usize>>,
+        others: impl FnMut(usize),
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = Greedy {
+            socket: TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap(),
+            commands: commands.replace(", ", "\r\n").into_bytes(),
+            sent: Rc::clone(sent),
+            others,
+        };
+        let (inbox, _shard) = build_inboxes(1);
+        let home = ShardId { index: 0, total: 1 };
+        let (proto, stop) = (ProtoVersion::Resp2, Shutdown::default());
+        serve_connection(client, home, ctx.clone(), proto, inbox, None, stop).await;
+    }
+
+    /// The replies to a transaction are one reply, so nothing can come in between. But the others on the shard do not have to
+    /// wait until it is over. They see how much of it is left, and somebody can put an end to it.
+    #[test]
+    fn the_others_have_their_turns_during_a_long_reply_to_a_transaction() {
+        const LENGTH: usize = 100_000_000;
+        for is_killed in [false, true] {
+            on_a_shard(one_shard(), move |ctx| async move {
+                let long = format!("SETRANGE long {} x", LENGTH - 1);
+                assert_eq!(run(&ctx, 0, &long), Some(true));
+                let begin = format!("+OK\r\n+QUEUED\r\n*1\r\n${LENGTH}\r\n");
+                let all = begin.len() + LENGTH + 2;
+                let sent = Rc::new(Cell::new(0));
+                let (mut turns, mut last) = (0, all);
+                serve(&ctx, "MULTI, GET long, EXEC, ", &sent, |now| {
+                    if sent.get() + now < begin.len() {
+                        return; // It has not begun yet.
+                    }
+                    let client = ctx.clients.snapshot().pop().expect("it is still here");
+                    let left = client.unsent() as usize;
+                    // The end of the line only counts when it is its turn.
+                    let missing = all - sent.get() - left;
+                    assert!(missing == 0 || missing == 2, "{missing}");
+                    if now == 0 && left > 0 {
+                        turns += 1;
+                        if is_killed {
+                            client.kill();
+                            last = sent.get();
+                        }
+                    }
+                })
+                .await;
+                assert_eq!(sent.get(), last);
+                // The first one is not because of the portions: the EXEC itself takes long.
+                assert!(if is_killed { turns == 1 } else { turns > 1 }, "{turns}");
+            });
+        }
+    }
+
+    /// `output-buffer-limit` is about everything that the client has not been sent yet. If that is too much, nothing of it is
+    /// sent, and the commands behind it do not run.
+    #[test]
+    fn the_replies_to_a_transaction_count_with_those_before_it() {
+        for (before, within, is_too_much) in [(1, 9, false), (2, 9, true), (0, 11, true)] {
+            on_a_shard(one_shard(), move |ctx| async move {
+                // Otherwise those before it may be gone by then.
+                ENDLESS.set(true);
+                ctx.runtime.set_output_buffer_limit(1 << 20);
+                let some = format!("SET some {}", "x".repeat(100_000));
+                assert_eq!(run(&ctx, 0, &some), Some(true));
+                let (before, within) = ("GET some, ".repeat(before), "GET some, ".repeat(within));
+                let commands = format!("{before}MULTI, {within}EXEC, SET after 1, ");
+                let sent = Rc::new(Cell::new(0));
+                serve(&ctx, &commands, &sent, |_| ()).await;
+                assert_eq!(sent.get() == 0, is_too_much, "{commands}: {}", sent.get());
+                let has_run = this_shards_store(&ctx).borrow().len() == 2;
+                assert_eq!(has_run, !is_too_much, "{commands}");
+            });
+        }
+    }
+}
