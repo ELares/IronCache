@@ -40,6 +40,7 @@ use std::time::Duration;
 
 use ironcache_env::{Clock, Monotonic, SystemEnv};
 use ironcache_observe::{MetricsGauges, MetricsRegistry, RaftGauges, ReplicationInfo};
+use ironcache_runtime::Shutdown;
 use ironcache_server::View;
 use ironcache_store::process_memory;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -112,11 +113,11 @@ pub struct MetricsState {
     /// nothing (no per-enqueue/dequeue atomic). `None` only in the degenerate unit-test state with no
     /// coordinator wired, in which case the gauge renders an all-zero slice sized to the shard count.
     inbox: Option<crate::coordinator::Inbox>,
-    /// The graceful-shutdown flag (#543): `Some` on a real boot. When it is set, `/readyz` returns
+    /// The graceful shutdown (#543): `Some` on a real boot. When it has begun, `/readyz` returns
     /// 503 (draining) so k8s deprograms this pod's Service endpoint the MOMENT shutdown begins --
     /// belt-and-suspenders with the chart's preStop lame-duck, and the fallback where the native
     /// `SleepAction` preStop is unavailable (k8s < 1.29). `None` in the degenerate unit-test state.
-    shutdown: Option<Arc<AtomicBool>>,
+    shutdown: Option<Shutdown>,
 }
 
 /// The boot-anchored clock for uptime. One [`SystemEnv`] whose monotonic `origin` is captured at
@@ -229,7 +230,7 @@ impl MetricsState {
         persist: Option<Arc<crate::persist::PersistState>>,
         topology: crate::topology::TopologyHandle,
         inbox: Option<crate::coordinator::Inbox>,
-        shutdown: Option<Arc<AtomicBool>>,
+        shutdown: Option<Shutdown>,
     ) -> Self {
         MetricsState {
             registry,
@@ -303,10 +304,8 @@ impl MetricsState {
         // NEW clients here BEFORE the drain -- deprogramming the Service endpoint. Checked FIRST so a
         // draining node is never reported ready regardless of load / leader state. Belt-and-suspenders
         // with the chart's preStop lame-duck (and the fallback when SleepAction is unavailable).
-        if let Some(shutdown) = &self.shutdown {
-            if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err("draining");
-            }
+        if self.shutdown.as_ref().is_some_and(Shutdown::has_begun) {
+            return Err("draining");
         }
         if !self.ready.load_done() {
             return Err(LOADING);
@@ -703,7 +702,7 @@ mod tests {
             None,
             crate::topology::TopologyHandle::standalone("test-node-id", 6379, 2),
             None,
-            None, // no shutdown flag in the default test state
+            None, // nothing that could stop in the default test state
         );
         (state, registry, live, ready)
     }
@@ -746,11 +745,11 @@ mod tests {
 
     #[test]
     fn readyz_returns_503_while_draining() {
-        // A booted, loaded, non-raft node with a shutdown flag: ready until drain begins.
+        // A booted, loaded, non-raft node that can be stopped: ready until drain begins.
         let registry = MetricsRegistry::new(1);
         let live = Arc::new(AtomicBool::new(true));
         let ready = Arc::new(ReadyState::with_shards(0)); // load-on-boot already done
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = Shutdown::default();
         let state = MetricsState::new(
             registry,
             Arc::clone(&live),
@@ -761,7 +760,7 @@ mod tests {
             None,
             crate::topology::TopologyHandle::standalone("test-node-id", 6379, 1),
             None,
-            Some(Arc::clone(&shutdown)),
+            Some(shutdown.clone()),
         );
         // Not draining + load done -> READY (200).
         let resp = String::from_utf8(state.respond("GET", "/readyz")).unwrap();
@@ -770,7 +769,7 @@ mod tests {
             "ready when not draining: {resp}"
         );
         // Drain begins -> /readyz flips to 503 `draining` so k8s deprograms this endpoint.
-        shutdown.store(true, Ordering::SeqCst);
+        shutdown.begin();
         let resp = String::from_utf8(state.respond("GET", "/readyz")).unwrap();
         assert!(
             resp.starts_with("HTTP/1.1 503"),

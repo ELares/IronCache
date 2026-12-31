@@ -19,11 +19,10 @@
 //! ## Shared-nothing posture (ADR-0002/0005, the freeze-sensitive part)
 //!
 //! [`RuntimeConfig`] is the ONE new piece of cross-shard shared state PR-4b adds. It
-//! is cloned (as an `Arc`) into each shard's `ServerContext` at boot exactly like the
-//! shutdown `AtomicBool` precedent, and the per-command HOT-PATH read is a single
-//! ACQUIRE atomic load + compare (the [`generation`](RuntimeConfig::generation)),
-//! which pairs with the writer's Release bump so the happens-before is carried by the
-//! atomic itself.
+//! is cloned (as an `Arc`) into each shard's `ServerContext` at boot, and the
+//! per-command HOT-PATH read is a single ACQUIRE atomic load + compare (the
+//! [`generation`](RuntimeConfig::generation)), which pairs with the writer's Release
+//! bump so the happens-before is carried by the atomic itself.
 //! The only lock is the [`std::sync::Mutex`] guarding the policy-name + requirepass
 //! strings; it lives HERE in `ironcache-config` (NOT a hot-path crate) and is taken
 //! ONLY on the rare `CONFIG SET` / generation-change, never per command. The

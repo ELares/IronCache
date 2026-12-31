@@ -10,11 +10,9 @@
 //! race any other test reading the environment in parallel. The guard fires BEFORE any bind/thread,
 //! so the test never opens a socket.
 
-use ironcache_runtime::TokioRuntime;
 use ironcache_runtime::bootstrap::{AcceptGate, DRAIN_GRACE, ShardConfig, ShardId, run_shards};
+use ironcache_runtime::{Shutdown, TokioRuntime};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 /// Restores (or clears) the `LISTEN_*` env on drop so a panic cannot leak activation state.
 struct EnvGuard;
@@ -47,11 +45,9 @@ fn shard_owners_rejects_systemd_socket_activation() {
         drain_task_grace: DRAIN_GRACE,
         accept_gate: AcceptGate::new(true),
     };
-    let serve = |_rt: TokioRuntime,
-                 _s: tokio::net::TcpStream,
-                 _shard: ShardId,
-                 _sd: Arc<AtomicBool>| async {};
-    let drain = |_idx: usize, _inbox: (), _shutdown: Arc<AtomicBool>| async {};
+    let serve =
+        |_rt: TokioRuntime, _s: tokio::net::TcpStream, _shard: ShardId, _sd: Shutdown| async {};
+    let drain = |_idx: usize, _inbox: (), _shutdown: Shutdown| async {};
 
     let result = run_shards(&cfg, serve, vec![(), ()], drain);
     assert!(

@@ -1,7 +1,10 @@
 # Design: Shared-nothing core runtime and the async/io stack
 
-> **Status: built with tokio.** There is one thread with a tokio runtime of its own for each shard.
-> The system chooses the core that it runs on. io_uring can be switched on for the network
+> **Status: built with tokio.** There is one thread with a tokio runtime of its own for each shard,
+> and one more that accepts the connections and gives them to the shards in turn.
+> The system chooses the core that a thread runs on. A thread without work sleeps until the system or
+> another thread wakes it. Only the background work of a shard looks by itself whether there is
+> something to do, ten times a second. io_uring can be switched on for the network
 > ([IOURING_DATAPATH.md](IOURING_DATAPATH.md)), and is not used for files.
 
 Issue: #25. Decisions: ADR-0002 (shared-nothing thread-per-core), ADR-0003

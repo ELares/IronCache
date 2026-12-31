@@ -249,6 +249,8 @@ pub use both_ways::Meanwhile;
 
 pub mod bootstrap;
 pub use bootstrap::{ShardConfig, ShardId, ShardSet, available_shards};
+mod shutdown;
+pub use shutdown::Shutdown;
 
 // The dedicated-persist-thread CPU affinity primitives (#589): pin the off-core `ic-persist` thread
 // to a reserved core so its encode+fsync stops stealing a pinned datapath serving core. A Linux

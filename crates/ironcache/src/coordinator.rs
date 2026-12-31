@@ -496,13 +496,13 @@ pub async fn run_drain_loop(
     ctx: ServerContext,
     inbox: Inbox,
     persist: Option<Arc<crate::persist::PersistState>>,
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: ironcache_runtime::Shutdown,
     ready: Option<Arc<crate::metrics_http::ReadyState>>,
     opening: crate::serve::Opening,
     arrival: Option<Arc<crate::live_upgrade::new::Arrival>>,
     replication: Option<Arc<crate::replication::Setup>>,
 ) {
-    // The runtime TIMER seam (ADR-0003) the shutdown-flag poll below arms; imported at the top of
+    // The runtime TIMER seam (ADR-0003) that a stop needs below; imported at the top of
     // the fn (not mid-body) so clippy's items-after-statements stays happy.
     use ironcache_runtime::Runtime;
     // Shard 0 makes the save when the server stops. The others and the main thread wait for it, so they
@@ -600,13 +600,14 @@ pub async fn run_drain_loop(
             tokio::task::spawn_local(crate::serve::look_after_addresses(ctx.clone()));
         }
     }
-    // THE STOP (#139, SHUTDOWN.md). Every shard looks at the shutdown flag on each turn of this loop, a
+    // THE STOP (#139, SHUTDOWN.md). It wakes every shard, and each looks at that on every turn of this loop, a
     // single relaxed load, so that steady traffic cannot hide it. With persistence, shard 0 then starts
     // the save before the end, and every shard goes on serving its inbox until that save is over,
     // because the save needs all of them. Without persistence they stay for a moment, so that commands
     // still under way get their answer.
+    let mut stop = std::pin::pin!(shutdown.begins());
     let rt = ironcache_runtime::TokioRuntime::new();
-    // The flag is looked at after this time at the latest (through the runtime timer SEAM, ADR-0003).
+    // How often a shard that stops looks whether it may leave (through the runtime timer SEAM, ADR-0003).
     let poll = std::time::Duration::from_millis(20);
     // Without persistence: leave after ~120 ms without work, or ~1 s of such pauses in all.
     let idle_gap_ticks: u32 = 6;
@@ -614,7 +615,7 @@ pub async fn run_drain_loop(
     let (mut idle_ticks, mut total_ticks): (u32, u32) = (0, 0);
     let mut stopping = false;
     loop {
-        if shutdown.load(std::sync::atomic::Ordering::Relaxed) {
+        if shutdown.has_begun() {
             if shard_index == 0 && !stopping {
                 // Clients that wait in a blocking command would hold up the stop.
                 ctx.clients.nudge_all();
@@ -633,7 +634,16 @@ pub async fn run_drain_loop(
             }
             stopping = true;
         }
+        // Before the stop there is nothing to look for here, so an idle shard sleeps.
+        let pause = async {
+            if stopping {
+                rt.timer(poll).await;
+            } else {
+                stop.as_mut().await;
+            }
+        };
         tokio::select! {
+            biased;
             maybe = rx.recv() => {
                 match maybe {
                     Some(work) => {
@@ -647,7 +657,7 @@ pub async fn run_drain_loop(
                     None => return,
                 }
             }
-            () = rt.timer(poll) => {
+            () = pause => {
                 if stopping {
                     idle_ticks = idle_ticks.saturating_add(1);
                     total_ticks = total_ticks.saturating_add(1);

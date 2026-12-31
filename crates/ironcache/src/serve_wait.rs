@@ -16,7 +16,7 @@ use crate::replication::AGREEMENT;
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_observe::clients::{Buffers, Nudges, Unblock};
 use ironcache_observe::{ClientHandle, ShardCounters};
-use ironcache_runtime::{Meanwhile, Runtime, TokioRuntime};
+use ironcache_runtime::{Meanwhile, Runtime, Shutdown, TokioRuntime};
 use ironcache_server::dispatch::{Fate, ServerContext};
 use ironcache_server::{
     ConnState, Request, acl_resolve_if_stale, is_logged_out, request_is_write_for_pause,
@@ -26,7 +26,6 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
@@ -69,7 +68,7 @@ pub(crate) struct ClientSide<'a, C> {
     /// What there is for the client, because it listens to something.
     pub(crate) listener: &'a Listener,
     /// Whether the server is about to stop.
-    pub(crate) shutdown: &'a AtomicBool,
+    pub(crate) shutdown: &'a Shutdown,
     /// What the client sends.
     pub(crate) input: &'a mut Input,
     /// Its commands that run on other shards. None is on its way now, but there may be replies that have to wait for
@@ -386,7 +385,7 @@ fn has_ended(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     conn: &mut ConnState,
-    shutdown: &AtomicBool,
+    shutdown: &Shutdown,
 ) -> Option<End> {
     if !acl_resolve_if_stale(ctx, conn) || must_go(ctx, env, conn, shutdown) {
         return Some(End::Close);
@@ -404,10 +403,10 @@ fn must_go(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     conn: &ConnState,
-    shutdown: &AtomicBool,
+    shutdown: &Shutdown,
 ) -> bool {
     conn.client.is_killed()
-        || ((conn.is_subscriber() || conn.client.is_waiting()) && shutdown.load(Ordering::Relaxed))
+        || ((conn.is_subscriber() || conn.client.is_waiting()) && shutdown.has_begun())
         || time_to_be_idle(ctx, env, conn).is_some_and(|left| left.is_zero())
 }
 

@@ -16,6 +16,7 @@ use ironcache_config::{Config, RuntimeConfig};
 use ironcache_env::{Clock, Env, Rng, SystemEnv};
 use ironcache_eviction::Policy;
 use ironcache_observe::{ServerInfo, ShardCounters};
+use ironcache_runtime::Shutdown;
 use ironcache_runtime::bootstrap::{AcceptGate, ShardConfig, ShardId, ShardSet};
 use ironcache_server::ProtoVersion;
 use ironcache_server::ShardAccounting;
@@ -232,7 +233,7 @@ impl Service {
         self,
         stream: C,
         shard: ShardId,
-        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        shutdown: Shutdown,
     ) -> impl Future<Output = ()> {
         let Self {
             ctx,
@@ -571,11 +572,10 @@ pub fn run_server_observed(
     let random = boot_env.rng().next_u64();
     let run = ironcache_repl::status::new_run(boot_env.now_unix_millis(), random);
 
-    // The process-wide runtime-config overlay (PR-4b, the highest-precedence layer):
-    // ONE Arc shared (cloned) into every shard's context, exactly like the shutdown
-    // AtomicBool precedent. A `CONFIG SET` mutates it; the per-command reads are cheap
-    // atomic loads (maxmemory/generation) with the string params behind a lock taken
-    // only on CONFIG SET. Seeded from the boot-resolved config.
+    // The process-wide runtime-config overlay (the highest-precedence layer): ONE Arc
+    // shared (cloned) into every shard's context. A `CONFIG SET` mutates it; the
+    // per-command reads are cheap atomic loads (maxmemory/generation) with the string
+    // params behind a lock taken only on CONFIG SET. Seeded from the boot-resolved config.
     let runtime = RuntimeConfig::from_config(config);
     // A clone of the runtime-config handle returned in `BootHandles` so the `/metrics` maxmemory
     // gauge reads the LIVE effective ceiling (a `CONFIG SET maxmemory` is reflected). `runtime`
@@ -997,14 +997,14 @@ pub fn run_server_observed(
         // loop's signal is a no-op). `run_server_observed` does not use `ready` after this point.
         move |index: usize,
               rx: tokio::sync::mpsc::Receiver<coordinator::ShardWork>,
-              shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>| {
+              shutdown: Shutdown| {
             let ctx = drain_ctx.clone();
             let inbox = inbox.clone();
             let persist = persist.clone();
             let ready = ready.clone();
             let (arrival, setup) = (arrival.clone(), setup.clone());
             let opening = opening.clone();
-            // The shutdown flag (the SAME one the signal handler flips) lets shard 0's drain loop
+            // The shutdown (the SAME one that the main thread begins) lets shard 0's drain loop
             // save (#139) when a SIGTERM/SIGINT-triggered stop begins, and the others help. `ready`
             // is the per-shard readiness countdown (#152): this shard decrements it once its
             // load-on-boot has finished, so `/readyz` flips to 200 only after EVERY shard loaded.
@@ -1173,16 +1173,6 @@ pub fn run_server_observed(
         arrival,
         tls_reload,
     })
-}
-
-/// Wait for a shutdown signal (SIGINT/SIGTERM) and then stop the shard set.
-///
-/// Signal handling lives in the binary only (CLI_BINARY.md): the library crates
-/// never touch raw signals, preserving the determinism boundary. We use a small
-/// blocking wait on a self-pipe-free `libc::sigwait`-style loop via tokio's signal
-/// support on the main thread.
-pub fn install_shutdown(set: &ShardSet) -> Arc<std::sync::atomic::AtomicBool> {
-    set.shutdown_flag()
 }
 
 /// Re-read the configured cert/key PEM and, if VALID, atomically swap it into the live client

@@ -47,13 +47,11 @@
 
 use crate::bootstrap::{ShardConfig, ShardId, ShardLife, ShardSet, start_shards};
 use crate::uring_stream::UringTcpStream;
-use crate::{RecvResult, Runtime};
+use crate::{RecvResult, Runtime, Shutdown};
 use core::future::Future;
 use core::time::Duration;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use tokio_uring::net::{TcpListener, TcpStream};
 
 /// The io_uring runtime backend. Zero-sized, exactly like [`crate::TokioRuntime`]: it
@@ -151,10 +149,10 @@ pub fn run_shards_uring<S, Fut, I, D, DFut>(
     drain: D,
 ) -> io::Result<ShardSet>
 where
-    S: Fn(IoUringRuntime, UringTcpStream, ShardId, Arc<AtomicBool>) -> Fut + Clone + Send + 'static,
+    S: Fn(IoUringRuntime, UringTcpStream, ShardId, Shutdown) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = ()> + 'static,
     I: Send + 'static,
-    D: Fn(usize, I, Arc<AtomicBool>) -> DFut + Clone + Send + 'static,
+    D: Fn(usize, I, Shutdown) -> DFut + Clone + Send + 'static,
     DFut: Future<Output = ()> + 'static,
 {
     start_shards(
