@@ -10,7 +10,7 @@
 //! it for the one that they miss: all tests give their nodes the same ids.
 
 use std::fs::File;
-use std::net::TcpListener;
+use std::net::TcpStream;
 use std::os::fd::AsRawFd as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -44,7 +44,9 @@ impl Ports {
         const APART: u32 = 20;
         let all = u32::from(self.count);
         let start = std::process::id() % (all / APART) * APART;
-        let is_open = |port: u16| TcpListener::bind(("127.0.0.1", port)).is_ok();
+        // Nobody listens there to find that out. If another test started a program in that moment, the new process would have a
+        // copy of the open port until it begins, and a client that comes by then would be sent away.
+        let is_unused = |port: u16| TcpStream::connect(("127.0.0.1", port)).is_err();
         for _ in 0..all {
             let looked_at = self.looked_at.fetch_add(count.into(), Ordering::Relaxed);
             let place = (start + looked_at % all) % all;
@@ -57,7 +59,7 @@ impl Ports {
             let ports = self.first + place - count..self.first + place;
             let is_free = |port| {
                 let mut all = self.more.iter().map(|&more| port + more);
-                is_open(port) && all.all(is_open) && belongs_to_us(port)
+                belongs_to_us(port) && is_unused(port) && all.all(is_unused)
             };
             if ports.clone().all(is_free) {
                 return ports.start;
@@ -108,7 +110,9 @@ pub fn port_for_node() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::TcpListener;
     use std::process::Command;
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn nobody_gets_a_port_that_somebody_has() {
@@ -136,6 +140,34 @@ mod tests {
                 .map(|_| PORTS.next(1))
                 .any(|port| is_taken(&port))
         );
+    }
+
+    /// Not even for the moment in which a port is looked at. A client that has found somebody there believes that it is the
+    /// server.
+    #[test]
+    fn nobody_listens_at_a_port_that_is_free() {
+        static PORTS: Ports = Ports::new(12_940, 30, &[30]);
+        let is_over = &AtomicBool::new(false);
+        let starts_programs = || {
+            while !is_over.load(Ordering::Relaxed) {
+                assert!(Command::new("true").status().unwrap().success());
+            }
+        };
+        let is_open = |port: &u16| TcpStream::connect(("127.0.0.1", *port)).is_ok();
+        let listening = std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(starts_programs);
+            }
+            let looking = scope.spawn(move || {
+                let ports = std::iter::repeat_with(|| PORTS.next(1)).take(400);
+                let ports = ports.flat_map(|port| [port, port + 30]);
+                ports.filter(is_open).collect::<Vec<_>>()
+            });
+            let listening = looking.join();
+            is_over.store(true, Ordering::Relaxed);
+            listening.unwrap()
+        });
+        assert!(listening.is_empty(), "somebody listens at {listening:?}");
     }
 
     #[test]
