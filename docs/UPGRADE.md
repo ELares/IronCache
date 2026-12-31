@@ -66,6 +66,11 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    rolling builds before 2026.1224, which ignored these things:
 
    - A file named with `--config` has to exist. They ran with the defaults if it did not.
+   - No setting of the server may stand below the nodes of `cluster_topology`, for example at the end of the
+     file. TOML makes it a part of the last node, so it had no effect with them, also if it was `requirepass`
+     or `maxmemory`. Move it above the first node, and it counts from the upgrade on: with a password, the
+     clients need that. A `cluster_secret` has to come to all nodes at once, so take it out if you want to
+     upgrade them one after the other. Any other key that does not exist there is an error as well.
    - The setting `upgrade_handoff_dir` of the rolling builds from 2026.0709.4 on does not exist any more.
      Take it out of the configuration file before the upgrade. The server that runs does not notice that.
    - `proto_max_bulk_len` can be 1 GiB at most and 1 MiB at least. `query_buffer_limit` and

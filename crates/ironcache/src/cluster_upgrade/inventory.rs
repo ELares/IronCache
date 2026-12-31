@@ -18,6 +18,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ironcache_config::Mistake;
 use ironcache_runtime::{TlsConfigError, tls_for};
 use serde::Deserialize;
 
@@ -74,13 +75,8 @@ pub enum InventoryError {
     #[error(transparent)]
     Unreadable(#[from] io::Error),
     /// It is no TOML, or something is missing or not known. (The line itself is not shown: it may have a password.)
-    #[error("line {line}: {why}")]
-    Malformed {
-        /// The number of the line, from 1 on.
-        line: usize,
-        /// What is wrong there.
-        why: String,
-    },
+    #[error("{0}")]
+    Malformed(Mistake),
     /// There is no `[[node]]`.
     #[error("there is no [[node]]")]
     NoNodes,
@@ -125,14 +121,8 @@ pub fn load(path: &Path) -> Result<Vec<Target>, InventoryError> {
 }
 
 fn parse(text: &str) -> Result<Vec<Target>, InventoryError> {
-    let inventory: Inventory = toml::from_str(text).map_err(|error| {
-        let start = error.span().map_or(0, |span| span.start);
-        let before = text.bytes().take(start).filter(|byte| *byte == b'\n');
-        InventoryError::Malformed {
-            line: before.count() + 1,
-            why: error.message().to_owned(),
-        }
-    })?;
+    let inventory: Inventory = toml::from_str(text)
+        .map_err(|error| InventoryError::Malformed(Mistake::of(text, &error)))?;
     if inventory.nodes.is_empty() {
         return Err(InventoryError::NoNodes);
     }
@@ -291,13 +281,15 @@ mod tests {
                 )
             );
         }
-        // A setting that is not known, and a password without its second quotation mark.
+        // A setting that is not known, and a password without one of its quotation marks, or without both.
         let unknown = without("auth", "atuh");
         assert!(unknown.starts_with("line 6: "), "{unknown}");
         assert!(unknown.contains("atuh"), "{unknown}");
         let open = without("\"secret\"", "\"secret");
         assert!(open.starts_with("line 6: "), "{open}");
         assert!(!open.contains("secret"), "{open}");
+        let number = without("\"secret\"", "1234");
+        assert_eq!(number, "line 6: invalid type, expected a string");
 
         let missing = load(Path::new("/no/such/file")).err().unwrap();
         assert!(matches!(missing, InventoryError::Unreadable(_)));

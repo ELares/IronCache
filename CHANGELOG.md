@@ -33,8 +33,11 @@ these three:
   of that one.
 - Commands and subcommands are in the ACL categories of Redis 7.4. With `-@dangerous`, for example,
   a user could use `LATENCY`. docs/UPGRADE.md says for whom that changes something.
-- Passwords no longer show up in `HOTKEYS` and `SLOWLOG`. `ACL GENPASS` takes its random numbers
-  from the operating system.
+- A setting that stands below the nodes of `cluster_topology` in the configuration file, for example
+  at its end, had no effect, also if it was the password: TOML makes it a part of the last node. Now
+  the server does not start with such a file, and says which setting it is.
+- Passwords no longer show up in `HOTKEYS` and `SLOWLOG`, or in the log if there is a mistake in the
+  configuration file. `ACL GENPASS` takes its random numbers from the operating system.
 - Somebody who has to log in first can send no more than 10 words of 16 KiB per command, and a web
   request (`POST`, `Host:`) closes the connection, both as in Redis.
 
@@ -183,9 +186,8 @@ these three:
 - **A full disk does not end a node any more.** One of the next elections or changes of the cluster
   ended it, and what it had not saved was lost. Now each node keeps 1 MB free for the cluster's log. If
   that is used up as well, the node waits for room, and the others treat it like one that is down.
-- A node that had missed much did not catch up as long as the cluster went on changing, for example
-  during a long rebalance over a slow link. With every new snapshot of the cluster's log it had to
-  begin again.
+- A node that had missed much did not catch up over a slow link, and until then the whole cluster
+  could hardly change anything. Now it catches up while the cluster goes on.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
   exist in the `cluster_topology` crashed every node at each start.
 - Every node took `SSUBSCRIBE` and `SPUBLISH` for every sharded channel, so clients at different nodes
@@ -414,6 +416,8 @@ these three:
   not without replicas, and the chart sets up none: the keys of that node are gone. The steps for bringing
   a node back were wrong, too. An old Raft log must not go back into a cluster that is still there.
   See [deploy/BACKUP.md](deploy/BACKUP.md).
+- With the example for `maxmemory` in the chart's `values.yaml`, no pod could start. The size has to be
+  text (`"1536mb"`).
 - The Helm chart's alert for a node that is down could not fire. The ServiceMonitor names its job
   `ironcache` now (before: the name of the Service), which concerns rules and dashboards of your
   own.
@@ -462,8 +466,8 @@ these three:
   that another server uses, a `proto_max_bulk_len` over 1 GiB or under 1 MiB, more than 16,777,216
   tables (`databases` times `slots_per_db`), an `aclfile` with a pattern after `~*` or `&*`, fewer
   open files allowed than it needs, a damaged log of the cluster, wrong slots or an address that two
-  nodes have in the `cluster_topology`, or a certificate for `cluster_tls` that no other node would
-  accept.
+  nodes have in the `cluster_topology`, a setting below it that does not belong there, or a certificate
+  for `cluster_tls` that no other node would accept.
 - **Without a `maxmemory`, a server keeps to 70 % of the memory that its container or its systemd unit
   can have** (`MemoryMax=`, `MemoryHigh=`), and evicts keys when it gets there. 0.1.0 grew until Linux
   ended it. So if an old server takes more than that already, raise the limit before the upgrade

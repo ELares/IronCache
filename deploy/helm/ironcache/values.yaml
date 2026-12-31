@@ -265,9 +265,10 @@ resources:
 #
 # maxmemory: LEAVE UNSET for OOM safety -- it auto-derives from resources.limits.memory
 # (~70%) at boot (see the resources note above). Only set it explicitly to pin a
-# specific ceiling (which disables the auto-derivation). Example of an explicit pin:
+# specific ceiling (which disables the auto-derivation). Example of an explicit pin
+# (the size is text: the server does not start with a plain number there):
 #   extraConfig: |
-#     maxmemory = 1610612736
+#     maxmemory = "1536mb"
 #     maxmemory_policy = "allkeys-lru"
 extraConfig: ""
 
