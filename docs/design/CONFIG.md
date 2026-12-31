@@ -32,10 +32,14 @@ surfaced by `CONFIG GET`.
 
 Each layer has a distinct unknown-key posture, chosen for who authors it:
 
-- The config FILE is STRICT by default: an unknown top-level key is a hard boot
-  failure (serde `deny_unknown_fields`). A config file is author-controlled, so an
+- The config FILE is STRICT by default: an unknown key is a hard boot failure, at the
+  top level (serde `deny_unknown_fields`) and in the `cluster_topology`
+  (`ironcache-config/src/mistake.rs`). A config file is author-controlled, so an
   unrecognized key is almost always a typo, and catching it at boot beats silently
-  dropping the operator's intended setting.
+  dropping the operator's intended setting. Most of all this goes for a setting that
+  somebody adds at the end of a cluster's file: in TOML, whatever comes after
+  `[[cluster_topology.nodes]]` is a part of that node. So a password there would have no
+  effect. The error says which setting it is, and where it has to stand.
 - The ENVIRONMENT is lenient: an unknown `IRONCACHE_*` variable is a loud one-line
   WARN (with a nearest-key "did you mean" hint), never a boot failure (#557). The
   environment is a namespace SHARED with the OS and the orchestrator, which
@@ -69,6 +73,10 @@ Design constraints (deliberate):
   never masks a real misconfiguration.
 - Every ignored key is NAMED in the warning, so an operator sees exactly what was
   skipped and can reconcile the config after the rollback settles.
+
+An error in the file says in which line it is, and what should be there. It shows neither
+the line nor the value: that may be a password, and what a server says at its start is
+mostly kept in a log. (An unknown key is named, as it has to be found.)
 
 ### Wire parity: CONFIG GET / SET / REWRITE
 

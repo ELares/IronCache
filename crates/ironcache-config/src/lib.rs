@@ -24,12 +24,14 @@
 #![forbid(unsafe_code)]
 
 pub mod cgroup;
+pub mod mistake;
 pub mod notify;
 pub mod persist_cpu;
 pub mod registry;
 pub mod runtime;
 pub mod sha256;
 
+pub use mistake::Mistake;
 pub use notify::{EventClass, KeyspaceEvent, NotifyFlags};
 pub use persist_cpu::{PersistCpu, parse_persist_cpu, select_persist_cpus};
 pub use registry::{
@@ -272,7 +274,7 @@ pub fn derive_maxmemory_from_cgroup(
 pub enum ConfigError {
     /// The TOML file could not be parsed.
     #[error("config file parse error: {0}")]
-    Toml(#[from] toml::de::Error),
+    Toml(Mistake),
     /// An I/O error reading the config file.
     #[error("config file read error: {0}")]
     Io(String),
@@ -2083,9 +2085,8 @@ const KNOWN_TOML_KEYS: &[&str] = &[
 /// The unknown TOP-LEVEL keys present in a parsed TOML document (present keys minus [`KNOWN_TOML_KEYS`]),
 /// sorted for a DETERMINISTIC order (ADR-0003; config parse is on the boot path). Pure core so the
 /// unknown-key detection is unit-tested without touching the tracing subscriber, mirroring
-/// [`warn_unknown_env`]. Only TOP-LEVEL keys are considered, matching the historical strict surface:
-/// nested tables (`[cluster_topology]`) carry no `deny_unknown_fields`, so a nested unknown key was
-/// already tolerated and stays that way.
+/// [`warn_unknown_env`]. Only TOP-LEVEL keys are considered: [`mistake::strange_keys`] finds those in the
+/// topology.
 fn unknown_toml_keys(present: &toml::Table) -> Vec<String> {
     let mut unknown: Vec<String> = present
         .keys()
@@ -2105,55 +2106,56 @@ impl ConfigOverlay {
 
     /// Parse a TOML document into an overlay, with the #527 config-rollback escape hatch.
     ///
-    /// STRICT (the default, `ignore_unknown = false` AND the file does not set
-    /// `ignore_unknown_config_keys = true`): behaves byte-identically to the historical strict parse
-    /// -- serde's `deny_unknown_fields` makes an unknown top-level key a hard boot failure, and an
-    /// invalid VALUE for a known key is likewise a hard failure.
+    /// STRICT (the default): a key that is not known is an error, so that nobody takes a typo for a setting. That also goes for
+    /// a key in the `cluster_topology`, and above all for a setting of the server that has ended up there: TOML gives whatever
+    /// comes after a table to that table.
     ///
     /// LENIENT (`ignore_unknown` passed in from the env/CLI bootstrap layer, OR the file itself sets
-    /// `ignore_unknown_config_keys = true`): an unknown top-level key becomes a loud `WARN` (one line
-    /// per key, NAMING it) and is skipped, while every KNOWN key still applies. This is the rollback
-    /// escape hatch: an old binary boots past a forward-incompatible key a newer binary wrote. The
-    /// hatch relaxes UNKNOWN KEYS ONLY -- a malformed TOML document or an invalid VALUE on a known key
-    /// still hard-fails, even when lenient, so leniency never masks a real misconfiguration.
+    /// `ignore_unknown_config_keys = true`): there is a WARN for each of them instead, NAMING it, and every KNOWN key still
+    /// applies. So an old binary boots past a key that a newer one wrote. The hatch relaxes UNKNOWN KEYS ONLY: a malformed TOML
+    /// document or an invalid VALUE on a known key still hard-fails, so leniency never masks a real misconfiguration.
     pub fn from_toml_str_lenient(
         s: &str,
         ignore_unknown: bool,
     ) -> Result<ConfigOverlay, ConfigError> {
-        // Strict/fast path: byte-identical to the historical parse. `deny_unknown_fields` turns an
-        // unknown key into an error and a bad value into a type error; a clean document returns here.
-        let strict_err = match toml::from_str::<ConfigOverlay>(s) {
+        let overlay = ConfigOverlay::read_toml(s, ignore_unknown)?;
+        let is_lenient = ignore_unknown || overlay.ignore_unknown_config_keys == Some(true);
+        for reason in mistake::strange_keys(s) {
+            if !is_lenient {
+                let field = "cluster_topology";
+                return Err(ConfigError::Invalid { field, reason });
+            }
+            tracing::warn!(
+                "ironcache: {reason}. It is ignored (ignore_unknown_config_keys is set)"
+            );
+        }
+        Ok(overlay)
+    }
+
+    /// [`Self::from_toml_str_lenient`], without a look at the keys in the topology.
+    fn read_toml(text: &str, ignore_unknown: bool) -> Result<ConfigOverlay, ConfigError> {
+        let mistake = |error: &toml::de::Error| ConfigError::Toml(Mistake::of(text, error));
+        let error = match toml::from_str::<ConfigOverlay>(text) {
             Ok(overlay) => return Ok(overlay),
-            Err(e) => e,
+            Err(error) => mistake(&error),
         };
-        // We only get here on a parse error. Re-parse permissively to see the raw keys actually written
-        // (this never rejects unknown keys). A genuine TOML SYNTAX error fails both parses; surface the
-        // original strict error in that case.
-        let present: toml::Table = match toml::from_str(s) {
-            Ok(t) => t,
-            Err(_) => return Err(ConfigError::from(strict_err)),
+        // Look which keys are there. If this is no TOML at all, there is nothing to see.
+        let Ok(mut present) = toml::from_str::<toml::Table>(text) else {
+            return Err(error);
         };
-        // Resolve leniency: the env/CLI bootstrap flag OR the file's OWN `ignore_unknown_config_keys`.
-        // Either one, set at any layer, makes THIS file parse lenient -- one switch for a rollback.
+        // One switch for a rollback: either the env/CLI flag or the file's OWN setting makes this parse lenient.
         let file_ignore = present
             .get("ignore_unknown_config_keys")
             .and_then(toml::Value::as_bool)
             .unwrap_or(false);
-        if !(ignore_unknown || file_ignore) {
-            // DEFAULT STRICT: hard-fail exactly as before the escape hatch existed.
-            return Err(ConfigError::from(strict_err));
-        }
         let unknown = unknown_toml_keys(&present);
-        if unknown.is_empty() {
-            // No unknown key, yet the strict parse failed: the error was a bad VALUE on a known key (or
-            // a nested error). The hatch covers unknown KEYS only, so this still hard-fails.
-            return Err(ConfigError::from(strict_err));
+        // Without an unknown key, something else is wrong.
+        if unknown.is_empty() || !(ignore_unknown || file_ignore) {
+            return Err(error);
         }
-        // Lenient: WARN each unknown key by name, then strip them and re-parse with `deny_unknown_fields`
-        // STILL in force, so an invalid value on a known key (or an unknown NESTED key) still hard-fails.
-        let mut cleaned = present;
+        // Go on without them, and with `deny_unknown_fields` STILL in force, so an invalid value on a known key is an error.
         for key in &unknown {
-            cleaned.remove(key);
+            present.remove(key);
             tracing::warn!(
                 config_key = %key,
                 "ignoring unknown config-file key '{key}' (ignore_unknown_config_keys is set); it is \
@@ -2161,9 +2163,8 @@ impl ConfigOverlay {
                  forward-compatible key written by a newer build, this is expected during a rollback"
             );
         }
-        toml::Value::Table(cleaned)
-            .try_into()
-            .map_err(ConfigError::from)
+        let known = toml::Value::Table(present).try_into();
+        known.map_err(|error| mistake(&error))
     }
 
     /// Load an overlay from the TOML file that somebody has named (`--config`). It has to exist, as in

@@ -32,15 +32,35 @@ const DEFAULT_LOG_LEVEL: &str = "info";
 /// A config error, surfaced as a clean boot failure rather than a panic.
 #[derive(Debug, thiserror::Error)]
 pub enum ConsoleConfigError {
-    /// The TOML file did not parse.
+    /// The TOML file did not parse: where, and why.
     #[error("parsing console config TOML: {0}")]
-    Toml(#[from] toml::de::Error),
+    Toml(String),
     /// The config file could not be read (a present-but-unreadable file).
     #[error("reading console config: {0}")]
     Io(String),
     /// A field held an unparseable / out-of-range value.
     #[error("invalid console config field '{field}': {reason}")]
     Invalid { field: &'static str, reason: String },
+}
+
+/// What is wrong with the file `text`. The error itself shows the whole line, and a value that has the wrong type. Either of them
+/// may be a token.
+fn mistake(text: &str, error: &toml::de::Error) -> String {
+    let start = error.span().map_or(0, |span| span.start);
+    let line = 1 + text
+        .bytes()
+        .take(start)
+        .filter(|&byte| byte == b'\n')
+        .count();
+    // As in `invalid type: integer 1234, expected a string`.
+    let what = match error.message().split_once(": ") {
+        Some((kind @ ("invalid type" | "invalid value"), rest)) => {
+            let expected = rest.rsplit_once(", expected ").map_or("", |(_, what)| what);
+            format!("{kind}, expected {expected}")
+        }
+        _ => error.message().to_owned(),
+    };
+    format!("line {line}: {what}")
 }
 
 /// The merge unit: every field optional, so a layer only overrides what it sets.
@@ -102,7 +122,7 @@ pub struct ConsoleConfigOverlay {
 impl ConsoleConfigOverlay {
     /// Parse an overlay from a TOML string.
     pub fn from_toml_str(s: &str) -> Result<Self, ConsoleConfigError> {
-        Ok(toml::from_str(s)?)
+        toml::from_str(s).map_err(|error| ConsoleConfigError::Toml(mistake(s, &error)))
     }
 
     /// Parse an overlay from the TOML file that somebody has named (`--config`). It has to exist: with a
@@ -674,6 +694,25 @@ mod tests {
     fn unknown_toml_field_is_rejected() {
         let err = ConsoleConfigOverlay::from_toml_str("bogus = 1").unwrap_err();
         assert!(matches!(err, ConsoleConfigError::Toml(_)));
+        let begin = "parsing console config TOML: line 1: unknown field `bogus`, expected one of ";
+        assert!(err.to_string().starts_with(begin), "{err}");
+    }
+
+    /// What a console says at its start is kept in a log.
+    #[test]
+    fn a_mistake_does_not_show_a_token() {
+        for (token, what) in [
+            ("s3cret\"", "missing opening quote, expected `\"`"),
+            ("\"s3cret", "invalid basic string, expected `\"`"),
+            ("53", "invalid type, expected a string"),
+        ] {
+            let text = format!("log_level = \"info\"\nread_token = {token}\n");
+            let error = ConsoleConfigOverlay::from_toml_str(&text).unwrap_err();
+            let all = format!("{error} {error:?}");
+            assert!(!all.contains("53") && !all.contains("s3cret"), "{all}");
+            let place = "parsing console config TOML: line 2: ";
+            assert_eq!(error.to_string(), format!("{place}{what}"));
+        }
     }
 
     #[test]

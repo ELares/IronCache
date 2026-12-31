@@ -881,6 +881,10 @@ port = 6379
 slots = [[10923, 16383]]
 ```
 
+The settings of the server have to stand above the first node. TOML makes whatever comes after
+`[[cluster_topology.nodes]]` a part of that node, also at the end of the file. The server does not start
+then, and says which setting it is. (Versions before 2026.1224 ignored it without a word, also a password.)
+
 `host` and `port` are what the other nodes connect to, and what every node tells its clients
 (`CLUSTER SLOTS`, `-MOVED`). So clients have to reach the nodes there, too. `bind` only says where
 a node listens, with all of its three ports (see 2.). It has to be an address of its own machine, or

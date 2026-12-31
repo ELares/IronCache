@@ -514,6 +514,11 @@ indexed below with the file that emits them. Message text is verbatim.
   folder of the socket is one that others can write to.
 
 ### Raft / cluster (`crates/ironcache/src/raft_boot.rs`)
+- `invalid config value for cluster_topology: the setting '<name>' stands below the node '<id>', so for TOML it is a part of
+  that. ...` -- the server does not start. Move the setting above the first `[[cluster_topology.nodes]]` of the file. It has had
+  no effect so far, and will have one then: with `requirepass`, the clients need the password, and a `cluster_secret` has to be
+  the same on all nodes, so they have to be stopped and started together. If this node has to run at once, start it with
+  `--ignore-unknown-config-keys`. Then it says the same as a WARN, and goes on without the setting.
 - INFO `ironcache: this node had another port the last time, so the log of its cluster gets another name` (fields `was`, `is`)
   -- nothing to do. The node goes on with everything that it knew.
 - `the port for the other nodes of the cluster: cannot listen on <address>: <reason>` -- the server does not start,
