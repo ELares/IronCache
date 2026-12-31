@@ -22,9 +22,9 @@ pub struct Meanwhile<'a> {
     pub taken: &'a dyn Fn(),
     /// This is called whenever the peer has sent something, with how many bytes that were.
     pub arrived: &'a dyn Fn(usize),
-    /// Whether the rest may still be sent. This is asked before each write. If not, nothing more is written, and the task is
-    /// woken: whoever waits for the sending has to find out what is wrong, and give it up or go on with it. (With io_uring it
-    /// is not asked, since there is only one write each time that the sending is polled.)
+    /// Whether the rest may still be sent. This is asked before each write, as long as there is a rest. If not, nothing more is
+    /// written, and the task is woken: whoever waits for the sending has to find out what is wrong, and give it up or go on
+    /// with it. (With io_uring it is not asked, since there is only one write each time that the sending is polled.)
     pub may_go_on: &'a dyn Fn() -> bool,
 }
 
@@ -137,11 +137,12 @@ mod streams {
     }
 
     /// Write all of `bytes` to a stream, at most `most` of them at once, and get them on their way. Whenever it takes no more
-    /// of them, look what the peer has sent.
+    /// of them, look what the peer has sent. `keeps_some` says whether the stream has taken something that is not gone yet.
     pub(crate) async fn write_all<S>(
         stream: &mut S,
         bytes: &[u8],
         most: usize,
+        keeps_some: impl Fn(&S) -> bool,
         meanwhile: Meanwhile<'_>,
     ) -> io::Result<()>
     where
@@ -152,7 +153,9 @@ mod streams {
         poll_fn(|cx| {
             loop {
                 let next = &left[..left.len().min(most)];
-                if !(meanwhile.may_go_on)() {
+                // The peer already has what is gone. If that is everything, nobody may give it up any more.
+                let is_gone = left.is_empty() && !keeps_some(stream);
+                if !is_gone && !(meanwhile.may_go_on)() {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -223,8 +226,10 @@ mod tests {
                 arrived: &|bytes| arrived.set(arrived.get() + bytes),
                 may_go_on: &|| true,
             };
-            let (sent, received) =
-                tokio::join!(write_all(&mut ours, &answer, usize::MAX, meanwhile), peer);
+            let (sent, received) = tokio::join!(
+                write_all(&mut ours, &answer, usize::MAX, |_| false, meanwhile),
+                peer
+            );
             sent.unwrap();
             assert!(received == answer);
 
@@ -252,7 +257,8 @@ mod tests {
                 arrived: &|_| {},
                 may_go_on: &|| true,
             };
-            let sent = write_all(&mut ours, &[b'a'; 10 * BETWEEN], usize::MAX, meanwhile).await;
+            let answer = [b'a'; 10 * BETWEEN];
+            let sent = write_all(&mut ours, &answer, usize::MAX, |_| false, meanwhile).await;
             drop(ours);
             sent
         };
@@ -300,30 +306,34 @@ mod tests {
         }
     }
 
-    /// The machine can stand still between any two parts, and then everything is different.
+    /// The machine can stand still between any two parts, and then everything is different. After the last one it does not
+    /// matter any more, unless the stream still has some of it.
     #[test]
     fn nothing_more_is_sent_as_soon_as_it_may_not_go_on() {
         const PARTS: usize = 3;
-        for allowed in 0..=PARTS + 1 {
-            let mut socket = WithRoom::default();
-            let left = Cell::new(allowed);
-            let meanwhile = Meanwhile {
-                input: &mut Vec::new(),
-                limit: 0,
-                taken: &|| {},
-                arrived: &|_| {},
-                may_go_on: &|| left.replace(left.get().saturating_sub(1)) > 0,
-            };
-            let bytes = [b'a'; PARTS * BETWEEN];
-            let mut sending = Box::pin(write_all(&mut socket, &bytes, BETWEEN, meanwhile));
-            let sent = sending
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()));
-            let is_over = allowed == PARTS + 1;
-            assert_eq!(sent.is_ready(), is_over, "{allowed}");
-            drop(sending);
-            assert_eq!(socket.writes, vec![BETWEEN; allowed.min(PARTS)]);
-            assert_eq!(socket.is_flushed, is_over);
+        for (keeps_some, looks) in [(false, PARTS), (true, PARTS + 1)] {
+            for allowed in 0..=looks {
+                let mut socket = WithRoom::default();
+                let left = Cell::new(allowed);
+                let meanwhile = Meanwhile {
+                    input: &mut Vec::new(),
+                    limit: 0,
+                    taken: &|| {},
+                    arrived: &|_| {},
+                    may_go_on: &|| left.replace(left.get().saturating_sub(1)) > 0,
+                };
+                let bytes = [b'a'; PARTS * BETWEEN];
+                let sending = write_all(&mut socket, &bytes, BETWEEN, |_| keeps_some, meanwhile);
+                let mut sending = Box::pin(sending);
+                let sent = sending
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()));
+                let is_over = allowed == looks;
+                assert_eq!(sent.is_ready(), is_over, "{allowed} of {looks}");
+                drop(sending);
+                assert_eq!(socket.writes, vec![BETWEEN; allowed.min(PARTS)]);
+                assert_eq!(socket.is_flushed, is_over);
+            }
         }
     }
 
@@ -340,7 +350,7 @@ mod tests {
         };
         let mut socket = WithRoom::default();
         let bytes = [b'a'; 2 * BETWEEN];
-        let sent = write_all(&mut socket, &bytes, BETWEEN, meanwhile).await;
+        let sent = write_all(&mut socket, &bytes, BETWEEN, |_| true, meanwhile).await;
         sent.unwrap();
         assert_eq!((socket.writes, looks.get()), (vec![BETWEEN; 2], 6));
     }
