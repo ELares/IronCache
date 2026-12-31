@@ -83,3 +83,17 @@ the threads that allocate and free. The option must not be set: jemalloc then
 stops half way through its own start, and from then on all threads share one
 arena, and take a lock for every allocation. The option is part of the server's
 `malloc_conf` for the other systems, and no Cargo feature switches it on.
+
+## Amendment (#41, 2026-12-30): large blocks are kept as well
+
+jemalloc returns a free block at once if it has `oversize_threshold` bytes or
+more, 8 MB by default. A command that reads or writes a value of 7 MB or more
+needs such a block, so each one paid for new pages, and that took longer than the
+rest of the command. The server's `malloc_conf` now says 32 MB. A block below that
+waits for the next command, and goes back during `dirty_decay_ms`, like all others.
+
+The price is more RSS for a few seconds after such a value was used. On Linux, with
+four shards and 16 values of 24 MB, it was 595 MB at most instead of 403, and after
+six seconds what it had been before. This does not count against `maxmemory`, which
+is about live allocations. Without any limit, 16 values of 100 MB took up to 2,239
+MB instead of 1,643, so there is still one.

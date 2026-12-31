@@ -239,7 +239,7 @@ The default is therefore OFF (opt-in). Two knobs control it, both defaulting off
 - Runtime (no rebuild, works on ANY shipped binary): jemalloc's own environment
   override `_RJEM_MALLOC_CONF=thp:always` (or `thp:never` to force it off). jemalloc
   layers this on top of the compiled `malloc_conf`, overriding only the `thp` key, so
-  the ADR-0006 `background_thread`/`dirty_decay_ms` defaults are preserved.
+  the other defaults of ADR-0006 stay as they are.
 
 Verify it is live on Linux with `grep -c AnonHugePages /proc/<pid>/smaps` (a nonzero
 huge-page total on the process maps) or by reading jemalloc's `opt.thp` mallctl (it

@@ -345,9 +345,11 @@ these three:
 - `BITCOUNT`, `BITPOS`, `BITFIELD_RO` and a `BITFIELD` that only reads do not copy the string any more,
   and neither does `BITOP` if all keys are on one shard. The first two and `BITOP` go many bytes at a
   time: with 8 MB, `BITCOUNT` took 1.4 ms and now takes 0.2, `BITPOS` took 7.3 and now takes 0.3, and
-  `BITOP AND` of two strings took 17 and now takes 1.8.
+  `BITOP AND` of two strings took 17 and now takes 0.8.
 - `SETBIT`, `BITFIELD`, `SETRANGE`, `APPEND` and `PFADD` change the string where it is. They made two or
   three copies of it, and one bit of a string of 8 MB took 2.1 ms and now takes 0.06.
+- A value of 8 MB is sent in 2 ms instead of 3, and stored in 3.2 instead of 5.8. For this the server
+  keeps the memory of a value from 7 to 28 MB for some seconds, so that the next one can have it.
 - `RENAME` and `MOVE` take the value along instead of copying it (between two shards it is still
   copied).
 - The checksum of `DUMP` and `RESTORE` goes eight bytes at a time and no longer bit by bit: for 10 MB

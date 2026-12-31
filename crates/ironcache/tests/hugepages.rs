@@ -34,7 +34,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[allow(non_upper_case_globals)]
 #[unsafe(export_name = "_rjem_malloc_conf")]
 pub static malloc_conf: Option<&'static libc::c_char> = Some(unsafe {
-    &*c"background_thread:true,dirty_decay_ms:5000,thp:always,metadata_thp:auto"
+    &*c"background_thread:true,dirty_decay_ms:5000,oversize_threshold:33554432,thp:always,metadata_thp:auto"
         .as_ptr()
         .cast::<libc::c_char>()
 });
