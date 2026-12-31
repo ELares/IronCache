@@ -1512,6 +1512,32 @@ mod tests {
         assert_eq!(s.type_of(0, b"hll", NOW), Some(DataType::String));
     }
 
+    /// Redis keeps the count in the string as well. Somebody may have brought such a string here, and take it
+    /// back later. So whoever adds something has to say that this count is out of date.
+    #[test]
+    fn pfadd_takes_back_the_count_that_redis_has_kept() {
+        for is_dense in [false, true] {
+            let mut s = test_store();
+            cmd_pfadd(&mut s, 0, NOW, &req(&[b"PFADD", b"hll", b"a"]));
+            if is_dense {
+                cmd_pfdebug(&mut s, 0, NOW, &req(&[b"PFDEBUG", b"TODENSE", b"hll"]));
+            }
+            let mut object = get_bytes(&mut s, b"hll").unwrap();
+            assert_eq!(object.len() == HLL_DENSE_SIZE, is_dense);
+            object[8..16].copy_from_slice(&1_u64.to_le_bytes());
+            let value = NewValue::Bytes(&object);
+            s.upsert(0, b"hll", value, ExpireWrite::Clear, NOW);
+
+            // This one is in it already, so the count is still right.
+            let reply = cmd_pfadd(&mut s, 0, NOW, &req(&[b"PFADD", b"hll", b"a"]));
+            assert_eq!(int(&reply), 0);
+            assert_eq!(get_bytes(&mut s, b"hll").unwrap(), object);
+            let reply = cmd_pfadd(&mut s, 0, NOW, &req(&[b"PFADD", b"hll", b"b"]));
+            assert_eq!(int(&reply), 1);
+            assert_eq!(get_bytes(&mut s, b"hll").unwrap()[15] & 0x80, 0x80);
+        }
+    }
+
     // ---- Determinism: same elements -> identical stored bytes. ----
 
     #[test]

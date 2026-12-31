@@ -217,7 +217,7 @@ fn expire_to_the_same_deadline_is_dirty() {
 fn lazily_expired_watched_key_dirties_via_version_bump() {
     // A watched LIVE key that lazily expires between WATCH and EXEC reads dirty, and the
     // dirty signal is carried by the VERSION bump (not only the present/absent flip): the
-    // expire_if_due removal now funnels through remove_object, which fires touch_watch.
+    // removal funnels through remove_object, which fires touch_watch.
     // Prove it via the version: after the reap the slot version has advanced past the
     // snapshot, so even if the present/absent comparison agreed, the version alone catches
     // it. We assert the version moved by reading the live slot version through a SECOND
@@ -350,6 +350,17 @@ fn already_absent_at_watch_stays_clean() {
     // A write to an unrelated key still leaves it clean.
     s.upsert(0, b"other", NewValue::Bytes(b"x"), ExpireWrite::Clear, NOW);
     assert!(!s.watch_is_dirty(&e, NOW));
+}
+
+/// Its time was up before anybody watched it. So for them it was never there, and it is no change if it goes.
+#[test]
+fn a_key_whose_time_was_up_already_at_watch_stays_clean() {
+    let mut s = store();
+    let deadline = ExpireWrite::Set(UnixMillis(2_000));
+    s.upsert(0, b"k", NewValue::Bytes(b"v"), deadline, NOW);
+    let e = s.watch_snapshot(0, b"k", UnixMillis(2_001));
+    assert!(!e.present_at_watch);
+    assert!(!s.watch_is_dirty(&e, UnixMillis(2_001)));
 }
 
 #[test]

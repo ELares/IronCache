@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Removing keys whose deadline has passed (EXPIRATION.md).
 //!
-//! That no client sees such a key is up to [`ShardStore::expire_if_due`], which every access goes
+//! That no client sees such a key is up to [`ShardStore::find_alive`], which every access goes
 //! through. This module frees the memory of the keys that nobody asks for. It goes by a timing
 //! wheel. Whatever gives a key a deadline (a command, a snapshot, a primary, another node), it goes
 //! through one of two functions, [`ShardStore::put_object`] and [`ShardStore::set_entry_expire`],
@@ -16,7 +16,7 @@
 
 use crate::hash::TableHash;
 use crate::kvobj::Entry;
-use crate::{HashTable, Removal, ShardStore};
+use crate::{HashTable, Place, Removal, ShardStore};
 use ironcache_config::{EventClass, notify};
 use ironcache_expiry::{Timer, TimingWheel};
 use ironcache_storage::{AccountingHook, ActiveExpiry, EvictionHook, MAX_TABLES, UnixMillis};
@@ -163,11 +163,14 @@ impl Keyspaces {
     }
 }
 
-/// The database and the table that `timer` is for.
-fn place(timer: Timer, keyspaces: &Keyspaces, slots: usize) -> (usize, usize) {
+/// Where the key is that `timer` is for.
+fn place(timer: Timer, keyspaces: &Keyspaces, slots: usize) -> Place {
     let table = (timer.tag >> NUMBER_BITS) as usize;
-    let db = keyspaces.db_of((table / slots) as u32);
-    (db as usize, table % slots)
+    Place {
+        db: keyspaces.db_of((table / slots) as u32) as usize,
+        table: table % slots,
+        hash: timer.hash,
+    }
 }
 
 /// Whether `entry` is the object that `timer` was started for, and has had no other one since.
@@ -184,9 +187,9 @@ fn deadline_of(
     slots: usize,
     hasher: &TableHash,
 ) -> Option<UnixMillis> {
-    let (db_idx, slot) = place(timer, keyspaces, slots);
-    let table = dbs.get(db_idx)?.get(slot)?;
-    let entry = table.find(timer.hash, |entry| is_for(timer, entry, hasher))?;
+    let place = place(timer, keyspaces, slots);
+    let table = dbs.get(place.db)?.get(place.table)?;
+    let entry = table.find(place.hash, |entry| is_for(timer, entry, hasher))?;
     entry.expire_at()
 }
 
@@ -225,19 +228,14 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
-    /// Start a timer for the new deadline of the key with this `hash` in the table `slot`. The
-    /// object must have its `number` ([`Entry::set_timer`]) already.
+    /// Start a timer for the new deadline of the key at this place. The object must have its `number`
+    /// ([`Entry::set_timer`]) already.
     #[inline]
-    pub(crate) fn start_timer(
-        &mut self,
-        (db_idx, slot): (usize, usize),
-        hash: u64,
-        number: u8,
-        deadline: UnixMillis,
-    ) {
-        let keyspace = self.timers.keyspaces.of_db(db_idx as u32) as usize;
-        let table = keyspace * self.slots + slot;
+    pub(crate) fn start_timer(&mut self, place: Place, number: u8, deadline: UnixMillis) {
+        let keyspace = self.timers.keyspaces.of_db(place.db as u32) as usize;
+        let table = keyspace * self.slots + place.table;
         debug_assert!(table < MAX_TABLES);
+        let hash = place.hash;
         let tag = (table as u32) << NUMBER_BITS | u32::from(number);
         self.timers.wheel.register(deadline, Timer { hash, tag });
         self.trim_timers(LOOKS);
@@ -259,14 +257,14 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             let place = place(timer, keyspaces, slots);
             let hasher = self.hasher.clone();
             let is_it = |entry: &Entry| is_for(timer, entry, &hasher);
-            if let Some(entry) = self.remove_entry(place, timer.hash, is_it, Removal::Due) {
+            if let Some(entry) = self.remove_entry(place, is_it, Removal::Due) {
                 // Its primary has counted it, and told those who want to hear of it.
                 if self.passive {
                     continue;
                 }
                 removed += 1;
                 // Costs one flag test unless keyspace notifications are on (PROD-8).
-                notify::record(EventClass::Expired, "expired", entry.key(), place.0 as u32);
+                notify::record(EventClass::Expired, "expired", entry.key(), place.db as u32);
             }
         }
         self.count_timers();
@@ -289,8 +287,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     pub fn all_deadlines_have_timers(&self) -> bool {
         let mut found: Vec<*const u8> = Vec::new();
         for timer in self.timers.wheel.iter() {
-            let (db_idx, slot) = place(timer, &self.timers.keyspaces, self.slots);
-            let table = self.dbs.get(db_idx).and_then(|db| db.get(slot));
+            let place = place(timer, &self.timers.keyspaces, self.slots);
+            let table = self.dbs.get(place.db).and_then(|db| db.get(place.table));
             let is_it = |entry: &Entry| is_for(timer, entry, &self.hasher);
             found.extend(
                 table

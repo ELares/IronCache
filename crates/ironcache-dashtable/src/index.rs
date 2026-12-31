@@ -7,7 +7,8 @@
 //! the embedded key). This module is the Dash-shaped equivalent with the SAME API SHAPE, so
 //! the store can swap index types behind a `dashtable` feature flag with cfg'd IMPORTS (the
 //! table type alias plus one for the [`Entry`] enum) and otherwise byte-identical call
-//! sites (`find`/`find_mut`/`entry`/`find_entry`/`iter`/`len`/`reserve`/`Clone`/`Debug`),
+//! sites (`find`/`find_mut`/`find_bucket_index`/`get_bucket`/`get_bucket_mut`/`entry`/
+//! `find_entry`/`iter`/`len`/`reserve`/`Clone`/`Debug`),
 //! per the Stage 3 plan (DASHTABLE.md "Implementation plan"). PR-2 (#653) wired exactly
 //! that seam, and the #285 stage-4 flip made this index THE DEFAULT (hashbrown remains
 //! behind the store's `hashbrown-index` fallback feature).
@@ -113,6 +114,15 @@ enum Loc {
     Inline(usize),
     /// Index into the overflow `Vec` (present only after a force-place).
     Overflow(usize),
+}
+
+/// Where a record is in its table ([`DashIndex::find_bucket_index`]). This is good until something is
+/// put into the table or taken out of it, and the same record of a clone is at the same place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bucket {
+    segment: u32,
+    /// An inline slot, or from [`SEGMENT_CAP`] on a place in the overflow spill.
+    slot: u32,
 }
 
 /// One segment: the extendible-hashing LOCAL depth, the initialized-prefix length, the
@@ -225,12 +235,12 @@ impl<T> Segment<T> {
     }
 
     /// A shared borrow of the record at `loc`. `loc` must have come from THIS segment's
-    /// [`Self::locate`]/[`Self::push`] with no intervening mutation (the callers hold the
-    /// table's borrow, so the type system enforces that).
+    /// [`Self::locate`]/[`Self::push`]/[`Self::numbered`] with no intervening mutation (the
+    /// callers hold the table's borrow, so the type system enforces that).
     fn get(&self, loc: Loc) -> &T {
         match loc {
             // SAFETY: a `Loc::Inline` is only ever constructed with `i < len` (locate /
-            // push), and no mutation intervened, so the slot is initialized.
+            // push / numbered), and no mutation intervened, so the slot is initialized.
             Loc::Inline(i) => unsafe { self.items[i].assume_init_ref() },
             Loc::Overflow(i) => &self.overflow.as_ref().expect("overflow loc implies spill")[i].1,
         }
@@ -245,6 +255,16 @@ impl<T> Segment<T> {
                 &mut self.overflow.as_mut().expect("overflow loc implies spill")[i].1
             }
         }
+    }
+
+    /// The location with this number ([`Bucket::slot`]), if there is a record at it.
+    fn numbered(&self, slot: usize) -> Option<Loc> {
+        if slot < usize::from(self.len) {
+            return Some(Loc::Inline(slot));
+        }
+        let spill = self.overflow.as_ref()?;
+        let place = slot.checked_sub(SEGMENT_CAP)?;
+        (place < spill.len()).then_some(Loc::Overflow(place))
     }
 
     /// Place a record, returning where it landed: the next inline slot, or the overflow
@@ -566,6 +586,40 @@ impl<T> DashIndex<T> {
         let seg = &mut self.segments[si];
         let loc = seg.locate(fingerprint(hash), eq)?;
         Some(seg.get_mut(loc))
+    }
+
+    /// Where the record for `hash` is whose object satisfies `eq`: for whoever wants to come back to it
+    /// ([`Self::get_bucket`]) without another search.
+    ///
+    /// Mirrors `hashbrown::HashTable::find_bucket_index`.
+    #[must_use]
+    pub fn find_bucket_index(&self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<Bucket> {
+        let segment = self.route(hash)?;
+        let slot = match self.segments[segment].locate(fingerprint(hash), eq)? {
+            Loc::Inline(slot) => slot,
+            Loc::Overflow(place) => SEGMENT_CAP + place,
+        };
+        Some(Bucket {
+            segment: u32::try_from(segment).ok()?,
+            slot: u32::try_from(slot).ok()?,
+        })
+    }
+
+    /// The record at this place, or `None` if there is none. If the table has changed since, it can be
+    /// another one.
+    #[must_use]
+    pub fn get_bucket(&self, at: Bucket) -> Option<&T> {
+        let segment = self.segments.get(at.segment as usize)?;
+        let loc = segment.numbered(at.slot as usize)?;
+        Some(segment.get(loc))
+    }
+
+    /// [`Self::get_bucket`] for changing the record, but not its hash.
+    #[must_use]
+    pub fn get_bucket_mut(&mut self, at: Bucket) -> Option<&mut T> {
+        let segment = self.segments.get_mut(at.segment as usize)?;
+        let loc = segment.numbered(at.slot as usize)?;
+        Some(segment.get_mut(loc))
     }
 
     /// The upsert funnel, mirroring `hashbrown::HashTable::entry`: returns
@@ -1015,7 +1069,7 @@ pub struct Absent;
 
 #[cfg(test)]
 mod tests {
-    use super::{DashIndex, Entry, PLACE_BITS, SEGMENT_CAP, Segment};
+    use super::{Bucket, DashIndex, Entry, PLACE_BITS, SEGMENT_CAP, Segment};
 
     /// The test record: key-in-object, like the store's `Entry` (key + payload in one
     /// object; the table stores only the object).
@@ -1072,6 +1126,9 @@ mod tests {
             let first_bits = |hash: u64| hash.checked_shr(64 - local).unwrap_or(0);
             for record in segment.iter() {
                 assert_eq!(first_bits(hash(record.key)), u64::from(segment.prefix));
+                let at = t.find_bucket_index(hash(record.key), |other| other.key == record.key);
+                let there = t.get_bucket(at.expect("it is there"));
+                assert!(there.is_some_and(|there| std::ptr::eq(there, record)));
             }
             let first = (segment.prefix as usize) << (depth - local);
             let own = &t.directory[first..first + (1 << (depth - local))];
@@ -1125,6 +1182,53 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(get(&t, 1), None);
         assert_eq!(get(&t, 2), Some(21));
+    }
+
+    #[test]
+    fn a_record_can_be_reached_again_without_a_search() {
+        // The second kind of hash is the same for all of them: most of the records are in the spill then.
+        for hash in [hash_of, |_| 0xDEAD_BEEF] {
+            let mut t: DashIndex<Rec> = DashIndex::new();
+            let place_of = |t: &DashIndex<Rec>, key: u64| {
+                t.find_bucket_index(hash(key), |record| record.key == key)
+            };
+            assert_eq!(place_of(&t, 0), None);
+            let keys = 0..3 * SEGMENT_CAP as u64;
+            for key in keys.clone() {
+                if let Entry::Vacant(e) = t.entry(hash(key), |_| false, |r| hash(r.key)) {
+                    e.insert(Rec { key, val: 0 });
+                }
+            }
+            let places: Vec<Bucket> = keys.clone().filter_map(|key| place_of(&t, key)).collect();
+            assert_eq!(place_of(&t, keys.end), None);
+
+            // In a clone, everything is at the same place.
+            let copy = t.clone();
+            for (key, &place) in keys.clone().zip(&places) {
+                t.get_bucket_mut(place).expect("it is there").val = key + 1;
+                let value = |t: &DashIndex<Rec>| t.get_bucket(place).map(|r| (r.key, r.val));
+                assert_eq!(
+                    (value(&t), value(&copy)),
+                    (Some((key, key + 1)), Some((key, 0)))
+                );
+            }
+
+            // Whatever becomes of the table, at a place there is one of its records or nothing.
+            for key in keys.rev() {
+                let removed = t
+                    .find_entry(hash(key), |r| r.key == key)
+                    .map(|e| e.remove().0);
+                assert!(removed.is_ok_and(|record| record.val == key + 1));
+                for &place in &places {
+                    assert!(t.get_bucket(place).is_none_or(|record| record.key < key));
+                    assert!(
+                        t.get_bucket_mut(place)
+                            .is_none_or(|record| record.key < key)
+                    );
+                }
+            }
+            assert!(places.iter().all(|&place| t.get_bucket(place).is_none()));
+        }
     }
 
     #[test]
