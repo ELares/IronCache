@@ -30,7 +30,7 @@
 
 use crate::error::ErrorReply;
 use crate::value::{ProtoVersion, Value};
-use bytes::BufMut;
+use bytes::{Buf, BufMut};
 
 /// Encode `value` into `out` for protocol version `proto`.
 // One arm per RESP type, each with its RESP2/RESP3 degradation inline; splitting
@@ -46,25 +46,15 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
         }
         Value::Error(e) => encode_error_line(out, e),
         Value::Integer(n) => {
-            out.put_u8(b':');
-            put_i64(out, *n);
-            crlf(out);
+            put_line(out, b':', *n);
         }
         Value::BulkString(opt) => match opt {
-            Some(data) => {
-                out.put_u8(b'$');
-                put_i64(out, data.len() as i64);
-                crlf(out);
-                out.put_slice(data);
-                crlf(out);
-            }
+            Some(data) => encode_bulk_ref(out, data),
             None => null_bulk(out, proto),
         },
         Value::Array(opt) => match opt {
             Some(items) => {
-                out.put_u8(b'*');
-                put_i64(out, items.len() as i64);
-                crlf(out);
+                put_line(out, b'*', items.len() as i64);
                 for item in items {
                     encode(out, item, proto);
                 }
@@ -107,9 +97,7 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
             ProtoVersion::Resp3 => {
                 let line = e.line(); // "-TOKEN msg"
                 let body = &line[1..]; // drop the leading '-'
-                out.put_u8(b'!');
-                put_i64(out, body.len() as i64);
-                crlf(out);
+                put_line(out, b'!', body.len() as i64);
                 out.put_slice(body.as_bytes());
                 crlf(out);
             }
@@ -119,9 +107,7 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
             ProtoVersion::Resp3 => {
                 // =<len>\r\n<fmt>:<data>\r\n  where len counts "fmt:" + data.
                 let total = 4 + data.len();
-                out.put_u8(b'=');
-                put_i64(out, total as i64);
-                crlf(out);
+                put_line(out, b'=', total as i64);
                 out.put_slice(format);
                 out.put_u8(b':');
                 out.put_slice(data);
@@ -133,18 +119,14 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
         },
         Value::Map(pairs) => match proto {
             ProtoVersion::Resp3 => {
-                out.put_u8(b'%');
-                put_i64(out, pairs.len() as i64);
-                crlf(out);
+                put_line(out, b'%', pairs.len() as i64);
                 for (k, v) in pairs {
                     encode(out, k, proto);
                     encode(out, v, proto);
                 }
             }
             ProtoVersion::Resp2 => {
-                out.put_u8(b'*');
-                put_i64(out, (pairs.len() * 2) as i64);
-                crlf(out);
+                put_line(out, b'*', (pairs.len() * 2) as i64);
                 for (k, v) in pairs {
                     encode(out, k, proto);
                     encode(out, v, proto);
@@ -155,9 +137,7 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
             ProtoVersion::Resp3 => {
                 // NESTED: an array of n 2-element arrays (one [first, second] sub-array
                 // per pair). This is the RESP3 WITHVALUES/WITHSCORES nesting.
-                out.put_u8(b'*');
-                put_i64(out, pairs.len() as i64);
-                crlf(out);
+                put_line(out, b'*', pairs.len() as i64);
                 for (a, b) in pairs {
                     out.put_slice(b"*2\r\n");
                     encode(out, a, proto);
@@ -166,9 +146,7 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
             }
             ProtoVersion::Resp2 => {
                 // FLAT: a single array of the 2n elements in order (first, second, ...).
-                out.put_u8(b'*');
-                put_i64(out, (pairs.len() * 2) as i64);
-                crlf(out);
+                put_line(out, b'*', (pairs.len() * 2) as i64);
                 for (a, b) in pairs {
                     encode(out, a, proto);
                     encode(out, b, proto);
@@ -181,9 +159,7 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
             } else {
                 b'*'
             };
-            out.put_u8(marker);
-            put_i64(out, items.len() as i64);
-            crlf(out);
+            put_line(out, marker, items.len() as i64);
             for item in items {
                 encode(out, item, proto);
             }
@@ -211,9 +187,19 @@ pub fn encode(out: &mut impl BufMut, value: &Value, proto: ProtoVersion) {
 /// NULL bulk differs by proto, and a present value is never null), so it needs no `proto` argument.
 pub fn encode_bulk_ref(out: &mut impl BufMut, data: &[u8]) {
     encode_bulk_len_prefix(out, data.len());
-    out.put_slice(data);
-    crlf(out);
+    if data.len() < LONG {
+        out.put_slice(data);
+        crlf(out);
+    } else {
+        // This makes room for both at once. If it made room for `data` alone, the end of the line would mostly not
+        // fit any more. Then the buffer gets twice as large, and everything in it is copied once more.
+        out.put(data.chain(&b"\r\n"[..]));
+    }
 }
+
+/// How long a string is at least that is written together with the end of its line ([`encode_bulk_ref`]). For a
+/// shorter one it is quicker to write them one after the other.
+const LONG: usize = 1024;
 
 /// Emit ONLY the RESP bulk-string HEADER `$<len>\r\n` for a present value of `len` bytes -- the
 /// payload and its trailing CRLF are NOT written. This is the #515 ZERO-COPY GET framer: for a large
@@ -223,9 +209,7 @@ pub fn encode_bulk_ref(out: &mut impl BufMut, data: &[u8]) {
 /// reproduce EXACTLY the [`encode_bulk_ref`] framing (which now shares this fn), so the wire reply is
 /// byte-identical to the copy path -- only the value's copy into `out` is elided.
 pub fn encode_bulk_len_prefix(out: &mut impl BufMut, len: usize) {
-    out.put_u8(b'$');
-    put_i64(out, len as i64);
-    crlf(out);
+    put_line(out, b'$', len as i64);
 }
 
 /// Write a push of these words. That is what [`encode`] makes of a [`Value::Push`] of bulk strings.
@@ -246,9 +230,7 @@ pub const fn push_marker(proto: ProtoVersion) -> u8 {
 }
 
 fn push_prefix(out: &mut impl BufMut, len: usize, proto: ProtoVersion) {
-    out.put_u8(push_marker(proto));
-    put_i64(out, len as i64);
-    crlf(out);
+    put_line(out, push_marker(proto), len as i64);
 }
 
 /// Convenience: encode into a fresh `Vec<u8>` and return it. `Vec<u8>` is a
@@ -283,10 +265,28 @@ fn crlf(out: &mut impl BufMut) {
     out.put_slice(b"\r\n");
 }
 
-fn put_i64(out: &mut impl BufMut, n: i64) {
-    let mut buf = itoa_buf();
-    let s = i64_to_str(n, &mut buf);
-    out.put_slice(s);
+/// Write a line that has a number after this byte. That is a whole integer, and the first line of whatever has a length.
+fn put_line(out: &mut impl BufMut, marker: u8, n: i64) {
+    // It is made from its end, and written in one go. The longest number is `i64::MIN`, with 20 characters.
+    let mut line = [0; 1 + 20 + 2];
+    let mut begin = line.len() - 2;
+    line[begin..].copy_from_slice(b"\r\n");
+    let mut rest = n.unsigned_abs();
+    loop {
+        begin -= 1;
+        line[begin] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if n < 0 {
+        begin -= 1;
+        line[begin] = b'-';
+    }
+    begin -= 1;
+    line[begin] = marker;
+    out.put_slice(&line[begin..]);
 }
 
 /// Replace any CR or LF in a simple-string/error line with a space, so embedded
@@ -503,40 +503,6 @@ pub fn format_human_double(d: f64) -> String {
     if s == "-0" { "0".to_owned() } else { s }
 }
 
-// Minimal integer formatting without pulling the itoa crate (keeps the dep set
-// small for a freeze-point crate). 20 bytes holds any i64 plus sign.
-fn itoa_buf() -> [u8; 20] {
-    [0u8; 20]
-}
-
-fn i64_to_str(n: i64, buf: &mut [u8; 20]) -> &[u8] {
-    if n == 0 {
-        buf[0] = b'0';
-        return &buf[..1];
-    }
-    let neg = n < 0;
-    // Work in u64 to handle i64::MIN without overflow.
-    let mut v: u64 = if neg {
-        (n as i128).unsigned_abs() as u64
-    } else {
-        n as u64
-    };
-    let mut i = buf.len();
-    while v > 0 {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    if neg {
-        i -= 1;
-        buf[i] = b'-';
-    }
-    // Shift to the front so we can return a contiguous slice from index 0.
-    let len = buf.len() - i;
-    buf.copy_within(i.., 0);
-    &buf[..len]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,33 +552,55 @@ mod tests {
         }
     }
 
+    /// The same bytes come out of a borrowed string and of a value, under both protocols, however long the string is.
     #[test]
-    fn bulk_ref_matches_bulk_string_bytes() {
-        // #511: `encode_bulk_ref` frames a borrowed slice IDENTICALLY to encoding a
-        // `Value::BulkString(Some(..))` of the same bytes -- for empty, 1-byte, large, and
-        // binary/NUL payloads. This is the guarantee the by-ref home GET fast path relies on to
-        // stay byte-identical to the copying `cmd_get` path.
-        let cases: &[&[u8]] = &[
-            b"",
-            b"x",
-            b"hello world",
-            &[0u8, 1, 2, 255, b'\r', b'\n', 0, b'a'],
-            &[b'z'; 8192],
+    fn a_string_is_written_with_its_length() {
+        let mut strings = vec![
+            vec![],
+            b"x".to_vec(),
+            vec![0, 1, 2, 255, b'\r', b'\n', 0, b'a'],
         ];
-        for &data in cases {
-            let mut by_ref = Vec::new();
-            encode_bulk_ref(&mut by_ref, data);
-            let via_value = enc(
-                &Value::BulkString(Some(Bytes::copy_from_slice(data))),
-                ProtoVersion::Resp2,
+        for length in [LONG - 1, LONG, LONG + 1, 100_000] {
+            strings.push((0..length).map(|n| (n % 251) as u8).collect());
+        }
+        for string in strings {
+            let line = format!("${}\r\n", string.len());
+            let expected = [line.as_bytes(), &string, b"\r\n"].concat();
+            let mut out = b"before".to_vec();
+            encode_bulk_ref(&mut out, &string);
+            assert!(out == [b"before", &expected[..]].concat(), "{line}");
+            let value = Value::BulkString(Some(string.into()));
+            for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+                assert!(enc(&value, proto) == expected, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_string_takes_its_room_once() {
+        for length in [LONG, 4000, 65_536, 1 << 20] {
+            let mut out = Vec::new();
+            encode_bulk_ref(&mut out, &vec![b'x'; length]);
+            assert!(
+                out.capacity() < out.len() + LONG,
+                "{} for {length}",
+                out.capacity()
             );
-            assert_eq!(by_ref, via_value, "mismatch for {data:?}");
-            // RESP3 too: a PRESENT bulk string is proto-independent.
-            let via_value3 = enc(
-                &Value::BulkString(Some(Bytes::copy_from_slice(data))),
-                ProtoVersion::Resp3,
-            );
-            assert_eq!(by_ref, via_value3, "resp3 mismatch for {data:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_are_written_as_everybody_writes_them() {
+        let mut numbers = vec![0, 7, i64::MAX, i64::MIN, i64::MIN + 1];
+        for power in 0..19 {
+            let one = 10_i64.pow(power);
+            numbers.extend([one - 1, one, one + 1, 3 * one / 2]);
+        }
+        for n in numbers.iter().flat_map(|n| [*n, n.wrapping_neg()]) {
+            let line = format!(":{n}\r\n");
+            for proto in [ProtoVersion::Resp2, ProtoVersion::Resp3] {
+                assert_eq!(enc(&Value::Integer(n), proto), line.as_bytes());
+            }
         }
     }
 

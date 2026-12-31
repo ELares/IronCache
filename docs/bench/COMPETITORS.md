@@ -34,6 +34,7 @@ defaults that affect resident memory and therefore any bytes-per-key comparison:
 | `background_thread` | `false` (off) at the bundled-library level | Redis/Valkey ENABLE the async purge thread at runtime via `CONFIG SET jemalloc-bg-thread yes` (or `MALLOC_CONF=background_thread:true`). IronCache sets `background_thread:true` at boot via `malloc_conf` (ADR-0006). |
 | `dirty_decay_ms` | `10000` (10s) | IronCache lowers this to `5000` (sub-10s) at boot per ADR-0006 so dirty pages return to the OS faster under eviction churn. A like-for-like comparison should note the decay difference. |
 | `muzzy_decay_ms` | `0` | Upstream jemalloc bundled value; no Valkey-specific override was found. |
+| `oversize_threshold` | `8388608` (8 MB) | A free block of this size or more goes back to the OS at once. IronCache raises this to 32 MB at boot (ADR-0006), which is quicker for values of 7 MB and more, and takes more resident memory for some seconds after their use. |
 
 Note: the decay numbers above are the UPSTREAM jemalloc bundled defaults, not a
 Valkey-specific tune; no source was found showing Valkey overrides the decay values.

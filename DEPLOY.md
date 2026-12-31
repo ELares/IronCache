@@ -270,6 +270,11 @@ keys instead of being ended. The rest is for buffers, for what the allocator hol
 on to, and for a save while clients write. (A live upgrade needs the memory for the
 data twice, [docs/UPGRADE.md](docs/UPGRADE.md).)
 
+If there are values of more than 7 MB, each shard needs room for a few of them on top:
+the allocator keeps the memory of a value of up to 28 MB for some seconds, so that the
+next one is quicker. With `_RJEM_MALLOC_CONF=oversize_threshold:8388608` in the
+environment of the server it gives back what is larger than 7 MB at once.
+
 **File descriptors.** At boot the server budgets `RLIMIT_NOFILE` against
 `maxclients` (`fd_budget.rs`). It keeps 64 for itself and 8 for each shard, RAISES
 the soft limit toward the hard limit to fit `maxclients` on top of that, and

@@ -48,6 +48,12 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // allocation of every thread takes the lock of that start, and all threads share one arena. With 8
 // shards, loading 2 million keys took 5.3 s instead of 0.2 s.
 //
+// LARGE BLOCKS. A free block of `oversize_threshold` or more goes back to the system at once, and
+// the default is 8 MB. A command that reads or writes such a value needs a new block each time, and
+// the system has to make all its pages anew, which takes longer than the rest of the command. With
+// 32 MB such a block waits for the next one, like all smaller ones. There is still a limit, so that
+// a few huge values do not fill a small machine.
+//
 // TRANSPARENT HUGE PAGES (#512). On Linux, the default-off `hugepages` Cargo
 // feature appends `thp:always,metadata_thp:auto`, so jemalloc backs its extents
 // (the per-shard hashbrown store tables AND the value blobs, all of which flow
@@ -72,8 +78,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // `hugepages` feature (flips the compiled default). The RUNTIME knob, which works on
 // ANY shipped binary with no rebuild, is jemalloc's own env override
 // `_RJEM_MALLOC_CONF=thp:always` (or `thp:never`): jemalloc layers it on top of this
-// static string, overriding only the `thp` key, so `background_thread`/`dirty_decay_ms`
-// stay put.
+// static string, overriding only the `thp` key, so the others stay as they are.
 //
 // tikv-jemalloc-sys builds jemalloc with the `_rjem_` prefix on our targets
 // (musl/macos; macOS forces prefixing), so the symbol downstream is
@@ -83,8 +88,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // The Linux + `hugepages` string: background purge + decay, PLUS THP on the
 // jemalloc extents and metadata (the #512 huge-page path).
 #[cfg(all(not(target_env = "msvc"), target_os = "linux", feature = "hugepages"))]
-const MALLOC_CONF_CSTR: &core::ffi::CStr =
-    c"background_thread:true,dirty_decay_ms:5000,thp:always,metadata_thp:auto";
+const MALLOC_CONF_CSTR: &core::ffi::CStr = c"background_thread:true,dirty_decay_ms:5000,oversize_threshold:33554432,thp:always,metadata_thp:auto";
 
 // Every other non-MSVC target/feature combination: the THP-free default. Emitting no
 // `thp:` token keeps non-Linux jemalloc (which has no THP support compiled in)
@@ -94,11 +98,12 @@ const MALLOC_CONF_CSTR: &core::ffi::CStr =
     not(target_vendor = "apple"),
     not(all(target_os = "linux", feature = "hugepages"))
 ))]
-const MALLOC_CONF_CSTR: &core::ffi::CStr = c"background_thread:true,dirty_decay_ms:5000";
+const MALLOC_CONF_CSTR: &core::ffi::CStr =
+    c"background_thread:true,dirty_decay_ms:5000,oversize_threshold:33554432";
 
 // On a Mac, without the background threads.
 #[cfg(target_vendor = "apple")]
-const MALLOC_CONF_CSTR: &core::ffi::CStr = c"dirty_decay_ms:5000";
+const MALLOC_CONF_CSTR: &core::ffi::CStr = c"dirty_decay_ms:5000,oversize_threshold:33554432";
 
 #[cfg(not(target_env = "msvc"))]
 #[allow(non_upper_case_globals)]
@@ -1066,6 +1071,24 @@ mod tests {
         assert!(arenas > 1 || processors == 1, "{arenas} arena");
         let purges_on_its_own = tikv_jemalloc_ctl::opt::background_thread::read().unwrap();
         assert_eq!(purges_on_its_own, !cfg!(target_vendor = "apple"));
+    }
+
+    /// The memory of a value of 16 MB is there for the next one, and that of a huge value goes back at once.
+    #[cfg(not(target_env = "msvc"))]
+    #[test]
+    fn the_allocator_keeps_large_blocks_but_no_huge_ones() {
+        let held = || {
+            tikv_jemalloc_ctl::epoch::advance().unwrap();
+            tikv_jemalloc_ctl::stats::resident::read().unwrap()
+        };
+        let stays_of = |bytes: usize| {
+            let before = held();
+            drop(std::hint::black_box(vec![1_u8; bytes]));
+            held().saturating_sub(before)
+        };
+        let (large, huge) = (stays_of(16 << 20), stays_of(64 << 20));
+        assert!(large >= 12 << 20, "only {large} bytes of 16 MB");
+        assert!(huge <= 16 << 20, "still {huge} bytes of 64 MB");
     }
 
     // The exported `malloc_conf` string (#512, ADR-0006). Asserts the compile-time
