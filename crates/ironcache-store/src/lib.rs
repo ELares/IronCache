@@ -2414,6 +2414,16 @@ mod pin_tests {
         assert!(store.pin_value_frozen(0, b"nope", NOW).is_none());
         assert!(store.pin_value_frozen(0, b"ttl", NOW).is_some());
         assert!(store.pin_value_frozen(0, b"ttl", UnixMillis(20)).is_none());
+        // Another key of the same name, in another database.
+        store.upsert(
+            1,
+            b"ttl",
+            NewValue::Bytes(b"other"),
+            ExpireWrite::Clear,
+            NOW,
+        );
+        let lengths = [0, 1].map(|db| store.pin_value_frozen(db, b"ttl", NOW).unwrap().len());
+        assert_eq!(lengths, [1, 5]);
         // Not a string.
         store.rmw(0, b"list", NOW, |_| RmwStep {
             action: RmwAction::Insert(NewValueOwned::list(vec![b"v".to_vec()])),

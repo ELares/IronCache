@@ -2726,6 +2726,7 @@ const LOOKUPS: &[(&str, &[&str])] = &[
             "GET l",
             "STRLEN s",
             "GETRANGE s 9 9",
+            "BITFIELD s GET u8 0",
             "HGET h none",
             "SISMEMBER t none",
             "ZSCORE z none",
@@ -2766,6 +2767,7 @@ const LOOKUPS: &[(&str, &[&str])] = &[
         &[
             "GET no",
             "STRLEN no",
+            "BITFIELD no GET u8 0",
             "HGET no f",
             "HTTL no FIELDS x f",
             "LRANGE no 0 -1",
@@ -3514,6 +3516,121 @@ fn a_string_is_called_what_it_is_called_in_redis() {
             // Only a number can be one of those that Redis keeps for everybody.
             let is_shared = run("OBJECT REFCOUNT k") != Value::Integer(1);
             assert_eq!(is_shared, *expected == "int", "{script}");
+        }
+    }
+}
+
+/// What is at `k` first, commands that leave its deadline as it is, and commands after which it has none.
+const DEADLINES: &[(&str, &[&str], &[&str])] = &[
+    (
+        "SET k 5",
+        &[
+            "APPEND k 1",
+            "SETRANGE k 0 7",
+            "SETBIT k 1 0",
+            "BITFIELD k SET u8 0 1",
+            "INCR k",
+            "INCRBYFLOAT k 0.5",
+            "GETEX k",
+            "SETNX k 6",
+            "SET k 6 KEEPTTL",
+        ],
+        &[
+            "SET k 6",
+            "SET k 6 GET",
+            "GETSET k 6",
+            "MSET k 6",
+            "BITOP NOT k k",
+            "GETEX k PERSIST",
+            "PERSIST k",
+        ],
+    ),
+    (
+        "RPUSH k a b c",
+        &[
+            "LPUSH k x",
+            "RPUSHX k x",
+            "LPOP k",
+            "RPOP k 2",
+            "LSET k 0 x",
+            "LTRIM k 0 1",
+            "LREM k 0 a",
+            "LINSERT k BEFORE b x",
+            "LMOVE k k LEFT RIGHT",
+            "LMPOP 1 k LEFT",
+        ],
+        &["SORT k ALPHA STORE k", "SET k 5"],
+    ),
+    (
+        "SADD k a b c",
+        &["SADD k x", "SREM k a", "SPOP k", "SMOVE k o a"],
+        &["SINTERSTORE k k", "SUNIONSTORE k k", "SDIFFSTORE k k o"],
+    ),
+    (
+        "HSET k f 1 g 2",
+        &[
+            "HSET k f 2",
+            "HSETNX k n 1",
+            "HDEL k f",
+            "HINCRBY k f 1",
+            "HINCRBYFLOAT k f 0.5",
+            "HEXPIRE k 100 FIELDS 1 f",
+        ],
+        &["GETSET o 5; COPY o k REPLACE"],
+    ),
+    (
+        "ZADD k 1 a 2 b 3 c",
+        &[
+            "ZADD k 9 a",
+            "ZINCRBY k 1 a",
+            "ZREM k a",
+            "ZPOPMIN k",
+            "ZREMRANGEBYRANK k 0 0",
+            "ZMPOP 1 k MIN",
+        ],
+        &[
+            "ZUNIONSTORE k 1 k",
+            "ZINTERSTORE k 1 k",
+            "ZDIFFSTORE k 1 k",
+            "ZRANGESTORE k k 0 1",
+        ],
+    ),
+    (
+        "PFADD k a b c",
+        &["PFADD k x", "PFADD k a", "PFMERGE k o"],
+        &["SET o 5; RENAME o k"],
+    ),
+    (
+        "PFADD k a b c; PFDEBUG TODENSE k",
+        &["PFADD k x", "PFADD k a", "PFMERGE k o"],
+        &[],
+    ),
+];
+
+/// What is changed keeps its deadline. What takes the place of something else does not get the one of the
+/// other. It is the same in Redis.
+#[test]
+fn what_is_changed_keeps_its_deadline() {
+    let c = ctx(None);
+    for (setup, keeping, losing) in DEADLINES {
+        let keeping = keeping.iter().map(|script| (script, 4_000_000_000_000));
+        let losing = losing.iter().map(|script| (script, -1));
+        for (script, expected) in keeping.chain(losing) {
+            let (mut s, mut st) = (state(&c), test_store(c.databases));
+            let mut run = |script: &str| {
+                let mut reply = Value::Null;
+                for command in script.split("; ") {
+                    let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+                    reply = run_on(&c, &mut s, &mut st, UnixMillis(0), &words);
+                    assert!(!matches!(reply, Value::Error(_)), "{command}: {reply:?}");
+                }
+                reply
+            };
+            run(setup);
+            run("PEXPIREAT k 4000000000000");
+            run(script);
+            let deadline = run("PEXPIRETIME k");
+            assert_eq!(deadline, Value::Integer(expected), "{setup}; {script}");
         }
     }
 }

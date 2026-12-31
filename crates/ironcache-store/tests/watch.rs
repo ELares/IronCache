@@ -352,6 +352,17 @@ fn already_absent_at_watch_stays_clean() {
     assert!(!s.watch_is_dirty(&e, NOW));
 }
 
+/// Its time was up before anybody watched it. So for them it was never there, and it is no change if it goes.
+#[test]
+fn a_key_whose_time_was_up_already_at_watch_stays_clean() {
+    let mut s = store();
+    let deadline = ExpireWrite::Set(UnixMillis(2_000));
+    s.upsert(0, b"k", NewValue::Bytes(b"v"), deadline, NOW);
+    let e = s.watch_snapshot(0, b"k", UnixMillis(2_001));
+    assert!(!e.present_at_watch);
+    assert!(!s.watch_is_dirty(&e, UnixMillis(2_001)));
+}
+
 #[test]
 fn watched_absent_then_created_dirties() {
     // WATCH missing; SET missing v -> dirty (absent->present, even though same version

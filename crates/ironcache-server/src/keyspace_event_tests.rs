@@ -26,13 +26,15 @@ const DATA: &[&str] = &[
     "ZADD zset 1 a 2 b 3 c",
     "ZADD zset1 1 a",
     "PFADD hll a b c",
+    "PFADD dense a b c",
+    "PFDEBUG TODENSE dense",
     "CONFIG SET notify-keyspace-events KEA",
 ];
 
 /// These keys, and some more.
-const KEYS: [&str; 14] = [
+const KEYS: [&str; 15] = [
     "string", "timed", "list", "list1", "set", "set1", "hash", "hash1", "zset", "zset1", "hll",
-    "new", "new2", "none",
+    "dense", "new", "new2", "none",
 ];
 
 /// Commands, and what subscribers are told about each. (`@1` is a key in database 1.)
@@ -105,6 +107,8 @@ const COMMANDS: &[(&str, &str)] = &[
     ("PFADD hll z", "pfadd hll"),
     ("PFADD hll a", ""),
     ("PFADD hll", ""),
+    ("PFADD dense z", "pfadd dense"),
+    ("PFADD dense a", ""),
     ("PFADD new", "pfadd new"),
     ("PFMERGE new hll", "pfadd new"),
     ("PFMERGE hll", "pfadd hll"),
@@ -387,13 +391,7 @@ impl Server {
         self.now.0 += wait;
         let mut client = self.client();
         let reply = self.run(&mut client, command);
-        let told = drain().into_iter().map(|event| {
-            let key = String::from_utf8(event.key).unwrap();
-            let database = if event.db == 0 { "" } else { "@1" };
-            format!("{} {key}{database}", event.event)
-        });
-        let told: Vec<String> = told.collect();
-        assert_eq!(told.join(", "), events, "{what} -> {reply:?}");
+        assert_eq!(told(), events, "{what} -> {reply:?}");
 
         let mut noticed = BTreeSet::new();
         for (key, client) in &mut watching {
@@ -409,6 +407,16 @@ impl Server {
         let changed: BTreeSet<&str> = changed.filter(|key| !key.contains('@')).collect();
         assert_eq!(noticed, changed, "{what} -> {reply:?}");
     }
+}
+
+/// What subscribers are told about the last commands, as in [`COMMANDS`].
+fn told() -> String {
+    let events = drain().into_iter().map(|event| {
+        let key = String::from_utf8(event.key).unwrap();
+        let database = if event.db == 0 { "" } else { "@1" };
+        format!("{} {key}{database}", event.event)
+    });
+    events.collect::<Vec<_>>().join(", ")
 }
 
 #[test]
@@ -429,6 +437,51 @@ fn what_is_past_its_time_goes_first() {
             let command: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
             Server::new().check_after(time + 1, &command, events);
         }
+    }
+}
+
+/// Whatever happens to a key in another database, that database is named.
+#[test]
+fn an_event_names_the_database() {
+    let mut server = Server::new();
+    let mut client = server.client();
+    for (wait, command, events) in [
+        (0, "SELECT 1", ""),
+        (0, "SADD key a", "sadd key@1"),
+        // Nothing is left of it.
+        (0, "SREM key a", "srem key@1, del key@1"),
+        (0, "SET key 1 PX 100", "set key@1, expire key@1"),
+        // The command notices that its time is up.
+        (101, "GET key", "expired key@1"),
+        (0, "SET key 1 PX 100", "set key@1, expire key@1"),
+        // It is gone before a command asks for it.
+        (1_000, "PING", "expired key@1"),
+    ] {
+        server.now.0 += wait;
+        server.ask(&mut client, command);
+        assert_eq!(told(), events, "{command}");
+    }
+}
+
+/// Every key that has to make room is told of, with its database.
+#[test]
+fn what_makes_room_is_told() {
+    let ctx = ctx_with_budget(LIMIT);
+    let (mut client, mut store) = (state(&ctx), test_store(ctx.databases));
+    for command in ["CONFIG SET notify-keyspace-events Ee", "SELECT 1"] {
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        assert_eq!(
+            run_on(&ctx, &mut client, &mut store, NOW, &words),
+            Value::ok()
+        );
+    }
+    let evicted = fill_admitted(&ctx, &mut client, &mut store, 10_000);
+    let told = drain();
+    assert!(evicted > 0);
+    assert_eq!(told.len() as u64, evicted);
+    for event in told {
+        assert_eq!((event.event, event.db), ("evicted", 1));
+        assert!(!store.contains(1, &event.key, NOW), "{:?}", event.key);
     }
 }
 
