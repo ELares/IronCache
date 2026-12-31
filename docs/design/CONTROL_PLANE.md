@@ -216,6 +216,10 @@ mechanics (#75).
   but has not confirmed the piece within the shortest election timeout, the piece is lost, and it is sent again. On a slow
   link all other messages wait behind a piece. That is why it is small: a leader that hears nothing from a majority for a
   second gives up.
+- What has come after that snapshot meanwhile is the last piece. Until the follower has it, the leader makes no newer
+  snapshot. Otherwise the follower would have to begin again, and as long as there are enough changes, it would never get to
+  the end. But the leader does not wait for a follower that has not answered for a while, and its log does not get longer than
+  16 times `raft_snapshot_threshold`.
 - Who the members are is in the log. The part of the log that a snapshot stands for is gone, so the snapshot names them,
   too, in the same file as the state. If these were two files, a node that went down in between would go on with a list
   that nobody else has, and count other majorities.

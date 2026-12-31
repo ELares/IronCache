@@ -183,6 +183,9 @@ these three:
 - **A full disk does not end a node any more.** One of the next elections or changes of the cluster
   ended it, and what it had not saved was lost. Now each node keeps 1 MB free for the cluster's log. If
   that is used up as well, the node waits for room, and the others treat it like one that is down.
+- A node that had missed much did not catch up as long as the cluster went on changing, for example
+  during a long rebalance over a slow link. With every new snapshot of the cluster's log it had to
+  begin again.
 - A damaged log of the cluster stops the start. It was taken for a shorter one. A slot that does not
   exist in the `cluster_topology` crashed every node at each start.
 - Every node took `SSUBSCRIBE` and `SPUBLISH` for every sharded channel, so clients at different nodes

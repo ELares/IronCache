@@ -203,7 +203,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
             return false;
         }
         self.commit_index = last.last_included_index;
-        self.apply_committed();
+        self.apply_committed(now);
         self.members = Members {
             cluster: 1 + rng.gen_below(u64::MAX),
             ..Members::of([self.id].into())
