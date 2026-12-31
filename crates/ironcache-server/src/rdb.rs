@@ -127,36 +127,63 @@ pub(crate) const DECODE_PREALLOC_CAP: usize = 64 * 1024;
 // and out, init 0. Validated against the published check value CRC64("123456789") = 0xe9c6d914c4b8d9ca.
 // ---------------------------------------------------------------------------
 
-/// The reflected form of the Jones polynomial (computed once at compile time; the bit-reversal is
-/// checked implicitly by the CRC known-answer test).
-const CRC64_POLY_REFLECTED: u64 = reflect64(0xad93_d235_94c9_35a9);
+/// The reflected form of the Jones polynomial (checked implicitly by the CRC known-answer test).
+const CRC64_POLY_REFLECTED: u64 = 0xad93_d235_94c9_35a9_u64.reverse_bits();
 
-/// Bit-reverse a 64-bit value (for building the reflected polynomial).
-const fn reflect64(mut x: u64) -> u64 {
-    let mut r = 0u64;
-    let mut i = 0;
-    while i < 64 {
-        r = (r << 1) | (x & 1);
-        x >>= 1;
-        i += 1;
+/// CRC-64/Jones over `data`, continuing from `crc` (start at 0).
+///
+/// It takes 8 bytes at a time ("slicing-by-8"), since the clients of a shard wait for the DUMP or RESTORE of
+/// a large value. It is written without iterators because those are slow in a debug build.
+pub(crate) fn crc64(mut crc: u64, mut data: &[u8]) -> u64 {
+    static TABLES: [[u64; 256]; 8] = build_crc64_tables();
+    while let &[b0, b1, b2, b3, b4, b5, b6, b7, ref rest @ ..] = data {
+        let [c0, c1, c2, c3, c4, c5, c6, c7] = crc.to_le_bytes();
+        crc = TABLES[7][(b0 ^ c0) as usize]
+            ^ TABLES[6][(b1 ^ c1) as usize]
+            ^ TABLES[5][(b2 ^ c2) as usize]
+            ^ TABLES[4][(b3 ^ c3) as usize]
+            ^ TABLES[3][(b4 ^ c4) as usize]
+            ^ TABLES[2][(b5 ^ c5) as usize]
+            ^ TABLES[1][(b6 ^ c6) as usize]
+            ^ TABLES[0][(b7 ^ c7) as usize];
+        data = rest;
     }
-    r
+    for byte in data {
+        crc = (crc >> 8) ^ TABLES[0][(byte ^ crc.to_le_bytes()[0]) as usize];
+    }
+    crc
 }
 
-/// CRC-64/Jones over `data`, continuing from `crc` (start at 0). The bitwise reflected algorithm; a
-/// byte-at-a-time loop, plenty fast for a bounded DUMP payload and free of any table to get wrong.
-pub(crate) fn crc64(mut crc: u64, data: &[u8]) -> u64 {
-    for &b in data {
-        crc ^= u64::from(b);
-        for _ in 0..8 {
+/// The lookup tables of [`crc64`], built at compile time. `[k][b]` is what the byte `b` does to the CRC if
+/// `k` more bytes follow it.
+const fn build_crc64_tables() -> [[u64; 256]; 8] {
+    let mut tables = [[0u64; 256]; 8];
+    let mut b = 0;
+    while b < 256 {
+        let mut crc = b as u64;
+        let mut bit = 0;
+        while bit < 8 {
             crc = if crc & 1 != 0 {
                 (crc >> 1) ^ CRC64_POLY_REFLECTED
             } else {
                 crc >> 1
             };
+            bit += 1;
         }
+        tables[0][b] = crc;
+        b += 1;
     }
-    crc
+    let mut k = 1;
+    while k < 8 {
+        let mut b = 0;
+        while b < 256 {
+            let shorter = tables[k - 1][b];
+            tables[k][b] = (shorter >> 8) ^ tables[0][(shorter & 0xFF) as usize];
+            b += 1;
+        }
+        k += 1;
+    }
+    tables
 }
 
 // ---------------------------------------------------------------------------
@@ -780,6 +807,21 @@ mod tests {
         // The canonical CRC-64/Jones (redis) check: crc64(0, "123456789") = 0xe9c6d914c4b8d9ca.
         assert_eq!(crc64(0, b"123456789"), 0xe9c6_d914_c4b8_d9ca);
         assert_eq!(crc64(0, b""), 0);
+        // The same as bit by bit, for every length.
+        let data: Vec<u8> = (0..100u8).map(|i| i.wrapping_mul(151) ^ 0x5A).collect();
+        for length in 0..data.len() {
+            let mut slow = 0u64;
+            for byte in &data[..length] {
+                slow ^= u64::from(*byte);
+                for _ in 0..8 {
+                    slow = (slow >> 1) ^ (CRC64_POLY_REFLECTED * (slow & 1));
+                }
+            }
+            assert_eq!(crc64(0, &data[..length]), slow, "{length}");
+            // And in whatever pieces it comes.
+            let pieces = data[..length].chunks(length % 11 + 1);
+            assert_eq!(pieces.fold(0, crc64), slow, "{length}");
+        }
     }
 
     #[test]
