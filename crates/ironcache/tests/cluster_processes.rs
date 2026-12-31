@@ -16,13 +16,13 @@ use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use ironcache_observe::SERVER_VERSION;
 use ironcache_protocol::key_slot;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::{JoinHandle, spawn_blocking, spawn_local};
 use tokio::time::{sleep, timeout};
@@ -956,6 +956,35 @@ fn a_new_cluster_waits_until_all_configurations_say_the_same() {
         std::fs::write(cluster.config(1), right).unwrap();
         cluster.nodes[1].start();
         cluster.until("0 has 0-8191, 1 has 8192-16383").await;
+    });
+}
+
+/// A machine that is gone does not answer at one time, and at the next the system says that there is no way to it. The leader
+/// tries it again ten times a second, maybe for days.
+#[test]
+fn the_log_names_each_reason_once() {
+    run(async {
+        let mut cluster = Processes::new("reasons", "", &[(1, ALL), (1, &[]), (1, &[])]);
+        cluster.start().await;
+        let leader = one_leader(&cluster, &[0, 1, 2], None).await;
+        let gone = (leader + 1) % 3;
+        cluster.nodes[gone].kill();
+        let place = ("127.0.0.1", bus_port(cluster.nodes[gone].port));
+        let listener = TcpListener::bind(place).await.unwrap();
+        for number in 0..20 {
+            let next = timeout(AGREEMENT, listener.accept()).await;
+            let (mut stream, _) = next.expect("nobody comes any more").unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            if number % 2 == 0 {
+                let _ = stream.write_all(b"-ERR not now\r\n").await;
+            }
+        }
+        let log = cluster.log(leader);
+        let lines = log.lines().filter(|line| line.contains("can't be reached"));
+        let reasons: Vec<&str> = lines.filter_map(|line| line.split("why").nth(1)).collect();
+        let different: BTreeSet<_> = reasons.iter().collect();
+        assert!(different.len() > 1, "{reasons:?}");
+        assert_eq!(different.len(), reasons.len(), "{reasons:?}");
     });
 }
 

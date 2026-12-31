@@ -31,7 +31,7 @@ use std::rc::Rc;
 use ironcache_clusterbus::{
     BusError, ClusterSecurity, PeerConn, PeerEndpoint, Reply, bus_port, encode_command,
 };
-use ironcache_env::Monotonic;
+use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use ironcache_raft::{
     ConfigCmd, EntryPayload, LogEntry, NodeId, RaftMsg, RaftStorage, StateMachine,
 };
@@ -65,6 +65,12 @@ const MOST_TOLD: usize = 1_000;
 /// from all others many times in that time, and they from the leader.
 const LATELY: Duration = Duration::from_secs(5);
 
+/// If a reason comes up again after so long, that is worth a line in the log: it was something else, or nothing, in between.
+const A_WHILE: Duration = Duration::from_secs(60);
+
+/// Something can go wrong for so many reasons in turn, and the log still names each of them only once.
+const MOST_REASONS: usize = 10;
+
 /// What a node has said last about where it is.
 #[derive(Debug)]
 pub(crate) struct Told {
@@ -77,28 +83,31 @@ pub(crate) fn bus_of((host, port): &Address) -> PeerEndpoint {
     PeerEndpoint::new(host.clone(), bus_port(*port))
 }
 
-/// What did not work the last time. The next attempts fail for the same reason, many of them in a second, and the log is
-/// to say it once.
+/// Why something has not worked lately, and when that was the reason for the last time. The next attempts fail as well, many
+/// of them in a second, and the log is to name each reason once. They may take turns: if a machine is gone, there is no answer
+/// at one time, and at the next the system says at once that there is no way to it.
 #[derive(Default)]
-pub(crate) struct Trouble(Option<String>);
+pub struct Trouble(Vec<(String, Monotonic)>);
 
 impl Trouble {
-    /// It did not work, for this reason. Whether the log has to say so.
-    pub(crate) fn note(&mut self, why: &str) -> bool {
-        let is_known = self.0.as_deref() == Some(why);
-        if !is_known {
-            self.0 = Some(why.to_owned());
+    /// It did not work now, for this reason. Whether the log has to say so.
+    pub fn note(&mut self, why: &str, now: Monotonic) -> bool {
+        let place = self.0.iter().position(|(reason, _)| reason == why);
+        let last = place.map(|place| self.0.remove(place).1);
+        if self.0.len() == MOST_REASONS {
+            self.0.remove(0);
         }
-        !is_known
+        self.0.push((why.to_owned(), now));
+        last.is_none_or(|last| now.saturating_duration_since(last) >= A_WHILE)
     }
 
     /// It works. Whether it did not before.
-    pub(crate) fn end(&mut self) -> bool {
-        self.0.take().is_some()
+    pub fn end(&mut self) -> bool {
+        !std::mem::take(&mut self.0).is_empty()
     }
 }
 
-/// The same for the connections of others, whoever they are: what did not work the last time, for each address.
+/// The same for the connections of others, whoever they are, for each address.
 #[cfg(feature = "tls")]
 #[derive(Default)]
 pub(crate) struct Refused(std::collections::BTreeMap<IpAddr, Trouble>);
@@ -106,11 +115,11 @@ pub(crate) struct Refused(std::collections::BTreeMap<IpAddr, Trouble>);
 #[cfg(feature = "tls")]
 impl Refused {
     /// The connection from this address is of no use, for this reason. Whether the log has to say so.
-    pub(crate) fn note(&mut self, from: IpAddr, why: &str) -> bool {
+    pub(crate) fn note(&mut self, from: IpAddr, why: &str, now: Monotonic) -> bool {
         if self.0.len() >= MOST_TOLD && !self.0.contains_key(&from) {
             self.0.clear();
         }
-        self.0.entry(from).or_default().note(why)
+        self.0.entry(from).or_default().note(why, now)
     }
 
     /// A node at this address has come in.
@@ -342,6 +351,7 @@ where
     R::Error: std::fmt::Display,
 {
     async fn run(mut self) {
+        let clock = SystemEnv::new();
         let mut trouble = Trouble::default();
         while let Some(mut messages) = self.waiting.recv().await {
             let mut count = 1;
@@ -357,7 +367,7 @@ where
                     }
                 }
                 Err(why) => {
-                    if trouble.note(&why) {
+                    if trouble.note(&why, clock.now()) {
                         let node = self.name();
                         tracing::warn!(
                             node,
@@ -473,7 +483,6 @@ mod tests {
     use super::*;
     use crate::{ConfigSm, Event};
     use ironcache_cluster::SlotMap;
-    use ironcache_env::SystemEnv;
     use ironcache_raft::{MemStorage, RaftConfig, RaftNode};
     use ironcache_runtime::TokioRuntime;
     use std::collections::{BTreeMap, BTreeSet};
@@ -494,19 +503,21 @@ mod tests {
     fn the_log_names_a_reason_once_for_each_address() {
         let [one, other] = [[127, 0, 0, 1], [10, 0, 0, 1]].map(IpAddr::from);
         let mut refused = Refused::default();
-        assert!(refused.note(one, "another secret"));
-        assert!(!refused.note(one, "another secret"));
-        assert!(refused.note(other, "another secret"));
-        assert!(refused.note(one, "no TLS"));
-        assert!(!refused.note(other, "another secret"));
+        assert!(refused.note(one, "another secret", at(0)));
+        assert!(!refused.note(one, "another secret", at(1)));
+        assert!(refused.note(other, "another secret", at(2)));
+        assert!(refused.note(one, "no TLS", at(3)));
+        assert!(!refused.note(other, "another secret", at(4)));
         // One of them has come in, and later it does not any more.
         refused.end(one);
-        assert!(!refused.note(other, "another secret"));
-        assert!(refused.note(one, "no TLS"));
+        assert!(!refused.note(other, "another secret", at(5)));
+        assert!(refused.note(one, "no TLS", at(6)));
+        assert!(refused.note(one, "no TLS", at(66)), "that is a while ago");
 
         // Anybody may come, from more addresses than there are nodes.
         for i in 0..2 * MOST_TOLD as u32 {
-            assert!(refused.note(std::net::Ipv4Addr::from(i).into(), "a stranger"));
+            let from = std::net::Ipv4Addr::from(i).into();
+            assert!(refused.note(from, "a stranger", at(70)));
             assert!(refused.0.len() <= MOST_TOLD);
         }
     }
@@ -949,16 +960,49 @@ mod tests {
         stream.write_all(&OK.repeat(count)).await.unwrap();
     }
 
+    /// So many seconds after a beginning.
+    fn at(seconds: u64) -> Monotonic {
+        Monotonic::from_since_origin(Duration::from_secs(seconds))
+    }
+
     #[test]
     fn the_log_says_once_what_is_wrong() {
         let mut trouble = Trouble::default();
         assert!(!trouble.end());
-        assert!(trouble.note("a"));
-        assert!(!trouble.note("a"));
-        assert!(trouble.note("b"));
+        assert!(trouble.note("no answer", at(0)));
+        assert!(!trouble.note("no answer", at(1)));
+        assert!(trouble.note("no way", at(2)));
+        for i in 0..100 {
+            assert!(!trouble.note("no answer", at(30 * i + 3)));
+            assert!(!trouble.note("no way", at(30 * i + 4)));
+        }
+        // Now a minute goes by with only one of them.
+        assert!(!trouble.note("no answer", at(3_032)));
+        assert!(trouble.note("no way", at(3_034)));
+
         assert!(trouble.end());
         assert!(!trouble.end());
-        assert!(trouble.note("b"));
+        assert!(trouble.note("no way", at(3_035)));
+        assert!(trouble.end());
+    }
+
+    #[test]
+    fn many_reasons_do_not_need_much_room() {
+        let mut trouble = Trouble::default();
+        let reasons: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+        for why in &reasons {
+            assert!(trouble.note(why, at(1)));
+            assert!(trouble.0.len() <= MOST_REASONS);
+        }
+        // Those that came last are the ones that come again.
+        for why in &reasons[100 - MOST_REASONS..] {
+            assert!(!trouble.note(why, at(2)), "{why}");
+        }
+        // The one that has not come up for the longest time has to go, not the one that came up first.
+        assert!(!trouble.note("90", at(3)));
+        assert!(trouble.note("something else", at(3)));
+        assert!(!trouble.note("90", at(3)));
+        assert!(trouble.note("91", at(3)));
     }
 
     #[test]

@@ -496,7 +496,7 @@ impl RollCall {
         let has_cluster = self.knows_most().is_some();
         match self.all_together() {
             Err(Obstacle::IsNoMember(node)) if self.if_new != IfNew::Wait => {
-                if self.trouble.note("is no member") {
+                if self.trouble.note("is no member", now) {
                     let cluster = self.knowing.get(&node).and_then(|who| who.cluster);
                     tracing::warn!(
                         node = %format_args!("{:016x}", node.0),
@@ -508,12 +508,12 @@ impl RollCall {
             }
             Err(Obstacle::IsNoMember(_) | Obstacle::KnowsNobody) => {
                 if let IfNew::Refuse(why) = &self.if_new {
-                    if self.trouble.note(why) {
+                    if self.trouble.note(why, now) {
                         tracing::error!(
                             "raft: nobody knows of a cluster, and this node does not begin a new one: {why}"
                         );
                     }
-                } else if self.trouble.note("has to join") {
+                } else if self.trouble.note("has to join", now) {
                     tracing::info!(
                         "raft: this node waits until a cluster lets it in (CLUSTER MEET)"
                     );
@@ -521,7 +521,7 @@ impl RollCall {
             }
             Err(Obstacle::Node(node, why)) if self.takes_long(now) => {
                 let node = format!("{:016x}", node.0);
-                if !self.trouble.note(&format!("{node}: {why}")) {
+                if !self.trouble.note(&format!("{node}: {why}"), now) {
                     return;
                 }
                 if has_cluster {
@@ -541,7 +541,7 @@ impl RollCall {
                 }
             }
             Err(Obstacle::KnowsNobodyElse) if self.takes_long(now) => {
-                if self.trouble.note("knows nobody else") {
+                if self.trouble.note("knows nobody else", now) {
                     tracing::warn!(
                         "raft: this node has lost its log, or a part of it, and the rest does not name any other node. It \
                          waits until it hears from one. If there is none any more, CLUSTER RECOVER lets it go on alone \

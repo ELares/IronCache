@@ -83,10 +83,7 @@ pub(super) async fn run(shard: Rc<Shard>, applied: Arc<SlotMap>) {
                             "ironcache: this primary was started again, and asks its replicas for newer data"
                         );
                     }
-                    Replicas {
-                        since: shard.replication.now(),
-                        asking: Asking::about(&me, ASK_AGAIN),
-                    }
+                    Replicas::of(&shard, &me)
                 });
                 if let Some(command) = replicas.look(&shard, &applied) {
                     propose(raft, command).await;
@@ -132,9 +129,37 @@ struct Replicas {
     /// Since when this node asks them.
     since: Monotonic,
     asking: Asking,
+    /// What the log says already.
+    told: Told,
+}
+
+/// The others have to agree on what this node has decided. As long as nobody leads them, it decides the same many times in a
+/// second, and the log is to say it once.
+#[derive(Default)]
+struct Told {
+    /// What the last decision was.
+    decision: Option<String>,
+    /// Which replica was not where it should be.
+    misplaced: Option<String>,
+}
+
+/// Whether this is something else than `last`, which it is from now on.
+fn is_new(last: &mut Option<String>, now: String) -> bool {
+    let is_new = last.as_ref() != Some(&now);
+    *last = Some(now);
+    is_new
 }
 
 impl Replicas {
+    /// Those of the node `primary`, which is this one.
+    fn of(shard: &Shard, primary: &str) -> Self {
+        Replicas {
+            since: shard.replication.now(),
+            asking: Asking::about(primary, ASK_AGAIN),
+            told: Told::default(),
+        }
+    }
+
     /// What `replica` has, if that is clear.
     fn last_word(&mut self, shard: &Rc<Shard>, replica: &NodeEntry) -> Option<Said> {
         let now = shard.replication.now();
@@ -168,17 +193,17 @@ impl Replicas {
             is_late: waited >= shard.ctx.boot.failover_timeout().min(PATIENCE),
             replicas,
         };
-        match situation.decide() {
+        let next = situation.decide();
+        if next != Next::Wait && is_new(&mut self.told.decision, format!("{next:?}")) {
+            situation.tell(&next);
+        }
+        match next {
             Next::Wait => None,
             Next::GiveWay(replica) => {
-                tracing::warn!(
-                    node = %replica,
-                    kept = ?situation.kept,
-                    replicas = ?situation.replicas,
-                    "ironcache: a replica has newer data than this primary, so it takes its place"
-                );
+                let is_misplaced = self.asking.refused_since(replica).is_some()
+                    && is_new(&mut self.told.misplaced, replica.to_owned());
                 let node = nodes.iter().find(|node| *node.id == *replica);
-                if let Some(node) = node.filter(|_| self.asking.refused_since(replica).is_some()) {
+                if let Some(node) = node.filter(|_| is_misplaced) {
                     tracing::warn!(
                         node = %replica,
                         address = %format_args!("{}:{}", node.host, node.port),
@@ -194,23 +219,7 @@ impl Replicas {
                     on_its_own: None,
                 })
             }
-            Next::GoOn => {
-                let silent = situation.silent();
-                if situation.replicas.is_empty() {
-                    tracing::info!("ironcache: this node goes on with what it has");
-                } else if silent.is_empty() {
-                    tracing::info!(
-                        "ironcache: no replica has newer data than this primary, so it goes on"
-                    );
-                } else {
-                    tracing::warn!(
-                        ?silent,
-                        "ironcache: this primary goes on, although some of its replicas have not said whether they \
-                         have newer data"
-                    );
-                }
-                Some(serves(shard))
-            }
+            Next::GoOn => Some(serves(shard)),
         }
     }
 }
@@ -317,6 +326,47 @@ impl Situation {
         let silent = self.replicas.iter().filter(|(_, said)| said.is_none());
         silent.map(|(id, _)| &**id).collect()
     }
+
+    /// Writes into the log what this node does `next`, and why.
+    fn tell(&self, next: &Next<'_>) {
+        let silent = self.silent();
+        match next {
+            Next::Wait => {}
+            Next::GiveWay(replica) => tracing::warn!(
+                node = %replica,
+                kept = self.kept.map_or("not known".to_owned(), in_words),
+                replicas = self.in_words(),
+                "ironcache: a replica has newer data than this primary, so it takes its place"
+            ),
+            Next::GoOn if self.replicas.is_empty() => {
+                tracing::info!("ironcache: this node goes on with what it has");
+            }
+            Next::GoOn if silent.is_empty() => tracing::info!(
+                "ironcache: no replica has newer data than this primary, so it goes on"
+            ),
+            Next::GoOn => tracing::warn!(
+                ?silent,
+                "ironcache: this primary goes on, although some of its replicas have not said whether they have newer data"
+            ),
+        }
+    }
+
+    /// How far the replicas are, for the log.
+    fn in_words(&self) -> String {
+        let replicas = self.replicas.iter().map(|(id, said)| {
+            let copy = match said {
+                Some(said) => said.has.copy.map_or("nothing".to_owned(), in_words),
+                None => "no answer".to_owned(),
+            };
+            format!("{id}: {copy}")
+        });
+        replicas.collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// How far a node is, for the log.
+fn in_words(Point { run, position }: Point) -> String {
+    format!("{position} changes in run {run}")
 }
 
 #[cfg(test)]
@@ -528,15 +578,6 @@ mod tests {
         }
     }
 
-    impl Replicas {
-        fn of(shard: &Shard, primary: &str) -> Self {
-            Replicas {
-                since: shard.replication.now(),
-                asking: Asking::about(primary, ASK_AGAIN),
-            }
-        }
-    }
-
     fn has(position: u64) -> Has {
         Has {
             copy: Some(Point { run: 5, position }),
@@ -553,6 +594,7 @@ mod tests {
         on_a_shard(ctx, move |ctx| async move {
             let shard = Rc::new(shard_of(ctx));
             shard.replication.set_head(0, Arc::new(AtomicU64::new(0)));
+            let (_guard, log) = begin_log();
             let mut replicas = Replicas::of(&shard, PRIMARY);
             let mut look = || replicas.look(&shard, &shard.map);
             let start = shard.replication.now();
@@ -585,13 +627,36 @@ mod tests {
 
             // It does not come any more. It may have gone in the meantime, and after a while that is certain.
             until(|| look().is_none()).await;
-            let (_guard, log) = begin_log();
             until(|| look().is_some()).await;
-            assert!(matches!(look(), Some(ConfigCmd::Serves { .. })));
+            for _ in 0..3 {
+                assert!(matches!(look(), Some(ConfigCmd::Serves { .. })));
+            }
             assert!(since(start) >= GONE, "{:?}", since(start));
+
+            // The others have not agreed on anything of that, so this node has decided it again and again.
             let log = log.text();
-            assert!(log.contains("no replica has newer data"), "{log}");
+            for told in [
+                "a replica has newer data than this primary",
+                "that replica is not at the address that the cluster knows",
+                "no replica has newer data than this primary",
+            ] {
+                assert_eq!(log.matches(told).count(), 1, "{told}: {log}");
+            }
+            assert!(
+                log.contains(&format!("{REPLICA}: 7 changes in run 5")),
+                "{log}"
+            );
         });
+    }
+
+    #[test]
+    fn the_log_says_how_far_the_replicas_are() {
+        let said = [Says::Has(5, 71), Silence, Nothing];
+        let situation = started_again(Some((5, 70)), &said);
+        assert_eq!(
+            situation.in_words(),
+            "a: 71 changes in run 5, b: no answer, c: nothing"
+        );
     }
 
     #[test]

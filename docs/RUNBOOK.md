@@ -588,8 +588,8 @@ indexed below with the file that emits them. Message text is verbatim.
   (`docs/TLS.md`). Or it says `this is node ..., not ...` (the first 16 digits of
   their ids): another node is at this address, so look at the topology in the configurations. If the node
   may be at more than one address, `why` has the reason for each of them. It is tried again all the time,
-  and the log says so again only when the reason changes. For `this node belongs to the cluster ..., not to ...`,
-  see [A node of another cluster](#a-node-of-another-cluster).
+  but the log names each reason only once, unless it has not come up for a minute. For `this node belongs to
+  the cluster ..., not to ...`, see [A node of another cluster](#a-node-of-another-cluster).
 - ERROR `raft: the leader has decided something else than what this node knows to be decided, so this node does
   not follow it` (fields `leader`, `entry`) -> [The leader contradicts a node](#the-leader-contradicts-a-node).
 - WARN `raft cluster-bus: a node of another cluster sends messages to this one, which does not take them`
@@ -711,7 +711,8 @@ indexed below with the file that emits them. Message text is verbatim.
   - INFO `ironcache: no replica has newer data than this primary, so it goes on` -> it serves again.
   - WARN `ironcache: a replica has newer data than this primary, so it takes its place` (fields `node`; `kept`: how far
     the snapshot is; `replicas`: how far each of them is) -> normal after a crash. This node becomes a replica of that
-    one, and copies the newer data.
+    one, and copies the newer data. How far somebody is, is the number of changes since a start of the primary: `71 changes
+    in run <number>`. With a larger number, that start was later.
   - After that WARN `ironcache: that replica is not at the address that the cluster knows. Clients and other nodes are sent
     there, too, and can't find it. ...` (fields `node`, `address`) -> it has moved. Until the cluster notices that, nobody
     reaches these keys. If `CLUSTER NODES` does not show its new address after 10 seconds, see
