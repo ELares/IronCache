@@ -313,6 +313,11 @@ pub async fn accept_tls(acceptor: &RustlsAcceptor, tcp: TcpStream) -> io::Result
     Ok(ClientStream::Tls(Box::new(tls)))
 }
 
+/// How many bytes a TLS stream gets at once. It encrypts and sends no more than that in one step anyway. But with more, it would
+/// go on to the next step by itself for as long as the socket has room, and nobody could look in between whether the rest may
+/// still be sent ([`Meanwhile::may_go_on`]).
+const PIECE: usize = 64 * 1024;
+
 /// The stream the CLIENT serve loop reads/writes: either a plain TCP connection (the
 /// DEFAULT, `tls = off`) or a rustls-terminated TLS connection (`tls = on`).
 ///
@@ -366,8 +371,8 @@ impl ClientStream {
         meanwhile: Meanwhile<'_>,
     ) -> io::Result<Vec<u8>> {
         match self {
-            ClientStream::Plain(s) => both_ways::write_all(s, &buf, meanwhile).await?,
-            ClientStream::Tls(s) => both_ways::write_all(s, &buf, meanwhile).await?,
+            ClientStream::Plain(s) => both_ways::write_all(s, &buf, usize::MAX, meanwhile).await?,
+            ClientStream::Tls(s) => both_ways::write_all(s, &buf, PIECE, meanwhile).await?,
         }
         buf.clear();
         Ok(buf)
@@ -1229,6 +1234,7 @@ mod tests {
                 limit: usize::MAX,
                 taken: &|| steps.set(steps.get() + 1),
                 arrived: &|bytes| arrived.set(arrived.get() + bytes),
+                may_go_on: &|| true,
             };
             let both = async {
                 tokio::join!(server.send(vec![7; LEN], meanwhile), async {
@@ -1270,6 +1276,70 @@ mod tests {
                 .expect("the end of the message never came");
             sent.unwrap();
         });
+    }
+
+    /// The socket has room for the whole message, so rustls alone would send it in one go.
+    #[test]
+    fn with_tls_nothing_more_is_sent_either_as_soon_as_it_may_not_go_on() {
+        const PIECES: usize = 4;
+        let cert = temp_pem("cert", TEST_CERT);
+        let key = temp_pem("key", TEST_KEY);
+        let acceptor = build_acceptor(&cert.to_string_lossy(), &key.to_string_lossy()).unwrap();
+        let _ = std::fs::remove_file(&cert);
+        let _ = std::fs::remove_file(&key);
+        let connector = build_cluster_client_config(None, true).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // How many bytes arrive if there may be so many writes, and whether the sending is over then.
+        let send = |writes: usize| {
+            rt.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let dial = async {
+                    let tcp = TcpStream::connect(addr).await.unwrap();
+                    connect_tls(&connector, tcp).await.unwrap()
+                };
+                let accept = async {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let room = 2 * PIECES * PIECE;
+                    socket2::SockRef::from(&tcp)
+                        .set_send_buffer_size(room)
+                        .unwrap();
+                    accept_tls(&acceptor, tcp).await.unwrap()
+                };
+                let (SecureStream::ClientTls(mut client), mut server) = tokio::join!(dial, accept)
+                else {
+                    panic!("dialed without TLS");
+                };
+                let left = Cell::new(writes);
+                let meanwhile = Meanwhile {
+                    input: &mut Vec::new(),
+                    limit: 0,
+                    taken: &|| {},
+                    arrived: &|_| {},
+                    may_go_on: &|| left.replace(left.get().saturating_sub(1)) > 0,
+                };
+                let is_over = {
+                    let sending = server.send(vec![7; PIECES * PIECE], meanwhile);
+                    let mut sending = std::pin::pin!(sending);
+                    let once = core::future::poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx)));
+                    once.await.is_ready()
+                };
+                drop(server);
+                let mut received = Vec::new();
+                // The connection ends without a goodbye.
+                let end = client.read_to_end(&mut received).await.unwrap_err();
+                assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
+                (received.len(), is_over)
+            })
+        };
+        for writes in 0..=PIECES {
+            assert_eq!(send(writes), (writes * PIECE, false));
+        }
+        // After the last piece, everything has to be flushed.
+        assert_eq!(send(PIECES + 1), (PIECES * PIECE, true));
     }
 
     // --- Intra-cluster transport security (PROD-3) ---

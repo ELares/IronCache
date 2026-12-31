@@ -102,6 +102,7 @@ pub(crate) async fn serve_connection<C: Connection>(
             limit: usize::MAX,
             taken: &|| {},
             arrived: &|_| {},
+            may_go_on: &|| true,
         };
         let _ = stream.send(reject, LargeValues::default(), meanwhile).await;
         return;

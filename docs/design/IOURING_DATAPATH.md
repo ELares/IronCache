@@ -147,6 +147,12 @@ A connection receives while it sends (PROTOCOL.md "A client that sends more than
 asked for both at once (`receive_while`). Usually there is nothing to receive until the replies have
 arrived, and the loop then goes on waiting for the same read.
 
+What does not fit into the socket waits in the kernel until the client has read something. That can take long,
+and a replica may have the place of this node by then. The client must not get the rest of a reply about a write
+in that case (REPLICATION.md). With tokio the connection looks right before each write. Here nobody would look
+until the kernel has written the next part. So the connections are woken when the node loses its place, or its
+contact with the majority (`replication/contact.rs`), and give up.
+
 To let the others on the shard go on, a connection waits for an operation that does nothing (`give_way`,
 `IORING_OP_NOP`). With `yield_now` alone they would not get far: the kernel only gets to see what they ask it
 for when nobody on the shard has anything left to do.

@@ -211,19 +211,21 @@ impl<C: Connection> ClientSide<'_, C> {
             client.publish_buffers(Buffers { qbuf, ..buffers });
         };
         let limit = input_limit(self.ctx, self.conn);
+        let (ctx, wrote_as) = (self.ctx, self.conn.wrote_as);
+        let fate = || wrote_as.map_or(Fate::Kept, |role| ctx.fate_of(role));
+        let is_kept = || fate() == Fate::Kept;
         let meanwhile = Meanwhile {
             limit: self.input.limit_of_more(limit),
             input: &mut self.input.more,
             taken: &touch,
             arrived: &has_arrived,
+            may_go_on: &is_kept,
         };
         let out = std::mem::take(self.out);
-        let (ctx, wrote_as) = (self.ctx, self.conn.wrote_as);
         if self.conn.rest.is_empty() {
             // Now the client hears of everything.
             self.conn.wrote_as = None;
         }
-        let fate = || wrote_as.map_or(Fate::Kept, |role| ctx.fate_of(role));
         let sent = {
             let mut all = pin!(self.stream.send(out, large, meanwhile));
             let mut sending = pin!(async {

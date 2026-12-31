@@ -15,6 +15,8 @@
 //! Clients in a blocking command also have to know it if the slots of their keys have moved to another node. So every shard
 //! looks at that, too, whenever the nodes have agreed on something. The same goes for clients that keep copies of keys
 //! ([`super::copies`]). These hear at once that this node is cut off, because in a moment somebody else may change the keys.
+//! And whoever is just sending a reply has to look whether it may still go on (`ClientSide::send`). With io_uring a part of it
+//! can wait in the kernel until the client has read what came before, and nobody would look until then.
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -37,9 +39,15 @@ pub(super) async fn run(shard: Rc<Shard>) {
     let (mut since, mut has_given_up) = (None, false);
     let (mut epoch, mut is_new) = (map.current_epoch(), false);
     let mut seen = Seen::now(map);
+    let place = || (map.role_number(), shard.ctx.is_cut_off());
+    let mut last_place = place();
     loop {
         let now = replication.now();
         replication.beat(now);
+        let before = std::mem::replace(&mut last_place, place());
+        if is_first && last_place != before {
+            shard.ctx.clients.nudge_all();
+        }
         // The number of a change is there before the change itself, so there is a second look.
         let was_new = is_new;
         let before = std::mem::replace(&mut epoch, map.current_epoch());
@@ -81,10 +89,20 @@ pub(super) async fn run(shard: Rc<Shard>) {
 mod tests {
     use super::super::made_up::shard_of;
     use super::*;
-    use crate::test_shard::{Client, on_a_shard};
+    use crate::connection::{Connection, LargeValues};
+    use crate::serve::serve_connection;
+    use crate::test_shard::{Client, on_a_shard, until};
     use crate::test_support::{PRIMARY, REPLICA, link_to_primary, one_of_two_with_raft};
     use ironcache_cluster::NodeEntry;
+    use ironcache_protocol::ProtoVersion;
+    use ironcache_runtime::{Meanwhile, ShardId, Shutdown};
     use ironcache_server::RaftHandle;
+    use std::cell::Cell;
+    use std::future::pending;
+    use std::io;
+    use std::os::fd::{AsFd, BorrowedFd};
+    use std::sync::Arc;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::task::spawn_local;
 
     /// Mostly it is clear in a moment. If not, nothing is going to come for them.
@@ -126,6 +144,97 @@ mod tests {
             map.fail_over(PRIMARY, REPLICA, None).unwrap();
             assert_eq!(client.reply().await, "-MOVED 15495 10.0.0.5:7005");
         });
+    }
+
+    /// The connection of a client that has sent this, and reads nothing. The first part of the reply is on its way, and the second
+    /// one waits in the kernel, which says nothing before the client has read something.
+    struct Stuck {
+        /// It has an address, and that is all.
+        socket: TcpStream,
+        commands: Vec<u8>,
+        /// What happens before the second part.
+        happens: Box<dyn Fn()>,
+        /// Whether the first and the second part may be sent.
+        may_go_on: Rc<Cell<[bool; 2]>>,
+    }
+
+    impl AsFd for Stuck {
+        fn as_fd(&self) -> BorrowedFd<'_> {
+            self.socket.as_fd()
+        }
+    }
+
+    impl Connection for Stuck {
+        const SENDS_FROM_STORE: bool = false;
+
+        async fn receive(&mut self, buf: &mut Vec<u8>) -> io::Result<usize> {
+            let bytes = self.commands.len();
+            buf.append(&mut self.commands);
+            Ok(bytes)
+        }
+
+        async fn send(
+            &mut self,
+            _: Vec<u8>,
+            _: LargeValues,
+            meanwhile: Meanwhile<'_>,
+        ) -> io::Result<Vec<u8>> {
+            let first = (meanwhile.may_go_on)();
+            (self.happens)();
+            self.may_go_on.set([first, (meanwhile.may_go_on)()]);
+            pending().await
+        }
+
+        async fn give_way(&mut self) {}
+    }
+
+    /// When the client reads on, somebody else may have the place of this node. Then it must not get the rest of the reply.
+    #[test]
+    fn a_reply_to_a_write_is_given_up_with_the_place_of_the_node() {
+        for is_cut_off in [true, false] {
+            let (ctx, raft) = one_of_two_with_raft(PRIMARY);
+            on_a_shard(ctx, move |ctx| async move {
+                let shard = Rc::new(shard_of(ctx.clone()));
+                spawn_local(run(Rc::clone(&shard)));
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let map = Arc::clone(&shard.map);
+                let loses_its_place = move || {
+                    if is_cut_off {
+                        raft.cut_off_for_test(true);
+                    } else {
+                        map.fail_over(PRIMARY, REPLICA, None).unwrap();
+                    }
+                };
+                // Each one is a task of its own, so nobody but the server wakes it.
+                let serve = |socket, command: &str, happens: Box<dyn Fn()>, may_go_on: &Rc<_>| {
+                    let client = Stuck {
+                        socket,
+                        commands: command.as_bytes().to_vec(),
+                        happens,
+                        may_go_on: Rc::clone(may_go_on),
+                    };
+                    let home = ShardId { index: 0, total: 1 };
+                    let (ctx, inbox) = (ctx.clone(), shard.inbox.clone());
+                    let (proto, stop) = (ProtoVersion::Resp2, Shutdown::default());
+                    spawn_local(serve_connection(
+                        client, home, ctx, proto, inbox, None, stop,
+                    ))
+                };
+
+                let [of_read, of_write] = [(); 2].map(|()| Rc::new(Cell::new([false; 2])));
+                let socket = async || TcpStream::connect(address).await.unwrap();
+                let read = serve(socket().await, "GET a\r\n", Box::new(|| {}), &of_read);
+                until(|| of_read.get() == [true, true]).await;
+                let happens = Box::new(loses_its_place);
+                let write = serve(socket().await, "SET b 1\r\n", happens, &of_write);
+                until(|| write.is_finished()).await;
+                assert_eq!(of_write.get(), [true, false]);
+                // What it had read then was right, whatever has come later.
+                sleep(3 * LOOK).await;
+                assert!(!read.is_finished());
+            });
+        }
     }
 
     /// Run `test` on the only shard of the node `me`. The client keeps copies of the keys `a` and `b`.
