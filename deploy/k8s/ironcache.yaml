@@ -14,6 +14,7 @@
 #      to an SSD class.
 #   4. If you want the web console (ironcache-console.yaml): give the nodes the user that
 #      it logs in as. Switch on the four parts marked CONSOLE below, all of them.
+#   5. If there are pods with 0.1.0 already, stop them first (docs/UPGRADE.md, "From 0.1.0").
 #
 # The cluster topology (peer list + slots) is TOML-only, rendered into the
 # ConfigMap. The per-pod cluster_announce_id is stamped by the init container from
@@ -179,7 +180,6 @@ spec:
     rollingUpdate:
       partition: 0
   minReadySeconds: 15
-  revisionHistoryLimit: 3
   # DATA SAFETY: never auto-delete a data PVC (GA k8s 1.27; default is Retain regardless).
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Retain

@@ -44,9 +44,10 @@ Or not since much of it was written anew in December 2026:
   simulated.
 - **Kubernetes on real machines.** With three to eight nodes it was only tried by hand, in December 2026, on Kubernetes
   1.37 with all machines on one computer (kind): that a cluster forms, with and without replicas and TLS between the pods,
-  updates, a crash, a drained machine, one that is gone, a lost volume, and growing with `helm upgrade`
-  ([what clients noticed](../deploy/KUBERNETES.md#what-clients-notice)). Making a cluster smaller, and going from 0.1.0
-  to a newer version, has not been tried there either.
+  updates, a crash, a drained machine, one that is gone, a lost volume, growing with `helm upgrade`
+  ([what clients noticed](../deploy/KUBERNETES.md#what-clients-notice)), another version of the chart, bigger disks (without
+  a storage that really makes them bigger), and going from 0.1.0 to today's version, there also on Kubernetes 1.32. Making
+  a cluster smaller has not been tried there either.
 - **`ironcache upgrade` as a whole, with a signed release and a real systemd.** The steps are tested one by one.
 - **Throughput on a server.** All figures in the README are from July 2026.
 - **Long runs.** Days or weeks of traffic, and what becomes of the memory then. There is only a plan

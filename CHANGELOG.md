@@ -422,6 +422,12 @@ these three:
   See [deploy/BACKUP.md](deploy/BACKUP.md).
 - With the example for `maxmemory` in the chart's `values.yaml`, no pod could start. The size has to be
   text (`"1536mb"`).
+- **Kubernetes refused each `helm upgrade` to another version of the chart**, because the labels of the
+  volumes named the version. The chart leaves them as they are now, and only pods that are different start
+  again. It refuses a later image as long as there are pods with 0.1.0, because these have to stop first
+  ([docs/UPGRADE.md](docs/UPGRADE.md), "From 0.1.0").
+- The scaling guide said that a larger `persistence.size` makes the disks bigger. Kubernetes refuses that.
+  [deploy/SCALING.md](deploy/SCALING.md) has steps that work, and no pod restarts for them.
 - The Helm chart's alert for a node that is down could not fire. The ServiceMonitor names its job
   `ironcache` now (before: the name of the Service), which concerns rules and dashboards of your
   own.

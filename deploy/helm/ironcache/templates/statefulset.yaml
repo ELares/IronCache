@@ -8,6 +8,11 @@
 {{- $authSecretName := .Values.auth.existingSecret | default (printf "%s-secret" $fullname) -}}
 {{- $clusterTlsSecretName := .Values.clusterTls.existingSecret | default (printf "%s-secret" $fullname) -}}
 {{- $tlsSecretName := .Values.tls.existingSecret | default (printf "%s-secret" $fullname) -}}
+{{- /* The StatefulSet that is there already, or nothing. Kubernetes never lets some of its parts change, and refuses the whole
+upgrade if they do, so they have to stay as they are. (`helm template` does not ask Kubernetes. It shows what a new
+installation gets.) */ -}}
+{{- $running := lookup "apps/v1" "StatefulSet" .Release.Namespace $fullname -}}
+{{- include "ironcache.checkUpgrade" (dict "ctx" . "running" $running) -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -29,8 +34,12 @@ spec:
   # Soak: a pod must stay ready this long before the rollout advances to the next ordinal, so a
   # flapping raft pod does not let the rollout march through the cluster.
   minReadySeconds: {{ int .Values.minReadySeconds }}
-  # Bound retained ControllerRevisions (etcd hygiene; unbounded with manual partition patches).
-  revisionHistoryLimit: {{ int .Values.revisionHistoryLimit }}
+  {{- $history := int .Values.revisionHistoryLimit }}
+  {{- if semverCompare "<1.33-0" .Capabilities.KubeVersion.Version }}
+  {{- /* These versions never let it change. */}}
+  {{- $history = int (dig "spec" "revisionHistoryLimit" $history $running) }}
+  {{- end }}
+  revisionHistoryLimit: {{ $history }}
   {{- if semverCompare ">=1.27-0" .Capabilities.KubeVersion.Version }}
   # DATA SAFETY: never auto-delete a data PVC. StatefulSet already defaults to Retain, but pin it
   # explicitly so a future edit / a `whenScaled: Delete` misconfig can never turn a scale-in or a
@@ -44,13 +53,14 @@ spec:
   selector:
     matchLabels:
       {{- include "ironcache.selectorLabels" . | nindent 6 }}
+  # Everything in here that changes restarts the pods. So nothing names the version of the chart.
   template:
     metadata:
       labels:
-        {{- include "ironcache.labels" . | nindent 8 }}
+        {{- include "ironcache.selectorLabels" . | nindent 8 }}
       annotations:
         # Roll the pods when the rendered config changes.
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/config: {{ (include (print $.Template.BasePath "/configmap.yaml") . | fromYaml).data | toYaml | sha256sum }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
@@ -118,7 +128,7 @@ spec:
               mountPath: /run/ironcache
       containers:
         - name: ironcache
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          image: {{ include "ironcache.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
@@ -300,11 +310,17 @@ spec:
           emptyDir: {}
         {{- end }}
   {{- if .Values.persistence.enabled }}
+  {{- /* Kubernetes never lets anything in here change. In the chart of 0.1.0 the labels named its version. Where such volumes
+  are there already, they keep these labels. */}}
+  {{- $labels := include "ironcache.selectorLabels" . | fromYaml }}
+  {{- with dig "spec" "volumeClaimTemplates" (list) $running }}
+  {{- $labels = (first .).metadata.labels }}
+  {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data
         labels:
-          {{- include "ironcache.labels" . | nindent 10 }}
+          {{- toYaml $labels | nindent 10 }}
       spec:
         accessModes:
           {{- toYaml .Values.persistence.accessModes | nindent 10 }}

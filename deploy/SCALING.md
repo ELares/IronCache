@@ -71,9 +71,22 @@ slot map, so it is the preferred way to grow capacity.
     cgroup limit (~70%) at boot, so the effective cache size grows with it (see
     `values.yaml` `resources.limits.memory`). No separate change is needed unless
     you set `maxmemory` explicitly.
-- **Disk (PVC) growth:** if your StorageClass has `allowVolumeExpansion: true`,
-  raise `persistence.size` and `helm upgrade`; Kubernetes expands the PVCs in
-  place. Shrinking a PVC is **not** supported -- do not attempt it.
+- **Disk (PVC) growth** needs a StorageClass with `allowVolumeExpansion: true`.
+  Kubernetes never lets a StatefulSet change its volumes, so it refuses a
+  `helm upgrade` with another `persistence.size`. Let the volumes grow that are
+  there, and then replace the StatefulSet, but not its pods. No pod restarts for
+  that. With the release `ic`, three pods, and `persistence.size: 20Gi` in the values:
+
+  ```sh
+  for i in 0 1 2; do
+    kubectl patch pvc data-ic-ironcache-$i \
+      -p '{"spec":{"resources":{"requests":{"storage":"20Gi"}}}}'
+  done
+  kubectl delete statefulset ic-ironcache --cascade=orphan
+  helm upgrade ic $CHART -f values.yaml
+  ```
+
+  `kubectl get pvc` shows when a volume has its new size. A PVC can't get smaller.
 - **Thread-per-core note:** IronCache sizes its runtime from the CPU it is
   allotted (cgroup-aware). Prefer **integer** CPU limits (or no CPU limit) so the
   per-core runtime is not CFS-throttled mid-slice; the chart ships with no CPU
@@ -313,7 +326,7 @@ that pipeline and spread across nodes, not reactive replica autoscaling.
 | Action | Safe tool | Never use |
 | --- | --- | --- |
 | More CPU / RAM per node | `helm upgrade` (resources.*), replicas unchanged | -- |
-| Bigger disk | `helm upgrade` (persistence.size) + expandable StorageClass | PVC shrink |
+| Bigger disk | expandable StorageClass: patch the PVCs, then replace the StatefulSet (section 2) | `persistence.size` alone, PVC shrink |
 | Add a node | `helm upgrade` (replicas) -> MEET -> REBALANCE APPLY -> reconcile | `kubectl scale`, HPA |
 | Add replicas | `helm upgrade` (replicas, cluster.replicasPerPrimary) -> MEET -> REPLICATE | `kubectl scale`, HPA |
 | Remove a node | MIGRATESLOTS for all of its slots -> FORGET -> `kubectl scale N-1` -> reconcile | `kubectl scale` first |

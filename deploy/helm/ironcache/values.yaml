@@ -72,6 +72,8 @@ persistence:
   enabled: true
   # The PVC mount path == data_dir.
   mountPath: /var/lib/ironcache
+  # Kubernetes never lets `size`, `storageClassName` and `accessModes` change in an installation that is there already, and
+  # refuses the upgrade. How its disks get bigger all the same is in deploy/SCALING.md, section 2.
   size: 10Gi
   # storageClassName: "" leaves the cluster default; set an SSD class in prod. NOTE the PV
   # RECLAIM POLICY comes from the StorageClass, not this chart: for production use a class whose
@@ -409,7 +411,8 @@ updateStrategy:
 # flapping raft pod does not let the rollout march through the whole cluster. This -- not the PDB --
 # is the rollout soak lever (a PDB only gates voluntary evictions, never a StatefulSet update).
 minReadySeconds: 15
-# Bound retained ControllerRevision history (etcd hygiene; unbounded with manual partition patches).
+# How many old revisions of the pods Kubernetes remembers. Before 1.33 it never lets this change, so an installation that is
+# there already keeps the number that it has.
 revisionHistoryLimit: 3
 
 # --- Zone spread (multi-AZ) ---------------------------------------------------

@@ -54,9 +54,10 @@ cosign verify ghcr.io/elares/charts/ironcache:<chart-version> \
 ```
 
 Upgrades are `helm upgrade ironcache <chart-ref>` with a newer checkout or `--version`
-(OCI). `NOTES.txt` prints the endpoints and loud warnings (auto-generated cluster
-secret, auth off, cleartext bus without `clusterTls`) after install. From image `0.1.0` to a
-later one all pods have to stop first: `docs/UPGRADE.md`, "Kubernetes (Helm) rolling upgrades".
+(OCI), and with your values (`-f values.yaml` or `--reset-then-reuse-values`, not `--reuse-values`).
+`NOTES.txt` prints the endpoints and loud warnings (auto-generated cluster secret, auth off,
+cleartext bus without `clusterTls`) after install. From image `0.1.0` to a later one all pods
+have to stop first, and the chart refuses it before that: `docs/UPGRADE.md`, "From 0.1.0".
 
 ## Key values
 
