@@ -344,6 +344,9 @@ these three:
   three copies of it, and one bit of a string of 8 MB took 2.1 ms and now takes 0.06.
 - `RENAME` and `MOVE` take the value along instead of copying it (between two shards it is still
   copied).
+- The checksum of `DUMP` and `RESTORE` goes eight bytes at a time and no longer bit by bit: for 10 MB
+  it took 80 ms, and now takes 6.5. The slot of a key, which every command with a key needs, took
+  120 ns for 16 bytes, and now takes 5.
 - An `HSET` with 100,000 new fields took 41 seconds, and now takes well under one. `SADD` and `ZADD`
   were like that, too.
 - `LREM` moved the rest of the list for each element that it removed. Every second one of 100,000 took
