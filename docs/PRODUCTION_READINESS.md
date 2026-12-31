@@ -14,9 +14,9 @@ by themselves.
 
 All of this runs before a change is merged, if it concerns what is tested:
 
-- **The commands.** About 3,200 tests. One of them sends the same commands to IronCache and to a Redis 7.4.9 that is
-  built from source, and compares the replies byte for byte, with one and with four shards, with RESP2 and RESP3
-  ([DIFFERENTIAL_TESTING.md](design/DIFFERENTIAL_TESTING.md)).
+- **The commands.** There are about 4,000 tests in all. One of them sends the same commands to IronCache and to a Redis
+  7.4.9 that is built from source, and compares the replies byte for byte, with one and with four shards, with RESP2 and
+  RESP3 ([DIFFERENTIAL_TESTING.md](design/DIFFERENTIAL_TESTING.md)).
 - **Clients.** redis-py, go-redis and ioredis, against a single server, a cluster of three nodes, and
   one server whose shards look like nodes ([DRIVER_MATRIX.md](../tests/drivers/DRIVER_MATRIX.md)).
 - **Saving and loading.** Saves that fail or are cut off, files that are damaged, missing or too new, another number of
@@ -29,7 +29,8 @@ All of this runs before a change is merged, if it concerns what is tested:
   move, all nodes stopped at once, and a rolling upgrade.
 - **Input from strangers.** The parser gets random and damaged input, and is fuzzed for a short time.
 - **Kubernetes.** The chart and the manifests are checked against the schemas of Kubernetes. The chart is installed and
-  upgraded in a real cluster (kind), with one node.
+  upgraded in a real cluster (kind), with one node. What it gives to each node of bigger clusters is given to a real
+  server, which has to accept it.
 - **Docker.** A server in our image saves to a new volume, is stopped, and has everything when it is started again. So do
   the servers of the Compose files, one and three, with the image that these files name.
 - **The rest.** Lints, the licenses and known holes of the dependencies, the oldest compiler that we support, static
@@ -41,8 +42,11 @@ Or not since much of it was written anew in December 2026:
 
 - **Clusters on several machines.** An earlier version ran on AWS. What a slow or bad network does to today's is only
   simulated.
-- **Kubernetes with more than one node**: that the cluster forms there, a rolling update, a drained machine, a lost volume,
-  growing with `helm upgrade` ([SCALING.md](../deploy/SCALING.md)), TLS between the pods.
+- **Kubernetes on real machines.** With three to eight nodes it was only tried by hand, in December 2026, on Kubernetes
+  1.37 with all machines on one computer (kind): that a cluster forms, with and without replicas and TLS between the pods,
+  updates, a crash, a drained machine, one that is gone, a lost volume, and growing with `helm upgrade`
+  ([what clients noticed](../deploy/KUBERNETES.md#what-clients-notice)). Making a cluster smaller, and going from 0.1.0
+  to a newer version, has not been tried there either.
 - **`ironcache upgrade` as a whole, with a signed release and a real systemd.** The steps are tested one by one.
 - **Throughput on a server.** All figures in the README are from July 2026.
 - **Long runs.** Days or weeks of traffic, and what becomes of the memory then. There is only a plan

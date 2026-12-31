@@ -9,7 +9,8 @@ data with the volume. This document is the backup/restore/DR runbook.
 
 > **A cluster of several nodes does not replace a backup.** Each node has its own
 > part of the keys, and nobody else has a copy of it, unless you have set up replicas
-> ([DEPLOY.md](../DEPLOY.md), "Replicas"); the chart sets up none. What all nodes know
+> ([DEPLOY.md](../DEPLOY.md), "Replicas"; in the chart `cluster.replicasPerPrimary`, which is 0
+> by default). What all nodes know
 > through Raft is only who belongs to the cluster, and who has which slots. So if the
 > volume of a node is lost, its keys are gone. With replicas you still need backups,
 > for logical errors, and in case that several nodes are lost together.

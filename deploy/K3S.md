@@ -22,8 +22,8 @@ the overlay pins it explicitly. Two caveats that matter:
    reattach its PVC -- the snapshot + raft log are stranded on the old node. Keep the
    chart's **soft** anti-affinity (the default) so a pod stays schedulable. If the old
    node is gone for good, so are the keys of that pod, also in a cluster of several nodes:
-   each has its own part of them, and the chart sets up no replicas. Only a backup
-   ([BACKUP.md](BACKUP.md)) brings them back.
+   each has its own part of them. Unless it has a replica on another machine
+   (`cluster.replicasPerPrimary`), only a backup ([BACKUP.md](BACKUP.md)) brings them back.
 2. **No volume expansion.** local-path cannot grow a PVC -- you can only recreate it.
    Size `persistence.size` with headroom up front. For real durable/expandable
    storage, point `storageClassName` at Longhorn or an external CSI driver.

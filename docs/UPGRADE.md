@@ -30,7 +30,7 @@ peer of `docs/RUNBOOK.md` (symptom-to-action) and `DEPLOY.md` (install / config)
 | One node that cannot wait until its data is loaded again, and has memory for it twice | a second process | [Live upgrade](#live-upgrade-sigusr1), with or without a `data_dir` |
 | A raft cluster (`cluster_mode = raft`) with replicas | replica failover | [HA cluster](#ha-cluster-rolling-upgrade) -- ownership moves off the node before you touch it |
 | A raft cluster with replicas or a `cluster_secret`, of a release before 2026.1224 | none: all nodes stop | [All nodes at once](#from-an-older-release-all-nodes-at-once) |
-| A Kubernetes StatefulSet (the Helm chart) | none for the chart's nodes (each is away once, one after the other); replica failover for a cluster of your own | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- the native rollout has no failover-before-drain hook |
+| A Kubernetes StatefulSet (the Helm chart) | replica failover with `cluster.replicasPerPrimary`; without it none (each node is away once, one after the other) | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- `helm upgrade` |
 
 `cluster_mode` and `data_dir` are config keys (`Config::cluster_mode` / `Config::data_dir`
 in `crates/ironcache-config/src/lib.rs`; TOML `cluster_mode = "raft"` / `data_dir = "..."`,
@@ -846,10 +846,18 @@ readiness probe + `minReadySeconds` (see `deploy/SCALING.md` for why the readine
 NOT the PodDisruptionBudget -- is what paces the roll). What an image bump costs a slot-owner depends
 entirely on whether it has an in-sync replica, which gets its place when it is stopped.
 
-### Case A -- the chart (no replicas)
+**Before you begin, wait until all pods have been ready for `minReadySeconds`**, 15 seconds in the chart. Some
+versions of Kubernetes (1.35.0 and 1.37.0, for example) stop all pods that have not at once, and then clients
+have to wait until these are back, also with replicas. For a cluster of three pods:
+
+```sh
+kubectl wait --for=jsonpath='{.status.availableReplicas}'=3 statefulset/ironcache --timeout=5m
+```
+
+### Case A -- without replicas (the default)
 
 The chart's static topology assigns each of the `replicas` nodes a slot range as its **sole
-owner, with no replica** (`cluster.minReplicasToWrite: 0`): the pods are replicas of the
+owner, with no replica**: the pods are replicas of the
 StatefulSet, not of each other. So there is **nothing to fail over to**: when the rollout
 deletes a primary pod, its slots are **unavailable for the duration of that pod's graceful
 restart** -- SIGTERM and a last save, pod recreated with the new image, snapshot +
@@ -861,8 +869,10 @@ raft-log reload from the **retained** PVC, then `/readyz` passes.
   If the save fails or takes longer than `shutdown_save_timeout_secs`, the container ends with
   a non-zero code and the log says `STOPPED WITHOUT SAVING`. If you disable persistence, a
   rolled pod comes back cold.
-- **Availability: a per-node gap.** Each node's slots are down for its restart window. The
-  readiness gate + one-at-a-time ordinal serialization confine it to one node at a time; size
+- **Availability: a per-node gap.** Each node's slots are down for its restart window: about
+  2 seconds with little data ([measured](../deploy/KUBERNETES.md#what-clients-notice)), and longer
+  with more, because all of it is saved and loaded again. The readiness gate + one-at-a-time
+  ordinal serialization confine it to one node at a time; size
   `startupProbe.failureThreshold * periodSeconds` and `terminationGracePeriodSeconds` to your
   worst-case reload so a healthy node is not CrashLooped or SIGKILLed mid-save.
 
@@ -882,14 +892,14 @@ kubectl scale statefulset ironcache --replicas=0
 helm upgrade ironcache <chart-ref> -f values.yaml
 ```
 
-### Case B -- a replicated (HA) cluster
+### Case B -- with replicas (`cluster.replicasPerPrimary`)
 
 If the primaries have replicas (see [HA cluster](#ha-cluster-rolling-upgrade)), clients need not wait
-for a pod that is replaced. The chart does not deploy such a cluster: every one of its nodes has slots,
-and a replica is a node without any. It takes manifests of your own, with more nodes in the topology
-than there are slot ranges.
+for a pod that is replaced. In the chart that takes `replicas: 6` and `cluster.replicasPerPrimary: 1`, for example, or, in a
+cluster that is there already, [some commands](../deploy/SCALING.md#replicas-for-a-cluster-that-is-there-already).
 
 **A bare rollout** is enough for that. A primary gives its place to a replica before its pod stops, and nothing is lost.
+In our tests no client waited for longer than 0.1 seconds ([measured](../deploy/KUBERNETES.md#what-clients-notice)).
 And a new pod that is a replica is not ready before it has copied everything from its primary, so Kubernetes does not stop the
 next one earlier. The probes have to be those of the chart: the readiness probe asks for `/readyz`, and the startup probe for
 `/readyz?exclude=copy`. If that one asked for `/readyz`, too, Kubernetes would start a pod again that takes longer to copy
@@ -924,7 +934,7 @@ gives its place away after that.
 ### RPO knob
 
 `cluster.minReplicasToWrite` (`min_replicas_to_write`) is 0 by default, so writes are accepted
-whether or not there are replicas. With the chart's topology (Case A) it MUST stay 0 -- `>= 1`
+whether or not there are replicas. Without any (Case A) it MUST stay 0 -- `>= 1`
 would fail every write `-NOREPLICAS`. Where the owners have replicas (Case B), `>= 1` makes an
 owner refuse writes while fewer of them than that have a recent copy, so that a failover can only
 lose the writes of the last moment. It does not wait for them: `WAIT` does.

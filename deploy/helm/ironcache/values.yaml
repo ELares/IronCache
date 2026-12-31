@@ -16,8 +16,9 @@ image:
 # Image pull secrets for a private registry (GHCR private packages):
 imagePullSecrets: []
 
-# Number of IronCache nodes. For a Raft cluster keep this ODD (3, 5, 7) so a
-# majority quorum is unambiguous. 1 = a standalone (non-clustered) node.
+# Number of IronCache nodes, all of them, so with cluster.replicasPerPrimary the replicas are included.
+# A Raft cluster goes on as long as more than half of them are up. So without replicas keep this ODD (3, 5, 7):
+# four nodes survive no more failures than three. 1 = a standalone (non-clustered) node.
 replicas: 3
 
 # --- Cluster / Raft -----------------------------------------------------------
@@ -26,7 +27,19 @@ cluster:
   # false the chart deploys `replicas` INDEPENDENT standalone nodes (no peering),
   # which is only sensible with replicas=1. Set true for a real cluster.
   enabled: true
-  # The 16384 hash slots are split EVENLY across `replicas` nodes by the topology
+  # How many replicas each node with slots has, as in `redis-cli --cluster create --cluster-replicas`. 0 = none: each node
+  # has its own part of the keys, and nobody else has a copy of it. With replicas: 6 and a 1 here, three nodes share the
+  # slots, and each of them has a replica, which takes its place if it fails, or before it is restarted.
+  #  - It takes `replicas` >= 3, and a multiple of 1 + this number.
+  #  - It takes an image newer than 0.1.0, which is still the default (image.tag). `latest` is 0.1.0, too, until there is
+  #    another release.
+  #  - It counts when a NEW cluster begins, like the slots. deploy/SCALING.md says how a cluster that is there
+  #    already gets replicas.
+  #  - Kubernetes does not know who copies whom. If both are on the same machine, they fail together. Only one machine
+  #    for each node (podAntiAffinity.type: hard) rules that out.
+  replicasPerPrimary: 0
+
+  # The 16384 hash slots are split EVENLY across the nodes (without the replicas) by the topology
   # template (deploy/helm/ironcache/templates/configmap.yaml). No manual slot math.
   #
   # Per-node identity + the peer list are TOML-only (cluster_topology is an
@@ -37,8 +50,9 @@ cluster:
 
   # WRITE-SIDE durability guardrail (min_replicas_to_write): how many replicas with a recent
   # copy an owner must have before it ACCEPTS a write, which limits what a failover
-  # can lose. 0 = disabled (Redis default). Keep 0 with this chart: every node has slots
-  # of its own and none is a replica, so >= 1 fails writes -NOREPLICAS.
+  # can lose. 0 = disabled (Redis default). Without replicas (replicasPerPrimary) it has to be 0,
+  # because >= 1 fails all writes -NOREPLICAS. With one replica each, 1 means that a node takes no
+  # writes while its replica is away.
   minReplicasToWrite: 0
   # Raft-log compaction threshold (entries above the last snapshot). Bounds the
   # on-disk log + restart replay.
@@ -48,8 +62,8 @@ cluster:
 # NOTE: a PVC is NOT a backup. For backup/restore/DR (VolumeSnapshot/Velero, the
 # app-level snapshot-file export for local-path, and the restore runbook) see
 # deploy/BACKUP.md. With more than one node, too: each one has keys of its own, and nobody
-# else has a copy of them. An off-node backup is MANDATORY with the local-path of k3s,
-# where the data is gone if the machine is.
+# else has a copy of them (unless cluster.replicasPerPrimary is set). An off-node backup is
+# MANDATORY with the local-path of k3s, where the data is gone if the machine is.
 persistence:
   # data_dir is the SINGLE enable switch for durable persistence AND the durable
   # Raft log. Strongly recommended for any cluster (the Raft log must survive a
@@ -285,7 +299,8 @@ logLevel: info
 # Spread pods across nodes so a single node failure cannot take down a quorum.
 podAntiAffinity:
   # "soft" = preferred (best-effort spread, schedulable on small clusters);
-  # "hard" = required (one pod per node, needs >= replicas nodes).
+  # "hard" = required (one pod per node, needs >= replicas nodes). Only that one keeps a replica
+  # (cluster.replicasPerPrimary) off the machine of its primary for certain.
   type: soft
   topologyKey: kubernetes.io/hostname
 
@@ -384,9 +399,9 @@ preStop:
 #
 # UPGRADE SEMANTICS: a `helm upgrade` that changes image.tag rolls the StatefulSet.
 # With the default no-replica topology, each node's slots are briefly UNAVAILABLE during its
-# graceful restart (RPO=0 -- save-on-exit + retained PVC). In releases after 2026.0921.1, a node with
-# replicas gives its place to one of them when it is stopped, and a replica is not ready before it has
-# copied everything again. So in a REPLICATED cluster nobody has to wait. See docs/UPGRADE.md
+# graceful restart (RPO=0 -- save-on-exit + retained PVC). A node with replicas
+# (cluster.replicasPerPrimary) gives its place to one of them when it is stopped, and a replica is not
+# ready before it has copied everything again. So there nobody has to wait. See docs/UPGRADE.md
 # "Kubernetes (Helm) rolling upgrades".
 updateStrategy:
   partition: 0
