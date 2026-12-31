@@ -8,9 +8,9 @@ use super::serve_turn::Turn;
 use super::serve_wait::{ClientSide, PORTION, add_news, cut_off, held_up_for};
 use super::{
     BlockPark, ClientRegistryGuard, ConnGateGuard, HomeShard, Hop, Hops, Parked, RoutePlan,
-    adopt_metrics_cell, adopt_process_memory_gauge, count_error, deregister_all_subscriptions,
-    encode_into, end_watches, ensure_shard_started, hides_reply, note_write, record_command_stats,
-    record_hotkeys, record_slow_command, release_watches, route_and_dispatch, shard_env,
+    adopt_metrics_cell, adopt_process_memory_gauge, ascii_upper, count_error,
+    deregister_all_subscriptions, encode_into, end_watches, ensure_shard_started, hides_reply,
+    is_queued, note_write, record_command, release_watches, route_and_dispatch, shard_env,
     shard_started_at, shard_state, shard_store, stop_tracking, tell_shards,
 };
 use crate::connection::{Connection, LargeValues};
@@ -23,7 +23,8 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::{Meanwhile, Shutdown};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    ConnState, DecodeOutcome, Limits, ProtoVersion, Rest, Value, command_number, is_logged_out,
+    ConnState, DecodeOutcome, Limits, Outcome, ProtoVersion, Rest, Value, command_number,
+    is_logged_out,
 };
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -385,37 +386,29 @@ pub(crate) async fn serve_connection<C: Connection>(
                     if C::SENDS_FROM_STORE {
                         large.add_new();
                     }
-                    // COMMANDSTATS / ERRORSTATS (#413): record this command's elapsed micros +
-                    // outcome on the serving shard (ALWAYS, the call/usec/failed tally INFO reads).
                     let cmd_end = env.borrow().now();
                     turn.goes_on(cmd_end);
                     let cmd_elapsed_us =
                         u64::try_from(cmd_end.saturating_duration_since(cmd_start).as_micros())
                             .unwrap_or(u64::MAX);
                     let reply = &out[out_before..];
-                    conn.last_command =
-                        record_command_stats(&state_rc, &request, reply, cmd_elapsed_us);
-                    // HOTKEYS (#428): attribute this command's CPU micros + net bytes to its keys
-                    // when a tracking session is active. The gate is ONE relaxed atomic load, so the
-                    // default (no session) path -- and the perf-gate -- never reach the recorder.
-                    if ctx.hotkeys.is_active() {
-                        let elsewhere = large.bytes() - large_bytes_before + conn.rest.bytes();
-                        let reply_bytes =
-                            u64::try_from(out.len().saturating_sub(out_before) + elsewhere)
-                                .unwrap_or(u64::MAX);
-                        record_hotkeys(&ctx, &env, &request, cmd_elapsed_us, reply_bytes);
-                    }
-                    conn.end_caching(request.command());
-                    if slow_threshold >= 0 {
-                        record_slow_command(
-                            &ctx,
-                            &env,
+                    if is_queued(&conn, reply) {
+                        conn.last_command =
+                            command_number(&ascii_upper(request.command()), &request);
+                    } else {
+                        let outcome = Outcome::of(&request, reply);
+                        let reply_bytes = reply.len() + large.bytes() - large_bytes_before;
+                        conn.last_command = record_command(
+                            here!(),
                             &conn,
                             &request,
+                            outcome,
                             cmd_elapsed_us,
+                            reply_bytes as u64,
                             slow_threshold,
                         );
                     }
+                    conn.end_caching(request.command());
                     let silent = hides_reply(&mut conn, &request, &out[out_before..]);
                     if silent {
                         out.truncate(out_before);

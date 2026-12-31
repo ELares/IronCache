@@ -134,6 +134,55 @@ fn a_server_describes_itself_like_a_redis() {
     }
 }
 
+/// The time that each command of a transaction takes is its own, wherever it runs. So the slow log says which one it was.
+#[test]
+fn the_slow_command_of_a_transaction_is_found() {
+    const SLOW: &str = "DEBUG SLEEP 0.1";
+    const LIMIT: usize = 50_000;
+    for shards in [1, 4] {
+        run(async {
+            let (server, port) = boot(shards);
+            let mut client = Client::connect(port).await;
+            let limit = format!("CONFIG SET slowlog-log-slower-than {LIMIT}");
+            client.ask_well(limit).await;
+            let keys = keys_of_each_shard(shards, 1);
+            let set = |value: &str| {
+                let sets = keys.iter().map(move |key| format!("SET {key} {value}"));
+                sets.collect::<Vec<_>>()
+            };
+            let all = format!("MGET {}", keys.join(" "));
+            let mut commands = set("1");
+            commands.extend([all.clone(), SLOW.to_owned(), all]);
+            commands.extend(set("2"));
+            let started = SystemEnv::new();
+            // Any command can take that long if the machine is busy, but not each time.
+            loop {
+                client.ask_well("CONFIG RESETSTAT").await;
+                client.ask_well("SLOWLOG RESET").await;
+                client.transaction(&commands).await;
+                let info = client.ask("INFO commandstats").await;
+                let log = client.ask("SLOWLOG GET 100").await;
+                let took = |name: &str| -> usize {
+                    let (_, line) = info.split_once(&format!("cmdstat_{name}:")).unwrap();
+                    let (_, micros) = line.split_once("usec=").unwrap();
+                    let (micros, _) = micros.split_once(',').unwrap();
+                    micros.parse().unwrap()
+                };
+                assert!(took("debug") >= 100_000, "{info}");
+                assert!(took("exec") >= took("debug"), "{info}");
+                if took("set") + took("mget") < LIMIT && log.matches("[$").count() == 1 {
+                    assert!(log.contains(" [$DEBUG $SLEEP $0.1] "), "{log}");
+                    break;
+                }
+                let passed = started.now().since_origin();
+                assert!(passed < Duration::from_secs(60), "{info} {log}");
+            }
+            drop(client);
+            server.shutdown_and_join().unwrap();
+        });
+    }
+}
+
 /// The average time that the keys of a database have left, in milliseconds.
 async fn average_ttl(client: &mut Client, db: u32) -> u64 {
     let info = client.ask("INFO keyspace").await;

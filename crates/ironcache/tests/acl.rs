@@ -835,7 +835,7 @@ fn mid_session_setuser_rechecked_at_exec() {
 }
 
 /// The same when the commands of the transaction run on several shards, or on one other than the
-/// client's own.
+/// client's own. They count as refused, and the others as commands that have run.
 #[test]
 fn rights_lost_before_exec_are_lost_on_every_shard() {
     let users = "user default on nopass ~* &* +@all\nuser app on >pw ~* &* +@all\n";
@@ -845,6 +845,7 @@ fn rights_lost_before_exec_are_lost_on_every_shard() {
             let mut app = login(port, "app").await;
             for keys in [vec!["a", "b", "c", "d"], vec!["a"]] {
                 expect(&mut admin, "ACL SETUSER app ~* +set", "+OK").await;
+                expect(&mut admin, "CONFIG RESETSTAT", "+OK").await;
                 expect(&mut app, "MULTI", "+OK").await;
                 for key in &keys {
                     expect(&mut app, &format!("SET {key} v"), "+QUEUED").await;
@@ -858,6 +859,19 @@ fn rights_lost_before_exec_are_lost_on_every_shard() {
                 let expected = [(commands, commands), (2 * commands, 0)][n % 2];
                 assert_eq!((denied, found), expected, "{exec:?}");
                 expect(&mut admin, "DBSIZE", ":0").await;
+                let stats = cmd(&mut admin, &["INFO", "commandstats"]).await;
+                let figures = |name: &str| {
+                    let mut lines = stats.lines();
+                    let line = lines.find_map(|line| line.strip_prefix(name)).unwrap();
+                    let figures = line.split(',').map(|part| part.split_once('=').unwrap());
+                    let figures = figures.filter(|(name, _)| name.ends_with("calls"));
+                    figures.map(|(_, figure)| figure.parse().unwrap()).collect()
+                };
+                // How many have run, were refused, and have failed.
+                let set: Vec<usize> = figures("cmdstat_set:");
+                assert_eq!(set, [0, commands, 0], "{stats}");
+                let exists: Vec<usize> = figures("cmdstat_exists:");
+                assert_eq!(exists, [found, commands - found, 0], "{stats}");
             }
         }
     });

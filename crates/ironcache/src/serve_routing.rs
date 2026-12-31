@@ -736,9 +736,8 @@ fn log_web_request(env: &SystemEnv, conn: &ConnState) {
 ///
 /// With shards == 1 every key is home-owned, and nothing is sent to another shard.
 ///
-/// The per-connection `commands_processed` is bumped here for the fan-out paths, for the remote path
-/// by [`super::Hops`], and for the home path by `handle_request`, so every command is counted
-/// exactly once regardless of route.
+/// Nothing here counts the command. The serve loop does that when it is over, whichever way it went
+/// ([`super::record_command`]).
 ///
 /// `too_many_lines` is allowed: this is the connection's central ROUTING HUB (the commands that need
 /// the whole server or the connection, the pub/sub interception, the blocking commands, the open
@@ -797,7 +796,6 @@ pub(crate) async fn route_and_dispatch(
         refused = Some((elsewhere.unwrap_or_else(ErrorReply::loading), false));
     }
     if let Some((error, close)) = refused {
-        state_rc.borrow_mut().counters.on_command();
         if is_web_request(&cmd_upper) {
             log_web_request(&env.borrow(), conn);
             return true;
@@ -888,10 +886,8 @@ pub(crate) async fn route_and_dispatch(
     // What a client listens to is kept here, in the serve layer (SERVER_PUSH.md). In a MULTI these commands are queued
     // or refused.
     if !conn.in_multi {
-        if let Some(close) = try_handle_pubsub(
-            ctx, conn, home, inbox, listener, state_rc, &cmd_upper, request, out,
-        )
-        .await
+        if let Some(close) =
+            try_handle_pubsub(ctx, conn, home, inbox, listener, &cmd_upper, request, out).await
         {
             return close;
         }
@@ -902,7 +898,6 @@ pub(crate) async fn route_and_dispatch(
     // can notice when the client goes away: that is what `block_request` asks for. In a MULTI they do not
     // block: they are queued like any other command, and EXEC replies with nil if there is nothing.
     if !conn.in_multi && ironcache_server::is_blocking_command(&cmd_upper) {
-        state_rc.borrow_mut().counters.on_command();
         let refused = redirect_elsewhere(here, conn, class, &cmd_upper, request, asking).await;
         // They are classified as commands of the connection. The guardrail is about their keys.
         let keyed = route::CommandClass::KeyedMulti;
@@ -929,7 +924,6 @@ pub(crate) async fn route_and_dispatch(
     // is in scope for the migration redirect below; `ASKING` is `AlwaysHome`, so it otherwise falls
     // through to the home dispatch, but intercepting it here keeps the one-shot lifetime tight.
     if cmd_upper == b"ASKING" {
-        state_rc.borrow_mut().counters.on_command();
         conn.asking = true;
         encode_into(out, &ironcache_server::Value::ok(), conn.proto);
         return false;
@@ -937,14 +931,12 @@ pub(crate) async fn route_and_dispatch(
 
     // CLUSTER SLOT OWNERSHIP (CLUSTER_CONTRACT.md #70, slice 2), before any internal shard routing.
     if let Some(error) = redirect_elsewhere(here, conn, class, &cmd_upper, request, asking).await {
-        state_rc.borrow_mut().counters.on_command();
         encode_into(out, &ironcache_server::Value::error(error), conn.proto);
         // The connection stays open: the client goes on using it for the slots that are here.
         return false;
     }
 
     if let Some(error) = write_guardrail(ctx, class, &cmd_upper, request) {
-        state_rc.borrow_mut().counters.on_command();
         encode_into(out, &ironcache_server::Value::error(error), conn.proto);
         // The client may try it again once there are enough replicas.
         return false;
@@ -968,7 +960,7 @@ pub(crate) async fn route_and_dispatch(
         && ctx.cluster_mode() == ironcache_config::ClusterMode::Raft
         && ctx.raft.is_some()
     {
-        let close = try_raft_cluster_mutator(ctx, conn, inbox, home, state_rc, request, out).await;
+        let close = try_raft_cluster_mutator(ctx, conn, inbox, home, request, out).await;
         if let Some(close) = close {
             return close;
         }
@@ -982,7 +974,6 @@ pub(crate) async fn route_and_dispatch(
             .iter()
             .any(|key| ctx.layout().shard_of(key) != home.index)
     {
-        state_rc.borrow_mut().counters.on_command();
         let reply = watch_across_shards(ctx, home, inbox, conn, &request.args[1..]).await;
         encode_into(out, &reply, conn.proto);
         return false;
@@ -990,10 +981,7 @@ pub(crate) async fn route_and_dispatch(
 
     match place {
         Place::Spanning(spanning) => {
-            // COORDINATOR.md #107: the command needs several shards. Bump commands_processed here; the
-            // shards fold their own data counters. (These are not on the single-key hot path, so
-            // awaiting is fine.)
-            state_rc.borrow_mut().counters.on_command();
+            // COORDINATOR.md #107: the command needs several shards. They count what it does to their data.
             run_by_itself(here, conn, spanning, &cmd_upper, request, out).await;
             false
         }
@@ -1024,7 +1012,6 @@ pub(crate) async fn route_and_dispatch(
             let turn = match inbox.turn(ctx, request).await {
                 Ok(turn) => turn,
                 Err(error) => {
-                    state_rc.borrow_mut().counters.on_command();
                     encode_into(out, &ironcache_server::Value::error(error), conn.proto);
                     return false;
                 }

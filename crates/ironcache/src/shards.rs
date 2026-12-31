@@ -11,7 +11,7 @@
 //! locks ([`crate::session`]) and uses the inbox of its session, which leads past them. Nothing here has
 //! to know about that.
 
-use crate::coordinator::{self, Inbox, ShardWork, shard_unavailable_error};
+use crate::coordinator::{self, Inbox, ShardWork, Transacted, shard_unavailable_error};
 use crate::locks::{Access, LockSet};
 use crate::serve::{ShardStoreImpl, shard_env, shard_state};
 use crate::session::Refusal;
@@ -22,7 +22,7 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::cmd_util::count_lookups;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
-    Allowance, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, tracking,
+    Allowance, CounterDeltas, ProtoVersion, Ran, Request, UnixMillis, Value, tracking,
 };
 use ironcache_storage::{Lookups, Store};
 use std::collections::{BTreeMap, HashMap};
@@ -181,31 +181,32 @@ impl Shards<'_> {
     }
 
     /// Run each command on the shard given with it. The shards work at the same time, and each runs its
-    /// commands in the order they have here. The replies come in that order too, and for `kept` see
-    /// [`ShardWork::Transaction`].
+    /// commands in the order they have here. What comes of them is in that order too: the reply, and what there is to
+    /// count, unless the shard is gone. For `kept` see [`ShardWork::Transaction`].
     ///
     /// What the commands for this shard have to tell others (keyspace events) is left to be published.
     pub(crate) async fn run_all(
         self,
         commands: Vec<(usize, Request)>,
-        kept: Option<&(Arc<Allowance>, ProtoVersion)>,
-    ) -> Vec<Value> {
-        let mut replies = vec![Value::Null; commands.len()];
+        kept: &(Arc<Allowance>, ProtoVersion),
+    ) -> Vec<(Value, Option<Ran>)> {
+        let mut all = vec![(Value::Null, None); commands.len()];
         let mut batches: BTreeMap<usize, Batch> = BTreeMap::new();
         for (place, (shard, command)) in commands.into_iter().enumerate() {
             let batch = batches.entry(shard).or_default();
             batch.commands.push(command);
             batch.places.push(place);
         }
-        let mut take_in = |places: Vec<usize>, done: Result<Vec<Value>, ErrorReply>| match done {
-            Ok(values) => {
-                for (place, value) in places.into_iter().zip(values) {
-                    replies[place] = value;
+        let mut take_in = |places: Vec<usize>, done: Result<Transacted, ErrorReply>| match done {
+            Ok(Transacted { replies, ran }) => {
+                let done = replies.into_iter().zip(ran);
+                for (place, (reply, ran)) in places.into_iter().zip(done) {
+                    all[place] = (reply, Some(ran));
                 }
             }
             Err(error) => {
                 for place in places {
-                    replies[place] = Value::error(error.clone());
+                    all[place] = (Value::error(error.clone()), None);
                 }
             }
         };
@@ -217,7 +218,7 @@ impl Shards<'_> {
                 watched: Vec::new(),
                 db: self.db,
                 commands,
-                kept: kept.cloned(),
+                kept: Some(kept.clone()),
                 reply,
             };
             // If the shard is gone, so is the sending end of the reply.
@@ -230,7 +231,7 @@ impl Shards<'_> {
                 Ok(_turn) => {
                     let (ctx, db, let_in) = (self.ctx, self.db, self.inbox.in_session());
                     let run =
-                        || coordinator::run_transaction(ctx, &[], db, &commands, kept, let_in);
+                        || coordinator::run_transaction(ctx, &[], db, commands, Some(kept), let_in);
                     self.inbox.on_behalf(run).map_err(Refusal::into_error)
                 }
                 Err(error) => Err(error),
@@ -241,7 +242,7 @@ impl Shards<'_> {
             let done = done.await.unwrap_or(Err(Refusal::Unavailable));
             take_in(places, done.map_err(Refusal::into_error));
         }
-        replies
+        all
     }
 
     /// Read `key` on the shard that has it.

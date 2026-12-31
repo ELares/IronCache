@@ -276,6 +276,13 @@ these three:
 - **The replies to a transaction are in memory only once.** All of them were kept until the last
   command had run, and then copied into one buffer. Only after that did `output-buffer-limit` count.
   Now it counts while the transaction runs, on all shards, and the replies go out in portions.
+- **So are the values that a transaction writes.** Its commands were kept until the last one had run, so
+  a transaction with 200 MB of values needed 430 MB. Now each of them is gone once it has run, and the
+  same transaction needs 260 MB.
+- **`INFO commandstats` and the slow log show what a transaction does.** Its commands counted when they
+  were queued: also if they never ran, always as if they had worked, and without the time that they took.
+  The slow log only had the `EXEC`. Now each of them counts when it runs, like any other command, and
+  for `HOTKEYS` as well.
 - `CLIENT KILL` closed the wrong clients: ids were given by each shard for itself, and `TYPE`,
   `USER` and `MAXAGE` were ignored. A killed client is gone at once, and what a `CLIENT PAUSE` had
   held up for it does not run any more. `CLIENT LIST` has all fields of Redis 7.4.
@@ -497,6 +504,8 @@ these three:
   of a primary with replicas.
 - `INFO commandstats` counts subcommands by themselves (`cmdstat_config|get`). `MEMORY STATS` has
   fewer figures: some were wrong, and Redis does not have the others.
+- A command that was refused is only counted as that, as in Redis. `total_commands_processed`, the
+  latency histogram of `/metrics` and the slow log do not have it any more.
 - The commands about TTLs of hash fields answer as in Redis: -2 for each field if there is no such
   key, and an error for a negative time.
 - `ironcache upgrade` needs a running server, a `--target` that exists, and a user who may run

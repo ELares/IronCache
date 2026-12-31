@@ -17,16 +17,13 @@
 //! cannot be lost: such a command never waits here itself, so what comes right after it is the first one.
 
 use super::serve_input::SMALL;
-use super::{
-    HomeShard, PORTION, ascii_upper, note_write, record_command_stats, record_hotkeys,
-    record_slow_command,
-};
+use super::{HomeShard, PORTION, ascii_upper, note_write, record_command};
 use crate::coordinator::{
     BatchReceiver, HopReceiver, Inbox, Replies, dispatch_batch_send, dispatch_via_send_owned,
     encode_hop_reply,
 };
 use ironcache_env::{Clock, Monotonic};
-use ironcache_server::{ConnState, ProtoVersion, Request, Value, is_write};
+use ironcache_server::{ConnState, Outcome, ProtoVersion, Request, Value, is_write};
 use std::collections::VecDeque;
 
 /// The most hops to park before they are sent. What a client sends while it waits in a `BLPOP` or `WAIT`
@@ -45,7 +42,7 @@ pub(crate) struct Hop {
     pub(crate) request: Request,
     /// When it was its turn.
     pub(crate) begin: Monotonic,
-    /// See [`record_slow_command`]. There is no slow log if this is negative.
+    /// The limit of the slow log when it began ([`record_command`]).
     pub(crate) slow_threshold: i64,
     /// Whether the client does not want the reply (`CLIENT REPLY`).
     pub(crate) silent: bool,
@@ -62,36 +59,26 @@ impl Hop {
         reply: &[u8],
         now: Monotonic,
     ) -> usize {
-        let HomeShard {
-            ctx,
-            env,
-            state_rc,
-            persist,
-            ..
-        } = here;
-        {
-            // The shard that has run it counts what it has done to the data.
-            let counters = &mut state_rc.borrow_mut().counters;
-            counters.on_command();
-            counters.on_hop_sent();
-        }
-        if let Some(persist) = persist {
+        // The shard that has run it counts what it has done to the data.
+        here.state_rc.borrow_mut().counters.on_hop_sent();
+        if let Some(persist) = here.persist {
             if is_write(&ascii_upper(self.request.command())) {
                 persist.note_write();
             }
         }
         let elapsed = now.saturating_duration_since(self.begin).as_micros();
         let elapsed_us = u64::try_from(elapsed).unwrap_or(u64::MAX);
-        let number = record_command_stats(state_rc, &self.request, reply, elapsed_us);
-        if ctx.hotkeys.is_active() {
-            record_hotkeys(ctx, env, &self.request, elapsed_us, reply.len() as u64);
-        }
+        let outcome = Outcome::of(&self.request, reply);
         conn.end_caching(self.request.command());
-        if self.slow_threshold >= 0 {
-            let threshold = self.slow_threshold;
-            record_slow_command(ctx, env, conn, &self.request, elapsed_us, threshold);
-        }
-        number
+        record_command(
+            here,
+            conn,
+            &self.request,
+            outcome,
+            elapsed_us,
+            reply.len() as u64,
+            self.slow_threshold,
+        )
     }
 }
 

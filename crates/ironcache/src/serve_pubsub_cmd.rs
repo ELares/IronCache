@@ -3,7 +3,7 @@
 //! `PING` of a client that listens. They are here in the serve layer and not in the dispatcher, because they need
 //! what only the connection has ([`Listener`]), the table of its shard ([`ShardPubSub`]), or the other shards.
 
-use super::{ShardState, encode_into, redirect_channels, shard_pubsub};
+use super::{encode_into, redirect_channels, shard_pubsub};
 use crate::coordinator;
 use crate::keyspace_events::change_listeners;
 use crate::locks::LockSet;
@@ -16,9 +16,7 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::subcommands::{help, no_such, split, syntax_error};
 use ironcache_server::{ConnState, ICPUBLISH, ICSPUBLISH, ProtoVersion, Request, Value};
-use std::cell::RefCell;
 use std::collections::HashSet;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// Run `request` if it is a command of Pub/Sub. `Some(false)` if it is one: none of them closes the connection. `None`
@@ -33,7 +31,6 @@ pub(crate) async fn try_handle_pubsub(
     home: ShardId,
     inbox: &coordinator::Inbox,
     listener: &Listener,
-    state_rc: &Rc<RefCell<ShardState>>,
     cmd_upper: &[u8],
     request: &Request,
     out: &mut Vec<u8>,
@@ -70,7 +67,6 @@ pub(crate) async fn try_handle_pubsub(
         }
         _ => return None,
     }
-    state_rc.borrow_mut().counters.on_command();
     Some(false)
 }
 

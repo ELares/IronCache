@@ -213,7 +213,7 @@ async fn pipelined_100_keys_no_reply_crosstalk() {
 
 /// TEST 6: an ERROR reply mid-pipeline on a remote owner (`INCR` on a non-integer value) must land
 /// in its exact command position, with the surrounding replies intact -- so the error is assembled
-/// in order and `record_command_stats` reads the right (leading-`-`) slice.
+/// in order, and it is this command that has failed for the statistics.
 #[tokio::test(flavor = "current_thread")]
 async fn pipelined_error_reply_lands_in_order() {
     let (_set, port) = boot(3);

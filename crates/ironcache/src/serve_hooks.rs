@@ -1,54 +1,99 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Per-command observability hooks split out of `serve.rs` (#625): the INFO COMMANDSTATS/ERRORSTATS +
-//! LATENCY recorder, the HOTKEYS attribution, and the SLOWLOG record + arg redaction. These run
-//! AFTER a command's reply is encoded (off the per-key hot path).
+//! What there is to do about a command once it is over ([`record_command`]): it is counted for `INFO` and
+//! `/metrics`, its time and its bytes go to its keys (`HOTKEYS`), and if it was slow it is logged (`SLOWLOG`,
+//! `LATENCY`).
 
-use super::{ShardState, ascii_upper, is_subscribe_command};
+use super::{HomeShard, ShardState, ascii_upper, is_subscribe_command};
 use ironcache_env::{Clock, SystemEnv};
-use ironcache_protocol::{ErrorCode, ErrorReply};
+use ironcache_protocol::ErrorReply;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_server::{ConnState, Request, command_number, was_refused};
+use ironcache_server::{ConnState, Outcome, Ran, Request, command_number};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Record one command for INFO COMMANDSTATS / ERRORSTATS (#413) in the counters of the serving shard,
-/// which INFO adds up over all shards. This is driven off the already-encoded `reply` so there is no second
-/// dispatch. `elapsed_us` is this command's measured micros (shared with the slowlog timing read). A few relaxed
-/// atomic adds, no lock and no allocation.
+/// A command of `conn` is over: count it, and log it if it was slow. Every command counts exactly once, wherever it has run,
+/// and whether it came alone or in a transaction ([`record_transaction`]). Returns its number, for
+/// [`ConnState::last_command`].
 ///
-/// Returns the number of the command, for [`ConnState::last_command`].
-pub(crate) fn record_command_stats(
-    state_rc: &Rc<RefCell<ShardState>>,
+/// It took `elapsed_us` microseconds, which are measured once for all of this, and its reply has `reply_bytes`. When it
+/// began, `slow_threshold` was the limit of the slow log ([`record_slow_command`]). There is none if this is negative.
+pub(crate) fn record_command(
+    home: HomeShard<'_>,
+    conn: &ConnState,
     request: &Request,
-    reply: &[u8],
+    outcome: Outcome,
     elapsed_us: u64,
+    reply_bytes: u64,
+    slow_threshold: i64,
 ) -> usize {
-    let state = state_rc.borrow();
-    let counters = &state.counters;
-    // LATENCY HISTOGRAM (#546): the operator-facing tail-latency view (p99/p99.9 graphable from
-    // `/metrics`). It must count EVERY command that reached the timing site -- known or not -- to stay
-    // consistent with the commands-processed total. This is the single per-command choke point every
-    // serve path funnels through (the serve loop and the hops call it with the SAME reused
-    // SLOWLOG/COMMANDSTATS elapsed), so recording here covers them all with no new clock read: a
-    // branchless find-bucket + one relaxed atomic increment (see `observe_latency`).
-    counters.observe_latency(elapsed_us);
-    let cmd_upper = ascii_upper(request.command());
-    // Only the reply to an EXEC can have errors in it. Those have been counted already (`answer_exec`).
-    let error = ErrorCode::of(reply);
-    if let Some(code) = error {
-        counters.on_error(code as usize);
+    let ran = Ran {
+        number: command_number(&ascii_upper(request.command()), request),
+        elapsed_us,
+        outcome,
+        slow_threshold,
+        reply_bytes,
+        request: None,
+    };
+    record(home, conn, &ran, Some(request));
+    ran.number
+}
+
+/// The commands of a transaction have run ([`ConnState::ran`]). From now on each of them is a command like any other.
+pub(crate) fn record_transaction(home: HomeShard<'_>, conn: &mut ConnState) {
+    for ran in std::mem::take(&mut conn.ran) {
+        record(home, conn, &ran, ran.request.as_ref());
     }
-    let failed = error.is_some();
-    let number = command_number(&cmd_upper, request);
-    // What does not exist has no name to be counted under.
-    if number != 0 {
-        if failed && was_refused(&cmd_upper, request, reply) {
-            counters.on_command_refused(number);
-        } else {
-            counters.on_command_stat(number, elapsed_us, failed);
+}
+
+/// `request` is only missing if nobody would look at it.
+fn record(home: HomeShard<'_>, conn: &ConnState, ran: &Ran, request: Option<&Request>) {
+    let HomeShard {
+        ctx, env, state_rc, ..
+    } = home;
+    if !count_command(state_rc, ran) {
+        return; // It has not run, so nothing was slow, and no key was used.
+    }
+    // The gate is ONE relaxed atomic load, so the default (no session) path never reaches the recorder.
+    if ctx.hotkeys.is_active() {
+        if let Some(request) = request {
+            record_hotkeys(ctx, env, request, ran.elapsed_us, ran.reply_bytes);
         }
     }
-    number
+    if ran.slow_threshold >= 0 {
+        record_slow_command(ctx, env, conn, request, ran.elapsed_us, ran.slow_threshold);
+    }
+}
+
+/// Whether `reply` says that a command is queued now. It is counted when it runs, if it ever does.
+pub(crate) fn is_queued(conn: &ConnState, reply: &[u8]) -> bool {
+    conn.in_multi && reply == b"+QUEUED\r\n"
+}
+
+/// Count a command for `INFO` and `/metrics` (#413, #546), on the shard of its connection. They add up what the shards
+/// have. A few relaxed atomic adds, no lock and no allocation.
+///
+/// Like in Redis, what was refused is only counted as that: it is none of the commands that were processed, and its time
+/// is nobody's latency. Returns whether the command has run.
+fn count_command(state_rc: &Rc<RefCell<ShardState>>, ran: &Ran) -> bool {
+    let counters = &state_rc.borrow().counters;
+    if let Outcome::Failed(code) | Outcome::Refused(code) = ran.outcome {
+        counters.on_error(code as usize);
+    }
+    let failed = match ran.outcome {
+        // What does not exist has no name to be counted under. It is refused, too, but a web request gets no reply that
+        // says so.
+        _ if ran.number == 0 => return false,
+        Outcome::Refused(_) => {
+            counters.on_command_refused(ran.number);
+            return false;
+        }
+        Outcome::Failed(_) => true,
+        Outcome::Worked => false,
+    };
+    counters.on_command();
+    counters.observe_latency(ran.elapsed_us);
+    counters.on_command_stat(ran.number, ran.elapsed_us, failed);
+    true
 }
 
 /// A command has run that this node began in the role `wrote_as` ([`super::RoutePlan::writes_as`]). Unless `reply` is an
@@ -84,13 +129,10 @@ pub(crate) fn hides_reply(conn: &mut ConnState, request: &Request, reply: &[u8])
     conn.hides_reply() && !is_confirmation()
 }
 
-/// HOTKEYS recording hook (#428): attribute one command's resource use to its keys while a tracking
-/// session is active. The CALLER gates this on `ctx.hotkeys.is_active()` (one relaxed atomic), so the
-/// default (no session) path never reaches here. Piggybacks the already-measured `cmd_elapsed_us`
-/// (the CPU metric) and the reply byte delta; the request payload bytes are summed here. A command
-/// with no routable key (HOTKEYS itself, PING, ...) attributes nothing to any key, only to the
-/// session totals.
-pub(crate) fn record_hotkeys(
+/// Attribute what a command has used to its keys, while somebody wants to know that (`HOTKEYS`, #428): the time that it
+/// took, and the bytes of the command and of its reply. One without a key (`PING`, `HOTKEYS` itself) only counts for the
+/// totals of the session. An `EXEC` does not count at all, since its commands do ([`record_transaction`]).
+fn record_hotkeys(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     request: &Request,
@@ -98,6 +140,9 @@ pub(crate) fn record_hotkeys(
     reply_bytes: u64,
 ) {
     let cmd_upper = ascii_upper(request.command());
+    if cmd_upper == b"EXEC" {
+        return;
+    }
     let req_bytes: u64 = request.args.iter().map(|a| a.len() as u64).sum();
     let net_bytes = req_bytes.saturating_add(reply_bytes);
     let now_ms = env.borrow().now_unix_millis();
@@ -112,16 +157,19 @@ pub(crate) fn record_hotkeys(
 /// Record a command that took `elapsed_us` microseconds into the SLOWLOG ring if that is as long as
 /// `threshold_micros` or more, and as the LATENCY `command` event if it is a meaningful spike (PROD-7).
 ///
-/// Every command gets here unless there is no SLOWLOG (then the caller does not ask). So a quick one costs two
-/// comparisons: the caller has measured the time already, for INFO COMMANDSTATS, and nobody needs the date.
+/// Every command that has run gets here unless there is no SLOWLOG (then the caller does not ask). So a quick one costs
+/// two comparisons: the caller has measured the time already, for INFO COMMANDSTATS, and nobody needs the date.
 /// The locks of the ring and the monitor are only taken for a command that really was slow (rare).
 ///
-/// The args + this connection's addr/name are copied into the entry (capped by the ring builder).
-pub(crate) fn record_slow_command(
+/// The args + this connection's addr/name are copied into the entry (capped by the ring builder). As in Redis an `EXEC`
+/// gets none. That would not say what was slow, and each of its commands can have one ([`record_transaction`]).
+///
+/// Whoever did not keep the `request` knows that it was not slow ([`Ran::request`]).
+pub(super) fn record_slow_command(
     ctx: &ServerContext,
     env: &Rc<RefCell<SystemEnv>>,
     conn: &ConnState,
-    request: &Request,
+    request: Option<&Request>,
     elapsed_us: u64,
     threshold_micros: i64,
 ) {
@@ -133,7 +181,8 @@ pub(crate) fn record_slow_command(
         return;
     }
     let unix_secs = env.borrow().now_unix_millis() / 1000;
-    if is_slow {
+    let logged = |request: &&Request| is_slow && !request.command().eq_ignore_ascii_case(b"EXEC");
+    if let Some(request) = request.filter(logged) {
         let raw_args: Vec<Vec<u8>> = request.args.iter().map(|a| a.to_vec()).collect();
         // SECRET-LEAK FIX: SLOWLOG entries are readable by any @admin via `SLOWLOG GET`, and with
         // `slowlog-log-slower-than 0` EVERY command (including auth) is logged. Redact the secret

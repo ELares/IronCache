@@ -9,6 +9,7 @@
 
 use crate::acl::{DEFAULT_USER, User};
 use crate::cmd_util::each_new;
+use crate::command_stats::Ran;
 use crate::replies::Rest;
 use crate::tracking::{self, OnBehalf, Tracking};
 use bytes::Bytes;
@@ -132,6 +133,8 @@ pub struct ConnState {
     /// A `BGSAVE` in the transaction that is running has asked for a save. The serve loop looks here when
     /// the transaction is over.
     pub save_wanted: bool,
+    /// The commands of the transaction that has just run. The serve loop takes them from here to count them.
+    pub ran: Vec<Ran>,
     /// What the client has not been sent yet of the replies to its last transaction. The serve loop sends that before it
     /// does anything else for the client.
     pub rest: Rest,
@@ -222,6 +225,7 @@ impl ConnState {
             unwatch_elsewhere: Vec::new(),
             txn_leaves_home: false,
             save_wanted: false,
+            ran: Vec::new(),
             rest: Rest::default(),
             sub_channels: HashSet::new(),
             sub_patterns: HashSet::new(),
@@ -485,18 +489,26 @@ impl ConnState {
 
 /// A copy of `request` that shares no memory with it. The arguments of a request are parts of the input
 /// they arrived in, and any part keeps all of it alive, up to a gigabyte of other commands.
+///
+/// Those of the copy share their memory as well, but not with a long one. So whoever keeps a key, to lock it for example, does
+/// not keep the value, too.
 #[must_use]
 pub fn with_its_own_memory(request: &Request) -> Request {
-    let mut copy = Vec::with_capacity(request.args.iter().map(Bytes::len).sum());
-    for arg in &request.args {
+    const LONG: usize = 1024;
+    let short = request.args.iter().filter(|arg| arg.len() < LONG);
+    let mut copy = Vec::with_capacity(short.clone().map(Bytes::len).sum());
+    for arg in short {
         copy.extend_from_slice(arg);
     }
     let mut copy = Bytes::from(copy);
+    let args = request.args.iter().map(|arg| {
+        if arg.len() < LONG {
+            copy.split_to(arg.len())
+        } else {
+            Bytes::copy_from_slice(arg)
+        }
+    });
     Request {
-        args: request
-            .args
-            .iter()
-            .map(|arg| copy.split_to(arg.len()))
-            .collect(),
+        args: args.collect(),
     }
 }

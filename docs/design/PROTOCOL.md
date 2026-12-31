@@ -136,8 +136,9 @@ If there are several reasons, the client hears of the first one in this order. R
 That the login comes first is on purpose: whoever has not logged in learns nothing else.
 
 A command that is refused has done nothing. It counts as rejected in `INFO commandstats`, and not as a
-call. In a `MULTI` it dooms the transaction, and an `EXEC` that is refused itself ends it
-(TRANSACTIONS.md). For the first two reasons a `CLIENT PAUSE` does not hold the refusal up.
+call, so it is not in `total_commands_processed` either, nor in the slow log. In a `MULTI` it dooms the
+transaction, and an `EXEC` that is refused itself ends it (TRANSACTIONS.md). For the first two reasons a
+`CLIENT PAUSE` does not hold the refusal up.
 
 A line of a web request, `POST` or `Host:` in the place of a command, closes the connection without a
 reply, as in Redis. A web page can make the browser of somebody inside the network send a request to this

@@ -77,7 +77,7 @@ monotonic; graph them with `rate()`.
 | Series | Type | Labels | Meaning |
 |--------|------|--------|---------|
 | `ironcache_connections_received_total` | counter | (none) | Connections accepted since start. |
-| `ironcache_commands_processed_total`   | counter | (none) | Commands processed since start. |
+| `ironcache_commands_processed_total`   | counter | (none) | Commands that have run since start. One that was refused is not among them, nor one of a transaction that never ran. An `EXEC` is, and so is each of its commands. |
 | `ironcache_client_output_buffer_limit_disconnections_total` | counter | (none) | Clients that were cut off, because a reply, or all replies to a transaction, took more than `output-buffer-limit` allows, or because they left more messages unread than `pubsub-output-buffer-limit` allows. The log names them. |
 | `ironcache_evicted_keys_total`         | counter | (none) | Keys evicted to honor the memory ceiling. |
 | `ironcache_expired_keys_total`         | counter | (none) | Keys reclaimed because their TTL passed. |
@@ -123,7 +123,7 @@ no `ironcache_raft_*` series at all.
 
 | Series | Type | Labels | Meaning |
 |--------|------|--------|---------|
-| `ironcache_command_duration_seconds` | histogram | `le` (on `_bucket`) | Command execution latency in seconds (all commands, all shards). |
+| `ironcache_command_duration_seconds` | histogram | `le` (on `_bucket`) | Command execution latency in seconds (all commands that have run, all shards). An `EXEC` counts with the time of the whole transaction, and each of its commands with its own. |
 
 A Prometheus histogram, so the family expands to three child series:
 
@@ -154,7 +154,7 @@ hot-shard / key-skew detection.
 | Series | Type | Labels | Meaning |
 |--------|------|--------|---------|
 | `ironcache_shard_connections_received_total` | counter   | `shard` | Connections accepted since start, per shard. |
-| `ironcache_shard_commands_processed_total`   | counter   | `shard` | Commands processed since start, per shard. |
+| `ironcache_shard_commands_processed_total`   | counter   | `shard` | Commands that have run since start, per shard of the client that sent them. |
 | `ironcache_shard_evicted_keys_total`         | counter   | `shard` | Keys evicted to honor the memory ceiling, per shard. |
 | `ironcache_shard_expired_keys_total`         | counter   | `shard` | Keys reclaimed because their TTL passed, per shard. |
 | `ironcache_shard_keyspace_hits_total`        | counter   | `shard` | Keys that a command looked for in order to read them, and found, per shard. |
@@ -218,7 +218,7 @@ IronCache actually emits are listed.
 | `# Replication`  | `master_repl_offset` / `slave_repl_offset` | How many changes there were, and how many of them the replica has. On a replica the difference is `ironcache_replication_lag_offset`. |
 | `# Cluster`      | `cluster_enabled` | `1` when clustering is enabled. |
 | `CLUSTER INFO`   | `cluster_state` | `ok`, or `fail` if a slot has no owner or, in raft mode, this node has no contact with the majority of the nodes (NOT a `/metrics` series; see the commented rule in the alerts file). |
-| `# Commandstats` | `cmdstat_<cmd>`, `cmdstat_<cmd>\|<sub>` | Per command, and per subcommand of those that have some, `calls,usec,usec_per_call,rejected_calls,failed_calls`. What was refused before it ran is in `rejected_calls` only, what was answered with an error after that in `calls` and `failed_calls`. |
+| `# Commandstats` | `cmdstat_<cmd>`, `cmdstat_<cmd>\|<sub>` | Per command, and per subcommand of those that have some, `calls,usec,usec_per_call,rejected_calls,failed_calls`. What was refused before it ran is in `rejected_calls` only, what was answered with an error after that in `calls` and `failed_calls`. A command of a transaction counts when it runs. |
 | `# Errorstats`   | `errorstat_<CODE>` | Per error-code `count`, of all errors that clients were sent, those inside the reply to an `EXEC` included. |
 | `# Keyspace`     | `db<N>` | Per database `keys,expires,avg_ttl`: its keys, how many of them have a TTL, and how many milliseconds those have left on average. |
 

@@ -45,7 +45,7 @@ use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking::{self, OnBehalf, Tracking};
 use ironcache_server::{
-    Allowance, CommandClass, CounterDeltas, ProtoVersion, Request, UnixMillis, Value, admit,
+    Allowance, CommandClass, CounterDeltas, ProtoVersion, Ran, Request, UnixMillis, Value, admit,
     classify, dispatch_remote_keyed, dispatch_remote_whole_keyspace, maybe_hot_swap_policy,
     room_needed,
 };
@@ -117,8 +117,8 @@ pub enum ShardWork {
         commands: Vec<Request>,
         /// How to keep their replies until the client gets them, which has this protocol. `None`: somebody needs the values.
         kept: Option<(Arc<Allowance>, ProtoVersion)>,
-        /// Where to send their replies, in order, or why none of them has run.
-        reply: oneshot::Sender<Result<Vec<Value>, Refusal>>,
+        /// Where to send what has come of them, or why none of them has run.
+        reply: oneshot::Sender<Result<Transacted, Refusal>>,
     },
     /// Hold locks here for a transaction that needs several shards, and run what it sends.
     Session(Box<crate::session::Join>),
@@ -205,9 +205,9 @@ impl ShardWork {
 ///
 /// The `deltas` are carried back ONLY so the home core does not DOUBLE-COUNT the data
 /// deltas: the owning shard has ALREADY folded them into its own counters (where the
-/// data lives), so the home core ignores `deltas` for the data figures and only
-/// attributes the connection-level `commands_processed`. They are returned (not dropped
-/// remotely) so a future observability pass can attribute cross-shard work if desired.
+/// data lives), so the home core ignores `deltas` and only counts the command itself. They
+/// are returned (not dropped remotely) so a future observability pass can attribute
+/// cross-shard work if desired.
 #[derive(Debug)]
 pub struct ShardReply {
     /// The reply value to encode on the home core with the home connection's proto.
@@ -773,7 +773,7 @@ pub(crate) fn run_shard_work(
             kept,
             reply,
         } => {
-            let done = run_transaction(ctx, &watched, db, &commands, kept.as_ref(), in_session);
+            let done = run_transaction(ctx, &watched, db, commands, kept.as_ref(), in_session);
             follow_up();
             let _ = reply.send(done);
             return;
@@ -958,6 +958,15 @@ pub(crate) fn make_room(ctx: &ServerContext, room: u64) -> bool {
     made.is_ok()
 }
 
+/// The commands of a transaction, or a part of them, have run.
+#[derive(Debug, Default)]
+pub struct Transacted {
+    /// Their replies, in order.
+    pub(crate) replies: Vec<Value>,
+    /// What there is to count of each. If somebody only needs the values, this is empty.
+    pub(crate) ran: Vec<Ran>,
+}
+
 /// Run `commands`, a transaction or a part of one, on this shard, which owns all their keys, with nothing
 /// in between. They all see the same time, like the commands of a transaction that stays on the client's
 /// own shard. They run if they are [`let_in`], and in a session (`in_session`) they have been already.
@@ -968,12 +977,12 @@ pub(crate) fn run_transaction(
     ctx: &ServerContext,
     watched: &[WatchEntry],
     db: u32,
-    commands: &[Request],
+    commands: Vec<Request>,
     kept: Option<&(Arc<Allowance>, ProtoVersion)>,
     in_session: bool,
-) -> Result<Vec<Value>, Refusal> {
+) -> Result<Transacted, Refusal> {
     if !in_session {
-        let touches = || LockSet::of_all(commands);
+        let touches = || LockSet::of_all(&commands);
         let room = || {
             let each = commands
                 .iter()
@@ -982,15 +991,23 @@ pub(crate) fn run_transaction(
         };
         let_in(ctx, touches, room, watched)?;
     }
-    let now = UnixMillis(shard_env().borrow().now_unix_millis());
-    let replies = commands.iter().map(|request| {
-        let reply = run_keyed_at(ctx, request, db, now, true).value;
-        match kept {
-            Some((allowance, proto)) => allowance.keep(reply, *proto),
-            None => reply,
+    let env = shard_env();
+    let now = UnixMillis(env.borrow().now_unix_millis());
+    let mut done = Transacted::default();
+    let mut begin = env.borrow().now();
+    for request in commands {
+        let mut reply = run_keyed_at(ctx, &request, db, now, true).value;
+        if let Some((allowance, proto)) = kept {
+            let end = env.borrow().now();
+            let took = end.saturating_duration_since(begin);
+            begin = end;
+            let (kept, ran) = Ran::new(ctx, request, reply, took, allowance, *proto);
+            reply = kept;
+            done.ran.push(ran);
         }
-    });
-    Ok(replies.collect())
+        done.replies.push(reply);
+    }
+    Ok(done)
 }
 
 /// Run ONE unit of remote keyed work against THIS shard's thread-local state, returning
@@ -1141,7 +1158,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
 
     // Fold this command's deltas into THIS shard's counters (the data lives here) and
     // write back the possibly-advanced policy generation. The home core will NOT re-apply
-    // these data deltas (it only attributes commands_processed for the issuing conn).
+    // these data deltas: it only counts the command itself.
     {
         let mut st = state_rc.borrow_mut();
         if deltas != CounterDeltas::default() {
@@ -1205,7 +1222,7 @@ pub fn run_local_whole_keyspace(ctx: &ServerContext, request: &Request, db: u32)
 /// `send().await` applies the bounded-queue back-pressure (suspends only if the owner's queue is full).
 ///
 /// The home core does NOT re-apply the reply's deltas (the owning shard already folded them into its own
-/// counters); attributing the issuing connection's `commands_processed` is the router's job.
+/// counters). It counts the command once it has run.
 pub async fn dispatch_via_send_owned(
     inbox: &Inbox,
     target: usize,
@@ -1260,8 +1277,7 @@ pub fn encode_hop_reply(value: Option<Value>, out: &mut Vec<u8>, proto: ProtoVer
 /// caller still produces a well-formed reply.
 ///
 /// Like for every hop, the home core does NOT re-apply the reply's deltas (the owning
-/// shard already folded them); the serve loop bumps the issuing connection's
-/// `commands_processed` separately.
+/// shard already folded them). The serve loop counts the command.
 pub async fn dispatch_one_value(inbox: &Inbox, target: usize, request: &Request, db: u32) -> Value {
     let (tx, rx) = oneshot::channel::<ShardReply>();
     let work = ShardWork::Single {

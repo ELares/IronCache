@@ -9,6 +9,7 @@
 //! ELEMENT in the array and the batch continues [multi-exec-no-rollback].
 
 use super::{ServerContext, acl_enforce, acl_resolve_if_stale, ascii_upper, dispatch_inner};
+use crate::command_stats::Ran;
 use crate::conn::ConnState;
 use crate::memory::{admit, room_needed};
 use crate::replies::Allowance;
@@ -132,8 +133,9 @@ pub fn exec_denies(
 /// serve loop. So nothing gets in between, and no lock is needed.
 ///
 /// Determinism (ADR-0003): the whole batch reuses the SINGLE `now` the serve loop read
-/// once for this EXEC command, so a replay reaps/expires identically; no per-queued-
-/// command clock read. Exiting the transaction clears the queue in all three branches.
+/// once for this EXEC command, so a replay reaps/expires identically. How long each command
+/// takes is measured with the other clock, and only counted ([`ConnState::ran`]). Exiting the
+/// transaction clears the queue in all three branches.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn exec_transaction<
     E: Env,
@@ -202,7 +204,8 @@ pub(crate) fn exec_transaction<
     let deauthed = !acl_resolve_if_stale(ctx, state);
     let allowance = Allowance::of(ctx);
     let mut replies = Vec::with_capacity(queued.len());
-    for q in &queued {
+    let mut begin = env.now();
+    for q in queued {
         // Re-derive the uppercased token per queued command (cheap; the request was
         // validated at queue time). Reuse the SAME borrowed store/env + `now`:
         // no re-borrow of the thread-locals, no double-borrow. Counter deltas
@@ -212,15 +215,20 @@ pub(crate) fn exec_transaction<
         // every command (NOPERM on the now-nonexistent identity); otherwise run the same
         // `acl_enforce` the router runs for a live command, so a permission revoked between MULTI
         // and EXEC denies the affected command (the rest of the batch still runs, Redis parity).
-        let reply = if let Some(deny) = exec_denies(state, deauthed, &qcmd, q) {
+        let reply = if let Some(deny) = exec_denies(state, deauthed, &qcmd, &q) {
             Value::error(deny)
         } else {
             dispatch_inner(
-                ctx, state, env, store, now, rollup, keyspace, mem, deltas, q, &qcmd,
+                ctx, state, env, store, now, rollup, keyspace, mem, deltas, &q, &qcmd,
             )
         };
+        let end = env.now();
+        let took = end.saturating_duration_since(begin);
+        begin = end;
         // A `HELLO` counts for its own reply, too.
-        replies.push(allowance.keep(reply, state.proto));
+        let (reply, ran) = Ran::new(ctx, q, reply, took, &allowance, state.proto);
+        replies.push(reply);
+        state.ran.push(ran);
     }
     allowance.reply_to_exec(state, replies)
 }

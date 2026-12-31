@@ -18,7 +18,7 @@ use crate::ConnState;
 use crate::dispatch::ServerContext;
 use bytes::Bytes;
 use ironcache_protocol::{
-    ErrorCode, ErrorReply, ProtoVersion, Value, encode, encode_bulk_len_prefix, encode_to_vec,
+    ErrorReply, ProtoVersion, Value, encode, encode_bulk_len_prefix, encode_to_vec,
 };
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -119,6 +119,15 @@ fn size(reply: &Value) -> usize {
     match reply {
         Value::Encoded(data) | Value::BulkString(Some(data)) => data.len(),
         _ => 0,
+    }
+}
+
+/// How many bytes the client gets if it is sent `reply`, which was kept ([`Allowance::keep`]).
+pub(crate) fn length_of_reply(reply: &Value, proto: ProtoVersion) -> u64 {
+    match reply {
+        Value::Encoded(data) => data.len() as u64,
+        Value::BulkString(Some(data)) => length_as_bulk(data.len()),
+        short => encode_to_vec(short, proto).len() as u64,
     }
 }
 
@@ -235,18 +244,6 @@ impl Rest {
             replies: replies.into_iter(),
             ..Rest::default()
         }
-    }
-
-    /// The errors among the replies, as long as the client has not been sent any of them.
-    pub fn errors(&self) -> impl Iterator<Item = ErrorCode> {
-        self.replies
-            .as_slice()
-            .iter()
-            .filter_map(|reply| match reply {
-                Value::Error(error) => Some(error.code()),
-                Value::Encoded(reply) => ErrorCode::of(reply),
-                _ => None,
-            })
     }
 
     /// Put more of them behind what is in `out`, until that has a length of about `enough`.
@@ -492,21 +489,5 @@ mod tests {
             rest.put_next(&mut portion, 60);
             assert!(data.is_unique() && !rest.is_empty());
         }
-    }
-
-    #[test]
-    fn the_errors_among_the_replies_are_found() {
-        let encoded = |reply: &Value| Value::Encoded(encode_to_vec(reply, Resp2).into());
-        let replies = vec![
-            Value::ok(),
-            Value::error(ErrorReply::wrong_type()),
-            Value::bulk_str("-ERR x"),
-            // Some commands write their replies themselves.
-            encoded(&Value::error(ErrorReply::syntax_error())),
-            encoded(&Value::Array(Some(vec![Value::bulk_str("-ERR x")]))),
-        ];
-        let rest = Rest::begin(replies, &mut Vec::new());
-        let errors: Vec<ErrorCode> = rest.errors().collect();
-        assert_eq!(errors, [ErrorCode::WrongType, ErrorCode::Err]);
     }
 }

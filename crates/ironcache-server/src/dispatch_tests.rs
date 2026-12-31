@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
+use crate::command_stats::{Outcome, Ran, command_name};
+use crate::replies::Allowance;
 use bytes::Bytes;
-use ironcache_env::{Monotonic, TestEnv};
+use ironcache_env::{Clock, Monotonic, TestEnv};
 use ironcache_eviction::{Policy, map_policy_name};
-use ironcache_protocol::encode_to_vec;
+use ironcache_protocol::{ErrorCode, encode_to_vec};
 use ironcache_storage::{CountingAccounting, Lookups};
 use ironcache_store::ShardStore;
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 #[path = "client_command_tests.rs"]
 mod client_command;
@@ -2568,6 +2572,153 @@ impl TtlShard {
         self.now = now;
         while self.st.has_overdue(UnixMillis(now)) {
             self.run(&[b"PING"]);
+        }
+    }
+}
+
+/// A clock that goes on by a millisecond whenever somebody looks at it.
+struct Ticking {
+    env: TestEnv,
+    looks: Cell<u64>,
+}
+
+impl Clock for Ticking {
+    fn now(&self) -> Monotonic {
+        self.looks.set(self.looks.get() + 1);
+        Monotonic::from_since_origin(Duration::from_millis(self.looks.get()))
+    }
+
+    fn now_unix_millis(&self) -> u64 {
+        0
+    }
+}
+
+impl Env for Ticking {
+    type Rng = <TestEnv as Env>::Rng;
+
+    fn rng(&mut self) -> &mut Self::Rng {
+        self.env.rng()
+    }
+
+    fn fill_secret(&mut self, out: &mut [u8]) -> std::io::Result<()> {
+        self.env.fill_secret(out)
+    }
+}
+
+/// Whoever counts the commands of a transaction needs to know of each how long it took and what has come of it. The clock is
+/// only asked once for each. A command itself, which can be long, is only kept for the slow log.
+#[test]
+fn an_exec_leaves_behind_what_there_is_to_count() {
+    let c = ctx(None);
+    let mut s = state(&c);
+    let mut store = test_store(1);
+    let mut env = Ticking {
+        env: TestEnv::new(1),
+        looks: Cell::new(0),
+    };
+    let mut run = |s: &mut ConnState, words: &[&[u8]]| {
+        dispatch(
+            &c,
+            s,
+            &mut env,
+            &mut store,
+            UnixMillis(0),
+            &mut 0,
+            &CounterSnapshot::default,
+            &|| None,
+            &MemoryInfo::default,
+            &mut CounterDeltas::default(),
+            &req(words),
+        )
+    };
+    for (discarded, limit) in [(true, 1_000), (false, 1_000), (false, 1_001), (false, -1)] {
+        c.slowlog.set_log_slower_than_micros(limit);
+        run(&mut s, &[b"MULTI"]);
+        for words in [&[&b"SET"[..], b"a", b"1"][..], &[b"LPUSH", b"a", b"x"]] {
+            assert_eq!(run(&mut s, words), Value::simple("QUEUED"));
+        }
+        // Nothing has run yet.
+        assert!(s.ran.is_empty());
+        if discarded {
+            run(&mut s, &[b"DISCARD"]);
+        } else {
+            run(&mut s, &[b"EXEC"]);
+        }
+        let ran: Vec<Ran> = s.ran.drain(..).collect();
+        let outcomes = ran
+            .iter()
+            .map(|ran| (command_name(ran.number), ran.outcome));
+        let expected = [
+            ("set", Outcome::Worked),
+            ("lpush", Outcome::Failed(ErrorCode::WrongType)),
+        ];
+        let expected = if discarded { &[][..] } else { &expected };
+        assert_eq!(outcomes.collect::<Vec<_>>(), expected);
+        for ran in ran {
+            assert_eq!((ran.elapsed_us, ran.slow_threshold), (1_000, limit));
+            let kept = ran.request.map(|request| request.args.len());
+            assert_eq!(kept, (limit == 1_000).then_some(3));
+        }
+    }
+}
+
+/// A key can be locked for longer than its command is there.
+#[test]
+fn whoever_keeps_the_key_of_a_queued_command_does_not_keep_its_value() {
+    let long = vec![b'x'; 5_000];
+    let input = Bytes::from([b"SET", b"key", b"XX1", &long[..]].concat());
+    let args = [input.slice(..3), input.slice(3..6), input.slice(9..)];
+    let request = Request {
+        args: args.into_iter().chain([input.slice(6..8)]).collect(),
+    };
+    let copy = crate::with_its_own_memory(&request);
+    assert_eq!(copy, request);
+    assert_eq!(copy, req(&[b"SET", b"key", &long, b"XX"]));
+    drop(request);
+    assert!(input.is_unique(), "the input is not kept either");
+    let key = copy.args[1].clone();
+    assert!(copy.args[2].is_unique() && !key.is_unique());
+}
+
+/// What there is to count of a command does not depend on who has written its reply, nor on whether the client can still
+/// have it.
+#[test]
+fn a_command_of_a_transaction_counts_with_the_reply_that_it_had() {
+    let c = ctx(None);
+    let proto = ProtoVersion::Resp2;
+    let encoded = |reply: &Value| Value::Encoded(encode_to_vec(reply, proto).into());
+    let wrong_type = Value::error(ErrorReply::wrong_type());
+    let no_permission = Value::error(ErrorReply::noperm_command("ann", "get"));
+    let looks_like_one = Value::bulk_str("-ERR x");
+    let list = Value::Array(Some(vec![looks_like_one.clone(), Value::Integer(1)]));
+    for active in [false, true] {
+        if active {
+            let start: &[&[u8]] = &[b"HOTKEYS", b"START", b"METRICS", b"1", b"NET"];
+            assert_eq!(run(&c, &mut state(&c), start), Value::ok());
+        }
+        for (reply, outcome) in [
+            (Value::ok(), Outcome::Worked),
+            (Value::Null, Outcome::Worked),
+            (looks_like_one.clone(), Outcome::Worked),
+            (list.clone(), Outcome::Worked),
+            (wrong_type.clone(), Outcome::Failed(ErrorCode::WrongType)),
+            (no_permission.clone(), Outcome::Refused(ErrorCode::NoPerm)),
+        ] {
+            for reply in [encoded(&reply), reply] {
+                let request = req(&[b"GET", b"a"]);
+                let took = Duration::from_micros(7);
+                for room in [1_000, 1] {
+                    let allowance = Allowance::new(room);
+                    let (command, value) = (request.clone(), reply.clone());
+                    let (kept, ran) = Ran::new(&c, command, value, took, &allowance, proto);
+                    assert_eq!((ran.outcome, ran.elapsed_us), (outcome, 7), "{reply:?}");
+                    assert_eq!(kept, Allowance::new(room).keep(reply.clone(), proto));
+                    // Nobody asks for the length otherwise, or for the keys.
+                    let sent = encode_to_vec(&kept, proto).len() as u64;
+                    assert_eq!(ran.reply_bytes, if active { sent } else { 0 }, "{reply:?}");
+                    assert_eq!(ran.request.as_ref(), active.then_some(&request));
+                }
+            }
         }
     }
 }
@@ -6666,7 +6817,7 @@ fn info_instantaneous_ops_per_sec_tracks_driven_load() {
         "the seeding read reports 0: {first}"
     );
     // Drive 1000 commands into the node-wide total and advance the Env wall clock by 1s.
-    let mut sc = ironcache_observe::ShardCounters::with_cell(reg.shard_cell(0));
+    let sc = ironcache_observe::ShardCounters::with_cell(reg.shard_cell(0));
     for _ in 0..1000 {
         sc.on_command();
     }

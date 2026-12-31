@@ -4,6 +4,9 @@
 //! session totals accumulated. This exercises the SERVE-LAYER recording hook (the unit/dispatch tests
 //! seed the sketch directly; only a live server drives the per-command attribution).
 
+mod common;
+
+use common::{Client, boot, keys_of_each_shard, run};
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
@@ -230,4 +233,60 @@ fn hotkeys_end_to_end_tracks_a_hot_key() {
             "GET after RESET must be null, got {after:?}"
         );
     });
+}
+
+/// Whether commands come alone or in a transaction, their keys have the same bytes, and the session has them once.
+#[test]
+fn a_transaction_does_not_hide_its_keys() {
+    const BYTES: &str = "net-bytes-all-commands-all-slots";
+    for shards in [1, 4] {
+        run(async {
+            let (server, port) = boot(shards);
+            let mut client = Client::connect(port).await;
+            let keys = keys_of_each_shard(shards, 1);
+            // For each shard a transaction that only needs this one, and one that needs them all.
+            let mut transactions = Vec::new();
+            for (i, key) in keys.iter().enumerate() {
+                let value = "x".repeat(1_000 * (i + 1));
+                transactions.push(vec![
+                    format!("SET {key} {value}"),
+                    format!("GET {key}"),
+                    format!("LPUSH {key} x"),
+                    format!("STRLEN {key}"),
+                ]);
+            }
+            let mut all = transactions.concat();
+            all.push(format!("MGET {}", keys.join(" ")));
+            all.extend(["PING", "CLIENT GETNAME"].map(str::to_owned));
+            transactions.push(all);
+
+            let mut reports = Vec::new();
+            for in_transaction in [false, true] {
+                client.ask_well("HOTKEYS START METRICS 1 NET").await;
+                for commands in &transactions {
+                    if in_transaction {
+                        client.transaction(commands).await;
+                    } else {
+                        for command in commands {
+                            client.ask(command).await;
+                        }
+                    }
+                }
+                let report = client.ask("HOTKEYS GET").await;
+                let (_, bytes) = report.split_once(&format!("${BYTES} :")).unwrap();
+                let bytes: usize = bytes.split([' ', ']']).next().unwrap().parse().unwrap();
+                let (_, by_key) = report.split_once("$by-net-bytes [").unwrap();
+                let (by_key, _) = by_key.split_once(']').unwrap();
+                assert_eq!(by_key.matches('$').count(), shards, "{report}");
+                reports.push((by_key.to_owned(), bytes));
+                client.ask_well("HOTKEYS STOP").await;
+                client.ask_well("HOTKEYS RESET").await;
+            }
+            // `EXEC` only has the replies to the others.
+            reports[0].1 += transactions.len() * "MULTI+OK\r\n".len();
+            assert_eq!(reports[1], reports[0]);
+            drop(client);
+            server.shutdown_and_join().unwrap();
+        });
+    }
 }
