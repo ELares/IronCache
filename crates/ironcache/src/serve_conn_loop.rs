@@ -19,8 +19,8 @@ use crate::keyspace_events::take_in;
 use crate::pubsub::Listener;
 use ironcache_env::Clock;
 use ironcache_observe::clients::Nudges;
-use ironcache_runtime::Meanwhile;
 use ironcache_runtime::bootstrap::ShardId;
+use ironcache_runtime::{Meanwhile, Shutdown};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{
     ConnState, DecodeOutcome, Limits, ProtoVersion, Rest, Value, command_number, is_logged_out,
@@ -41,10 +41,9 @@ pub(crate) async fn serve_connection<C: Connection>(
     default_proto: ProtoVersion,
     mut inbox: coordinator::Inbox,
     persist: Option<Arc<crate::persist::PersistState>>,
-    // The per-shard graceful-shutdown flag (#543), the SAME `Arc<AtomicBool>` the acceptor and the
-    // drain loop watch. A connection that waits for something which may never come looks at it when it is
+    // Whether the server is to stop (#543). A connection that waits for something which may never come looks at it when it is
     // nudged, and closes ([`super::serve_wait::has_ended`]). The hot path never reads it.
-    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    shutdown: Shutdown,
 ) {
     // TCP KEEPALIVE (Redis `tcp-keepalive`). As in Redis, a `CONFIG SET` of it only counts for new
     // connections.

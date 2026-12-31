@@ -47,7 +47,7 @@
 
 use crate::bootstrap::{ShardConfig, ShardId, ShardLife, ShardSet, start_shards};
 use crate::both_ways::{Meanwhile, receive_while};
-use crate::{RecvResult, Runtime};
+use crate::{RecvResult, Runtime, Shutdown};
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
@@ -58,8 +58,6 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use slab::Slab;
@@ -1367,13 +1365,10 @@ pub fn run_shards_raw_uring<S, Fut, I, D, DFut>(
     drain: D,
 ) -> io::Result<ShardSet>
 where
-    S: Fn(RawIoUringRuntime, RawUringTcpStream, ShardId, Arc<AtomicBool>) -> Fut
-        + Clone
-        + Send
-        + 'static,
+    S: Fn(RawIoUringRuntime, RawUringTcpStream, ShardId, Shutdown) -> Fut + Clone + Send + 'static,
     Fut: Future<Output = ()> + 'static,
     I: Send + 'static,
-    D: Fn(usize, I, Arc<AtomicBool>) -> DFut + Clone + Send + 'static,
+    D: Fn(usize, I, Shutdown) -> DFut + Clone + Send + 'static,
     DFut: Future<Output = ()> + 'static,
 {
     start_shards(

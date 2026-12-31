@@ -337,7 +337,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     let mut signals = serve::Signals::new();
     let handles = serve::run_server_observed(&cfg, registry.clone(), ready.clone())
         .context("starting server")?;
-    let flag = serve::install_shutdown(&handles.set);
+    let shutdown = handles.set.shutdown();
     if let Some(arrival) = &handles.arrival {
         // The old process still serves. If this one is told to stop before it has taken over, it ends here.
         let signals = signals.as_mut().context("signals cannot be caught")?;
@@ -365,9 +365,9 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
             handles.topology.clone(),
             // The coordinator inbox, so `/metrics` samples the per-shard inbox-depth gauge (#556).
             Some(handles.inbox.clone()),
-            // The graceful-shutdown flag (P0-5): `/readyz` returns 503 the moment drain begins so
+            // The graceful shutdown (P0-5): `/readyz` returns 503 the moment drain begins so
             // k8s deprograms this pod's endpoint before SIGTERM drains it.
-            Some(Arc::clone(&flag)),
+            Some(shutdown.clone()),
         );
         if handles.arrival.is_some() {
             metrics_http::spawn_metrics_server_after_takeover(metrics_addr, state);
@@ -410,7 +410,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // GRACEFUL STOP (#139, SHUTDOWN.md). From now on the shards know of it. With persistence the server saves
     // first, and the process ends as soon as that is over: it does not wait for connections that are still open.
     // Without persistence there is nothing to save, and `shutdown_and_join` drives the bounded per-shard drain.
-    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    shutdown.begin();
     if let Some(persist) = persist {
         if let Err(reason) = ironcache::final_save::wait(persist) {
             tracing::error!(

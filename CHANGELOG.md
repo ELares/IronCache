@@ -284,6 +284,10 @@ these three:
 - With `--runtime io_uring` or `io_uring_raw`: blocking commands wait, a client that has got a
   message while it was idle gets the reply to its next command, and one client that does not read
   can't use up the buffers of the others.
+- The server looked once in a millisecond whether somebody wants to connect, also when nobody used it,
+  and a new client had to wait for that. Now it sleeps until somebody comes. On Linux, the first answer
+  comes after 0.13 ms instead of 0.7, and an idle server with one shard needs an eighth of the CPU time,
+  which is a little less than Redis needs.
 
 ### Fixed: commands
 

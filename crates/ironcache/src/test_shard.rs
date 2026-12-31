@@ -5,7 +5,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -13,6 +12,7 @@ use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
 use ironcache_repl::encode_kvobj;
+use ironcache_runtime::Shutdown;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::tls::ClientStream;
 use ironcache_server::dispatch::ServerContext;
@@ -237,7 +237,7 @@ pub(crate) async fn connect_to(
     let client = client.unwrap();
     client.set_nodelay(true).unwrap();
     let stream = ClientStream::plain(listener.accept().await.unwrap().0);
-    let (proto, stop) = (ProtoVersion::Resp2, Arc::default());
+    let (proto, stop) = (ProtoVersion::Resp2, Shutdown::default());
     let serving = serve_connection(stream, home, ctx.clone(), proto, inbox.clone(), None, stop);
     (client, spawn_local(serving))
 }

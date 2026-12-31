@@ -147,10 +147,9 @@ pub struct ServerContext {
     /// Shared by `Arc` across every shard task (the map is immutable after boot in STATIC mode;
     /// in RAFT mode the same `Arc` is written by the single control-plane task via the config
     /// state machine and read concurrently by the shards). The `Arc` is a shared-ownership
-    /// pointer, NOT a lock, so the shared-nothing invariant (ADR-0002) holds; it is the blessed
-    /// path the runtime already uses for the cross-shard shutdown flag. The CLUSTER projection
-    /// reads it to render the real multi-node SLOTS/SHARDS/NODES/INFO; the serve-layer router
-    /// reads it to decide MOVED/CROSSSLOT redirection.
+    /// pointer, NOT a lock, so the shared-nothing invariant (ADR-0002) holds. The CLUSTER
+    /// projection reads it to render the real multi-node SLOTS/SHARDS/NODES/INFO; the
+    /// serve-layer router reads it to decide MOVED/CROSSSLOT redirection.
     pub cluster: Option<Arc<ironcache_cluster::SlotMap>>,
     /// The Raft control-plane handle (HA-4c), present ONLY in raft-governance mode
     /// (`cluster_mode == Raft`); `None` for the DEFAULT static path (and every standalone /
