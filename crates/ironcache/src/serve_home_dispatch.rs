@@ -7,6 +7,7 @@
 use super::{ShardState, ShardStoreImpl, answer_exec, encode_into};
 use crate::connection::LargeValues;
 use crate::coordinator::Inbox;
+use crate::shards::take_counts;
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_observe::{CounterSnapshot, KeyspaceDbLine, MemoryInfo, Sections};
 use ironcache_runtime::bootstrap::ShardId;
@@ -160,11 +161,6 @@ pub(crate) fn dispatch_at_home(
     // borrow of the same cell would conflict). Dispatch updates the local on a
     // generation-change policy swap; we write it back after dispatch returns.
     let mut shard_generation = state_rc.borrow().last_policy_generation;
-    // The lazy-backstop expiry count this command produced (a separate signal from the
-    // dispatch deltas): the store accumulates it inside the four primitives, and we
-    // drain it after dispatch returns and fold it into `expired_keys` alongside the
-    // active-drain count, so both expiry paths feed the INFO counter.
-    let lazy_expired;
     let reply = {
         let mut store = store_rc.borrow_mut();
         // dispatch now takes `env: &mut E` (clock + RNG, ADR-0003): RANDOMKEY draws a
@@ -190,7 +186,8 @@ pub(crate) fn dispatch_at_home(
             cmd_upper,
         );
         drop(env_ref);
-        lazy_expired = store.take_lazy_expired();
+        // The store has counted what the command has looked for, and what had expired.
+        take_counts(&mut store, &mut deltas);
         r
         // The store borrow ends here, BEFORE the counter apply below borrows
         // `state_rc` mutably (the rollup closure captured `state_rc` too, so the two
@@ -201,7 +198,6 @@ pub(crate) fn dispatch_at_home(
     // common hot path (no deltas, no generation change).
     let reset_stats = deltas.reset_stats;
     {
-        deltas.expired += lazy_expired;
         let mut st = state_rc.borrow_mut();
         if deltas != CounterDeltas::default() {
             st.counters.apply(deltas);
@@ -295,7 +291,6 @@ fn get_home_by_ref(
     ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
 
     let mut deltas = CounterDeltas::default();
-    let lazy_expired;
     {
         let mut store = store_rc.borrow_mut();
         // Classify the read; for the COPY path frame the reply inline from the borrowed value bytes.
@@ -304,7 +299,6 @@ fn get_home_by_ref(
         // and must not overlap the `read` borrow.
         let stays_in_store = match store.read(conn.db, key, now) {
             Some(v) if v.data_type() == DataType::String => {
-                deltas.keyspace_hits += 1;
                 let bytes = v.as_bytes();
                 // #515 ZERO-COPY GET: a value at/above the live `zero-copy-get-threshold` on an
                 // io_uring connection is SPLICED into the socket write straight from the store -- its
@@ -329,7 +323,7 @@ fn get_home_by_ref(
             }
             Some(_) => {
                 // A non-string key: byte-identical to `cmd_get`'s WRONGTYPE reply. Rare, off the hot
-                // path. Neither a hit nor a miss (mirrors `keyspace_counted`).
+                // path.
                 encode_into(
                     out,
                     &ironcache_server::Value::error(ironcache_protocol::ErrorReply::wrong_type()),
@@ -338,10 +332,9 @@ fn get_home_by_ref(
                 false
             }
             None => {
-                // Missing OR lazily-expired: the null reply (`$-1` RESP2 / `_` RESP3), a keyspace
-                // MISS. Byte-identical to `cmd_get`'s `Value::Null`.
+                // Missing OR lazily-expired: the null reply (`$-1` RESP2 / `_` RESP3).
+                // Byte-identical to `cmd_get`'s `Value::Null`.
                 encode_into(out, &ironcache_server::Value::Null, conn.proto);
-                deltas.keyspace_misses += 1;
                 false
             }
         };
@@ -358,14 +351,12 @@ fn get_home_by_ref(
                 _ => encode_into(out, &ironcache_server::Value::Null, conn.proto),
             }
         }
-        // Drain the lazy-backstop expiry count `store.read` may have produced (a GET of an expired
-        // key reaps it), inside the store scope, exactly as `handle_request` does after dispatch.
-        lazy_expired = store.take_lazy_expired();
+        // Whether the key was there, and whether it had expired (a GET of an expired key reaps it), inside
+        // the store scope, exactly as `handle_request` does after dispatch.
+        take_counts(&mut store, &mut deltas);
     }
 
     // Fold this command's keyspace hit/miss + lazy-expiry count into the shard's counters for INFO.
-    // A cheap no-op on the common hit path with notifications/TTLs quiescent.
-    deltas.expired += lazy_expired;
     if deltas != CounterDeltas::default() {
         state_rc.borrow_mut().counters.apply(deltas);
     }

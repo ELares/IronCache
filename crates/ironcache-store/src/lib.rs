@@ -105,7 +105,7 @@ use ironcache_dashtable::index::{DashIndex as HashTable, Entry as TableEntry};
 use ironcache_storage::changes::{self, Changed};
 use ironcache_storage::{
     AccountingHook, ActiveExpiry, CountingAccounting, DataType, EncodingThresholds, EvictionHook,
-    ExpireWrite, Keyspace, MAX_TABLES, MoveMode, MoveOutcome, NewValue, NullEviction,
+    ExpireWrite, Keyspace, Lookups, MAX_TABLES, MoveMode, MoveOutcome, NewValue, NullEviction,
     OccupiedEntryMut, RmwAction, RmwEntry, RmwStep, ScanCursor, SetValue, Store, UnixMillis,
     ValueRef, WatchEntry, ZSetValue, allocated_size,
 };
@@ -320,6 +320,8 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// introspection accumulator on the concrete store), so it adds no primitive
     /// signature.
     lazy_expired: u64,
+    /// The lookups that nobody has taken yet ([`Store::lookups`]).
+    lookups: Lookups,
     /// The WATCH per-key version slots (TRANSACTIONS.md per-key dirty-CAS, PR-10b).
     /// Keyed by `(db, key)`; a slot exists ONLY while at least one connection watches
     /// the key (created on WATCH, dropped on the last UNWATCH). The write funnel bumps
@@ -460,6 +462,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             timers: expire::Timers::new(UnixMillis(0)),
             lent: freeze::Lent::default(),
             lazy_expired: 0,
+            lookups: Lookups::default(),
             watch_versions: HashMap::new(),
             version_clock: 0,
             watched_count: 0,
@@ -1270,7 +1273,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
 impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
     fn read(&mut self, db: u32, key: &[u8], now: UnixMillis) -> Option<ValueRef<'_>> {
         let db_idx = self.db_index(db);
-        if !self.expire_if_due(db, db_idx, key, now) {
+        let is_alive = self.expire_if_due(db, db_idx, key, now);
+        self.lookups.count(is_alive);
+        if !is_alive {
             return None;
         }
         // SHARED READ (#576): the lookup and the usage counter need no `&mut` on the table or
@@ -1286,6 +1291,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         // First comes what changes the store: keys go whose time is up, and the uses are counted.
         let is_alive = keys.iter().map(|key| {
             let is_alive = self.expire_if_due(db, db_idx, key, now);
+            self.lookups.count(is_alive);
             if is_alive {
                 self.touch(db_idx, key);
             }
@@ -1323,6 +1329,10 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
 
     fn encoding_thresholds(&self) -> EncodingThresholds {
         self.encoding_thresholds
+    }
+
+    fn lookups(&mut self) -> &mut Lookups {
+        &mut self.lookups
     }
 
     // For the commands on hashes, which do the same with fields whose time is up.

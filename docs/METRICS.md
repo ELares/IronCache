@@ -81,8 +81,8 @@ monotonic; graph them with `rate()`.
 | `ironcache_client_output_buffer_limit_disconnections_total` | counter | (none) | Clients that were cut off, because a reply, or all replies to a transaction, took more than `output-buffer-limit` allows, or because they left more messages unread than `pubsub-output-buffer-limit` allows. The log names them. |
 | `ironcache_evicted_keys_total`         | counter | (none) | Keys evicted to honor the memory ceiling. |
 | `ironcache_expired_keys_total`         | counter | (none) | Keys reclaimed because their TTL passed. |
-| `ironcache_keyspace_hits_total`        | counter | (none) | Read commands that found a live key. |
-| `ironcache_keyspace_misses_total`      | counter | (none) | Read commands that found no live key. |
+| `ironcache_keyspace_hits_total`        | counter | (none) | Keys that a command looked for in order to read them, and found. An `MGET` of ten keys counts ten times ([more](COMMAND_COVERAGE.md)). |
+| `ironcache_keyspace_misses_total`      | counter | (none) | Keys that a command looked for in order to read them, and did not find. |
 | `ironcache_error_replies_total`        | counter | (none) | Errors sent to clients. `INFO errorstats` shows which. |
 | `ironcache_hops_sent_total`            | counter | (none) | Cross-shard requests dispatched to a peer shard (the hop paid) (#556, the #517 zero-hop measurement harness). |
 | `ironcache_hops_served_total`          | counter | (none) | Cross-shard requests received and served for a peer shard. |
@@ -157,8 +157,8 @@ hot-shard / key-skew detection.
 | `ironcache_shard_commands_processed_total`   | counter   | `shard` | Commands processed since start, per shard. |
 | `ironcache_shard_evicted_keys_total`         | counter   | `shard` | Keys evicted to honor the memory ceiling, per shard. |
 | `ironcache_shard_expired_keys_total`         | counter   | `shard` | Keys reclaimed because their TTL passed, per shard. |
-| `ironcache_shard_keyspace_hits_total`        | counter   | `shard` | Read commands that found a live key, per shard. |
-| `ironcache_shard_keyspace_misses_total`      | counter   | `shard` | Read commands that found no live key, per shard. |
+| `ironcache_shard_keyspace_hits_total`        | counter   | `shard` | Keys that a command looked for in order to read them, and found, per shard. |
+| `ironcache_shard_keyspace_misses_total`      | counter   | `shard` | Keys that a command looked for in order to read them, and did not find, per shard. |
 | `ironcache_shard_hops_sent_total`            | counter   | `shard` | Cross-shard requests dispatched to a peer shard (the hop paid), per shard. |
 | `ironcache_shard_hops_served_total`          | counter   | `shard` | Cross-shard requests received and served for a peer shard, per shard. |
 | `ironcache_shard_local_served_total`         | counter   | `shard` | Keyed requests served locally (owner is the home shard, no hop), per shard. |

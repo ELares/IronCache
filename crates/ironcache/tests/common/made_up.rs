@@ -18,7 +18,8 @@ pub enum Like {
 /// Send `rounds` commands and transactions to the server at `port`, and the same ones to the server at
 /// `other_port`, which it is compared with. They have to give the same replies, to have the same data all
 /// along, and to agree about what has changed: in what they tell subscribers about each key (keyspace
-/// events), to a client that watches one, and to those that have their keys tracked.
+/// events), to a client that watches one, and to those that have their keys tracked. They also have to count
+/// the same keyspace hits and misses.
 ///
 /// The server gets the commands over `connections` different ones, so that they do not all come in at the
 /// same shard.
@@ -57,6 +58,13 @@ pub async fn compare(
         let expected = replies(other_client, &commands, like).await;
         let found = replies(client, &commands, like).await;
         assert_eq!(found, expected, "seed {seed}, after\n{latest:#?}");
+        // If a key has the wrong type, it is not settled whether the command still looks for the next one.
+        let is_settled = found.iter().all(|(_, reply)| !is_wrong_type(reply));
+        let (expected, found) = tokio::join!(other.lookups(), ours.lookups());
+        assert!(
+            found == expected || !is_settled,
+            "seed {seed}: {found:?} hits and misses, not {expected:?}, after\n{latest:#?}"
+        );
 
         if let Some(key) = watched {
             let expected = other.has_changed().await;
@@ -110,6 +118,8 @@ pub(super) struct Side {
     pub(super) watcher: Client,
     /// And this one is told what happens to all the keys.
     subscriber: Client,
+    /// The keyspace hits and misses so far.
+    counted: [usize; 2],
 }
 
 /// Those who hear which keys have changed.
@@ -176,11 +186,14 @@ impl Side {
             .ask("CONFIG SET notify-keyspace-events Kg$lshze")
             .await;
         subscriber.ask("PSUBSCRIBE __keyspace@*").await;
-        Side {
+        let mut side = Side {
             clients,
             watcher,
             subscriber,
-        }
+            counted: [0; 2],
+        };
+        side.lookups().await;
+        side
     }
 
     async fn watch(&mut self, key: &str) {
@@ -190,6 +203,14 @@ impl Side {
     /// Whether the key that is watched has changed. This ends the watch.
     async fn has_changed(&mut self) -> bool {
         self.watcher.transaction(&["PING"]).await == "*-1"
+    }
+
+    /// The keyspace hits and misses since the last time.
+    async fn lookups(&mut self) -> [usize; 2] {
+        let names = ["keyspace_hits", "keyspace_misses"];
+        let [hits, misses] = self.watcher.figures("stats", names).await;
+        let before = std::mem::replace(&mut self.counted, [hits, misses]);
+        [hits - before[0], misses - before[1]]
     }
 
     /// The events so far. (On a server with several shards, this can miss the latest ones.)
@@ -262,6 +283,10 @@ pub(super) async fn replies(
         leave_out_what_may_differ(command, reply, like);
     }
     replies
+}
+
+fn is_wrong_type(reply: &Reply) -> bool {
+    matches!(reply, Reply::One(text) if text.starts_with("-WRONGTYPE"))
 }
 
 pub(super) fn leave_out_what_may_differ(command: &str, reply: &mut Reply, like: Like) {

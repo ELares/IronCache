@@ -44,6 +44,7 @@
 //!   (EVICTION.md): it starts at 0, is exact up to 16 and ends at 127. It fades as the search
 //!   for keys to evict comes by, not with the clock.
 
+use crate::cmd_util::{count_lookups, exists};
 use crate::subcommands::{help, no_such, split, syntax_error};
 use bytes::Bytes;
 use ironcache_protocol::{ErrorReply, Request, Value};
@@ -111,7 +112,7 @@ fn object_idletime<S: Store + Admit>(store: &mut S, db: u32, now: UnixMillis, ke
     // on absence) and ONLY THEN checks the maxmemory-policy LFU gate: key first, then the
     // LFU gate, matching Redis. So IDLETIME of a missing key under an LFU policy is NULL,
     // not the under-LFU error.
-    if !store.contains(db, key, now) {
+    if !exists(store, db, now, key) {
         return Value::Null;
     }
     if is_lfu_policy(store) {
@@ -129,7 +130,7 @@ fn object_freq<S: Store + Admit>(store: &mut S, db: u32, now: UnixMillis, key: &
     // on absence) and ONLY THEN checks the maxmemory-policy LFU gate: key first, then the
     // LFU gate, matching Redis. So FREQ of a missing key under a non-LFU policy is NULL,
     // not the requires-LFU error.
-    if !store.contains(db, key, now) {
+    if !exists(store, db, now, key) {
         return Value::Null;
     }
     if !is_lfu_policy(store) {
@@ -196,7 +197,8 @@ pub(crate) fn debug_object<S: Store>(
     let (_, [key]) = split(req) else {
         return Value::error(syntax_error(req));
     };
-    match store.read(db, key, now) {
+    // As in Redis, this is not a lookup that anybody hears of.
+    count_lookups(store, 0, |store| match store.read(db, key, now) {
         Some(v) => {
             let encoding = String::from_utf8_lossy(encoding_name_static(v.encoding())).into_owned();
             let serializedlength = v.len();
@@ -205,7 +207,7 @@ pub(crate) fn debug_object<S: Store>(
             ))
         }
         None => Value::error(ErrorReply::err("no such key")),
-    }
+    })
 }
 
 /// `DEBUG SLEEP seconds` -> blocks the serving shard for `seconds` (a float), then `+OK`.

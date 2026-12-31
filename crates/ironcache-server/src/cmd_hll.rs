@@ -61,6 +61,7 @@
 //! Redis sparse objects (golden-vector-pinned), so a future DUMP/RESTORE round-trips them
 //! without rework.
 
+use crate::cmd_util::count_lookups;
 use crate::subcommands::split;
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
@@ -955,7 +956,8 @@ pub fn store_merged<S: Store>(
 /// verbs the HLL test suite relies on.
 pub fn cmd_pfdebug<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     let (sub, args) = split(req);
-    match (sub.as_slice(), args) {
+    // As in Redis, none of them is a lookup that anybody hears of.
+    count_lookups(store, 0, |store| match (sub.as_slice(), args) {
         (b"GETREG", [key]) => pfdebug_getreg(store, db, now, key),
         (b"ENCODING", [key]) => pfdebug_encoding(store, db, now, key),
         (b"TODENSE", [key]) => pfdebug_todense(store, db, now, key),
@@ -966,7 +968,7 @@ pub fn cmd_pfdebug<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
                 String::from_utf8_lossy(name)
             )))
         }
-    }
+    })
 }
 
 /// The shared PFDEBUG lookup: read `key` and validate it is a real HLL. Returns the

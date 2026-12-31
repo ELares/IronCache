@@ -314,6 +314,9 @@ these three:
 - `INFO` has the figures of all shards. `errorstats` had those of one, `expires` and `avg_ttl` were
   always 0, and only the first of several sections was shown. `MEMORY USAGE` and `DEBUG OBJECT` only
   found the keys of one shard, `MEMORY STATS` always showed 0 bytes.
+- `keyspace_hits` and `keyspace_misses`, and with them the hit ratio in dashboards and the console, count
+  every key that a command looks for in order to read it, as in Redis. Only `GET`, `GETEX` and `GETDEL`
+  did, so `MGET` and all reads of hashes, lists, sets and sorted sets were missing.
 - `ACL SAVE` replaces the file in one step, and the server can always read it again (names with
   blanks are refused). `CONFIG SET` with several parameters changes all of them or none.
 - `COMMAND`, `COMMAND LIST` and `COMMAND GETKEYS` show the flags, categories, key positions and

@@ -18,7 +18,7 @@
 //! keys on two shards and SWAPDB are taken apart there too: one shard hands out a whole value and the
 //! other takes it in, and every shard swaps its own part of the two databases.
 
-use crate::cmd_util::{parse_database, parse_i64};
+use crate::cmd_util::{exists, parse_database, parse_i64};
 use crate::dispatch::ServerContext;
 use crate::glob::glob_match;
 use crate::scan_options::{ScanOptions, Scanned, scan_reply};
@@ -68,7 +68,7 @@ pub fn cmd_exists<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
     }
     let mut count: i64 = 0;
     for key in &req.args[1..] {
-        if store.contains(db, key, now) {
+        if exists(store, db, now, key) {
             count += 1;
         }
     }
@@ -81,10 +81,9 @@ pub fn cmd_type<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("type"));
     }
-    match store.type_of(db, &req.args[1], now) {
-        Some(t) => Value::simple(t.type_name()),
-        None => Value::simple("none"),
-    }
+    let kind = store.type_of(db, &req.args[1], now);
+    store.lookups().count(kind.is_some());
+    Value::simple(kind.map_or("none", DataType::type_name))
 }
 
 /// `TOUCH key [key ...]` -> the count of keys that EXIST and are live (like EXISTS it
@@ -402,6 +401,8 @@ pub fn cmd_copy<S: Store + Keyspace>(
         replace,
         now,
     );
+    // The client gets to know whether there is a source.
+    store.lookups().count(outcome != MoveOutcome::NoSource);
     match outcome {
         // Moved cannot occur for a Copy mode; folded into success defensively.
         MoveOutcome::Copied | MoveOutcome::Moved => {

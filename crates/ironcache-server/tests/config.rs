@@ -23,7 +23,7 @@ use ironcache_protocol::{DecodeOutcome, Limits, ProtoVersion, Value, decode, enc
 use ironcache_runtime::tokio_rt::bind_exclusive;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{ConnState, UnixMillis, dispatch};
-use ironcache_storage::CountingAccounting;
+use ironcache_storage::{CountingAccounting, Lookups, Store as _};
 use ironcache_store::{ShardStore, process_memory};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -129,9 +129,13 @@ async fn serve_one(
                         &mut deltas,
                         &request,
                     );
-                    // Fold this command's deltas into the shard counters (after dispatch
-                    // returns, so the rollup borrow has ended), exactly as the binary
-                    // serve loop does. RESETSTAT's reset_stats flag is honored in apply.
+                    // Fold this command's deltas, and what the store has counted, into the shard
+                    // counters (after dispatch returns, so the rollup borrow has ended), exactly
+                    // as the binary serve loop does. RESETSTAT's reset_stats flag is honored in
+                    // apply.
+                    let Lookups { hits, misses } = std::mem::take(store.lookups());
+                    deltas.keyspace_hits += hits;
+                    deltas.keyspace_misses += misses;
                     if deltas != CounterDeltas::default() {
                         counters.borrow_mut().apply(deltas);
                     }

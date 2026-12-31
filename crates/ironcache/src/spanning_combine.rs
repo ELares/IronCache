@@ -83,7 +83,7 @@ pub(crate) async fn combine(
         b"BITOP" => {
             let operation = parse_bitop(request)?;
             let keys = Keys::of(&args[3..]);
-            let strings = read_sources(shards, &keys.different, |here, key| {
+            let strings = read_sources(shards, keys.counted(), |here, key| {
                 read_string(here.store, here.db, here.now, key).map(Option::unwrap_or_default)
             });
             let strings = strings.await?;
@@ -108,42 +108,55 @@ pub(crate) async fn combine(
 }
 
 /// Have each of `keys` read by its shard. The first of them that is not what it should be is the error.
+///
+/// With a key comes how many lookups this is ([`Store::lookups`](ironcache_storage::Store::lookups)): as many
+/// as the client has named it ([`Keys::counted`]), or none if this is not the first look at it ([`again`]).
 async fn read_sources<T: Send + 'static>(
     shards: Shards<'_>,
-    keys: &[Bytes],
+    keys: Vec<(Bytes, u64)>,
     read: impl Fn(&mut Here<'_>, &Bytes) -> Result<T, ErrorReply> + Clone + Send + 'static,
 ) -> Result<Vec<T>, ErrorReply> {
-    let keys = keys.iter().map(|key| (key.clone(), ())).collect();
-    let sources = shards.read_each(keys, move |here, key, ()| read(here, key));
+    let sources = shards.read_each(keys, move |here, key, &times| {
+        here.counting(times, |here| read(here, key))
+    });
     sources.await?.into_iter().collect()
 }
 
-/// Look at each of the sources at `keys`. `most` says how much of it may be sent, by its place in `keys`.
+/// Look at each of the sources at `keys`, which come as for [`read_sources`]. `most` says how much of it may
+/// be sent, by its place in `keys`.
 async fn read_parts<M: Members>(
     shards: Shards<'_>,
-    keys: &[Bytes],
+    keys: Vec<(Bytes, u64)>,
     most: impl Fn(usize) -> Most,
 ) -> Result<Vec<Part<M>>, ErrorReply> {
-    let keys = keys.iter().cloned().enumerate();
-    let keys = keys.map(|(place, key)| (key, most(place))).collect();
-    let parts = shards.read_each(keys, |here, key, most| {
-        M::read(here.store, here.db, here.now, key, *most)
+    let keys = keys.into_iter().enumerate();
+    let keys = keys.map(|(place, (key, times))| (key, (times, most(place))));
+    let parts = shards.read_each(keys.collect(), |here, key, &(times, most)| {
+        here.counting(times, |here| {
+            M::read(here.store, here.db, here.now, key, most)
+        })
     });
     parts.await?.into_iter().collect()
+}
+
+/// These keys have been looked at before, and that has been counted.
+fn again(keys: impl IntoIterator<Item = Bytes>) -> Vec<(Bytes, u64)> {
+    keys.into_iter().map(|key| (key, 0)).collect()
 }
 
 /// Find the smallest one of the sources at `keys`. Returns its place, its members, and what else the shards
 /// have said about each of the sources on the way.
 async fn find_smallest<M: Members>(
     shards: Shards<'_>,
-    keys: &[Bytes],
+    keys: &Keys,
 ) -> Result<(usize, M, Vec<Part<M>>), ErrorReply> {
-    let mut parts = read_parts::<M>(shards, keys, |_| Most::FEW).await?;
+    let mut parts = read_parts::<M>(shards, keys.counted(), |_| Most::FEW).await?;
     let smallest = (0..parts.len()).min_by_key(|&place| parts[place].count);
     let smallest = smallest.unwrap_or(0);
     let mut members = parts[smallest].members.take();
     if members.is_none() {
-        let whole = read_parts(shards, &keys[smallest..=smallest], |_| Most::ALL);
+        let key = keys.different.get(smallest).cloned();
+        let whole = read_parts(shards, again(key), |_| Most::ALL);
         members = whole.await?.pop().and_then(|part| part.members);
     }
     Ok((smallest, members.unwrap_or_default(), parts))
@@ -151,10 +164,9 @@ async fn find_smallest<M: Members>(
 
 /// The members that all sources have.
 async fn in_all<M: Members>(shards: Shards<'_>, keys: &Keys) -> Result<M, ErrorReply> {
-    let keys = &keys.different;
     let (smallest, mut members, parts) = find_smallest::<M>(shards, keys).await?;
     let mut large = Vec::new();
-    for (place, (key, part)) in keys.iter().zip(parts).enumerate() {
+    for (place, (key, part)) in keys.different.iter().zip(parts).enumerate() {
         match part.members {
             _ if place == smallest => {}
             Some(others) => {
@@ -172,13 +184,12 @@ async fn only_in_first<M: Members>(shards: Shards<'_>, keys: &Keys) -> Result<M,
     // If the first one is one of the others as well, nothing is left. They all have to be what they should
     // be nevertheless.
     let is_nothing_left = keys.mentions.iter().skip(1).any(|place| *place == 0);
-    let keys = &keys.different;
-    let parts = read_parts::<M>(shards, keys, |place| match place {
+    let parts = read_parts::<M>(shards, keys.counted(), |place| match place {
         _ if is_nothing_left => Most::NOTHING,
         0 => Most::ALL,
         _ => Most::FEW,
     });
-    let mut parts = keys.iter().zip(parts.await?);
+    let mut parts = keys.different.iter().zip(parts.await?);
     let first = parts.next().and_then(|(_, part)| part.members);
     let Some(mut members) = first.filter(|_| !is_nothing_left) else {
         return Ok(M::default());
@@ -197,8 +208,8 @@ async fn only_in_first<M: Members>(shards: Shards<'_>, keys: &Keys) -> Result<M,
     let far_fewer = members.names().len() / 4;
     let (sent, asked): (Vec<_>, Vec<_>) =
         large.into_iter().partition(|(_, count)| *count < far_fewer);
-    let sent: Vec<Bytes> = sent.into_iter().map(|(key, _)| key).collect();
-    let sent = read_parts::<M>(shards, &sent, |_| Most::ALL).await?;
+    let sent = again(sent.into_iter().map(|(key, _)| key));
+    let sent = read_parts::<M>(shards, sent, |_| Most::ALL).await?;
     let sent: Vec<M> = sent.into_iter().filter_map(|part| part.members).collect();
     take_out(&mut members, &sent);
     let asked = asked.into_iter().map(|(key, _)| key).collect();
@@ -227,7 +238,7 @@ async fn ask_about<M: Members>(
     }
     let members = Arc::new(members);
     let asked = Arc::clone(&members);
-    let answers = read_sources(shards, &keys, move |here, key| {
+    let answers = read_sources(shards, again(keys), move |here, key| {
         M::which_are_in(here.store, here.db, here.now, key, asked.names())
     });
     let answers = answers.await?;
@@ -257,7 +268,7 @@ async fn combine_sets(
         SetOp::Inter => vec![in_all(shards, &keys).await?],
         SetOp::Diff => vec![only_in_first(shards, &keys).await?],
         SetOp::Union => {
-            let sets = read_parts(shards, &keys.different, |_| Most::ALL).await?;
+            let sets = read_parts(shards, keys.counted(), |_| Most::ALL).await?;
             sets.into_iter().filter_map(|set| set.members).collect()
         }
     })
@@ -279,18 +290,18 @@ async fn store_sets(shards: Shards<'_>, op: SetOp, args: &[Bytes]) -> Result<Val
 
 /// The sources at `keys` for a `ZINTER`: the smallest one with all of its members, and the others with the
 /// scores that those members have there.
-async fn read_scores(shards: Shards<'_>, keys: &[Bytes]) -> Result<Vec<Elsewhere>, ErrorReply> {
+async fn read_scores(shards: Shards<'_>, keys: &Keys) -> Result<Vec<Elsewhere>, ErrorReply> {
     let (smallest, members, parts) = find_smallest::<Scored>(shards, keys).await?;
     let is_large = |&place: &usize| place != smallest && parts[place].members.is_none();
     let large: Vec<Bytes> = if members.is_empty() {
         Vec::new()
     } else {
         let large = (0..parts.len()).filter(is_large);
-        large.map(|place| keys[place].clone()).collect()
+        large.map(|place| keys.different[place].clone()).collect()
     };
     let members = Arc::new(members);
     let asked = Arc::clone(&members);
-    let answers = read_sources(shards, &large, move |here, key| {
+    let answers = read_sources(shards, again(large), move |here, key| {
         scores_of(here.store, here.db, here.now, key, asked.names())
     });
     let mut answers = answers.await?.into_iter();
@@ -324,10 +335,10 @@ async fn aggregate(
     let keys = Keys::of(names);
     let sources: Vec<Elsewhere> = match op {
         AggOp::Union => {
-            let parts = read_parts::<Scored>(shards, &keys.different, |_| Most::ALL).await?;
+            let parts = read_parts::<Scored>(shards, keys.counted(), |_| Most::ALL).await?;
             parts.into_iter().map(Elsewhere::from).collect()
         }
-        AggOp::Inter => read_scores(shards, &keys.different).await?,
+        AggOp::Inter => read_scores(shards, &keys).await?,
         AggOp::Diff => {
             let left: Scored = only_in_first(shards, &keys).await?;
             vec![Elsewhere {
@@ -379,9 +390,9 @@ async fn store_sorted(
 
 /// A key that does not exist is not among them, and each of the others is once.
 async fn read_hlls(shards: Shards<'_>, keys: &[Bytes]) -> Result<Vec<Vec<u8>>, ErrorReply> {
-    let keys = Keys::of(keys).different;
+    let keys = Keys::of(keys).counted();
     let read = |here: &mut Here<'_>, key: &Bytes| read_hll(here.store, here.db, here.now, key);
-    let objects = read_sources(shards, &keys, read).await?;
+    let objects = read_sources(shards, keys, read).await?;
     Ok(objects.into_iter().flatten().collect())
 }
 

@@ -43,8 +43,8 @@
 
 use crate::cmd_keyspace::remove_key;
 use crate::cmd_util::{
-    ascii_upper, count_distinct, look_at, parse_i64, parse_pop_count, parse_signed_count,
-    pick_distinct, pick_random, random_numbers,
+    ascii_upper, count_distinct, count_lookups, look_at, parse_i64, parse_pop_count,
+    parse_signed_count, pick_distinct, pick_random, random_numbers,
 };
 use crate::names::Names;
 use crate::parts::{Members, Most, Part};
@@ -377,14 +377,19 @@ pub fn cmd_smove<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     // 0 BEFORE the dst type is ever checked (so `SMOVE missing-src nonset-dst member` is 0,
     // NOT WRONGTYPE); a NON-SET src is WRONGTYPE. ONLY THEN is dst's type checked (a non-set
     // dst is WRONGTYPE). A missing dst is fine (created on the add).
-    let is_member = match look_at(store, db, now, &src, ValueRef::as_set) {
-        Ok(Some(set)) => set.contains(&member),
+    let looked = count_lookups(store, 0, |store| {
+        let set = look_at(store, db, now, &src, ValueRef::as_set)?;
+        let is_member = set.map(|set| set.contains(&member));
+        if is_member.is_some() {
+            look_at(store, db, now, &dst, ValueRef::as_set)?;
+        }
+        Ok(is_member)
+    });
+    let is_member = match looked {
+        Ok(Some(is_member)) => is_member,
         Ok(None) => return Value::Integer(0),
         Err(error) => return Value::error(error),
     };
-    if let Err(error) = look_at(store, db, now, &dst, ValueRef::as_set) {
-        return Value::error(error);
-    }
     // src == dst: SMOVE of a member to its own set is a no-op success iff present.
     if !is_member || src == dst {
         return Value::Integer(i64::from(is_member));

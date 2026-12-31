@@ -62,6 +62,12 @@ async fn numbers(client: &mut Client, command: &str) -> BTreeSet<usize> {
     numbers
 }
 
+/// The keyspace hits and misses so far.
+async fn lookups(client: &mut Client) -> [usize; 2] {
+    let names = ["keyspace_hits", "keyspace_misses"];
+    client.figures("stats", names).await
+}
+
 /// All pairs of these sets, and some more.
 #[test]
 fn sets_of_any_size_are_combined() {
@@ -78,6 +84,7 @@ fn sets_of_any_size_are_combined() {
             }
         }
 
+        let (mut hits, mut misses) = (0, 0);
         let mut choices: Vec<Vec<usize>> = Vec::new();
         for a in 0..SETS.len() {
             choices.extend((0..SETS.len()).map(|b| vec![a, b]));
@@ -114,7 +121,15 @@ fn sets_of_any_size_are_combined() {
                 assert_eq!(client.ask(&store).await, count, "{store}");
                 let found = numbers(&mut client, "SMEMBERS to").await;
                 assert_eq!(found, expected, "{store}");
+                hits += usize::from(!found.is_empty());
+                misses += usize::from(found.is_empty());
             }
+            // These were eight commands about the same sets. However often a shard has to look at a set for
+            // one of them, it counts as often as it is named.
+            let are_there = choice.iter().filter(|&&n| !sets[n].is_empty()).count();
+            hits += 8 * are_there;
+            misses += 8 * (choice.len() - are_there);
+            assert_eq!(lookups(&mut client).await, [hits, misses], "{names}");
         }
 
         // All of them have to be sets, also if the result is known without them.
@@ -216,6 +231,8 @@ fn sorted_sets_of_any_size_are_combined() {
             ] {
                 same_answer(&mut clients, command).await;
             }
+            let [alone, several] = &mut clients;
+            assert_eq!(lookups(several).await, lookups(alone).await, "{sources}");
         }
         for key in &keys {
             if *key != keys[PLAIN] {

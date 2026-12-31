@@ -35,6 +35,7 @@ use crate::serve::{
     PORTION, ShardState, ShardStoreImpl, Turn, shard_env, shard_pubsub, shard_state, shard_store,
 };
 use crate::session::Refusal;
+use crate::shards::{apply_counts, take_counts};
 use ironcache_env::Clock;
 use ironcache_observe::ClientHandle;
 use ironcache_persist::SaveMode;
@@ -1098,7 +1099,6 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
         || cmd_upper == ironcache_server::ICINFOKEYSPACE;
 
     let mut deltas = CounterDeltas::default();
-    let lazy_expired;
     let value = {
         let mut store = store_rc.borrow_mut();
         // The Env is a SEPARATE RefCell from the store; the mutable borrow here (for the
@@ -1123,10 +1123,8 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
             )
         };
         drop(env_ref);
-        // Drain the lazy-backstop expiry the command produced (the store accumulates it
-        // inside the primitives), folding it into expired_keys alongside the active drain,
-        // exactly like handle_request.
-        lazy_expired = store.take_lazy_expired();
+        // What the store has counted on the way, exactly like handle_request.
+        take_counts(&mut store, &mut deltas);
         v
         // The store borrow DROPS here, before the state borrow below.
     };
@@ -1135,7 +1133,6 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     // write back the possibly-advanced policy generation. The home core will NOT re-apply
     // these data deltas (it only attributes commands_processed for the issuing conn).
     {
-        deltas.expired += lazy_expired;
         let mut st = state_rc.borrow_mut();
         if deltas != CounterDeltas::default() {
             st.counters.apply(deltas);
@@ -1171,24 +1168,16 @@ pub fn run_local_whole_keyspace(ctx: &ServerContext, request: &Request, db: u32)
     let env = shard_env();
     let store_rc = this_shards_store(ctx);
     let now = UnixMillis(env.borrow().now_unix_millis());
-    let lazy_expired;
     let value = {
         let mut store = store_rc.borrow_mut();
         let mut env_ref = env.borrow_mut();
         let v = dispatch_remote_whole_keyspace(ctx, &mut *env_ref, &mut *store, db, now, request);
         drop(env_ref);
-        // A whole-keyspace read may lazily expire keys it skips; drain + fold the backstop
-        // count into THIS shard's expired_keys, exactly as run_remote / handle_request do.
-        lazy_expired = store.take_lazy_expired();
+        // What the store has counted on the way belongs to THIS shard, exactly as in run_remote /
+        // handle_request.
+        apply_counts(&mut store);
         v
     };
-    if lazy_expired > 0 {
-        let state_rc = shard_state();
-        state_rc.borrow_mut().counters.apply(CounterDeltas {
-            expired: lazy_expired,
-            ..CounterDeltas::default()
-        });
-    }
     ShardReply {
         value,
         deltas: CounterDeltas::default(),
@@ -1608,7 +1597,6 @@ fn run_keyed_at(
     let mut shard_generation = state_rc.borrow().last_policy_generation;
 
     let mut deltas = CounterDeltas::default();
-    let lazy_expired;
     let value = {
         let mut store = store_rc.borrow_mut();
         let mut env_ref = env.borrow_mut();
@@ -1624,13 +1612,12 @@ fn run_keyed_at(
             let_in,
         );
         drop(env_ref);
-        lazy_expired = store.take_lazy_expired();
+        take_counts(&mut store, &mut deltas);
         v
         // The store borrow DROPS here, before the state borrow below.
     };
 
     {
-        deltas.expired += lazy_expired;
         let mut st = state_rc.borrow_mut();
         if deltas != CounterDeltas::default() {
             st.counters.apply(deltas);

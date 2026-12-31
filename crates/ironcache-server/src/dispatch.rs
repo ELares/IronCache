@@ -389,10 +389,12 @@ pub type MemoryFn<'a> = &'a dyn Fn() -> MemoryInfo;
 /// RENAME/COPY/MOVE/SWAPDB/FLUSH) without naming the concrete store.
 ///
 /// `deltas` is an out-parameter dispatch accumulates this command's dynamic counter
-/// changes into (eviction count, active-expiry reclamation count, keyspace hits/misses);
+/// changes into (eviction count, active-expiry reclamation count);
 /// it starts zeroed and the serve loop folds it into the shard's [`ShardCounters`]
 /// AFTER dispatch returns. It is a `&mut` out-parameter rather than a counter handle so
 /// dispatch does not alias the `rollup` closure's borrow of the same per-shard counters.
+/// What the store counts by itself (keyspace hits and misses, [`Store::lookups`], and the
+/// expired keys that a command came across) the serve loop takes from there.
 ///
 /// The arguments are each a distinct, orthogonal seam (ctx/state/clock/store/now/
 /// rollup/mem/deltas/req) the dispatcher fans out to handlers; bundling them into a
@@ -846,7 +848,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // BOTH this home path and the cross-shard [`dispatch_remote_keyed`] path call, so
         // the two cannot diverge (COORDINATOR.md #107).
         _ => tracking::on_behalf(state.on_behalf(), || {
-            let reply = dispatch_keyed_data(ctx, env, store, db, now, deltas, req, cmd);
+            let reply = dispatch_keyed_data(ctx, env, store, db, now, req, cmd);
             tracking::remember_reads(ctx, cmd, req);
             reply
         }),
@@ -869,30 +871,28 @@ fn names_a_key(cmd: &[u8], req: &Request) -> bool {
 /// drift.
 ///
 /// It takes NO [`ConnState`]: every arm here keys on `args[1]` (or is an unknown token)
-/// and touches only `store`/`db`/`now`/`deltas`, plus `env` for the RNG-drawing
+/// and touches only `store`/`db`/`now`, plus `env` for the RNG-drawing
 /// members (RANDOMKEY is whole-keyspace and stays in `dispatch_inner`'s control set, but
 /// SPOP/SRANDMEMBER/HRANDFIELD/ZRANDMEMBER draw a per-command seed through the Env RNG
 /// seam, ADR-0003). `db` is supplied by the caller (`state.db` on the home path, the
 /// `ShardWork.db` on the remote path).
 ///
 /// The big-match shape is the intended structure (the command table), so the
-/// line-count and arg-count lints are allowed here as on the parent.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// line-count lint is allowed here as on the parent.
+#[allow(clippy::too_many_lines)]
 fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
     ctx: &ServerContext,
     env: &mut E,
     store: &mut S,
     db: u32,
     now: UnixMillis,
-    deltas: &mut CounterDeltas,
     req: &Request,
     cmd: &[u8],
 ) -> Value {
     match cmd {
-        // -- Data commands (PR-2a) over the storage waist. The two pure reads (GET,
-        // STRLEN) feed the keyspace hit/miss counters (PR-3b): a found live key is a
-        // hit, an absent/expired key a miss. --
-        b"GET" => keyspace_counted(deltas, cmd_string::cmd_get(store, db, now, req)),
+        // -- Data commands (PR-2a) over the storage waist. Whether a key was there that they read is counted
+        // on the way (`Store::lookups`). --
+        b"GET" => cmd_string::cmd_get(store, db, now, req),
         // If the keys of an MGET or MSET are on several shards, that is up to the coordinator (COORDINATOR.md
         // #107, `multikey.rs` of the binary). Each shard then gets an MSET of its own, which comes here.
         b"MGET" => cmd_string::cmd_mget(store, db, now, req, &Allowance::of(ctx)),
@@ -902,9 +902,6 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"SET" => cmd_string::cmd_set(store, db, now, req),
         b"SETNX" => cmd_string::cmd_setnx(store, db, now, req),
         b"GETSET" => cmd_string::cmd_getset(store, db, now, req),
-        // STRLEN is intentionally NOT keyspace-counted: its absent reply Integer(0) is
-        // indistinguishable from STRLEN of an empty string, so a reply-shape signal
-        // would misclassify; the lookup-side hit/miss is left as a later refinement.
         b"STRLEN" => cmd_string::cmd_strlen(store, db, now, req),
         // -- Numeric RMW + APPEND (PR-2b) over the storage waist. --
         b"INCR" => cmd_string::cmd_incr(store, db, now, req),
@@ -914,19 +911,14 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"INCRBYFLOAT" => cmd_string::cmd_incrbyfloat(store, db, now, req),
         b"APPEND" => cmd_string::cmd_append(store, db, now, req, max_bulk_len(ctx)),
         // GETRANGE / SUBSTR (signed-range substring), SETRANGE (zero-pad-extend overwrite),
-        // GETDEL (GET-then-DEL). GETRANGE/SUBSTR are NOT keyspace-counted: their absent reply
-        // is the EMPTY bulk (indistinguishable from a real empty value), so a hit/miss signal
-        // would misclassify -- the same reason STRLEN is uncounted. GETDEL's reply IS an
-        // unambiguous found(bulk)/not-found(Null) signal, so it is counted (it is a real
-        // lookup, like GET).
+        // GETDEL (GET-then-DEL).
         b"GETRANGE" => cmd_string::cmd_getrange(store, db, now, req),
         b"SUBSTR" => cmd_string::cmd_substr(store, db, now, req),
         b"SETRANGE" => cmd_string::cmd_setrange(store, db, now, req, max_bulk_len(ctx)),
-        b"GETDEL" => keyspace_counted(deltas, cmd_string::cmd_getdel(store, db, now, req)),
+        b"GETDEL" => cmd_string::cmd_getdel(store, db, now, req),
         // MSETNX sets all its keys or none. Like for MSET, they are all on this shard here.
         b"MSETNX" => cmd_string::cmd_msetnx(store, db, now, req),
-        // DELIFEQ: compare-and-delete a string (Valkey 9.0, #412). NOT keyspace-counted (its
-        // 0/1 reply conflates a missing key with a value mismatch, so it is no hit/miss signal).
+        // DELIFEQ: compare-and-delete a string (Valkey 9.0, #412).
         b"DELIFEQ" => cmd_string::cmd_delifeq(store, db, now, req),
         b"DEL" => cmd_keyspace::cmd_del(store, db, now, req),
         b"EXISTS" => cmd_keyspace::cmd_exists(store, db, now, req),
@@ -939,16 +931,12 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"PEXPIRE" => cmd_expire::cmd_pexpire(store, db, now, req),
         b"EXPIREAT" => cmd_expire::cmd_expireat(store, db, now, req),
         b"PEXPIREAT" => cmd_expire::cmd_pexpireat(store, db, now, req),
-        // TTL / PTTL / EXPIRETIME / PEXPIRETIME are TTL-family INTROSPECTION and use
-        // LOOKUP_NOTOUCH in Redis: they do NOT update keyspace_hits/keyspace_misses
-        // (src/expire.c ttlGenericCommand / expiretimeGenericCommand). Only GET/GETEX
-        // count (the #8 fix).
         b"TTL" => cmd_expire::cmd_ttl(store, db, now, req),
         b"PTTL" => cmd_expire::cmd_pttl(store, db, now, req),
         b"EXPIRETIME" => cmd_expire::cmd_expiretime(store, db, now, req),
         b"PEXPIRETIME" => cmd_expire::cmd_pexpiretime(store, db, now, req),
         b"PERSIST" => cmd_expire::cmd_persist(store, db, now, req),
-        b"GETEX" => keyspace_counted(deltas, cmd_expire::cmd_getex(store, db, now, req)),
+        b"GETEX" => cmd_expire::cmd_getex(store, db, now, req),
         b"SETEX" => cmd_expire::cmd_setex(store, db, now, req),
         b"PSETEX" => cmd_expire::cmd_psetex(store, db, now, req),
         // -- Generic keyspace commands (PR-4a) over the additive Keyspace seam. Here they cover
@@ -1265,7 +1253,7 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     };
     match room {
         Ok(()) => {
-            let reply = dispatch_keyed_data(ctx, env, store, db, now, deltas, req, &cmd);
+            let reply = dispatch_keyed_data(ctx, env, store, db, now, req, &cmd);
             tracking::remember_reads(ctx, &cmd, req);
             reply
         }
@@ -1377,27 +1365,6 @@ fn whole_keyspace_databases_arg(req: &Request) -> u32 {
 /// with NO heap allocation on this dispatch hot path.
 fn ascii_upper(b: &[u8]) -> crate::cmd_util::UpperToken {
     crate::cmd_util::ascii_upper(b)
-}
-
-/// Fold a read command's hit/miss into the keyspace counters (PR-3b, INFO
-/// `keyspace_hits`/`keyspace_misses`), then return the reply unchanged.
-///
-/// A MISS is the "key not found" reply shape: a `Null` bulk (GET/GETEX absent). An
-/// `Error` reply (e.g. WRONGTYPE) is NEITHER a hit nor a miss (it is not a successful
-/// lookup result). Everything else is a HIT (the key was found live). This is applied
-/// only to GET / GETEX, whose reply shape is an UNAMBIGUOUS found/not-found signal and
-/// which Redis counts (a real keyspace LOOKUP). The TTL-family introspection commands
-/// (TTL/PTTL/EXPIRETIME/PEXPIRETIME) use LOOKUP_NOTOUCH and are NOT counted (the #8
-/// fix); STRLEN's reply collides with a real value (0) so it is also not counted.
-fn keyspace_counted(deltas: &mut CounterDeltas, reply: Value) -> Value {
-    match &reply {
-        Value::Error(_) => {}
-        // A `Null` bulk (GET/GETEX absent) is a miss; anything else (a found value) is
-        // a hit.
-        Value::Null => deltas.keyspace_misses += 1,
-        _ => deltas.keyspace_hits += 1,
-    }
-    reply
 }
 
 #[cfg(test)]

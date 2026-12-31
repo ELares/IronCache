@@ -206,7 +206,7 @@ pub(crate) fn exec_transaction<
         // Re-derive the uppercased token per queued command (cheap; the request was
         // validated at queue time). Reuse the SAME borrowed store/env + `now`:
         // no re-borrow of the thread-locals, no double-borrow. Counter deltas
-        // ACCUMULATE across the batch (eviction / keyspace hits-misses use `+=`).
+        // ACCUMULATE across the batch (they use `+=`).
         let qcmd = ascii_upper(q.command());
         // F1: per-queued-command ACL re-check at EXEC. When the user was DELUSER'd mid-txn, deny
         // every command (NOPERM on the now-nonexistent identity); otherwise run the same

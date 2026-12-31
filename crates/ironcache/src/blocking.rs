@@ -26,7 +26,7 @@ use crate::serve::{
     write_guardrail,
 };
 use crate::session::{Refusal, Session};
-use crate::shards::{Shards, count_expired};
+use crate::shards::{Shards, apply_counts};
 use bytes::Bytes;
 use ironcache_config::notify::set_command_flags;
 use ironcache_env::{Clock, Monotonic};
@@ -334,7 +334,7 @@ pub(crate) fn try_now(
     let store = coordinator::this_shards_store(ctx);
     let mut store = store.borrow_mut();
     let popped = try_block_op(&mut *store, db, now, spec);
-    count_expired(&mut store);
+    apply_counts(&mut store);
     Ok(popped)
 }
 

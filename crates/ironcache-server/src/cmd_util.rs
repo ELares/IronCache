@@ -7,7 +7,7 @@ use crate::replies::Allowance;
 use bytes::Bytes;
 use ironcache_protocol::ErrorReply;
 pub use ironcache_protocol::parse_i64;
-use ironcache_storage::{Store, UnixMillis, ValueRef};
+use ironcache_storage::{RmwEntry, RmwStep, Store, UnixMillis, ValueRef};
 use std::collections::{HashMap, HashSet};
 
 /// Each of `keys` once, in the order in which they come up first. No key is copied.
@@ -122,7 +122,7 @@ pub(crate) fn parse_picks(
 /// What is at `key`, for a command that changes nothing. `kind` says what it has to be:
 /// [`ValueRef::as_set`], for example. This is `None` if there is nothing, and WRONGTYPE if it is
 /// something else.
-pub(crate) fn look_at<'s, S: Store, T>(
+pub fn look_at<'s, S: Store, T>(
     store: &'s mut S,
     db: u32,
     now: UnixMillis,
@@ -133,6 +133,43 @@ pub(crate) fn look_at<'s, S: Store, T>(
         return Ok(None);
     };
     kind(value).map(Some).ok_or_else(ErrorReply::wrong_type)
+}
+
+/// Whether there is something at `key`, for a client that has asked for that.
+pub(crate) fn exists<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> bool {
+    let is_there = store.contains(db, key, now);
+    store.lookups().count(is_there);
+    is_there
+}
+
+/// [`Store::rmw`], for a command that changes the key, but also gives the client what was there (`GETDEL`).
+/// So this is a lookup as well ([`Store::lookups`]).
+pub(crate) fn read_and_change<S: Store, R>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    change: impl FnOnce(RmwEntry<'_>) -> RmwStep<R>,
+) -> R {
+    let mut is_there = false;
+    let reply = store.rmw(db, key, now, |entry| {
+        is_there = !matches!(entry, RmwEntry::Vacant);
+        change(entry)
+    });
+    store.lookups().count(is_there);
+    reply
+}
+
+/// Do `work`, where each lookup counts `times` times ([`Store::lookups`]). That is as often as the client has
+/// named the key. It is 0 if nobody wants to know what is there: the command only looks because it is going to
+/// change something, or this is another look at the same key.
+pub fn count_lookups<S: Store, T>(store: &mut S, times: u64, work: impl FnOnce(&mut S) -> T) -> T {
+    let before = std::mem::take(store.lookups());
+    let done = work(store);
+    let lookups = store.lookups();
+    lookups.hits = before.hits + times * lookups.hits;
+    lookups.misses = before.misses + times * lookups.misses;
+    done
 }
 
 /// The most memory a reply may take in which elements of a collection come up more than once
