@@ -2067,7 +2067,7 @@ impl ConnectionGate {
 /// - [`counted`](Self::counted) is the sum of what the shards count. They pass their changes on in
 ///   steps of a few KiB.
 /// - [`overhead`](Self::overhead) is the rest of the allocator's figure. It is worked out whenever
-///   a shard [publishes](Self::publish) a new figure, from the sum at that moment.
+///   there is a new figure, from the sum at that moment.
 ///
 /// So `counted + overhead` is what the node uses NOW. It goes down with every key that is evicted,
 /// where the allocator's figure alone would call for more and more evictions until it is read
@@ -2083,6 +2083,10 @@ impl ConnectionGate {
 /// refused, the allocator is asked again, unless that was a few milliseconds ago
 /// ([`look_again`](Self::look_again)).
 ///
+/// Something may also come and go again and again. Whoever only looks now and then may find it there each
+/// time. That does not matter as long as there is room for it. But if the node would be over its limit with it,
+/// somebody looks again every few milliseconds, until it is gone, or it has stayed for so long that it counts.
+///
 /// A node that starts evicts and refuses nothing before all shards have their data
 /// ([`begin_to_load`](Self::begin_to_load)).
 ///
@@ -2097,10 +2101,12 @@ impl ConnectionGate {
 /// ## Cost
 ///
 /// A few relaxed atomics. The gate loads three of them, and only for a write that may add data while
-/// a limit is set. The lock is for whoever asks the allocator, which takes 15 to 40 microseconds:
-/// each shard does that ten times a second, and as long as the node is over its limit, somebody does
-/// it every 5 ms. Without a figure from the allocator (unit tests, the build for MSVC) the overhead
-/// is 0 and the limit applies to what the shards count.
+/// a limit is set. The lock is for whoever asks the allocator. That takes longer the more threads there
+/// are, because the allocator has to add up what each of them has: 15 to 40 microseconds with 8 shards,
+/// and almost a millisecond with 128. So usually one shard does it for all of them, ten times a second. As
+/// long as the node is over its limit, or would be with what does not count yet, somebody does it every 5 to
+/// 10 ms. Without a figure from the allocator (unit tests, the build for MSVC) the overhead is 0 and the limit
+/// applies to what the shards count.
 #[derive(Debug)]
 pub struct ProcessMemoryGauge {
     used_memory: AtomicU64,
@@ -2108,18 +2114,26 @@ pub struct ProcessMemoryGauge {
     counted: AtomicU64,
     held: AtomicU64,
     overhead: AtomicU64,
-    shards: u64,
     /// Asks the allocator for `(used_memory, used_memory_rss)`. `None`: nobody can be asked.
     ask: Option<fn() -> (u64, u64)>,
     /// When it was asked last, in milliseconds.
     asked_at: AtomicU64,
+    /// When the round began that is going on, in milliseconds.
+    round: AtomicU64,
+    /// The latest reading was higher than the overhead.
+    is_high: AtomicBool,
     readings: Mutex<Readings>, // lint-allow: shared-nothing -- off the per-command hot path, see above.
     is_loading: AtomicBool,
 }
 
-/// What stays for so many rounds, at least, and for twice as many at most, belongs to the overhead. In a
-/// round, each shard has asked the allocator once in its background cycle. That takes 100 ms.
+/// Every shard comes by once in 100 ms. The first one that comes after so many milliseconds begins a new round.
+const ROUND: u64 = 90;
+
+/// What stays for so many rounds, at least, and for twice as many at most, belongs to the overhead.
 const ROUNDS: u64 = 3;
+
+/// If a reading is higher than the overhead by less than this, it does not matter whether that stays.
+const FEW: u64 = 64 * 1024;
 
 /// Nobody has to evict anything because of a figure that is older than so many milliseconds.
 const NEW_ENOUGH: u64 = 5;
@@ -2132,8 +2146,8 @@ const MUCH: u64 = 1024 * 1024;
 struct Readings {
     /// The lowest one of the last few rounds.
     lowest: u64,
-    /// So many are part of a round.
-    count: u64,
+    /// So many rounds are that.
+    rounds: u64,
     /// The lowest one of the rounds before.
     lowest_before: u64,
 }
@@ -2145,24 +2159,19 @@ impl Default for ProcessMemoryGauge {
 }
 
 impl ProcessMemoryGauge {
-    /// A fresh gauge for a node with one shard. All figures are 0.
+    /// A fresh gauge. All figures are 0.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_shards(1)
-    }
-
-    /// A fresh gauge for a node with `shards` shards. All figures are 0.
-    #[must_use]
-    pub fn with_shards(shards: usize) -> Self {
         ProcessMemoryGauge {
             used_memory: AtomicU64::new(0),
             used_memory_rss: AtomicU64::new(0),
             counted: AtomicU64::new(0),
             held: AtomicU64::new(0),
             overhead: AtomicU64::new(0),
-            shards: shards.max(1) as u64,
             ask: None,
             asked_at: AtomicU64::new(0),
+            round: AtomicU64::new(0),
+            is_high: AtomicBool::new(false),
             readings: Mutex::default(), // lint-allow: shared-nothing -- see the field.
             is_loading: AtomicBool::new(false),
         }
@@ -2177,29 +2186,48 @@ impl ProcessMemoryGauge {
         }
     }
 
-    /// Ask the allocator. Every shard does this in its background cycle, OFF the command path. `now` is
-    /// the time in milliseconds.
-    pub fn read(&self, now: u64) {
-        self.take_reading(&mut self.readings(), now, true);
+    /// Every shard calls this in its background cycle, OFF the command path. The first one in a round asks the
+    /// allocator. `now` is the time in milliseconds, and `limit` the limit of the node, or 0.
+    ///
+    /// Perhaps the node is within its limit only because something does not count yet. It will if it stays. If it
+    /// was this shard that has found this out, it should come back soon to see whether it is gone. Then this
+    /// returns true. If another shard has just looked, that one will come back.
+    pub fn read(&self, now: u64, limit: u64) -> bool {
+        let is_close = || {
+            let is_high = self.is_high.load(Ordering::Relaxed);
+            is_high && limit > 0 && self.used_memory() > limit
+        };
+        // The clock may have been set back.
+        let is_over = |began: u64| (now.abs_diff(began) >= ROUND).then_some(now);
+        let order = Ordering::Relaxed;
+        let has_asked = if self.round.fetch_update(order, order, is_over).is_ok() {
+            self.take_reading(&mut self.readings(), now, true);
+            true
+        } else {
+            is_close() && self.look_again(now)
+        };
+        has_asked && is_close()
     }
 
     /// The node is over its limit, by the figures that are there. Before somebody evicts anything or
     /// refuses a write because of that, make sure that they are not old. Nothing gets worse by this:
-    /// the overhead can only go down.
-    pub fn look_again(&self, now: u64) {
+    /// the overhead can only go down. Returns whether they were, so that the allocator had to be asked.
+    pub fn look_again(&self, now: u64) -> bool {
         // The clock may have been set back.
-        let is_new_enough = || now.abs_diff(self.asked_at.load(Ordering::Relaxed)) < NEW_ENOUGH;
-        if is_new_enough() {
-            return;
+        let is_old = || now.abs_diff(self.asked_at.load(Ordering::Relaxed)) >= NEW_ENOUGH;
+        if !is_old() {
+            return false;
         }
         let mut readings = self.readings();
         // Another shard may just have done it.
-        if !is_new_enough() {
-            self.take_reading(&mut readings, now, false);
+        if !is_old() {
+            return false;
         }
+        self.take_reading(&mut readings, now, false);
+        true
     }
 
-    /// `is_regular`: this one is part of a round.
+    /// `is_regular`: this is the one of a round.
     fn take_reading(&self, readings: &mut Readings, now: u64, is_regular: bool) {
         let Some(ask) = self.ask else { return };
         self.asked_at.store(now, Ordering::Relaxed);
@@ -2211,7 +2239,7 @@ impl ProcessMemoryGauge {
     }
 
     /// Publish these figures of the allocator, `(used_memory, used_memory_rss)`, as if a shard had
-    /// asked for them in its background cycle.
+    /// asked for them in another round.
     pub fn publish(&self, used_memory: u64, used_memory_rss: u64) {
         let figures = (used_memory, used_memory_rss);
         self.note(&mut self.readings(), figures, self.counted(), true);
@@ -2245,12 +2273,14 @@ impl ProcessMemoryGauge {
         readings.lowest = readings.lowest.min(reading);
         let overhead = readings.lowest.min(readings.lowest_before);
         self.overhead.store(overhead, Ordering::Relaxed);
+        self.is_high
+            .store(reading >= overhead + FEW, Ordering::Relaxed);
         if is_regular {
-            readings.count += 1;
-            if readings.count >= ROUNDS * self.shards {
+            readings.rounds += 1;
+            if readings.rounds >= ROUNDS {
                 *readings = Readings {
                     lowest: reading,
-                    count: 0,
+                    rounds: 0,
                     lowest_before: readings.lowest,
                 };
             }
@@ -2752,7 +2782,7 @@ fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironcache_env::{Monotonic, TestEnv};
+    use ironcache_env::{Monotonic, Rng as _, SplitMix64, TestEnv};
     use std::sync::OnceLock;
     use std::time::Duration;
 
@@ -4018,55 +4048,188 @@ mod tests {
 
     #[test]
     fn the_overhead_is_what_the_shards_do_not_count() {
-        for shards in [1, 8] {
-            let gauge = ProcessMemoryGauge::with_shards(shards);
-            let publish_for = |tenths: usize, used: u64| {
-                for _ in 0..tenths * shards {
-                    gauge.publish(used, used);
-                }
-                gauge.overhead()
-            };
-            gauge.count_more(50_000);
-            assert_eq!(publish_for(1, 60_000), 10_000, "the first figure counts");
-            // Data comes and goes: the overhead is the same.
-            gauge.count_more(30_000);
-            assert_eq!(publish_for(1, 90_000), 10_000);
-            gauge.count_less(70_000);
-            assert_eq!(publish_for(1, 20_000), 10_000);
+        let gauge = ProcessMemoryGauge::new();
+        let publish_for = |tenths: usize, used: u64| {
+            for _ in 0..tenths {
+                gauge.publish(used, used);
+            }
+            gauge.overhead()
+        };
+        gauge.count_more(50_000);
+        assert_eq!(publish_for(1, 60_000), 10_000, "the first figure counts");
+        // Data comes and goes: the overhead is the same.
+        gauge.count_more(30_000);
+        assert_eq!(publish_for(1, 90_000), 10_000);
+        gauge.count_less(70_000);
+        assert_eq!(publish_for(1, 20_000), 10_000);
 
-            // It is gone after 300 ms. Nobody has to evict anything for that.
-            assert_eq!(publish_for(3, 100_000), 10_000);
-            assert_eq!(publish_for(3, 20_000), 10_000);
-            // What stays counts after 600 ms at most. A lower reading counts at once.
-            assert_eq!(publish_for(7, 100_000), 90_000);
-            gauge.publish(30_000, 0);
-            assert_eq!(gauge.overhead(), 20_000);
-            assert_eq!(publish_for(7, 100_000), 90_000);
-        }
+        // It is gone after 300 ms. Nobody has to evict anything for that.
+        assert_eq!(publish_for(3, 100_000), 10_000);
+        assert_eq!(publish_for(3, 20_000), 10_000);
+        // What stays counts after 600 ms at most. A lower reading counts at once.
+        assert_eq!(publish_for(7, 100_000), 90_000);
+        gauge.publish(30_000, 0);
+        assert_eq!(gauge.overhead(), 20_000);
+        assert_eq!(publish_for(7, 100_000), 90_000);
     }
 
     /// Whenever a peak begins, it only counts once it has lasted for three rounds, and at the latest after six.
     #[test]
     fn a_short_peak_does_not_count() {
-        for shards in [1, 4] {
-            let three = ROUNDS * shards;
-            for before in 1..=2 * three {
-                let gauge = ProcessMemoryGauge::with_shards(shards as usize);
-                for _ in 0..before {
-                    gauge.publish(1_000, 0);
-                }
-                let mut lasted = 0;
-                while gauge.overhead() == 1_000 {
-                    gauge.publish(9_000, 0);
-                    lasted += 1;
-                }
-                assert_eq!(gauge.overhead(), 9_000);
-                assert!(
-                    (three + 1..=2 * three + 1).contains(&lasted),
-                    "{lasted} readings of {shards} shards, after {before}"
-                );
+        for before in 1..=2 * ROUNDS {
+            let gauge = ProcessMemoryGauge::new();
+            for _ in 0..before {
+                gauge.publish(1_000, 0);
+            }
+            let mut lasted = 0;
+            while gauge.overhead() == 1_000 {
+                gauge.publish(9_000, 0);
+                lasted += 1;
+            }
+            assert_eq!(gauge.overhead(), 9_000);
+            let expected = ROUNDS + 1..=2 * ROUNDS + 1;
+            assert!(
+                expected.contains(&lasted),
+                "{lasted} readings, after {before}"
+            );
+        }
+    }
+
+    /// The shards of a node. They come by like the background tasks of a server.
+    struct Shards {
+        gauge: ProcessMemoryGauge,
+        limit: u64,
+        /// When each of them comes by again, and when its cycle of 100 ms is over.
+        next: Vec<(u64, u64)>,
+    }
+
+    impl Shards {
+        /// Each of them comes by for the first time at one of these moments.
+        fn new(first: impl Iterator<Item = u64>, limit: u64, ask: fn() -> (u64, u64)) -> Self {
+            Shards {
+                gauge: ProcessMemoryGauge::new().asking(ask),
+                limit,
+                next: first.map(|first| (first, first)).collect(),
             }
         }
+
+        /// It is `now`. Some of them may come by.
+        fn go_on(&mut self, now: u64) {
+            for (next, cycle) in &mut self.next {
+                if *next <= now {
+                    let comes_back_soon = self.gauge.read(now, self.limit);
+                    if *cycle <= now {
+                        *cycle += 100;
+                    }
+                    *next = if comes_back_soon {
+                        // A timer goes off a little late.
+                        (now + 11).min(*cycle)
+                    } else {
+                        *cycle
+                    };
+                }
+            }
+        }
+    }
+
+    /// Asking takes longer the more shards there are, so they must not all do it. But the figure is never older than 100 ms,
+    /// whichever of them come by, and in whatever order.
+    #[test]
+    fn one_shard_asks_for_all_of_them() {
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        let asked = || ASKED.swap(0, Ordering::Relaxed);
+        // The node needs more and less all the time.
+        let ask = || {
+            let used = ASKED.fetch_add(1, Ordering::Relaxed) % 7;
+            (1_000_000 + used * 500_000, 0)
+        };
+        let mut random = SplitMix64::new(1);
+        // There is no limit, or there is always enough room.
+        for (shards, limit) in [(1, 0), (2, 4_000_000), (7, 0), (128, 0), (128, 4_000_000)] {
+            let first = (0..shards).map(|_| random.gen_below(100));
+            let mut node = Shards::new(first, limit, ask);
+            let (mut last, mut questions, mut before) = (100, 0, 0);
+            for now in 0..60_000 {
+                node.go_on(now);
+                let asks = ASKED.load(Ordering::Relaxed);
+                if asks > before {
+                    last = now;
+                    questions += asks - before;
+                    before = asks;
+                }
+                assert!(now <= last + 100, "{shards} shards, {now}");
+            }
+            assert!((595..=670).contains(&questions), "{shards}: {questions}");
+            asked();
+        }
+        // Somebody has set the clock back.
+        let gauge = ProcessMemoryGauge::new().asking(ask);
+        for now in [5_000, 5_050, 2_000, 2_089, 2_090] {
+            gauge.read(now, 0);
+        }
+        assert_eq!(asked(), 3);
+    }
+
+    /// Large commands run again and again, and each of them needs memory for 25 to 75 ms. There is no room for that. Whoever
+    /// only looks every 100 ms often finds it in use several times in a row.
+    #[test]
+    fn a_peak_that_comes_again_and_again_does_not_count() {
+        static USED: AtomicU64 = AtomicU64::new(0);
+        static ASKED: AtomicU64 = AtomicU64::new(0);
+        const PEAK: u64 = 50 * 1024 * 1024;
+        const SECONDS: u64 = 300;
+        let ask = || {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            (1_000 + USED.load(Ordering::Relaxed), 0)
+        };
+        for shards in [1, 3, 8, 32] {
+            let mut random = SplitMix64::new(shards);
+            let first: Vec<u64> = (0..shards).map(|_| random.gen_below(100)).collect();
+            let mut node = Shards::new(first.into_iter(), 1_000_000, ask);
+            // The first figure counts at once, so nothing runs yet.
+            let (mut runs, mut until) = (false, 200);
+            for now in 0..SECONDS * 1_000 {
+                if now >= until {
+                    runs = !runs;
+                    let (least, more) = if runs { (25, 51) } else { (10, 21) };
+                    until = now + least + random.gen_below(more);
+                    USED.store(if runs { PEAK } else { 0 }, Ordering::Relaxed);
+                }
+                node.go_on(now);
+                let overhead = node.gauge.overhead();
+                assert!(overhead <= 1_000, "{shards} shards, {now} ms");
+            }
+            // Not all of them ask.
+            let asked = ASKED.swap(0, Ordering::Relaxed);
+            assert!(asked < 60 * SECONDS, "{shards} shards: {asked}");
+
+            // But what stays counts soon.
+            USED.store(PEAK, Ordering::Relaxed);
+            for now in SECONDS * 1_000..=SECONDS * 1_000 + 700 {
+                node.go_on(now);
+            }
+            assert_eq!(node.gauge.overhead(), 1_000 + PEAK);
+            USED.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_shard_comes_back_soon_only_if_that_matters() {
+        static USED: AtomicU64 = AtomicU64::new(0);
+        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0));
+        let read = |now, used, limit| {
+            USED.store(used, Ordering::Relaxed);
+            gauge.read(now, limit)
+        };
+        assert!(!read(1_000, 500_000, 400_000), "this counts at once");
+        assert!(!read(1_100, 500_000 + FEW - 1, 500_000), "that is little");
+        assert!(read(1_200, 900_000, 800_000));
+        assert!(!read(1_210, 900_000, 0), "there is no limit");
+        assert!(!read(1_220, 900_000, 900_000), "there is room for it");
+        assert!(read(1_230, 900_000, 800_000));
+        assert!(!read(1_232, 900_000, 800_000), "another shard has looked");
+        assert!(!read(1_240, 500_000, 800_000), "it is gone");
+        assert!(!read(1_250, 500_000, 400_000), "all of this counts");
     }
 
     /// Two shards. One of them builds a collection for a second, and the other one looks at the memory meanwhile.
@@ -4075,15 +4238,14 @@ mod tests {
         static USED: AtomicU64 = AtomicU64::new(0);
         const BUILT: u64 = 50 * 1024 * 1024;
         let uses = |bytes| USED.store(bytes, Ordering::Relaxed);
-        let gauge = ProcessMemoryGauge::with_shards(2);
-        let gauge = gauge.asking(|| (USED.load(Ordering::Relaxed), 0));
+        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0));
         uses(1_000);
-        gauge.read(1_000);
+        gauge.read(1_000, 0);
         assert_eq!(gauge.overhead(), 1_000);
 
         uses(1_000 + BUILT);
         for tenth in 1..=20 {
-            gauge.read(1_000 + tenth * 100);
+            gauge.read(1_000 + tenth * 100, 0);
         }
         assert_eq!(
             gauge.overhead(),
@@ -4115,7 +4277,7 @@ mod tests {
     fn a_peak_does_not_count_because_somebody_looks_often() {
         static USED: AtomicU64 = AtomicU64::new(1_000);
         let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0));
-        gauge.read(1_000);
+        gauge.read(1_000, 0);
         USED.store(9_000, Ordering::Relaxed);
         for look in 1..=100 {
             gauge.look_again(1_000 + look * NEW_ENOUGH);
@@ -4137,9 +4299,9 @@ mod tests {
             (1_000, 0)
         }
         let gauge = GAUGE.get_or_init(|| ProcessMemoryGauge::new().asking(ask));
-        gauge.read(1_000);
+        gauge.read(1_000, 0);
         assert_eq!((gauge.counted(), gauge.overhead()), (700, 1_000));
-        gauge.read(1_100);
+        gauge.read(1_100, 0);
         assert_eq!((gauge.counted(), gauge.overhead()), (0, 1_000));
     }
 
@@ -4151,7 +4313,7 @@ mod tests {
         gauge.begin_to_load();
         let gauge = gauge.asking(|| (USED.load(Ordering::Relaxed), 0));
         assert!(gauge.is_loading());
-        gauge.read(1_000);
+        gauge.read(1_000, 0);
         USED.store(100, Ordering::Relaxed);
         gauge.has_loaded(1_001);
         assert!(!gauge.is_loading());
