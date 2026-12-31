@@ -46,6 +46,34 @@ Usage: include "ironcache.nodeId" (dict "ctx" . "ordinal" 0)
 {{- substr 0 40 (sha256sum $seed) -}}
 {{- end -}}
 
+{{/*
+How many nodes have slots: all of them, unless cluster.replicasPerPrimary is set. Then the nodes with the
+lowest ordinals have them, and the others are their replicas. Values that can't work are refused here.
+*/}}
+{{- define "ironcache.primaries" -}}
+{{- $nodes := int .Values.replicas -}}
+{{- $each := int .Values.cluster.replicasPerPrimary -}}
+{{- if gt $each 0 -}}
+{{- $group := add 1 $each -}}
+{{- if not .Values.cluster.enabled -}}
+{{- fail "cluster.replicasPerPrimary needs cluster.enabled=true: nodes on their own have no replicas" -}}
+{{- end -}}
+{{- if mod $nodes $group -}}
+{{- fail (printf "replicas=%d has to be a multiple of %d: it counts all nodes, and cluster.replicasPerPrimary=%d makes groups of %d, a node with slots and its replicas" $nodes $group $each $group) -}}
+{{- end -}}
+{{- if lt $nodes 3 -}}
+{{- fail (printf "cluster.replicasPerPrimary needs replicas=3 or more, not %d: a replica only takes over if more than half of all nodes are left" $nodes) -}}
+{{- end -}}
+{{- if gt (int .Values.cluster.minReplicasToWrite) $each -}}
+{{- fail (printf "cluster.minReplicasToWrite=%d would refuse every write, because cluster.replicasPerPrimary=%d" (int .Values.cluster.minReplicasToWrite) $each) -}}
+{{- end -}}
+{{- if regexMatch "^0\\.1\\.0(@|$)" (.Values.image.tag | default .Chart.AppVersion) -}}
+{{- fail "cluster.replicasPerPrimary needs a newer image than 0.1.0, which would start without the replicas: set image.tag" -}}
+{{- end -}}
+{{- end -}}
+{{- div $nodes (add 1 $each) -}}
+{{- end -}}
+
 {{/* The console workload / Service base name (a distinct resource from the StatefulSet). */}}
 {{- define "ironcache.console.fullname" -}}
 {{- printf "%s-console" (include "ironcache.fullname" .) | trunc 63 | trimSuffix "-" -}}

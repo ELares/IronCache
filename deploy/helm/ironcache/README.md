@@ -11,7 +11,11 @@ chart-local summary.
 - A StatefulSet of `replicas` nodes with stable per-pod identity. The chart
   renders the full `[[cluster_topology.nodes]]` TOML into a ConfigMap
   (`templates/configmap.yaml`), splitting the 16384 hash slots EVENLY across the
-  replicas (node `i` owns `[i*16384/N, (i+1)*16384/N)`); no manual slot math.
+  nodes (node `i` owns `[i*16384/N, (i+1)*16384/N)`); no manual slot math.
+- With `cluster.replicasPerPrimary`, only the first nodes have slots, and the others are
+  their replicas: of 6 nodes with 1 replica each, node 3 copies node 0, 4 copies 1, and 5
+  copies 2. The pods of the StatefulSet are called replicas as well, but that is only
+  Kubernetes' word for them.
 - Each node id is a deterministic `sha256("<fullname>-<ordinal>")` truncated to
   40 hex chars (`ironcache.nodeId` in `templates/_helpers.tpl`). A BusyBox init
   container (`stamp-identity.sh`) recomputes THIS pod's id from its StatefulSet
@@ -60,9 +64,10 @@ See `values.yaml` for the full commented surface. The ones that matter first:
 
 | Value | Default | Notes |
 | --- | --- | --- |
-| `replicas` | `3` | Keep ODD (3, 5, 7) for an unambiguous Raft majority. `1` = standalone. |
+| `replicas` | `3` | All nodes, the replicas among them included. Without any, keep it ODD (3, 5, 7) for an unambiguous Raft majority. `1` = standalone. |
 | `image.tag` | `""` | Empty = the chart `appVersion` (an immutable pinned release) -- the recommended default. Set only to override. The registry tag has NO leading `v` (the image CI strips it); `"v0.1.0"` does not exist and fails the pull. |
 | `cluster.enabled` | `true` | `false` deploys `replicas` INDEPENDENT standalone nodes (only sensible with `replicas=1`). |
+| `cluster.replicasPerPrimary` | `0` | With `replicas=6` and `1`, three nodes share the slots and each has a replica, which takes its place if it fails or is restarted. Without, the keys of a node whose volume is lost are gone. For a new cluster, and with an image newer than `0.1.0` ([SCALING.md](../../SCALING.md) for one that is there already). Use `podAntiAffinity.type=hard` with it if there are enough machines. |
 | `persistence.enabled` | `true` | `data_dir` on a PVC (`persistence.size`, `persistence.storageClassName`); the Raft log must survive a pod restart. `false` = emptyDir, data lost on reschedule. |
 | `persistence.saveIntervalSecs` / `saveMinChanges` | `900` / `1` | The background-save cadence that bounds the RPO. |
 | `auth.enabled` | `false` | Client AUTH (`requirepass`) via a chart Secret (`auth.password`) or `auth.existingSecret` (key `requirepass`). STRONGLY recommended. |

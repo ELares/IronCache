@@ -466,8 +466,12 @@ Production guidance baked into `values.yaml`:
 - Enable `auth.*` and pin `image.tag` to an immutable version.
 - Consider `clusterTls.enabled=true` for a zero-trust pod network (without it whoever can
   read the traffic between the pods can read the data).
-- Keep `replicas` ODD (3, 5, 7) for an unambiguous majority; the 16384 slots are
-  split evenly automatically.
+- Without replicas of the data, keep `replicas` ODD (3, 5, 7): with one pod more, no more of them
+  may fail than before. The 16384 slots are split evenly automatically.
+- If the keys of a node must survive the loss of its volume, set `replicas=6` and
+  `cluster.replicasPerPrimary=1`: three nodes share the slots, and each has a replica. With six
+  machines or more, `podAntiAffinity.type=hard` keeps the two apart. This takes an image newer
+  than `0.1.0`.
 
 ### Raw manifests
 
@@ -829,9 +833,10 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   NO slots at all, slot ownership is established entirely by runtime `CLUSTER
   ADDSLOTS` / `SETSLOT` proposals. A key whose slot no node has is refused with
   `-CLUSTERDOWN Hash slot not served`.)
-- **Quorum / PDB**: a Raft cluster needs a majority alive. Keep an ODD node count.
-  The PodDisruptionBudget (`maxUnavailable: 1`) ensures a voluntary disruption
-  (drain, rolling node upgrade) takes at most one pod at a time, so a 3-node
+- **Quorum / PDB**: a Raft cluster needs a majority alive: two of three nodes, three of five,
+  but four of six. So an even number only makes sense if the nodes are needed anyway, as with
+  three primaries and a replica of each. The PodDisruptionBudget (`maxUnavailable: 1`) ensures a
+  voluntary disruption (drain, rolling node upgrade) takes at most one pod at a time, so a 3-node
   cluster always keeps its 2-node majority.
 - **Scaling / durability**: `min_replicas_to_write` is the write-side durability
   knob -- raise it toward the number of replicas that every owner has for stronger

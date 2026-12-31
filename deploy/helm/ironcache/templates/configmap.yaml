@@ -3,6 +3,7 @@
 {{- $headless := include "ironcache.headlessService" . -}}
 {{- $ns := .Release.Namespace -}}
 {{- $replicas := int .Values.replicas -}}
+{{- $primaries := int (include "ironcache.primaries" .) -}}
 {{- $clientPort := int .Values.service.clientPort -}}
 apiVersion: v1
 kind: ConfigMap
@@ -13,7 +14,7 @@ metadata:
     {{- include "ironcache.labels" . | nindent 4 }}
 data:
   # The BASE config. It carries everything EXCEPT this pod's own
-  # cluster_announce_id, which the init container appends at startup from the
+  # cluster_announce_id, which the init container puts in front at startup, from the
   # pod's StatefulSet ordinal (so one ConfigMap serves every pod, and each pod
   # gets its stable identity). The init writes the final file to an emptyDir that
   # the main container passes to `--config`.
@@ -42,20 +43,30 @@ data:
     {{- if .Values.cluster.enabled }}
 
     # --- cluster topology: all {{ $replicas }} nodes, by stable pod DNS ---------
+    {{- if lt $primaries $replicas }}
+    # The 16384 slots are split evenly across the first {{ $primaries }}. Each of the others is a replica
+    # of one of them. Each peer host is the headless
+    {{- else }}
     # 16384 slots split evenly across the nodes. Each peer host is the headless
+    {{- end }}
     # Service per-pod FQDN, resolved lazily at Raft dial time. Each node id is a
     # deterministic sha256(fullname-ordinal)[:40]; the init container recomputes
     # THIS pod's id the same way so its announce id matches its entry here.
     {{- range $i := until $replicas }}
     {{- $nodeId := include "ironcache.nodeId" (dict "ctx" $ "ordinal" $i) }}
-    {{- /* even slot split: node i owns [lo, hi] of the 16384 space */ -}}
-    {{- $lo := div (mul $i 16384) $replicas }}
-    {{- $hi := sub (div (mul (add $i 1) 16384) $replicas) 1 }}
     [[cluster_topology.nodes]]
     id = "{{ $nodeId }}"
     host = "{{ $fullname }}-{{ $i }}.{{ $headless }}.{{ $ns }}.svc.cluster.local"
     port = {{ $clientPort }}
+    {{- if lt $i $primaries }}
+    {{- /* even slot split: node i owns [lo, hi] of the 16384 space */ -}}
+    {{- $lo := div (mul $i 16384) $primaries }}
+    {{- $hi := sub (div (mul (add $i 1) 16384) $primaries) 1 }}
     slots = [[{{ $lo }}, {{ $hi }}]]
+    {{- else }}
+    slots = []
+    replica_of = "{{ include "ironcache.nodeId" (dict "ctx" $ "ordinal" (mod $i $primaries)) }}"
+    {{- end }}
     {{- end }}
     {{- end }}
 

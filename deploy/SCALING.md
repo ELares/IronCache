@@ -29,7 +29,8 @@ section 3); there is no autoscaler and no fully-wired one-command resize.
 Three properties of IronCache make blunt replica-count changes unsafe:
 
 1. **Slot ownership is static at bootstrap.** The 16384 slots are split evenly
-   across `replicas` nodes by the chart's topology template
+   across `replicas` nodes (with `cluster.replicasPerPrimary`, across those that are not
+   replicas) by the chart's topology template
    (`deploy/helm/ironcache/templates/configmap.yaml`) and baked into the
    `cluster_topology` ConfigMap. An init container stamps each pod's stable
    `cluster_announce_id` from its ordinal, and **boot requires that id to be
@@ -41,7 +42,9 @@ Three properties of IronCache make blunt replica-count changes unsafe:
 2. **Membership is a Raft quorum.** Availability requires a majority of voters.
    Deleting a voter without first demoting it shrinks the quorum abruptly and can
    cost you write availability (or, below majority, the whole cluster). Keep the
-   replica count **odd** (3, 5, 7).
+   replica count **odd** (3, 5, 7): one node more does not make up for another failure.
+   With one replica for each primary it is always even, and 6 nodes get along without
+   two of them, like 5.
 
 3. **The static ConfigMap and the live slot map can diverge.** Once you perform
    an online reshard (section 3), the authoritative slot map lives in the Raft
@@ -88,9 +91,11 @@ hold its share.
 Raft-mode primitives to do it online exist. A whole cycle, in which a node comes, gets
 its share of the slots, gives it back, and goes, is tested with real processes and with
 clients that write all the time (`a_cluster_grows_and_gets_smaller_again` in
-`crates/ironcache/tests/cluster_processes.rs`), but not on Kubernetes. There is **no
-automation stitching them together**, so treat online scale-out as an advanced,
-operator-driven procedure and validate it in staging first.
+`crates/ironcache/tests/cluster_processes.rs`). The steps below were tried on Kubernetes 1.37
+(kind) as well, in December 2026: a cluster of three nodes got three replicas, and later two
+nodes more, while clients wrote. No client waited for longer than 0.7 s, and of 8 million
+writes none was lost. There is **no automation stitching them together**, so treat online
+scale-out as an advanced, operator-driven procedure and validate it in staging first.
 
 ### Preferred approach: size correctly, or re-provision to grow
 
@@ -131,9 +136,48 @@ If you must grow in place and accept the manual steps and risks:
 5. **Reconcile the rendered topology** (section 5) so a future re-provision does
    not fall back to the old layout.
 
-**Gaps to be aware of:** (a) a new pod takes no part
-until somebody lets it in; (b) it gets no slots until somebody sends `REBALANCE APPLY`; (c) all
-of this is tested with real processes, but not on Kubernetes, so exercise it in staging.
+If the nodes of the cluster have replicas, a new one needs its own. So add two nodes, let both of
+them in, and make one the replica of the other before step 3 (`CLUSTER REPLICATE`, see the next part).
+Replicas get no slots from `REBALANCE`.
+
+**Gaps to be aware of:** (a) a new pod takes no part until somebody lets it in; (b) it gets no
+slots until somebody sends `REBALANCE APPLY`; (c) for each change of IronCache this is tested with
+real processes, but not on Kubernetes, so exercise it in staging.
+
+### Replicas for a cluster that is there already
+
+`cluster.replicasPerPrimary` only counts when a cluster begins, like the slots: which node copies which
+is in the Raft log from then on. A running cluster gets its replicas like this, here one for each of
+three nodes (`$CHART` is the chart, and `ic` the name of the release):
+
+1. **Start the new pods**, without `--wait` and `--atomic`, as above. They wait until somebody lets them in:
+
+   ```sh
+   helm upgrade ic $CHART -f values.yaml --set replicas=6,cluster.replicasPerPrimary=1
+   ```
+
+2. **Let them in.** The image has no `redis-cli`, but another pod can have one:
+
+   ```sh
+   kubectl run redis-cli -it --rm --restart=Never --image=redis:7-alpine -- sh
+   node() { echo "ic-ironcache-$1.ic-ironcache-headless"; }           # in the same namespace
+   for i in 3 4 5; do redis-cli -h $(node 0) CLUSTER MEET $(node $i).<namespace>.svc.cluster.local 6379; done
+   ```
+
+3. **Say whom each of them copies**, on the new node itself. It refuses that if it has slots already, so
+   do not send a `REBALANCE APPLY` before:
+
+   ```sh
+   for i in 3 4 5; do redis-cli -h $(node $i) CLUSTER REPLICATE $(redis-cli -h $(node $((i - 3))) CLUSTER MYID); done
+   redis-cli -h $(node 0) CLUSTER NODES                               # three of them are a "slave" now
+   ```
+
+4. **Only then** raise `cluster.minReplicasToWrite`, if you want that.
+
+Do steps 2 and 3 one soon after the other. A new pod is ready as soon as it is in the cluster, also when it is
+no replica yet, and 15 seconds later (`minReadySeconds`) Kubernetes goes on to restart the old pods with the new
+topology. An old one whose replica is not there yet is away for the time of its restart, as in every update without
+replicas. Nothing is lost by that.
 
 ### A single node is not a cluster of one
 
@@ -155,7 +199,8 @@ with no slot-drain hook.** The chart's `preStop` is only a lame-duck sleep (it
 deprograms the Service endpoint); it does **not** hand off slots. That pod still
 owns a slot range and is a Raft voter, so a bare scale-down orphans its slots
 (`cluster_state: fail` for that keyspace) and yanks a voter from the quorum in one
-step.
+step. (With replicas, the highest numbers belong to replicas at first, but that changes with
+each update and each failure: `CLUSTER NODES` says who has slots now.)
 
 `CLUSTER REBALANCE APPLY` does **not** help here: it spreads slots evenly across
 all known nodes and cannot target a node to zero, so it will never drain a node
@@ -210,7 +255,7 @@ restart does **not** re-apply the layout. Who has a vote is in the log as well
 `helm upgrade`, `kubectl rollout restart`, or single-pod reschedule after an online
 reshard does **not** revert your slot moves. A pod that has lost its volume asks the others
 what has been decided, and does not begin anything of its own (ADR-0041). The data of its
-slots is another matter: the chart does not set up replicas, so that is gone.
+slots is another matter: without a replica, that is gone.
 
 **What is genuinely at risk after a reshard:**
 
@@ -270,12 +315,13 @@ that pipeline and spread across nodes, not reactive replica autoscaling.
 | More CPU / RAM per node | `helm upgrade` (resources.*), replicas unchanged | -- |
 | Bigger disk | `helm upgrade` (persistence.size) + expandable StorageClass | PVC shrink |
 | Add a node | `helm upgrade` (replicas) -> MEET -> REBALANCE APPLY -> reconcile | `kubectl scale`, HPA |
+| Add replicas | `helm upgrade` (replicas, cluster.replicasPerPrimary) -> MEET -> REPLICATE | `kubectl scale`, HPA |
 | Remove a node | MIGRATESLOTS for all of its slots -> FORGET -> `kubectl scale N-1` -> reconcile | `kubectl scale` first |
 | Autoscaling | none (size correctly; vertical headroom) | HPA (any), VPA Auto/Recreate |
 
 Online scale-out and scale-in are **manual, operator-supervised** procedures
 today: the Raft primitives (MEET / REBALANCE APPLY / MIGRATESLOTS / FORGET) work, and are
-tested one after the other, but not on Kubernetes, and nobody but you sends them. When in
-doubt, prefer standing up a correctly-sized new cluster
+tested one after the other, but nobody but you sends them, and nobody has tried yet to make a
+cluster smaller on Kubernetes. When in doubt, prefer standing up a correctly-sized new cluster
 and migrating clients. [KUBERNETES.md](KUBERNETES.md) says what the chart does by itself and what
 it can't do.

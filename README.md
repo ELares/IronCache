@@ -21,7 +21,7 @@ data types, transactions, pub/sub with keyspace notifications, blocking commands
 on-disk persistence, and an opt-in Raft-governed multi-node cluster with replication,
 automatic failover, and online slot migration. It does not have Lua scripts, streams, geo
 commands or modules ([the whole list](docs/COMMAND_COVERAGE.md#what-is-missing)). It is
-exercised by 3,200+ in-tree tests, a harness that compares its replies with those of a real
+exercised by 3,900+ in-tree tests, a harness that compares its replies with those of a real
 `redis-server`, and a real client-driver matrix (redis-py, go-redis, ioredis) in both
 single-node and cluster mode.
 
@@ -395,7 +395,7 @@ pinned toolchain installs itself, MSRV 1.85, edition 2024).
 
 ```sh
 cargo build --workspace
-cargo test --workspace          # 3,200+ tests
+cargo test --workspace          # 3,600+ tests
 
 # boot the server on every core (sharded, thread-per-core) and talk to it with any
 # Redis client

@@ -44,7 +44,7 @@
     "replicas": {
       "type": "integer",
       "minimum": 1,
-      "description": "Number of IronCache nodes. For a Raft cluster prefer ODD (3, 5, 7) so majority quorum is unambiguous (odd is not schema-enforceable). 1 = standalone."
+      "description": "Number of IronCache nodes, the replicas among them included (cluster.replicasPerPrimary). For a Raft cluster without replicas prefer ODD (3, 5, 7) so majority quorum is unambiguous (odd is not schema-enforceable). 1 = standalone."
     },
     "cluster": {
       "type": "object",
@@ -54,10 +54,15 @@
           "type": "boolean",
           "description": "Turn on Raft clustering. When false the chart deploys independent standalone nodes (only sensible with replicas=1)."
         },
+        "replicasPerPrimary": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How many replicas each node with slots has in a new cluster. 0 = none. Otherwise the top-level replicas has to be a multiple of 1 + this number, and at least 3 (the templates check that), and the image newer than 0.1.0."
+        },
         "minReplicasToWrite": {
           "type": "integer",
           "minimum": 0,
-          "description": "min_replicas_to_write write-side durability guardrail. 0 = disabled. Keep 0 with this chart: the static topology has no replicas, so >=1 fails writes with -NOREPLICAS."
+          "description": "min_replicas_to_write write-side durability guardrail. 0 = disabled. Keep 0 without replicas (replicasPerPrimary), because >=1 then fails all writes with -NOREPLICAS."
         },
         "raftSnapshotThreshold": {
           "type": "integer",

@@ -1,4 +1,4 @@
-IronCache {{ .Chart.AppVersion }} deployed as StatefulSet {{ include "ironcache.fullname" . }} ({{ int .Values.replicas }} replica(s)).
+IronCache {{ .Values.image.tag | default .Chart.AppVersion }} deployed as StatefulSet {{ include "ironcache.fullname" . }} ({{ int .Values.replicas }} pod(s)).
 
 Pods get stable DNS via the headless Service:
   {{ include "ironcache.fullname" . }}-0.{{ include "ironcache.headlessService" . }}.{{ .Release.Namespace }}.svc.cluster.local
@@ -16,15 +16,28 @@ Quick checks:
   kubectl -n {{ .Release.Namespace }} exec -it {{ include "ironcache.fullname" . }}-0 -c ironcache -- /usr/local/bin/ironcache cli -p {{ int .Values.service.clientPort }}
 
 {{- if .Values.cluster.enabled }}
+{{- $primaries := int (include "ironcache.primaries" .) }}
+{{- if lt $primaries (int .Values.replicas) }}
+
+Raft cluster mode is ON ({{ int .Values.replicas }} nodes: {{ $primaries }} with slots, split evenly, and {{ int .Values.cluster.replicasPerPrimary }} replica(s) for each of them).
+A cluster that was there before does not change by itself. CLUSTER NODES shows who copies whom.
+{{- if ne .Values.podAntiAffinity.type "hard" }}
+
+NOTE: a replica may run on the machine of its primary, and then both are lost with it. If there are
+{{ int .Values.replicas }} machines or more, podAntiAffinity.type=hard rules that out.
+{{- end }}
+{{- else }}
 
 Raft cluster mode is ON ({{ int .Values.replicas }} nodes, 16384 slots split evenly).
+{{- end }}
 
 IMPORTANT -- scaling: do NOT resize this cluster with `kubectl scale`, HPA, or a bare
 `helm upgrade --set replicas=N`. Slot ownership is static at bootstrap and membership is a
 Raft quorum. A new pod crash-loops after `kubectl scale` (it is not in the topology), and
 takes no part after `helm upgrade` until you let it in (CLUSTER MEET). A bare scale-DOWN
 orphans a slot range and drops a voter. Online resize is a manual, operator-supervised
-procedure -- read the runbook before resizing: deploy/SCALING.md.
+procedure -- read the runbook before resizing: deploy/SCALING.md. The same goes for replicas
+for a cluster that is there already.
 {{- if not .Values.clusterSecret.existingSecret }}
 {{- if not .Values.clusterSecret.value }}
 

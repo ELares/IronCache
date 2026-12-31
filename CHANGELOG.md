@@ -416,8 +416,9 @@ these three:
   used it has a project `ironcache-console` to remove (`docker compose -p ironcache-console down`,
   with `-v` if its data can go, too).
 - **The backup guide said that a cluster of several nodes survives the loss of one of them.** It does
-  not without replicas, and the chart sets up none: the keys of that node are gone. The steps for bringing
-  a node back were wrong, too. An old Raft log must not go back into a cluster that is still there.
+  not without replicas, and by default the chart sets up none: the keys of that node are gone. The
+  steps for bringing a node back were wrong, too. An old Raft log must not go back into a cluster that
+  is still there.
   See [deploy/BACKUP.md](deploy/BACKUP.md).
 - With the example for `maxmemory` in the chart's `values.yaml`, no pod could start. The size has to be
   text (`"1536mb"`).
@@ -453,6 +454,8 @@ these three:
   `--tls-insecure-skip-verify`, and `--binary` takes a release archive. `ironcache cli` has the
   options for TLS as well, for health checks.
 - `ironcache check` reads the certificates and keys, too.
+- Helm chart 0.4.0: `cluster.replicasPerPrimary`. With `replicas: 6` and a 1 there, three nodes share
+  the slots, and each has a replica.
 - Helm chart 0.4.0: `acl.existingSecret`, `extraEnv`, `console.nodeTls`, `console.nodeHttpUrl`,
   `console.historyEmbeddedHours`, `console.extraEnv`. Without `console.seeds` the console watches
   the nodes of its own release.
