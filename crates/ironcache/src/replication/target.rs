@@ -22,6 +22,7 @@ use std::time::Duration;
 use ironcache_cluster::SlotMap;
 use ironcache_env::Monotonic;
 use ironcache_protocol::key_slot;
+use ironcache_raft_net::Trouble;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::Link;
 use ironcache_repl::wire::{
@@ -262,8 +263,7 @@ impl Stream {
     /// there have to be other streams.
     async fn run(mut self) -> Option<u32> {
         let mut pause = SHORTEST_PAUSE;
-        // Why it did not work the last time.
-        let mut reason = String::new();
+        let mut trouble = Trouble::default();
         loop {
             let mut stop = self.stop.clone();
             let agreement = tokio::select! {
@@ -274,7 +274,7 @@ impl Stream {
             let end = match agreement {
                 Ok(agreement) => {
                     pause = SHORTEST_PAUSE;
-                    reason.clear();
+                    trouble.end();
                     self.copy_from(agreement).await
                 }
                 Err(end) => end,
@@ -285,9 +285,8 @@ impl Stream {
                 End::OtherCount(count) => return Some(count),
                 End::Broken(why) => {
                     let why = why.to_string();
-                    if why != reason {
+                    if trouble.note(&why, self.shard.replication.now()) {
                         tracing::warn!(shard, node, %why, "ironcache: this shard can't copy from the other node now, and tries again");
-                        reason = why;
                     }
                     let twice = LONGEST_PAUSE.min(2 * pause);
                     std::mem::replace(&mut pause, twice)
@@ -1722,6 +1721,30 @@ mod tests {
             shard.map.give_slots(&[15495], REPLICA).unwrap();
             until(|| copying.is_finished()).await;
             assert_eq!(client.ask("EXISTS a").await, ":1");
+        });
+    }
+
+    #[test]
+    fn the_log_names_each_reason_once() {
+        with_a_primary(|shard, primary| async move {
+            let (_guard, log) = begin_log();
+            let (_stop, _copying) = begin(&shard);
+            for why in ["not now", "not here", "not now", "not here"] {
+                primary.accept().await.refuse(1, why).await;
+            }
+            let mut source = primary.accept().await;
+            let text = log.text();
+            for why in ["not now", "not here"] {
+                assert_eq!(text.matches(why).count(), 1, "{why}: {text}");
+            }
+
+            // In between it has worked.
+            source.welcome(1, 7, false).await;
+            source.send(&[complete(5)]).await;
+            source.arrives(5).await;
+            drop(source);
+            primary.accept().await.refuse(1, "not now").await;
+            until(|| log.text().matches("not now").count() == 2).await;
         });
     }
 

@@ -61,7 +61,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ironcache_clusterbus::PeerEndpoint;
-use ironcache_env::{Env, Monotonic, Rng, SystemEnv};
+use ironcache_env::{Clock as _, Env, Monotonic, Rng, SystemEnv};
 use ironcache_raft::{
     ELECTION_TIMEOUT, Effects, EntryPayload, LogEntry, RaftMsg, RaftNode, RaftRng, RaftStorage,
     Role, StateMachine, TimerOp,
@@ -109,6 +109,7 @@ mod envelope;
 pub use envelope::{Address, Envelope};
 
 mod links;
+pub use links::Trouble;
 use links::{Link, Told};
 
 mod proposals;
@@ -1021,7 +1022,8 @@ pub async fn run_listener_secure<R>(
     R::Stream: Into<tokio::net::TcpStream>,
     R::Error: std::fmt::Display,
 {
-    let mut trouble = links::Trouble::default();
+    let clock = SystemEnv::new();
+    let mut trouble = Trouble::default();
     #[cfg(feature = "tls")]
     let refused = Rc::new(RefCell::new(links::Refused::default()));
     loop {
@@ -1031,7 +1033,7 @@ pub async fn run_listener_secure<R>(
                 // There are too many open files, for example. That can be better again in a moment, and
                 // without this listener the node would be cut off from the others until its next start.
                 let why = why.to_string();
-                if trouble.note(&why) {
+                if trouble.note(&why, clock.now()) {
                     tracing::warn!(
                         why,
                         "raft cluster-bus: can't take the connection of another node"
@@ -1048,7 +1050,7 @@ pub async fn run_listener_secure<R>(
         let node2 = node.clone();
         let security2 = security.clone();
         #[cfg(feature = "tls")]
-        let refused = Rc::clone(&refused);
+        let (refused, now) = (Rc::clone(&refused), clock.now());
         rt.spawn_on_shard(async move {
             // SECURITY (PROD-3): wrap the accepted stream. When configured, the rustls SERVER
             // handshake + the shared-secret verification run here, BEFORE serve_conn reads a single
@@ -1067,7 +1069,7 @@ pub async fn run_listener_secure<R>(
                         // It may be a stranger, or a node with other settings. That one tries it again
                         // all the time.
                         let why = why.to_string();
-                        if refused.borrow_mut().note(from, &why) {
+                        if refused.borrow_mut().note(from, &why, now) {
                             tracing::warn!(
                                 %from,
                                 why,
