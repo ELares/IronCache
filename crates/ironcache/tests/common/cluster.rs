@@ -6,6 +6,7 @@ use ironcache::raft_boot::{bus_port, raft_log_path};
 use ironcache::test_support::{raft_config_for_test, run_config_for_test};
 use ironcache_config::{ClusterNode, ClusterTopology, Config};
 use ironcache_runtime::bootstrap::ShardSet;
+use std::fmt::Display;
 use std::time::Duration;
 
 /// How long the nodes may take to agree. They need a moment for an election, and a busy machine much longer.
@@ -32,6 +33,7 @@ impl Cluster {
             host: "127.0.0.1".to_owned(),
             port,
             slots: slots.to_vec(),
+            replica_of: None,
         });
         let topology = ClusterTopology {
             nodes: nodes.collect(),
@@ -151,13 +153,18 @@ pub async fn view(client: &mut Client) -> String {
                     });
                     format!("{node} has {}", short.collect::<Vec<_>>().join(" "))
                 }
-                (primary, []) => format!("{node} copies {}", &primary[..1]),
+                (primary, []) => copies(node, &primary[..1]),
                 (_, _) => format!("what is {line:?}?"),
             }
         })
         .collect();
     nodes.sort_unstable();
     nodes.join(", ")
+}
+
+/// How a replica is written in a [`view`].
+pub fn copies(node: impl Display, primary: impl Display) -> String {
+    format!("{node} copies {primary}")
 }
 
 /// How a primary with these slots is written in a [`view`].

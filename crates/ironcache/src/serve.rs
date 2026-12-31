@@ -759,16 +759,8 @@ pub fn run_server_observed(
         // (an in-place upgrade onto persisted state written under the old NodeId scheme); propagate
         // it as a fatal boot error so the operator gets the actionable message instead of a silent
         // split brain.
-        let raft = if config.cluster_raft_joining {
-            crate::raft_boot::spawn_control_plane_joining(
-                config,
-                cluster_node_id,
-                state,
-                is_at_work,
-            )?
-        } else {
-            crate::raft_boot::spawn_control_plane(config, cluster_node_id, state, is_at_work)?
-        };
+        let raft =
+            crate::raft_boot::spawn_control_plane(config, cluster_node_id, state, is_at_work)?;
         // Install the SHARED map as ctx.cluster (replacing the static/empty map built above) so
         // every shard's routing + projection reads the SAME map the ConfigSm converges.
         cluster = Some(shared);

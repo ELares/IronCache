@@ -53,18 +53,21 @@ fn shipped_topology(ports: [u16; 3]) -> ClusterTopology {
                 host: "127.0.0.1".to_owned(),
                 port: ports[0],
                 slots: vec![[0, 5460]],
+                replica_of: None,
             },
             ClusterNode {
                 id: ID1.to_owned(),
                 host: "127.0.0.1".to_owned(),
                 port: ports[1],
                 slots: vec![[5461, 10_922]],
+                replica_of: None,
             },
             ClusterNode {
                 id: ID2.to_owned(),
                 host: "127.0.0.1".to_owned(),
                 port: ports[2],
                 slots: vec![[10_923, 16_383]],
+                replica_of: None,
             },
         ],
     }

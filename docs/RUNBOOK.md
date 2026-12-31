@@ -519,6 +519,9 @@ indexed below with the file that emits them. Message text is verbatim.
   no effect so far, and will have one then: with `requirepass`, the clients need the password, and a `cluster_secret` has to be
   the same on all nodes, so they have to be stopped and started together. If this node has to run at once, start it with
   `--ignore-unknown-config-keys`. Then it says the same as a WARN, and goes on without the setting.
+- `invalid config value for cluster_topology: node '<id>' is to be a replica of '<id>', <reason>` -- the server does not start.
+  The `replica_of` of a node has to be the `id` of another one in the same topology that is no replica itself, and the node
+  has no `slots` of its own.
 - INFO `ironcache: this node had another port the last time, so the log of its cluster gets another name` (fields `was`, `is`)
   -- nothing to do. The node goes on with everything that it knew.
 - `the port for the other nodes of the cluster: cannot listen on <address>: <reason>` -- the server does not start,
@@ -604,6 +607,10 @@ indexed below with the file that emits them. Message text is verbatim.
   are there` (fields `node`, `why`) / WARN `raft: there is a cluster already, and this node does not belong to it. It waits
   until the cluster lets it in (CLUSTER MEET)` (fields `node`, `cluster`) / INFO `raft: this node waits until a cluster lets
   it in (CLUSTER MEET)` -> [A node with nothing in its log waits](#a-node-with-nothing-in-its-log-waits).
+- ERROR `raft: nobody knows of a cluster, and this node does not begin a new one: its configuration says that it is a replica
+  of '<id>' there, so it would give up what it has for what that one has, and the snapshot in '<data_dir>' has <n> keys. ...`
+  -> none of the nodes begins the cluster until somebody has decided about these keys: [A node with nothing in its log
+  waits](#a-node-with-nothing-in-its-log-waits), step 3.
 - WARN `raft: this node has lost its log, or a part of it, and the rest does not name any other node. It waits until it hears
   from one. If there is none any more, CLUSTER RECOVER lets it go on alone` -> start the others, or see
   [Lost raft quorum](#lost-raft-quorum-no-leader), step 7.
@@ -611,7 +618,7 @@ indexed below with the file that emits them. Message text is verbatim.
   -> once in the life of a cluster, on each of its first nodes.
 - INFO `raft: this node has lost its log, or a part of it, and nobody leads the others. It votes only for those who know
   everything up to this entry` (field `entry`) -> it helps the others to elect a leader, which then tells it the rest.
-- INFO `ironcache: the new cluster has the nodes and slots of the configuration now` -> once in the life
+- INFO `ironcache: the new cluster has the nodes, slots and replicas of the configuration now` -> once in the life
   of a cluster, on the node that leads it at that moment.
 - INFO `ironcache: a node has another address now, and the whole cluster knows it` (fields `node`, `was_at`, `is_at`) -> the
   others have noticed that a node has moved. Nobody has to do anything.
@@ -1057,7 +1064,8 @@ cluster_topology. Their ids begin with <ids>. ...`.
 5. Only if you want a new cluster that knows nothing of the old one, move `<log>`, with its `.snap` and `.cfg` if it has these,
    out of the `data_dir` of EVERY node. The keys are in other files, and stay. But the new cluster has the slots of the
    configuration. If slots have moved since that was written, keys end up where nobody looks for them
-   ([Keys that nobody can reach](#keys-that-nobody-can-reach)).
+   ([Keys that nobody can reach](#keys-that-nobody-can-reach)). And a node with a `replica_of` there does not begin it with a
+   snapshot: [A node with nothing in its log waits](#a-node-with-nothing-in-its-log-waits), step 3.
 
 ### A damaged log of the cluster
 Symptom: a raft-mode node exits at boot with `the cluster's log in '<log>': <reason>`, and the
@@ -1118,15 +1126,23 @@ recognized`, its `CLUSTER INFO` says `cluster_raft_id:none`, and its log says wh
    - `there are other nodes in its configuration than in this one`: the `cluster_topology` of all first nodes has to name the
      same ones. Correct it where it is wrong, and start that node again.
    - `it waits to be let in by a cluster, and does not begin one`: it has `cluster_raft_joining = true`, which none of the
-     first nodes of a cluster may have. Or it has heard of a cluster that it does not belong to, and its log says so.
+     first nodes of a cluster may have. Or it has heard of a cluster that it does not belong to. Or it is to be a replica, and
+     has keys (step 3). Its log says which of these it is.
    - `it has heard from the node <id> that there is a cluster already`: this node wants to ask that one, too, but can't.
    - `it belongs to the cluster <a>, and the node <b> to <c>`: [A node of another cluster](#a-node-of-another-cluster).
-3. If a node is gone for good before a new cluster has begun, take it out of the `cluster_topology` of all the others, give
+3. After `raft: nobody knows of a cluster, and this node does not begin a new one`: by the `replica_of` in the configuration, this
+   node is to be a replica from the beginning, but there is a snapshot with keys in its `data_dir`. A replica gives up all that
+   it has for what its primary has, so these keys may be the only copy. Look which of the two nodes has the newer data: `ls -l`
+   says when each of them has written its `dump.manifest`. (It is this one if it has taken the place of its primary since the
+   configuration was written.) If it is the other one, or nobody needs the keys, move `dump.manifest` and `dump-shard-*` out of
+   the `data_dir` of this node, and start it again. Otherwise let the two change places in the `cluster_topology` of all nodes
+   (`slots` and `replica_of`), move these files out of the `data_dir` of the other one, and start all nodes again.
+4. If a node is gone for good before a new cluster has begun, take it out of the `cluster_topology` of all the others, give
    its slots to one of them there, and start them again. If the cluster has been there before, and too few are left to
    elect a leader: [Lost raft quorum](#lost-raft-quorum-no-leader), step 7.
-4. After `raft: there is a cluster already, and this node does not belong to it`, or `raft: this node waits until a cluster
+5. After `raft: there is a cluster already, and this node does not belong to it`, or `raft: this node waits until a cluster
    lets it in`, send `CLUSTER MEET <host> <port>` to any node of the cluster (DEPLOY.md, "Scale-out").
-5. A member that has lost its disk only has to be started again. Its `cluster_topology` may be out of date, as long as one of
+6. A member that has lost its disk only has to be started again. Its `cluster_topology` may be out of date, as long as one of
    the nodes in it is still there: that one names the others. If it goes down before it has got everything back, it knows
    that after the next start, and asks the others again.
 

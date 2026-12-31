@@ -128,12 +128,14 @@ fn topology(src_port: u16, dst_port: u16) -> ClusterTopology {
                 host: "127.0.0.1".to_owned(),
                 port: src_port,
                 slots: vec![[0, 16383]],
+                replica_of: None,
             },
             ClusterNode {
                 id: DST_ID.to_owned(),
                 host: "127.0.0.1".to_owned(),
                 port: dst_port,
                 slots: vec![],
+                replica_of: None,
             },
         ],
     }

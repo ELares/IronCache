@@ -33,6 +33,7 @@ fn one_node_topology(port: u16) -> ClusterTopology {
             host: "127.0.0.1".to_owned(),
             port,
             slots: vec![[0, 16383]],
+            replica_of: None,
         }],
     }
 }

@@ -169,6 +169,7 @@ impl Nonsense {
             slots: (0..self.below(3))
                 .map(|_| [self.slot(), self.slot()])
                 .collect(),
+            replica_of: (self.below(3) == 0).then(|| self.name()),
         }
     }
 

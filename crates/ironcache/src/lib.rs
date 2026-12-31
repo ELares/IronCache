@@ -74,8 +74,8 @@ pub mod test_support;
 /// The structured topology read endpoint (#365): the versioned JSON `/topology` document the
 /// console reads membership/slots/epoch/raft state from, coherent in standalone mode.
 pub mod topology;
-/// A new raft cluster begins with the nodes and slots of the configuration, without a `CLUSTER MEET` or
-/// `CLUSTER ADDSLOTS`.
+/// A new raft cluster begins with the nodes, slots and replicas of the configuration, without a `CLUSTER MEET`,
+/// `CLUSTER ADDSLOTS` or `CLUSTER REPLICATE`.
 pub mod turnkey_bootstrap;
 /// `ironcache upgrade`: the operator-run, verified (sha256), data-safe (SAVE-first), health-gated,
 /// auto-rolling-back binary self-updater (#387 mechanism). The signature anchor (#386), HTTPS

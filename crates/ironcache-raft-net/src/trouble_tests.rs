@@ -26,7 +26,7 @@ use ironcache_raft::{
 
 use crate::codec::{decode_raft_msg, encode_raft_msg};
 use crate::envelope::{cluster_of, is_answer};
-use crate::roll_call::RollCall;
+use crate::roll_call::{IfNew, RollCall};
 use crate::{Envelope, MEMBERSHIP_TICK_INTERVAL, Who};
 
 /// So many clusters are made up.
@@ -382,7 +382,8 @@ impl Made {
         let node = RaftNode::with_state_machine(id, voters, storage, self.config, applied);
         self.calls.remove(&id);
         if !node.is_whole() {
-            let call = RollCall::new(&node, configuration, may_begin);
+            let if_new = if may_begin { IfNew::Begin } else { IfNew::Wait };
+            let call = RollCall::new(&node, configuration, if_new);
             self.calls.insert(id, call);
         }
         self.nodes.insert(id, node);

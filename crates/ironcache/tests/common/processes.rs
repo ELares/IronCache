@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A cluster with Raft whose nodes are processes of their own, so that they can be stopped and started again.
 
-use super::cluster::{AGREEMENT, id, view, with_slots};
+use super::cluster::{AGREEMENT, copies, id, view, with_slots};
 use super::{Client, free_port, port_for_node};
 use std::fs::File;
 use std::io::Write as _;
@@ -70,6 +70,20 @@ impl Processes {
             cluster.prepare(shards, port, "");
         }
         cluster
+    }
+
+    /// The cluster begins with `replica`, which has no slots, as a replica of `primary`: all configurations say so.
+    pub fn begins_as_replica(&mut self, replica: usize, primary: usize) {
+        let entry = in_topology(replica, self.nodes[replica].port, &[]);
+        let as_replica = format!("{entry}replica_of = {:?}\n", id(primary));
+        for node in 0..self.nodes.len() {
+            let config = std::fs::read_to_string(self.config(node)).unwrap();
+            assert_eq!(config.matches(&entry).count(), 1);
+            std::fs::write(self.config(node), config.replace(&entry, &as_replica)).unwrap();
+        }
+        self.topology = self.topology.replace(&entry, &as_replica);
+        let [before, now] = [with_slots(replica, &[]), copies(replica, primary)];
+        self.first_view = self.first_view.replace(&before, &now);
     }
 
     /// Prepare one more, with so many shards. The others hear of it when somebody tells them (`CLUSTER MEET`).
@@ -186,6 +200,16 @@ impl Processes {
         for file in std::fs::read_dir(self.dir.join(node.to_string())).unwrap() {
             let file = file.unwrap();
             if file.file_name().to_string_lossy().contains("raft") {
+                std::fs::remove_file(file.path()).unwrap();
+            }
+        }
+    }
+
+    /// From its next start on, `node` has no keys any more.
+    pub fn loses_its_keys(&self, node: usize) {
+        for file in std::fs::read_dir(self.dir.join(node.to_string())).unwrap() {
+            let file = file.unwrap();
+            if file.file_name().to_string_lossy().starts_with("dump") {
                 std::fs::remove_file(file.path()).unwrap();
             }
         }

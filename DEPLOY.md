@@ -791,16 +791,17 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
 ## 9. Raft cluster formation, quorum, and scaling
 
 - **Formation (TURNKEY)**: in raft mode every node boots from the SAME topology
-  (the voter set + the peer bus addresses, `host:(port+10000)`, AND each node's
-  declared `slots`). A new cluster begins as soon as ALL of them are up. Then they elect a
-  leader, which takes one to two seconds. In a new cluster the leader has the topology's
-  nodes and slots decided, all of it at once, through the replicated log, so all nodes
-  converge on one ownership view -- `cluster_state:ok` with all 16384 slots assigned --
-  with NO operator action.
-  You do NOT hand-run `CLUSTER MEET` / `CLUSTER ADDSLOTS` for the shipped static
-  topology; those commands are reserved for RUNTIME changes (adding a node,
-  rebalancing). The declared slots only count if nothing has ever been decided about
-  the cluster, so a node RESTART does not take back any runtime change / migration.
+  (the voter set + the peer bus addresses, `host:(port+10000)`, AND for each node its
+  `slots`, or the node whose replica it is, `replica_of`). A new cluster begins as soon as
+  ALL of them are up. Then they elect a leader, which takes one to two seconds. In a new
+  cluster the leader has the topology's nodes, slots and replicas decided, all of it at
+  once, through the replicated log, so all nodes converge on one ownership view --
+  `cluster_state:ok` with all 16384 slots assigned -- with NO operator action.
+  You do NOT hand-run `CLUSTER MEET` / `CLUSTER ADDSLOTS` / `CLUSTER REPLICATE` for what is
+  in the topology; those commands are reserved for RUNTIME changes (adding a node,
+  rebalancing). The declared slots and replicas only count if nothing has ever been decided
+  about the cluster, so a node RESTART does not take back any runtime change, migration or
+  failover.
   The same is true of who has a vote: the first leader writes that to the log, and after
   that only `CLUSTER MEET` and `CLUSTER FORGET` change it. So the topology has to be the
   same on all nodes when the cluster begins. Later on it only says where a node finds the
@@ -923,7 +924,8 @@ it. A replica is a node of its own, as in Redis Cluster: it copies everything th
 other node, its primary, has, and owns no slots. So for a replica of every node, run a
 second server on each host, for the node of ANOTHER host: say, A gets a replica of B, B one
 of C, and C one of A. It has a port and a `data_dir` of its own (with port 6380 it also needs
-16380 and 26380 open), and an entry in the topology of all nodes, without slots:
+16380 and 26380 open), and an entry in the topology of all nodes, without slots, that says
+whose replica it is:
 
 ```toml
 [[cluster_topology.nodes]]
@@ -931,6 +933,7 @@ id = "<HOST-A-SECOND-40-hex-id>"
 host = "10.0.0.1"
 port = 6380
 slots = []
+replica_of = "<HOST-B-40-hex-id>"
 ```
 
 All six nodes vote. The cluster goes on as long as four of them are up, so any one host can
@@ -938,8 +941,11 @@ fail. If fewer are left, the primaries that have replicas stop, too: they refuse
 their keys with `-CLUSTERDOWN The cluster is down`, because somebody else may have their place, and
 go on when enough nodes are back (ADR-0039).
 
-The topology does not say whose replica it is. Tell each of them once, when the cluster is
-up. The Raft log remembers it:
+Like the slots, `replica_of` only counts when a new cluster begins. From then on the Raft log
+says who copies whom, also when a replica has taken the place of its primary, so the two do not
+change back when they are started again. (Versions before 2026.1224 ignore it without a word.) In
+a cluster that is there already, tell each new replica once whose it is, after it has been let in
+(`CLUSTER MEET`, "Scale-out" below):
 
 ```sh
 redis-cli -h 10.0.0.1 -p 6380 cluster replicate <HOST-B-40-hex-id>
@@ -947,7 +953,9 @@ redis-cli -h 10.0.0.1 -p 6380 cluster nodes      # it is a "slave" of B now
 ```
 
 A node that has slots, or keys, refuses that, as in Redis: a replica replaces all it has with
-the data of its primary. There is a second form, `CLUSTER REPLICATE <node-id> <slot> [slot
+the data of its primary. For the same reason, a node whose snapshot has keys does not begin a
+new cluster as a replica, and the others wait for it. Its log says what to do.
+There is a second form of the command, `CLUSTER REPLICATE <node-id> <slot> [slot
 ...]`, which any node accepts for another one: that one becomes a replica of the node that
 owns these slots. (There is no `REPLICAOF`/`SLAVEOF`.) The replica then copies the data over
 the replication port, serves reads on connections that have sent `READONLY`, and takes over

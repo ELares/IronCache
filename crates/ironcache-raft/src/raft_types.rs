@@ -183,6 +183,8 @@ pub struct FoundingNode {
     pub port: u16,
     /// Its slots, as ranges with both ends included. There may be none.
     pub slots: Vec<[u16; 2]>,
+    /// The id of the node whose replica it is: another one of them, which is no replica itself. A replica has no slots.
+    pub replica_of: Option<String>,
 }
 
 /// Slots that are about to move to one node ([`ConfigCmd::MoveSlots`]).
@@ -222,7 +224,7 @@ impl SlotMove {
 /// documents the fixed `NodeId(u64)` -> string mapping it uses (`tests::slot_id`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigCmd {
-    /// The beginning of a new cluster: these are its nodes, and this is how they share the slots.
+    /// The beginning of a new cluster: these are its nodes, this is how they share the slots, and who copies whom.
     ///
     /// Without effect unless it is the first config entry of the log. So it does no harm if two leaders have
     /// proposed it one after the other, or if somebody was faster with a `CLUSTER MEET`. And since it is a

@@ -44,7 +44,7 @@ use ironcache_config::{ClusterMode, ClusterTopology, Config, TlsMode};
 use ironcache_env::SystemEnv;
 use ironcache_raft::{NodeId, RaftConfig, RaftNode, RaftStorage, StateMachine};
 use ironcache_raft_net::{
-    Address, ConfigSm, FileStorage, IsAtWork, NodeHandle, RaftClusterBusNode, RaftHandle,
+    Address, ConfigSm, FileStorage, IfNew, IsAtWork, NodeHandle, RaftClusterBusNode, RaftHandle,
     run_listener_secure,
 };
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
@@ -137,6 +137,38 @@ fn claim_log<M: StateMachine>(
         log.set_owner(me).map_err(|why| no_good(&path, why))?;
     }
     Ok(())
+}
+
+/// What the node `me` does if there is no cluster yet.
+///
+/// If it is to be a replica of another node from the beginning, it gives up what it has for what that one has, and nobody
+/// else may have the keys in its snapshot. `CLUSTER REPLICATE` refuses a node with keys, too. But this only matters for a new
+/// cluster: in one that is there already, a replica that comes back has a snapshot in any case.
+fn if_new(config: &Config, me: &str) -> IfNew {
+    if config.cluster_raft_joining {
+        return IfNew::Wait;
+    }
+    let nodes = config.cluster_topology.iter().flat_map(|its| &its.nodes);
+    let primary = nodes
+        .filter(|node| node.id == me)
+        .find_map(|own| own.replica_of.as_ref());
+    let Some((primary, folder)) = primary.zip(config.data_dir.as_ref()) else {
+        return IfNew::Begin;
+    };
+    let snapshot = ironcache_persist::read_manifest(folder);
+    let keys = snapshot.iter().flat_map(|its| {
+        let whole = its.entries.iter().map(|shard| shard.keys);
+        whole.chain(its.deltas.iter().map(|shard| shard.puts))
+    });
+    match keys.fold(0, u64::saturating_add) {
+        0 => IfNew::Begin,
+        keys => IfNew::Refuse(format!(
+            "its configuration says that it is a replica of '{primary}' there, so it would give up what it has for what that \
+             one has, and the snapshot in '{}' has {keys} keys. If nobody needs them, move its files (dump*) out of there, and \
+             start this node again. Otherwise let the two nodes change places in the configuration of all nodes",
+            folder.display()
+        )),
+    }
 }
 
 /// The log of this node, if it does not have the name `path` yet, but one with the port that the node had the last time.
@@ -323,6 +355,9 @@ pub fn check_own_certificate(config: &Config) -> Result<Option<String>, BootErro
 /// Wire up the raft-mode control plane for THIS node. Called only from the raft-mode branch of
 /// `run_server`; `cluster` is the shared map the caller will ALSO install as `ctx.cluster`.
 ///
+/// If there is nothing in its log, it asks the other nodes of its topology first, whether it is to begin a cluster with them
+/// or joins one that is there already ([`if_new`]). It is connected to all of them.
+///
 /// `self_id` is this node's 40-hex announce id (already validated present in the topology by
 /// `Config::validate`).
 ///
@@ -340,40 +375,6 @@ pub fn spawn_control_plane(
     self_id: &str,
     state: ConfigSm,
     is_at_work: IsAtWork,
-) -> Result<RaftHandle, BootError> {
-    // If there is nothing in its log, it asks the other nodes of the topology first.
-    spawn_control_plane_inner(config, self_id, state, is_at_work, false)
-}
-
-/// Boot the control plane for a node that is JOINING an already-formed cluster at runtime
-/// (HA-prod-membership). If there is nothing in its log, it asks the others like any other node, but it never begins a
-/// cluster with them. EVERY topology node is a peer, so the joiner can receive replication and reply. If it is new, it
-/// learns that it is a member only when the leader's committed `AddLearner` (then `PromoteLearner`) entry replicates to it.
-///
-/// # Errors
-///
-/// The same as for [`spawn_control_plane`].
-///
-/// # Panics
-///
-/// Panics if `self_id` is not in the topology.
-pub fn spawn_control_plane_joining(
-    config: &Config,
-    self_id: &str,
-    state: ConfigSm,
-    is_at_work: IsAtWork,
-) -> Result<RaftHandle, BootError> {
-    spawn_control_plane_inner(config, self_id, state, is_at_work, true)
-}
-
-/// The shared body of [`spawn_control_plane`] / [`spawn_control_plane_joining`]. In both cases the node is connected
-/// to EVERY other node of its topology.
-fn spawn_control_plane_inner(
-    config: &Config,
-    self_id: &str,
-    state: ConfigSm,
-    is_at_work: IsAtWork,
-    joining: bool,
 ) -> Result<RaftHandle, BootError> {
     let topo = config
         .cluster_topology
@@ -468,6 +469,7 @@ fn spawn_control_plane_inner(
     let (handle_tx, handle_rx) = std::sync::mpsc::channel::<BootResult>();
     let outcomes = state.outcomes();
     let name = self_id.to_owned();
+    let if_new = if_new(config, self_id);
     std::thread::Builder::new()
         .name("ironcache-raft".to_string())
         .spawn(move || {
@@ -475,7 +477,7 @@ fn spawn_control_plane_inner(
                 self_node_id,
                 name,
                 own,
-                joining,
+                if_new,
                 topology_node_ids,
                 raft_config,
                 security,
@@ -508,8 +510,8 @@ struct ControlPlaneParams {
     name: String,
     /// Where the others reach this node.
     own: Address,
-    /// Whether this node joins a cluster that is there already.
-    joining: bool,
+    /// Whether this node begins a cluster if there is none yet, or joins one.
+    if_new: IfNew,
     /// All nodes of the topology, also this one.
     topology_node_ids: BTreeSet<NodeId>,
     raft_config: RaftConfig,
@@ -568,7 +570,7 @@ fn run_control_plane_thread(
         self_node_id,
         name,
         own,
-        joining,
+        if_new,
         topology_node_ids,
         raft_config,
         security,
@@ -588,7 +590,8 @@ fn run_control_plane_thread(
         // the PRODUCTION ConfigSm over the SHARED Arc<SlotMap> (also ctx.cluster). Constructing it
         // RECOVERS the committed membership from the persisted baseline + the surviving log
         // (`recompute_config_from_log`), so `voters()`/`learners()` below are those of the log.
-        let voters = voters_to_begin_with(&topology_node_ids, self_node_id, joining, &storage);
+        let joins = if_new == IfNew::Wait;
+        let voters = voters_to_begin_with(&topology_node_ids, self_node_id, joins, &storage);
         let mut raft =
             RaftNode::with_state_machine(self_node_id, voters, storage, raft_config, state);
         claim_log(&mut raft, &topology_node_ids)?;
@@ -616,7 +619,7 @@ fn run_control_plane_thread(
         let listener = bind_exclusive_std(listens_at).and_then(tokio::net::TcpListener::from_std);
         let listener = listener
             .map_err(|e| BootError(format!("the port for the other nodes of the cluster: {e}")))?;
-        node.ask_first(topology_node_ids, !joining);
+        node.ask_first(topology_node_ids, if_new);
         // This comes before anybody else has the handle: a node that has just started has no contact yet.
         node.watch_contact(is_at_work);
 
@@ -704,6 +707,73 @@ mod tests {
         }
     }
 
+    /// What a replica has is only what its primary has. So before a node becomes one, somebody has to look after its keys.
+    #[test]
+    fn a_node_with_keys_begins_no_cluster_as_a_replica() {
+        use ironcache_persist::{DeltaManifestEntry, ShardManifestEntry, write_manifest_v2};
+
+        let dir = std::env::temp_dir().join(format!("ic-raft-replica-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let [primary, me] = ["1", "2"].map(|digit| digit.repeat(40));
+        let mut config = Config {
+            cluster_topology: Some(topo()),
+            data_dir: Some(dir.clone()),
+            ..Config::default()
+        };
+        let save = |keys: [u64; 2], more: u64| {
+            let shards = keys
+                .iter()
+                .zip(0..)
+                .map(|(&keys, shard)| ShardManifestEntry {
+                    shard,
+                    file: format!("dump-shard-{shard}-1.icss"),
+                    keys,
+                    crc: 0,
+                });
+            let delta = DeltaManifestEntry {
+                shard: 1,
+                file: "delta".to_owned(),
+                puts: more,
+                tombstones: 5,
+                crc: 0,
+                base_epoch: 1,
+                delta_epoch: 1,
+            };
+            write_manifest_v2(&dir, 1, 0, shards.collect(), vec![delta]).unwrap();
+        };
+        let copies = |config: &mut Config, primary: Option<&str>| {
+            let nodes = &mut config.cluster_topology.as_mut().unwrap().nodes;
+            let own = nodes.iter_mut().find(|node| node.id == me).unwrap();
+            own.replica_of = primary.map(str::to_owned);
+        };
+
+        save([3, 4], 5);
+        assert_eq!(if_new(&config, &me), IfNew::Begin, "it has its own keys");
+        copies(&mut config, Some(&primary));
+        let IfNew::Refuse(why) = if_new(&config, &me) else {
+            panic!("it would lose them");
+        };
+        let has = format!("the snapshot in '{}' has 12 keys", dir.display());
+        assert!(why.contains(&has) && why.contains(&primary), "{why}");
+        // The others lose nothing.
+        assert_eq!(if_new(&config, &primary), IfNew::Begin);
+
+        // It begins none anyway, and whoever lets it in has heard of its keys.
+        config.cluster_raft_joining = true;
+        assert_eq!(if_new(&config, &me), IfNew::Wait);
+        copies(&mut config, None);
+        assert_eq!(if_new(&config, &me), IfNew::Wait);
+
+        config.cluster_raft_joining = false;
+        copies(&mut config, Some(&primary));
+        save([0, 0], 0);
+        assert_eq!(if_new(&config, &me), IfNew::Begin, "there is nothing in it");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(if_new(&config, &me), IfNew::Begin, "there is none");
+        config.data_dir = None;
+        assert_eq!(if_new(&config, &me), IfNew::Begin);
+    }
+
     fn topo() -> ClusterTopology {
         ClusterTopology {
             nodes: vec![
@@ -712,18 +782,21 @@ mod tests {
                     host: "127.0.0.1".to_owned(),
                     port: 7002,
                     slots: vec![],
+                    replica_of: None,
                 },
                 ClusterNode {
                     id: "0000000000000000000000000000000000000000".to_owned(),
                     host: "127.0.0.1".to_owned(),
                     port: 7000,
                     slots: vec![],
+                    replica_of: None,
                 },
                 ClusterNode {
                     id: "1111111111111111111111111111111111111111".to_owned(),
                     host: "127.0.0.1".to_owned(),
                     port: 7001,
                     slots: vec![],
+                    replica_of: None,
                 },
             ],
         }

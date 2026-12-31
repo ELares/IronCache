@@ -115,6 +115,7 @@ mod proposals;
 use proposals::{Asker, Pending};
 
 mod roll_call;
+pub use roll_call::IfNew;
 use roll_call::RollCall;
 
 mod twin;
@@ -1950,7 +1951,7 @@ mod tests {
                 let place = PeerEndpoint::new("127.0.0.1", listener.local_addr().unwrap().port());
                 tokio::task::spawn_local(run_listener(TokioRuntime::new(), listener, handle));
                 node.set_name(name.to_owned());
-                node.ask_first(BTreeSet::new(), false);
+                node.ask_first(BTreeSet::new(), IfNew::Wait);
                 tokio::task::spawn_local(node.run());
                 let who = who_is(&TokioRuntime::new(), &place, None, None)
                     .await

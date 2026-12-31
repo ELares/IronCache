@@ -79,12 +79,14 @@ fn two_node_topology(port1: u16, port2: u16) -> ClusterTopology {
                 host: "127.0.0.1".to_owned(),
                 port: port1,
                 slots: vec![[0, 8191]],
+                replica_of: None,
             },
             ClusterNode {
                 id: NODE2.to_owned(),
                 host: "127.0.0.1".to_owned(),
                 port: port2,
                 slots: vec![[8192, 16383]],
+                replica_of: None,
             },
         ],
     }

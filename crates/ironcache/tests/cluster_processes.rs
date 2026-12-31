@@ -856,6 +856,79 @@ fn a_new_cluster_waits_for_all_of_its_nodes() {
     });
 }
 
+/// Nobody has to tell the nodes whose replica they are, since their configuration says so. So a new cluster can do without
+/// any of its nodes as soon as the replicas have their copies.
+#[test]
+fn a_new_cluster_has_the_replicas_of_its_configuration() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(2, LOW), (1, HIGH), (1, &[]), (3, &[])];
+        let mut cluster = Processes::new("replicas", "failover_timeout_secs = 4", nodes);
+        cluster.begins_as_replica(2, 0);
+        cluster.begins_as_replica(3, 1);
+        cluster.start().await;
+        // The key "b" is in one of the lower slots, and "a" in one of the others.
+        for (primary, tag) in [(0, "b"), (1, "a")] {
+            let mut client = cluster.nodes[primary].client().await;
+            fill(&mut client, tag, primary).await;
+            assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+        }
+        cluster.nodes[0].kill();
+        let without_it = "0 copies 2, 1 has 8192-16383, 2 has 0-8191, 3 copies 1";
+        cluster.until_one_of(1..4, &[without_it]).await;
+        check_filled(&cluster, 2, "b", 0).await;
+
+        // Its configuration only says how the cluster has begun. What the nodes have decided since then counts.
+        cluster.nodes[0].start();
+        cluster.until(without_it).await;
+        until_it_has(&cluster, 0, COUNT).await;
+        check_filled(&cluster, 1, "a", 1).await;
+    });
+}
+
+/// A replica gives up what it has for what its primary has. So before a node with keys becomes one, somebody has to look
+/// after them: nobody else may have them. That does not concern a replica that comes back.
+#[test]
+fn a_new_cluster_waits_as_long_as_a_replica_would_lose_its_keys() {
+    run(async {
+        let mut cluster = Processes::new("keeps", "", &[(1, ALL), (2, &[])]);
+        cluster.begins_as_replica(1, 0);
+        cluster.try_alone(1).await;
+        cluster.loses_its_log(1);
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        let why = "does not begin a new one: its configuration says that it is a replica of";
+        let others_know = "it waits to be let in by a cluster, and does not begin one";
+        let waits = async {
+            while !(cluster.log(1).contains(why) && cluster.log(0).contains(others_know)) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(AGREEMENT, waits).await.expect("nobody says why");
+        assert!(cluster.log(1).contains("has 1 keys"), "{}", cluster.log(1));
+        for node in &cluster.nodes {
+            let info = node.client().await.ask("CLUSTER INFO").await;
+            assert!(info.contains("cluster_raft_id:none"), "{info}");
+        }
+
+        cluster.nodes[1].stop();
+        cluster.loses_its_keys(1);
+        cluster.nodes[1].start();
+        cluster.until("0 has 0-16383, 1 copies 0").await;
+        let mut client = cluster.nodes[0].client().await;
+        assert_eq!(client.ask("SET b 2").await, "+OK");
+        until_it_has(&cluster, 1, 1).await;
+
+        // Its snapshot has keys again, but there is a cluster now.
+        cluster.nodes[1].stop();
+        cluster.loses_its_log(1);
+        cluster.nodes[1].start();
+        cluster.until("0 has 0-16383, 1 copies 0").await;
+        assert_eq!(client.ask("SET c 3").await, "+OK");
+        until_it_has(&cluster, 1, 2).await;
+    });
+}
+
 /// Somebody has written two more nodes into all configurations, also into those of the new ones. Together these two would
 /// be the majority.
 #[test]
