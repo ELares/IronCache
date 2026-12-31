@@ -1122,5 +1122,6 @@ rot as the code moves; symbols are greppable.
 | #530 error text | `Problem::TooNew` and `Checked::log` in `crates/ironcache-persist/src/check.rs` |
 | #530 fail-closed at boot | `BootSnapshot::choose` in `crates/ironcache/src/boot_snapshot.rs` |
 | #530 `refuse_empty_start_on_version_mismatch` key | `Config::refuse_empty_start_on_version_mismatch` in `crates/ironcache-config/src/lib.rs` |
-| Versions of the snapshot format | `MANIFEST_VERSION_BASE` / `MANIFEST_VERSION_DELTA` in `crates/ironcache-persist/src/format.rs`; `VERSION` / `VERSION_WITH_LONG_RECORDS` in `crates/ironcache-persist/src/data.rs` |
+| After going back, the old version also has what clients have written since the upgrade | `what_was_written_stays_if_the_new_version_is_taken_back` in `crates/ironcache/tests/upgrade.rs`; with the newest release: `scripts/ci/mixed-version-compat.sh` |
+| Versions of the snapshot format | `MANIFEST_VERSION_BASE` / `MANIFEST_VERSION_DELTA` / `MANIFEST_VERSION_ORIGIN` in `crates/ironcache-persist/src/format.rs`; `VERSION` / `VERSION_WITH_LONG_RECORDS` in `crates/ironcache-persist/src/data.rs` |
 | `cluster_mode`, `data_dir`, `handoff_socket`, save points | `Config::cluster_mode` / `Config::data_dir` / `Config::handoff_socket` in `crates/ironcache-config/src/lib.rs` |

@@ -29,6 +29,20 @@ use std::time::Duration;
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ironcache");
 
+/// What a version does when it is started: it is the program of this build,
+const RUNS: &str = concat!("exec '", env!("CARGO_BIN_EXE_ironcache"), "' \"$@\"");
+/// the same, but nobody hears from it whether it is ready,
+const SAYS_NOTHING: &str = concat!(
+    "exec '",
+    env!("CARGO_BIN_EXE_ironcache"),
+    "' server --metrics-addr off --config \"$5\""
+);
+/// or it ends at once.
+const ENDS: &str = "exit 1";
+
+/// The end of what the upgrade says if it has gone back.
+const IS_BACK: &str = "(auto-rolled back to the prior binary, which is back and healthy)";
+
 /// What a user must be allowed to do for an upgrade (`--user`).
 const RIGHTS: &str =
     "+ping +info +save +lastsave +client|pause +client|unpause +config|get +config|set";
@@ -49,6 +63,8 @@ struct Service {
     process: RefCell<Option<Child>>,
     /// During this step of the upgrade comes this signal.
     signal: Cell<Option<(&'static str, &'static str)>>,
+    /// The server that is replaced next ends without a last save.
+    ends_at_once: Cell<bool>,
 }
 
 impl Service {
@@ -62,6 +78,7 @@ impl Service {
             metrics_port: common::free_port(),
             process: RefCell::new(None),
             signal: Cell::new(None),
+            ends_at_once: Cell::new(false),
             dir,
         };
         let users = format!(
@@ -76,7 +93,7 @@ impl Service {
             dir = service.dir.display(),
         );
         std::fs::write(service.dir.join("config.toml"), config).unwrap();
-        service.write_version("ironcache", "1.0.0", true);
+        service.write_version("ironcache", "1.0.0", RUNS);
         service.start();
         service.until_ready();
         let server = service.as_user("app", "app");
@@ -92,15 +109,10 @@ impl Service {
         service
     }
 
-    /// A program that says this version when it is asked with `--version`, and does not start, or is the program of this
-    /// build. In `INFO` that one says `0.0.0`, as 0.1.0 does, so it can only pass for 0.1.0.
-    fn write_version(&self, file: &str, version: &str, starts: bool) -> PathBuf {
+    /// A program that says this version when it is asked with `--version`, and does this when it is started. In `INFO` the
+    /// program of this build says `0.0.0`, as 0.1.0 does, so it can only pass for 0.1.0.
+    fn write_version(&self, file: &str, version: &str, run: &str) -> PathBuf {
         let path = self.dir.join(file);
-        let run = if starts {
-            format!("exec '{PROGRAM}' \"$@\"")
-        } else {
-            "exit 1".to_owned()
-        };
         let says = format!("if [ \"$1\" = --version ]; then echo ironcache {version}; exit; fi");
         std::fs::write(&path, format!("#!/bin/sh\n{says}\n{run}\n")).unwrap();
         std::fs::set_permissions(&path, Permissions::from_mode(0o755)).unwrap();
@@ -129,13 +141,17 @@ impl Service {
     }
 
     fn stop(&self) {
+        self.end("-TERM");
+    }
+
+    fn end(&self, signal: &str) {
         let Some(mut process) = self.process.borrow_mut().take() else {
             return;
         };
         // It may have ended already.
         let id = process.id().to_string();
         let _ = Command::new("kill")
-            .args(["-TERM", &id])
+            .args([signal, &id])
             .stderr(Stdio::null())
             .status();
         process.wait().unwrap();
@@ -240,6 +256,30 @@ impl Service {
         run_with(&args, deps, &mut Yes)
     }
 
+    /// The same while a client goes on counting, until a moment after it. Also returns the last number that it was told by
+    /// each server.
+    fn upgrade_while_somebody_counts(
+        &self,
+        version: &Path,
+        change: impl FnOnce(&mut UpgradeArgs),
+    ) -> (Result<UpgradeOutcome, UpgradeError>, Vec<u64>) {
+        let (stop, server) = (AtomicBool::new(false), self.as_user("app", "app"));
+        let (upgraded, counted) = std::thread::scope(|scope| {
+            let counts = scope.spawn(|| count(&server, &stop));
+            let upgraded = self.upgrade(version, change);
+            std::thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::Relaxed);
+            (upgraded, counts.join().unwrap())
+        });
+        assert_eq!(self.ask("DBSIZE"), "1001");
+        let now: u64 = self.ask("GET counter").parse().unwrap();
+        let last = *counted.last().unwrap();
+        // The last command may have been carried out without an answer.
+        assert!((last..=last + 1).contains(&now), "{now} after {last}");
+        self.ask("DEL counter");
+        (upgraded, counted)
+    }
+
     fn step(&self, step: &str) {
         let Some((_, signal)) = self.signal.get().filter(|(during, _)| *during == step) else {
             return;
@@ -281,7 +321,11 @@ impl ServiceManager for &Service {
     fn restart(&self, unit: &str) -> Result<(), ServiceError> {
         assert_eq!(unit, "ironcache", "nobody wants this one to be restarted");
         self.step("restart");
-        self.stop();
+        self.end(if self.ends_at_once.take() {
+            "-KILL"
+        } else {
+            "-TERM"
+        });
         self.start();
         Ok(())
     }
@@ -312,9 +356,10 @@ impl Confirm for Yes {
     }
 }
 
-/// Count in `counter` until it is time to `stop`. Returns the last number that the server has said.
-fn count(server: &Server, stop: &AtomicBool) -> u64 {
-    let mut last = 0;
+/// Count in `counter` until it is time to `stop`. What the client was told once has to stay true. Returns the last number
+/// that it was told by each server.
+fn count(server: &Server, stop: &AtomicBool) -> Vec<u64> {
+    let mut last = Vec::new();
     let counting = async {
         while !stop.load(Ordering::Relaxed) {
             // Between the old server and the new one there is none.
@@ -322,11 +367,18 @@ fn count(server: &Server, stop: &AtomicBool) -> u64 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             };
-            while let Ok(number) = connection.ask(&["INCR", "counter"]).await {
-                last = number.parse().unwrap();
+            let before = last.last().copied().unwrap_or(0);
+            let mut number: u64 = before;
+            while let Ok(next) = connection.ask(&["INCR", "counter"]).await {
+                let next = next.parse().unwrap();
+                assert!(next > number, "{next} after {number}");
+                number = next;
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+            }
+            if number > before {
+                last.push(number);
             }
         }
         Ok::<_, AskError>(())
@@ -338,7 +390,7 @@ fn count(server: &Server, stop: &AtomicBool) -> u64 {
 #[test]
 fn an_upgrade_loses_nothing_that_a_client_was_told_is_done() {
     let service = Service::new("counts");
-    let version_2 = service.write_version("new", "0.1.0", true);
+    let version_2 = service.write_version("new", "0.1.0", RUNS);
 
     // This is the port for the clients. Nobody there could say whether the new version is ready.
     let wrong_port = |args: &mut UpgradeArgs| args.readyz_addr = args.server.address.clone();
@@ -347,37 +399,39 @@ fn an_upgrade_loses_nothing_that_a_client_was_told_is_done() {
     assert!(is_right, "{called_off}");
     service.is_as_before();
 
-    let (stop, server) = (AtomicBool::new(false), service.as_user("app", "app"));
-    let counted = std::thread::scope(|scope| {
-        let counts = scope.spawn(|| count(&server, &stop));
-        let upgraded = service.upgrade(&version_2, |_| ());
-        // Some more with the new server.
-        std::thread::sleep(Duration::from_millis(200));
-        stop.store(true, Ordering::Relaxed);
-        let upgraded = upgraded.unwrap();
-        assert_eq!(upgraded.installed_version, "0.1.0");
-        assert_eq!(upgraded.previous_version.as_deref(), Some("1.0.0"));
-        assert!(upgraded.save_confirmed);
-        // One of them is the counter.
-        assert_eq!((upgraded.keys_before, upgraded.keys), (1_001, 1_001));
-        counts.join().unwrap()
-    });
-    assert!(counted > 0);
-    // The last command may have been carried out without an answer.
-    let now: u64 = service.ask("GET counter").parse().unwrap();
-    assert!(now >= counted, "{now} is less than {counted}");
-    assert!(now <= counted + 2, "{now} is more than {counted}");
-    service.ask("DEL counter");
+    // Without a save policy 0.1.0 does not save when it is stopped, so it has to have saved everything by then.
+    service.ends_at_once.set(true);
+    let (upgraded, counted) = service.upgrade_while_somebody_counts(&version_2, |_| ());
+    let upgraded = upgraded.unwrap();
+    assert_eq!(upgraded.installed_version, "0.1.0");
+    assert_eq!(upgraded.previous_version.as_deref(), Some("1.0.0"));
+    assert!(upgraded.save_confirmed);
+    // One of them is the counter.
+    assert_eq!((upgraded.keys_before, upgraded.keys), (1_001, 1_001));
+    assert_eq!(counted.len(), 2, "by two servers: {counted:?}");
+    service.is_as_before();
+}
+
+/// The new version runs, and clients write. But it does not say that it is ready.
+#[test]
+fn what_was_written_stays_if_the_new_version_is_taken_back() {
+    let service = Service::new("written");
+    let new = service.write_version("new", "0.1.0", SAYS_NOTHING);
+    let not_long = |args: &mut UpgradeArgs| args.health_timeout = Duration::from_secs(5);
+    let (failed, counted) = service.upgrade_while_somebody_counts(&new, not_long);
+    let failed = failed.unwrap_err().to_string();
+    assert!(failed.ends_with(IS_BACK), "{failed}");
+    assert_eq!(counted.len(), 3, "by three servers: {counted:?}");
+    assert_eq!(service.version_of("ironcache"), "1.0.0");
     service.is_as_before();
 }
 
 #[test]
 fn a_version_that_does_not_start_is_taken_back() {
     let service = Service::new("goes-back");
-    let broken = service.write_version("new", "2.0.0", false);
+    let broken = service.write_version("new", "2.0.0", ENDS);
     let failed = service.upgrade(&broken, |_| ()).unwrap_err().to_string();
-    let expected = "auto-rolled back to the prior binary, which is back and healthy";
-    assert!(failed.contains(expected), "{failed}");
+    assert!(failed.ends_with(IS_BACK), "{failed}");
     service.is_as_before();
 }
 
@@ -385,7 +439,7 @@ fn a_version_that_does_not_start_is_taken_back() {
 #[test]
 fn a_new_version_without_the_data_is_no_success() {
     let service = Service::new("nodata");
-    let new = service.write_version("new", "0.1.0", true);
+    let new = service.write_version("new", "0.1.0", RUNS);
     let config = service.dir.join("config.toml");
     let right = std::fs::read_to_string(&config).unwrap();
     std::fs::create_dir(service.dir.join("other")).unwrap();
@@ -417,7 +471,7 @@ fn a_signal_does_not_leave_the_server_half_way() {
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
     let service = Service::new("signal");
-    let new = service.write_version("new", "0.1.0", true);
+    let new = service.write_version("new", "0.1.0", RUNS);
     let process = service.process_id();
 
     for signal in ["-INT", "-TERM", "-HUP"] {
@@ -454,7 +508,7 @@ fn a_signal_does_not_leave_the_server_half_way() {
 #[test]
 fn the_unit_of_another_server_is_left_alone() {
     let service = Service::new("unit");
-    let new = service.write_version("new", "0.1.0", true);
+    let new = service.write_version("new", "0.1.0", RUNS);
     let process = service.process_id();
     let refused = service.upgrade(&new, |args| args.unit = "other".to_owned());
     let refused = refused.unwrap_err().to_string();
@@ -469,7 +523,7 @@ fn the_unit_of_another_server_is_left_alone() {
 #[test]
 fn a_server_that_can_be_upgraded_live_is_not_restarted_unasked() {
     let service = Service::new("live");
-    let new = service.write_version("new", "0.1.0", true);
+    let new = service.write_version("new", "0.1.0", RUNS);
     let config = File::options()
         .append(true)
         .open(service.dir.join("config.toml"));
@@ -512,7 +566,7 @@ fn nobody_has_to_read_what_the_command_says() {
 #[test]
 fn a_target_that_the_unit_does_not_run_is_not_upgraded() {
     let service = Service::new("target");
-    let new = service.write_version("new", "2.0.0", true);
+    let new = service.write_version("new", "2.0.0", RUNS);
     let missing = service.dir.join("missing");
     let process = service.process_id();
     let refused = service.upgrade(&new, |args| args.target.clone_from(&missing));
@@ -524,7 +578,7 @@ fn a_target_that_the_unit_does_not_run_is_not_upgraded() {
     assert!(!missing.exists());
     assert_eq!(service.process_id(), process);
 
-    let another = service.write_version("another", "1.5.0", true);
+    let another = service.write_version("another", "1.5.0", RUNS);
     let failed = service.upgrade(&new, |args| args.target.clone_from(&another));
     let failed = failed.unwrap_err().to_string();
     let why =
