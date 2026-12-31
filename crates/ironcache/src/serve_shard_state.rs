@@ -211,7 +211,7 @@ pub(crate) fn spawn_expire_task(
     }
     EXPIRE_TASK_SPAWNED.with(|c| c.set(true));
     // The limit has to be right from the first write on, not only after the first cycle.
-    look_at_memory(&ctx, &env);
+    look_at_memory(&ctx, &env, shard);
     let turn = EXPIRE_CYCLE_INTERVAL * shard as u32 / ctx.shards.max(1) as u32;
     rt.spawn_on_shard(async move {
         // The shards start at the same moment. From here on they take turns, so that they do not all want the processor
@@ -231,7 +231,7 @@ pub(crate) fn spawn_expire_task(
                 tracking_tick(&ctx);
                 slots_tick(&ctx, &inbox, shard, &mut slots_lost);
             }
-            let looks_again = look_at_memory(&ctx, &env);
+            let looks_again = look_at_memory(&ctx, &env, shard);
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
             ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
             let has_more_to_do = make_way_tick(&ctx, &env, &store_rc, &state_rc);
@@ -482,9 +482,9 @@ pub(crate) fn adopt_process_memory_gauge(
 /// Find out how much memory the node uses, unless another shard has just done that (PROD-SAFETY #1/#2), OFF the
 /// command hot path. So the `maxmemory` gate knows what is used beyond what the shards count. Returns whether to
 /// [`LOOK_AGAIN`].
-fn look_at_memory(ctx: &ServerContext, env: &Rc<RefCell<SystemEnv>>) -> bool {
+fn look_at_memory(ctx: &ServerContext, env: &Rc<RefCell<SystemEnv>>, shard: usize) -> bool {
     let now = env.borrow().now_unix_millis();
-    ctx.process_memory.read(now, ctx.maxmemory())
+    ctx.process_memory.read(shard, now, ctx.maxmemory())
 }
 
 /// The per-DB store slot count (#570, `store-slots-per-db`) resolved from the boot config,

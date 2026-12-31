@@ -2079,9 +2079,13 @@ impl ConnectionGate {
 /// until it is complete. Then its shard counts it, and it is data. If it stayed in the overhead a
 /// moment longer, it would be there twice, and the others would evict as much as that although there
 /// is room. So the overhead goes down at once, but up only when something has stayed for a few
-/// hundred milliseconds: it is the lowest reading of that time. And before anything is evicted or
+/// rounds: it is the lowest reading of that time. And before anything is evicted or
 /// refused, the allocator is asked again, unless that was a few milliseconds ago
 /// ([`look_again`](Self::look_again)).
+///
+/// A round is over when every shard has come by, which usually takes 100 ms. A shard does not come by in the middle of a
+/// command. So a command that takes longer makes the round longer, and what it needs is gone before it has stayed for a few
+/// of them. Only if it takes several seconds, the others go on without waiting for its shard, which may be stuck.
 ///
 /// Something may also come and go again and again. Whoever only looks now and then may find it there each
 /// time. That does not matter as long as there is room for it. But if the node would be over its limit with it,
@@ -2118,6 +2122,8 @@ pub struct ProcessMemoryGauge {
     ask: Option<fn() -> (u64, u64)>,
     /// When it was asked last, in milliseconds.
     asked_at: AtomicU64,
+    /// When each shard came by the last time, in milliseconds.
+    came_by: Box<[AtomicU64]>,
     /// When the round began that is going on, in milliseconds.
     round: AtomicU64,
     /// The latest reading was higher than the overhead.
@@ -2126,8 +2132,15 @@ pub struct ProcessMemoryGauge {
     is_loading: AtomicBool,
 }
 
-/// Every shard comes by once in 100 ms. The first one that comes after so many milliseconds begins a new round.
+/// Every shard comes by once in so many milliseconds, unless it is busy with a long command. If the figure of the allocator
+/// is older than that, whoever comes by asks for a new one, also in the middle of a round.
+const CYCLE: u64 = 100;
+
+/// A round takes at least so many milliseconds. It ends when all shards have come by.
 const ROUND: u64 = 90;
+
+/// If one of them does not, it ends after so many milliseconds all the same.
+const LONGEST: u64 = 1_000;
 
 /// What stays for so many rounds, at least, and for twice as many at most, belongs to the overhead.
 const ROUNDS: u64 = 3;
@@ -2170,6 +2183,7 @@ impl ProcessMemoryGauge {
             overhead: AtomicU64::new(0),
             ask: None,
             asked_at: AtomicU64::new(0),
+            came_by: Box::default(),
             round: AtomicU64::new(0),
             is_high: AtomicBool::new(false),
             readings: Mutex::default(), // lint-allow: shared-nothing -- see the field.
@@ -2177,36 +2191,54 @@ impl ProcessMemoryGauge {
         }
     }
 
-    /// The same, but it gets its figures with `ask`: `(used_memory, used_memory_rss)` of the allocator.
+    /// The same, but it gets its figures with `ask`: `(used_memory, used_memory_rss)` of the allocator. So many shards
+    /// have to come by before a round is over.
     #[must_use]
-    pub fn asking(self, ask: fn() -> (u64, u64)) -> Self {
+    pub fn asking(self, ask: fn() -> (u64, u64), shards: usize) -> Self {
         ProcessMemoryGauge {
             ask: Some(ask),
+            came_by: (0..shards).map(|_| AtomicU64::new(0)).collect(),
             ..self
         }
     }
 
-    /// Every shard calls this in its background cycle, OFF the command path. The first one in a round asks the
+    /// Every `shard` calls this in its background cycle, OFF the command path. The last one in a round asks the
     /// allocator. `now` is the time in milliseconds, and `limit` the limit of the node, or 0.
     ///
     /// Perhaps the node is within its limit only because something does not count yet. It will if it stays. If it
     /// was this shard that has found this out, it should come back soon to see whether it is gone. Then this
     /// returns true. If another shard has just looked, that one will come back.
-    pub fn read(&self, now: u64, limit: u64) -> bool {
+    pub fn read(&self, shard: usize, now: u64, limit: u64) -> bool {
         let is_close = || {
             let is_high = self.is_high.load(Ordering::Relaxed);
             is_high && limit > 0 && self.used_memory() > limit
         };
-        // The clock may have been set back.
-        let is_over = |began: u64| (now.abs_diff(began) >= ROUND).then_some(now);
-        let order = Ordering::Relaxed;
-        let has_asked = if self.round.fetch_update(order, order, is_over).is_ok() {
+        if let Some(came_by) = self.came_by.get(shard) {
+            came_by.store(now, Ordering::Relaxed);
+        }
+        let has_asked = if self.ends_a_round(now) {
             self.take_reading(&mut self.readings(), now, true);
             true
         } else {
-            is_close() && self.look_again(now)
+            let is_old = now.abs_diff(self.asked_at.load(Ordering::Relaxed)) >= CYCLE;
+            (is_old || is_close()) && self.look_again(now)
         };
         has_asked && is_close()
+    }
+
+    /// Whether the round is over. Then the next one begins. Only one shard hears that.
+    fn ends_a_round(&self, now: u64) -> bool {
+        let order = Ordering::Relaxed;
+        let began = self.round.load(order);
+        // The clock may have been set back.
+        let time = now.abs_diff(began);
+        let were_all_here = || self.came_by.iter().all(|last| last.load(order) >= began);
+        let is_over = time >= ROUND && (time >= LONGEST || were_all_here());
+        is_over
+            && self
+                .round
+                .compare_exchange(began, now, order, order)
+                .is_ok()
     }
 
     /// The node is over its limit, by the figures that are there. Before somebody evicts anything or
@@ -4099,27 +4131,35 @@ mod tests {
     struct Shards {
         gauge: ProcessMemoryGauge,
         limit: u64,
-        /// When each of them comes by again, and when its cycle of 100 ms is over.
+        /// When each of them comes by again, and when its cycle is over.
         next: Vec<(u64, u64)>,
     }
 
     impl Shards {
         /// Each of them comes by for the first time at one of these moments.
         fn new(first: impl Iterator<Item = u64>, limit: u64, ask: fn() -> (u64, u64)) -> Self {
+            let next: Vec<_> = first.map(|first| (first, first)).collect();
             Shards {
-                gauge: ProcessMemoryGauge::new().asking(ask),
+                gauge: ProcessMemoryGauge::new().asking(ask, next.len()),
                 limit,
-                next: first.map(|first| (first, first)).collect(),
+                next,
             }
+        }
+
+        /// One of them is busy with a command, so it can't come by before `end`.
+        fn is_busy(&mut self, shard: usize, end: u64) {
+            let (next, cycle) = &mut self.next[shard];
+            *next = end.max(*next);
+            *cycle = end.max(*cycle);
         }
 
         /// It is `now`. Some of them may come by.
         fn go_on(&mut self, now: u64) {
-            for (next, cycle) in &mut self.next {
+            for (shard, (next, cycle)) in self.next.iter_mut().enumerate() {
                 if *next <= now {
-                    let comes_back_soon = self.gauge.read(now, self.limit);
+                    let comes_back_soon = self.gauge.read(shard, now, self.limit);
                     if *cycle <= now {
-                        *cycle += 100;
+                        *cycle = now + CYCLE;
                     }
                     *next = if comes_back_soon {
                         // A timer goes off a little late.
@@ -4163,11 +4203,91 @@ mod tests {
             asked();
         }
         // Somebody has set the clock back.
-        let gauge = ProcessMemoryGauge::new().asking(ask);
+        let gauge = ProcessMemoryGauge::new().asking(ask, 0);
         for now in [5_000, 5_050, 2_000, 2_089, 2_090] {
-            gauge.read(now, 0);
+            gauge.read(0, now, 0);
         }
         assert_eq!(asked(), 3);
+    }
+
+    /// Commands that take up to three seconds, on any of the shards, with pauses between them. Each of them needs memory for
+    /// itself, and builds something that is data when it is complete. There is room for that, but not for both.
+    #[test]
+    fn what_a_long_command_needs_does_not_count() {
+        static USED: AtomicU64 = AtomicU64::new(0);
+        const BUILT: u64 = 50 * 1024 * 1024;
+        const NEEDS: u64 = 30 * 1024 * 1024;
+        for shards in [2, 3, 8, 32] {
+            let mut random = SplitMix64::new(shards);
+            let first: Vec<u64> = (0..shards).map(|_| random.gen_below(CYCLE)).collect();
+            let ask = || (1_000 + USED.load(Ordering::Relaxed), 0);
+            USED.store(0, Ordering::Relaxed);
+            let mut node = Shards::new(first.into_iter(), BUILT + 1_000_000, ask);
+            let mut now = 0;
+            let mut go_on_until = |node: &mut Shards, end: u64| {
+                while now < end {
+                    now += 1;
+                    node.go_on(now);
+                    let overhead = node.gauge.overhead();
+                    assert!(overhead <= 1_000, "{shards} shards, {now} ms");
+                }
+            };
+            let mut end = 1_000;
+            for _ in 0..200 {
+                go_on_until(&mut node, end);
+                let shard = random.gen_below(shards) as usize;
+                let time = 1 + random.gen_below(ROUNDS * LONGEST);
+                node.is_busy(shard, end + time);
+                USED.store(NEEDS + BUILT / 2, Ordering::Relaxed);
+                go_on_until(&mut node, end + time / 2);
+                USED.store(NEEDS + BUILT, Ordering::Relaxed);
+                end += time;
+                go_on_until(&mut node, end - 1);
+                // Another shard looks at once whether there is room for everything.
+                node.gauge.count_more(BUILT);
+                node.gauge.look_again(end - 1);
+                assert!(node.gauge.overhead() <= 1_000, "{shards} shards, {end} ms");
+                USED.store(BUILT, Ordering::Relaxed);
+                go_on_until(&mut node, end);
+
+                end += 1 + random.gen_below(500);
+                go_on_until(&mut node, end);
+                node.gauge.count_less(BUILT);
+                USED.store(0, Ordering::Relaxed);
+                end += 1 + random.gen_below(500);
+            }
+        }
+    }
+
+    /// Nobody knows whether it ever comes back. What the others need more from then on has to count all the same.
+    #[test]
+    fn nobody_waits_for_ever_for_a_shard_that_is_stuck() {
+        static USED: AtomicU64 = AtomicU64::new(0);
+        const MORE: u64 = 50 * 1024 * 1024;
+        for shards in [2, 8] {
+            for begin in (1_000..1_000 + 2 * ROUNDS * CYCLE).step_by(7) {
+                USED.store(1_000, Ordering::Relaxed);
+                let first = (0..shards).map(|shard| shard * CYCLE / shards);
+                let mut node = Shards::new(first, 0, || (USED.load(Ordering::Relaxed), 0));
+                for now in 0..begin {
+                    node.go_on(now);
+                }
+                node.is_busy(0, u64::MAX);
+                let counts = (0..8_000).find(|time| {
+                    // They need a little more all the time. INFO shows what they needed a moment ago.
+                    let needed = 1_000 + MORE + time;
+                    USED.store(needed, Ordering::Relaxed);
+                    node.go_on(begin + time);
+                    let known = node.gauge.used_memory();
+                    assert!(*time < 200 || known + 200 >= needed, "{begin}: {time}");
+                    node.gauge.overhead() >= MORE
+                });
+                assert!(
+                    counts.is_some_and(|time| time >= 3_000),
+                    "{shards} shards, {begin}: {counts:?}"
+                );
+            }
+        }
     }
 
     /// Large commands run again and again, and each of them needs memory for 25 to 75 ms. There is no room for that. Whoever
@@ -4216,10 +4336,10 @@ mod tests {
     #[test]
     fn a_shard_comes_back_soon_only_if_that_matters() {
         static USED: AtomicU64 = AtomicU64::new(0);
-        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0));
+        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0), 0);
         let read = |now, used, limit| {
             USED.store(used, Ordering::Relaxed);
-            gauge.read(now, limit)
+            gauge.read(0, now, limit)
         };
         assert!(!read(1_000, 500_000, 400_000), "this counts at once");
         assert!(!read(1_100, 500_000 + FEW - 1, 500_000), "that is little");
@@ -4238,14 +4358,14 @@ mod tests {
         static USED: AtomicU64 = AtomicU64::new(0);
         const BUILT: u64 = 50 * 1024 * 1024;
         let uses = |bytes| USED.store(bytes, Ordering::Relaxed);
-        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0));
+        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0), 0);
         uses(1_000);
-        gauge.read(1_000, 0);
+        gauge.read(0, 1_000, 0);
         assert_eq!(gauge.overhead(), 1_000);
 
         uses(1_000 + BUILT);
         for tenth in 1..=20 {
-            gauge.read(1_000 + tenth * 100, 0);
+            gauge.read(0, 1_000 + tenth * 100, 0);
         }
         assert_eq!(
             gauge.overhead(),
@@ -4276,8 +4396,8 @@ mod tests {
     #[test]
     fn a_peak_does_not_count_because_somebody_looks_often() {
         static USED: AtomicU64 = AtomicU64::new(1_000);
-        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0));
-        gauge.read(1_000, 0);
+        let gauge = ProcessMemoryGauge::new().asking(|| (USED.load(Ordering::Relaxed), 0), 0);
+        gauge.read(0, 1_000, 0);
         USED.store(9_000, Ordering::Relaxed);
         for look in 1..=100 {
             gauge.look_again(1_000 + look * NEW_ENOUGH);
@@ -4298,10 +4418,10 @@ mod tests {
             }
             (1_000, 0)
         }
-        let gauge = GAUGE.get_or_init(|| ProcessMemoryGauge::new().asking(ask));
-        gauge.read(1_000, 0);
+        let gauge = GAUGE.get_or_init(|| ProcessMemoryGauge::new().asking(ask, 0));
+        gauge.read(0, 1_000, 0);
         assert_eq!((gauge.counted(), gauge.overhead()), (700, 1_000));
-        gauge.read(1_100, 0);
+        gauge.read(0, 1_100, 0);
         assert_eq!((gauge.counted(), gauge.overhead()), (0, 1_000));
     }
 
@@ -4311,9 +4431,9 @@ mod tests {
         let gauge = ProcessMemoryGauge::new();
         assert!(!gauge.is_loading());
         gauge.begin_to_load();
-        let gauge = gauge.asking(|| (USED.load(Ordering::Relaxed), 0));
+        let gauge = gauge.asking(|| (USED.load(Ordering::Relaxed), 0), 0);
         assert!(gauge.is_loading());
-        gauge.read(1_000, 0);
+        gauge.read(0, 1_000, 0);
         USED.store(100, Ordering::Relaxed);
         gauge.has_loaded(1_001);
         assert!(!gauge.is_loading());
