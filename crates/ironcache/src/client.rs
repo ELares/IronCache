@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A small client, with which the commands of this program, such as `ironcache upgrade`, talk to servers.
 
-use std::fmt::{self, Write as _};
-use std::io::{self, ErrorKind};
+use std::fmt;
+use std::io::{self, ErrorKind, Write as _};
 use std::time::Duration;
 
 use ironcache_runtime::{ClientTls, SecureStream};
@@ -11,6 +11,9 @@ use tokio::net::TcpStream;
 
 /// The longest line that a reply may have. A long text is no line: how long it is comes before it.
 const LONGEST_LINE: u64 = 64 * 1024;
+
+/// So deep lists may be in each other.
+const DEEPEST: usize = 32;
 
 /// The first byte of what a server with TLS answers to somebody who does not use it.
 const TLS_ALERT: u8 = 21;
@@ -62,36 +65,77 @@ pub enum AskError {
     Connection(#[from] io::Error),
 }
 
-/// Do this in a runtime of its own, and give up after `limit`. (The commands that use this client have no other runtime.)
+/// Do this in a runtime of its own. (The commands that use this client have no other runtime.)
+///
+/// # Errors
+/// If the system has nothing left for a runtime.
+pub fn run<T>(exchange: impl Future<Output = T>) -> io::Result<T> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(exchange);
+    // This does not wait for a look-up of the server's name that hangs.
+    runtime.shutdown_background();
+    Ok(result)
+}
+
+/// Give up after `limit`.
 ///
 /// # Errors
 /// That of `exchange`, or that it has taken too long.
-pub fn within<T, E: From<AskError>>(
+pub async fn in_time<T, E: From<AskError>>(
     limit: Duration,
     exchange: impl Future<Output = Result<T, E>>,
 ) -> Result<T, E> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(AskError::Connection)?;
-    let result = runtime.block_on(async { tokio::time::timeout(limit, exchange).await });
-    // This does not wait for a look-up of the server's name that hangs.
-    runtime.shutdown_background();
+    let result = tokio::time::timeout(limit, exchange).await;
     result.unwrap_or_else(|_late| {
         let why = format!("there was no answer within {limit:?}");
         Err(AskError::from(io::Error::new(ErrorKind::TimedOut, why)).into())
     })
 }
 
+/// Do this in a runtime of its own, and give up after `limit`.
+///
+/// # Errors
+/// Those of [`run`] and [`in_time`].
+pub fn within<T, E: From<AskError>>(
+    limit: Duration,
+    exchange: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    run(in_time(limit, exchange)).map_err(AskError::Connection)?
+}
+
 /// A connection to a server.
 pub struct Connection(BufReader<SecureStream>);
 
-/// What a server answers, if that is no error.
-enum Reply {
-    /// A text or a number.
-    Text(String),
-    /// So many replies, which come next.
-    List(u64),
+/// What a server answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// How it went, such as `OK`.
+    Status(String),
+    /// Something that is stored there, or a longer text.
+    Text(Vec<u8>),
+    /// A number.
+    Number(i64),
+    /// There is no such thing.
+    Nothing,
+    /// More of them.
+    List(Vec<Self>),
+    /// It says no.
+    Error(String),
+}
+
+/// This has to be a text or a number.
+fn text(answer: Answer) -> Result<String, AskError> {
+    let why = match answer {
+        Answer::Status(text) => return Ok(text),
+        Answer::Text(text) => return Ok(String::from_utf8_lossy(&text).into_owned()),
+        Answer::Number(number) => return Ok(number.to_string()),
+        Answer::Error(why) => return Err(AskError::Refused(why)),
+        Answer::Nothing => "this should not be nothing",
+        Answer::List(_) => "this should be no list",
+    };
+    Err(io::Error::other(why).into())
 }
 
 impl Connection {
@@ -128,8 +172,7 @@ impl Connection {
     /// # Errors
     /// If the server refuses the command, or if there is no reply that this client understands.
     pub async fn ask(&mut self, command: &[&str]) -> Result<String, AskError> {
-        self.send(command).await?;
-        self.text().await
+        text(self.answer_to(command).await?)
     }
 
     /// Send a command, and wait for the reply, which must be a list of texts and numbers.
@@ -137,66 +180,80 @@ impl Connection {
     /// # Errors
     /// As those of [`Self::ask`].
     pub async fn ask_for_list(&mut self, command: &[&str]) -> Result<Vec<String>, AskError> {
-        self.send(command).await?;
-        let Reply::List(count) = self.reply().await? else {
-            return Err(io::Error::other("this should be a list").into());
-        };
-        let mut texts = Vec::new();
-        for _ in 0..count {
-            texts.push(self.text().await?);
-        }
-        Ok(texts)
-    }
-
-    async fn send(&mut self, command: &[&str]) -> io::Result<()> {
-        let mut request = format!("*{}\r\n", command.len());
-        for word in command {
-            let _ = write!(request, "${}\r\n{word}\r\n", word.len());
-        }
-        self.0.write_all(request.as_bytes()).await?;
-        self.0.flush().await
-    }
-
-    async fn text(&mut self) -> Result<String, AskError> {
-        match self.reply().await? {
-            Reply::Text(text) => Ok(text),
-            Reply::List(_) => Err(io::Error::other("this should be no list").into()),
+        match self.answer_to(command).await? {
+            Answer::List(answers) => answers.into_iter().map(text).collect(),
+            Answer::Error(why) => Err(AskError::Refused(why)),
+            _ => Err(io::Error::other("this should be a list").into()),
         }
     }
 
-    async fn reply(&mut self) -> Result<Reply, AskError> {
+    /// Send a command, and wait for the reply, whatever that is.
+    ///
+    /// # Errors
+    /// If there is no reply that this client understands.
+    pub async fn answer_to(&mut self, command: &[impl AsRef<[u8]>]) -> io::Result<Answer> {
+        let mut request = Vec::new();
+        write!(request, "*{}\r\n", command.len())?;
+        for word in command.iter().map(AsRef::as_ref) {
+            write!(request, "${}\r\n", word.len())?;
+            request.extend_from_slice(word);
+            request.extend_from_slice(b"\r\n");
+        }
+        self.0.write_all(&request).await?;
+        self.0.flush().await?;
+        self.next_answer().await
+    }
+
+    /// Whatever comes next. (After a `SUBSCRIBE` a server goes on sending.)
+    ///
+    /// # Errors
+    /// If nothing comes any more, or something that this client does not understand.
+    pub async fn next_answer(&mut self) -> io::Result<Answer> {
+        self.answer(0).await
+    }
+
+    async fn answer(&mut self, depth: usize) -> io::Result<Answer> {
         let mut line = Vec::new();
         let mut beginning = (&mut self.0).take(LONGEST_LINE);
         beginning.read_until(b'\n', &mut line).await?;
         if line.first() == Some(&TLS_ALERT) {
-            return Err(io::Error::other("the server expects TLS").into());
+            return Err(io::Error::other("the server expects TLS"));
         }
         let line = String::from_utf8_lossy(&line);
         let Some(line) = line.strip_suffix("\r\n") else {
-            return Err(io::Error::from(ErrorKind::UnexpectedEof).into());
+            return Err(ErrorKind::UnexpectedEof.into());
         };
         let (kind, rest) = line.split_at_checked(1).unwrap_or_default();
-        match (kind, rest.parse::<u64>()) {
-            ("+" | ":", _) => Ok(Reply::Text(rest.to_owned())),
-            ("-", _) => Err(AskError::Refused(rest.to_owned())),
-            ("$", Ok(length)) => Ok(Reply::Text(self.rest(length).await?)),
-            ("*", Ok(count)) => Ok(Reply::List(count)),
+        match (kind, rest.parse::<i64>()) {
+            ("+", _) => Ok(Answer::Status(rest.to_owned())),
+            ("-", _) => Ok(Answer::Error(rest.to_owned())),
+            (":", Ok(number)) => Ok(Answer::Number(number)),
+            ("$" | "*", Ok(-1)) => Ok(Answer::Nothing),
+            ("$", Ok(length @ 0..)) => Ok(Answer::Text(self.rest(length.unsigned_abs()).await?)),
+            ("*", Ok(count @ 0..)) if depth < DEEPEST => {
+                let mut list = Vec::new();
+                for _ in 0..count {
+                    list.push(Box::pin(self.answer(depth + 1)).await?);
+                }
+                Ok(Answer::List(list))
+            }
             _ => {
                 let why = format!("{line:?} is no reply that this client understands");
-                Err(io::Error::other(why).into())
+                Err(io::Error::other(why))
             }
         }
     }
 
     /// The rest of a reply of so many bytes.
-    async fn rest(&mut self, length: u64) -> io::Result<String> {
+    async fn rest(&mut self, length: u64) -> io::Result<Vec<u8>> {
         let mut text = Vec::new();
-        let mut rest = (&mut self.0).take(length.saturating_add(2));
-        rest.read_to_end(&mut text).await?;
-        let Some(text) = text.strip_suffix(b"\r\n") else {
+        let length = length.saturating_add(2);
+        let read = (&mut self.0).take(length).read_to_end(&mut text).await?;
+        if read as u64 != length || !text.ends_with(b"\r\n") {
             return Err(ErrorKind::UnexpectedEof.into());
-        };
-        Ok(String::from_utf8_lossy(text).into_owned())
+        }
+        text.truncate(read - 2);
+        Ok(text)
     }
 }
 
@@ -281,14 +338,21 @@ mod tests {
             assert_eq!(answer(reply).unwrap(), text);
         }
         let unknown = "is no reply that this client understands";
+        let deep = "*1\r\n".repeat(32) + ":1\r\n";
+        let too_deep = "*1\r\n".repeat(33);
         for (reply, why) in [
             ("-ERR no\r\n", "ERR no".to_owned()),
             ("", "unexpected end of file".to_owned()),
             ("+PO", "unexpected end of file".to_owned()),
             ("$4\r\nPO", "unexpected end of file".to_owned()),
-            ("$-1\r\n", format!("\"$-1\" {unknown}")),
+            ("$9\r\nPONG\r\n", "unexpected end of file".to_owned()),
+            ("$2\r\nPONG\r\n", "unexpected end of file".to_owned()),
+            ("$-1\r\n", "this should not be nothing".to_owned()),
+            ("$-2\r\n", format!("\"$-2\" {unknown}")),
             ("HTTP/1.1 400\r\n", format!("\"HTTP/1.1 400\" {unknown}")),
             ("*1\r\n+PONG\r\n", "this should be no list".to_owned()),
+            (&deep, "this should be no list".to_owned()),
+            (&too_deep, format!("\"*1\" {unknown}")),
             (
                 "\u{15}\u{3}\u{3}\0\u{2}\u{2}\n",
                 "the server expects TLS".to_owned(),

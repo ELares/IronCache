@@ -9,6 +9,7 @@
 
 mod cli;
 mod cluster_bus;
+mod cmd_cli;
 mod fd_budget;
 mod sockact_log;
 #[cfg(test)]
@@ -144,9 +145,7 @@ fn main() -> anyhow::Result<()> {
 
     match command {
         None | Some(Command::Server) => cmd_server(&cli),
-        Some(Command::Cli {
-            host, port, tls, ..
-        }) => cmd_cli(host, *port, tls),
+        Some(Command::Cli(args)) => cmd_cli::run(args),
         Some(Command::Bench) => cmd_bench(),
         Some(Command::Check) => cmd_check(&cli),
         Some(Command::Config) => cmd_config(&cli),
@@ -426,31 +425,6 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
         // A shard thread panicked; surface it as a non-zero exit rather than
         // pretending shutdown was clean.
         anyhow::bail!("one or more shard threads panicked during shutdown");
-    }
-    Ok(())
-}
-
-/// Ask a server whether it answers.
-fn cmd_cli(host: &str, port: u16, tls: &cli::TlsArgs) -> anyhow::Result<()> {
-    use ironcache::client::{AskError, Connection, Server, within};
-
-    let host = host.trim_matches(['[', ']']);
-    let address = if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    };
-    let server = Server {
-        tls: tls.for_server(&address).context("--tls-ca or --tls-name")?,
-        ..Server::at(&address)
-    };
-    let ping = async { Connection::open(&server).await?.ask(&["PING"]).await };
-    // Health checks go by the exit code. An error is an answer, too: the server may want a login, and that is no
-    // reason to restart it. (While it loads its data it does not answer at all.)
-    match within(std::time::Duration::from_secs(10), ping) {
-        Ok(answer) => println!("+{answer}"),
-        Err(AskError::Refused(why)) => println!("-{why}"),
-        Err(e) => return Err(e).with_context(|| format!("{address} did not answer the PING")),
     }
     Ok(())
 }

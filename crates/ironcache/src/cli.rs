@@ -8,6 +8,7 @@
 
 use clap::{Parser, Subcommand};
 use ironcache_runtime::{ClientTls, TlsConfigError, tls_for};
+use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::PathBuf;
 
@@ -104,28 +105,17 @@ pub struct Cli {
 pub enum Command {
     /// Run the cache server (the daemon). This is the default mode.
     Server,
-    /// Ask a server whether it answers (`PING`), for the health checks of containers. An error is an answer, too:
-    /// the server may want a login, or still be loading its data. For other commands use `redis-cli`.
+    /// Send one command to a server, and print the answer as `redis-cli` does: `ironcache cli CLUSTER NODES`. If the answer
+    /// is an error, this ends with one.
     ///
-    /// A program with the name `redis-cli` does the same.
+    /// Without a command, or with only `PING`, it asks whether the server answers, for the health checks of containers. There
+    /// an error is an answer, too: the server may want a login.
+    ///
+    /// It has no prompt, and does not read commands from its standard input. Under the name `redis-cli` it is the same
+    /// program.
     // Without the short help, because `-h` is the host, as in redis-cli.
     #[command(disable_help_flag = true)]
-    Cli {
-        /// Host to connect to (redis-cli compatible `-h`).
-        #[arg(short = 'h', long, default_value = "127.0.0.1")]
-        host: String,
-        /// Port to connect to.
-        #[arg(short = 'p', long, default_value_t = ironcache_config::DEFAULT_PORT)]
-        port: u16,
-        #[command(flatten)]
-        tls: TlsArgs,
-        /// The command. It knows no other one.
-        #[arg(value_parser = ["PING"], ignore_case = true, default_value = "PING")]
-        ping: String,
-        /// Print help.
-        #[arg(long, action = clap::ArgAction::Help)]
-        help: Option<bool>,
-    },
+    Cli(CliArgs),
     /// Benchmark harness. It is not built yet (#8), and this ends with an error.
     Bench,
     /// Validate config and run a self-check.
@@ -173,6 +163,39 @@ impl TlsArgs {
         let (ca, name) = (self.ca.as_deref(), self.name.as_deref());
         tls_for(address, ca, name, self.insecure_skip_verify)
     }
+}
+
+/// Arguments for `ironcache cli`, those before the command. Their short names are those of redis-cli.
+#[derive(Debug, clap::Args)]
+pub struct CliArgs {
+    /// Host to connect to.
+    #[arg(short = 'h', long, default_value = "127.0.0.1")]
+    pub host: String,
+    /// Port to connect to.
+    #[arg(short = 'p', long, default_value_t = ironcache_config::DEFAULT_PORT)]
+    pub port: u16,
+    /// The number of the database, if that is not 0.
+    #[arg(short = 'n', value_name = "DB")]
+    pub database: Option<u32>,
+
+    /// The user to log in as, if that is not `default`.
+    #[arg(long, value_name = "NAME")]
+    pub user: Option<String>,
+    /// A file with the password. Without this option it is taken from the environment: `REDISCLI_AUTH`, or in the container
+    /// of a server its own `IRONCACHE_REQUIREPASS`.
+    #[arg(long, value_name = "PATH")]
+    pub auth_file: Option<PathBuf>,
+
+    #[command(flatten)]
+    pub tls: TlsArgs,
+
+    /// The command and its arguments. All options have to come before it.
+    #[arg(value_name = "COMMAND", trailing_var_arg = true)]
+    pub command: Vec<OsString>,
+
+    /// Print help.
+    #[arg(long, action = clap::ArgAction::Help)]
+    pub help: Option<bool>,
 }
 
 /// Arguments for `ironcache upgrade` (the #387 mechanism). `--binary` + `--sha256sums` are the v1
