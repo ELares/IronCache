@@ -12,7 +12,7 @@ use std::mem::take;
 use std::sync::{Arc, Mutex};
 
 use ironcache_persist::{
-    DeltaManifestEntry, SaveMode, ShardManifestEntry, save_entries, save_frozen_delta,
+    DeltaManifestEntry, Origin, SaveMode, ShardManifestEntry, save_entries, save_frozen_delta,
 };
 use ironcache_storage::UnixMillis;
 use ironcache_store::{BeginsWith, FollowerId};
@@ -94,8 +94,9 @@ impl TakeoverSave {
         let persist = &self.persist;
         let save_unix_secs = now.0 / 1_000;
         // A node that has replicas cannot be upgraded like this.
+        let origin = Origin::default();
         let replaced =
-            (persist.snapshots()).replace(self.save_id, save_unix_secs, None, full, changes);
+            (persist.snapshots()).replace(self.save_id, save_unix_secs, origin, full, changes);
         if let Err(e) = replaced {
             persist.record_save_failed(&format!(
                 "cannot save what the old process has handed over: {e}"

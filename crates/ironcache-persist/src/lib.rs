@@ -67,8 +67,8 @@ pub mod save;
 pub use check::{Checked, FileProblem, Problem, check_snapshot, set_aside};
 pub use dir::{Fingerprint, SavePlan, SnapshotDir};
 pub use format::{
-    DeltaManifestEntry, MANIFEST_VERSION_BASE, MANIFEST_VERSION_DELTA, MANIFEST_VERSION_POINT,
-    Manifest, ManifestError, ShardManifestEntry, crc32, delta_file_name, manifest_path,
+    DeltaManifestEntry, MANIFEST_VERSION_BASE, MANIFEST_VERSION_DELTA, MANIFEST_VERSION_ORIGIN,
+    Manifest, ManifestError, Origin, ShardManifestEntry, crc32, delta_file_name, manifest_path,
     shard_file_name,
 };
 pub use load::{Loaded, load_shard};
@@ -647,7 +647,7 @@ mod tests {
                     delta_epoch: e,
                 })
                 .collect(),
-            point: None,
+            origin: format::Origin::default(),
         }
     }
 
@@ -798,7 +798,7 @@ mod tests {
 
         let (mut dir, id) = begin();
         let first = (0..SHARDS).map(|shard| save_shard(b"old", shard, id));
-        dir.commit(id, 100, None, first.collect(), Vec::new())
+        dir.commit(id, 100, Origin::default(), first.collect(), Vec::new())
             .unwrap();
         expect(b"old", "the first save");
 

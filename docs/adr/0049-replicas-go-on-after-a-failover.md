@@ -83,3 +83,18 @@ it was not a primary any more. So this costs nothing while it is one. Only a nod
 They do not stay at a replica any more. With every unit, a primary also says up to which deadline it has no key any more. That
 is how far its timing wheel has come (EXPIRATION.md), and the wheel of the replica goes on to the same time. So nobody has to
 know the names of these keys, and it does not matter whether the clocks of the two nodes agree.
+
+## Amendment (2026-12-30): nodes that were started again
+
+They go on with what they have as well, if they were stopped in an orderly way. A snapshot says for each shard what a shard
+notes at the beginning of a round: how much it has, and of which run. So its manifest has version 3 (ADR-0038), at a replica as
+well. The shard reads that in the same step in which it freezes its tables, and leaves it out if it is not exact. At a
+replica, a save waits until no unit of its primary is halfway. After a start, the notes of the shard begin with what the
+snapshot says.
+
+If the primary is the same as before, it still has the names of all that the replica has not confirmed. This is enough: a
+replica that is told to stop confirms nothing that is not in its last snapshot. After a crash, its last snapshot is older than
+what it has confirmed, and it begins from scratch, unless the notes of its primary go back that far.
+
+A primary could keep the names of all that a replica has not saved yet. Then a crash would not mean a new copy either. But
+between two saves there may be a quarter of an hour, and these are many names, so this has to wait until somebody needs it.

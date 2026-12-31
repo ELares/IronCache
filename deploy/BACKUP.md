@@ -86,7 +86,7 @@ Two properties to respect:
   boot; time scales with dataset size and storage throughput. Size the
   `startupProbe` budget (`failureThreshold * periodSeconds`, default 10 min) to
   your worst-case reload so a restoring node is not CrashLooped mid-load. A replica
-  copies everything from its primary after that.
+  mostly copies everything from its primary after that.
 
 ---
 
@@ -269,8 +269,8 @@ IronCache snapshot manifest version.
 
 The manifest carries a format version. A base-only snapshot is v1; enabling
 `snapshot_deltas` writes a v2 manifest that a pre-delta binary does **not**
-understand, and a primary with replicas writes v3, which says how far it was. A binary
-that does not know the version logs this **loudly** and, by DEFAULT
+understand, and replicas and primaries with replicas write v3, which says what the data
+is. A binary that does not know the version logs this **loudly** and, by DEFAULT
 (`refuse_empty_start_on_version_mismatch = false`, which the chart does not
 override), boots with an **empty keyspace**. It first moves your newer dump out of the
 way of its own saves, into a folder in the `data_dir` (versions before that was added

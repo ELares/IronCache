@@ -1045,7 +1045,7 @@ For a persisted node, the working set reloads from the last committed snapshot.
 **From this version to one before 2026.1224:** copy the `data_dir` first, when the server is stopped.
 
 - They can load the snapshot of a single server, and of a node without replicas.
-- They cannot load that of a primary with replicas. They start without any data then, say that they are
+- They cannot load that of a primary with replicas or of a replica. They start without any data then, say that they are
   ready, and their next save replaces the snapshot. A cluster has to go back
   [as a whole](#from-an-older-release-all-nodes-at-once), with the copies from before the upgrade.
 - They do not start with settings that they do not know ([check 6](#pre-flight-checks-run-before-every-upgrade)).
@@ -1054,7 +1054,7 @@ For a persisted node, the working set reloads from the last committed snapshot.
 
 A downgrade (or a rollback to a binary older than the one that wrote the on-disk dump) can
 hit a snapshot whose FORMAT version this binary does not understand (the manifest has format
-`1`, `2` with `snapshot_deltas`, or `3` if the node is a primary with replicas). The start finds out
+`1`, `2` with `snapshot_deltas`, or `3` if the node has replicas or is one). The start finds out
 before it loads anything, and logs something like this:
 
 ```

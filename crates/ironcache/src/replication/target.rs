@@ -583,9 +583,9 @@ impl Copying<'_> {
         Ok(())
     }
 
-    /// The other shard was a copy of the same node, and has had so much of it (`its`). So this one keeps what it has, and
-    /// only gets what can be different. That is what has changed there, and what has changed here. So this has to say which
-    /// keys that are.
+    /// The other shard was a copy of the same node, and has had so much of it (`its`), or it is a shard of that node itself. So
+    /// this one keeps what it has, and only gets what can be different. That is what has changed there, and what has changed
+    /// here. So this has to say which keys that are.
     async fn go_on(&mut self, its: &Past) -> Result<(), End> {
         let turn = self.turn().await?;
         // For slots that move, nobody asks for this.
@@ -593,8 +593,10 @@ impl Copying<'_> {
         let (shard, other) = (&self.stream.shard, (self.source, self.pairing.sources()));
         // This node may have been the primary itself until now, and the other one lacks something of it.
         let known = |store: &mut ShardStoreImpl| source::changed_since(shard, store, other, its);
+        let is_same = its.run() == self.session.run;
         let store = shard.store();
-        let changed = history::with(|history| history.go_on(&mut store.borrow_mut(), its, known));
+        let changed =
+            history::with(|history| history.go_on(&mut store.borrow_mut(), its, is_same, known));
         let changed = changed.ok_or(End::Forgotten)?;
         let names = || changed.iter().flat_map(|keys| keys.iter());
         let its_names = names().filter(|(_, key)| self.has(key));
@@ -614,7 +616,7 @@ impl Copying<'_> {
             shard,
             node,
             keys = count,
-            "ironcache: this shard goes on with the copy that it has, because the other node was a replica of the same one"
+            "ironcache: this shard goes on with the copy that it has, and only gets what is different at the other node"
         );
         let mut piece = (len as u64).to_le_bytes().to_vec();
         for (db, key) in names() {
@@ -837,7 +839,7 @@ mod tests {
         RUN, Source, complete, complete_after, complete_without, emptied, gone, held, ping, put,
         put_until, session, with_a_primary, write,
     };
-    use super::super::{is_current, is_incomplete, may_read};
+    use super::super::{has_loaded, is_current, is_incomplete, may_read};
     use super::*;
     use crate::test_log::begin_log;
     use crate::test_shard::{Client, LONG, busy_clients, until};
@@ -1056,6 +1058,18 @@ mod tests {
         Past::new(run, vec![(0, position)])
     }
 
+    /// Another shard has so much of the same primary, and would like to go on with `shard`. The answer is the names of the
+    /// keys that may be different there, and how much this one has had.
+    fn since(shard: &Shard, other: &Past) -> Option<(Vec<String>, Past)> {
+        let store = shard.store();
+        let since = |history: &mut History| history.since(&mut store.borrow_mut(), other);
+        let (changed, has) = history::with(since)?;
+        let keys = changed.iter().flat_map(|(_, keys)| keys.iter());
+        let name = |(db, key)| format!("{db} {}", String::from_utf8_lossy(key));
+        let names: BTreeSet<String> = keys.map(name).collect();
+        Some((names.into_iter().collect(), has))
+    }
+
     #[test]
     fn a_shard_keeps_what_it_has_if_the_next_primary_was_a_replica_of_the_same_one() {
         with_a_primary(|shard, primary| async move {
@@ -1095,11 +1109,42 @@ mod tests {
             };
             assert_eq!(own(&shard).point(), Some(point));
 
+            // It still knows how much it has had of the old one. Others may ask for that.
+            let names = ["0 b", "0 c", "0 d"].map(str::to_owned).to_vec();
+            let has_had = since(&shard, &past(RUN, 8));
+            assert_eq!(has_had, Some((names, past(RUN, 9))));
+
             // The connection breaks. Then it has two ways to say what it has.
             drop(source);
             let source = primary.accept().await;
             assert_eq!(source.hello.past, Some(past(session.run, 3)));
             assert_eq!(source.hello.session, Some(session));
+        });
+    }
+
+    #[test]
+    fn a_shard_goes_on_with_what_it_has_loaded() {
+        with_a_primary(|shard, primary| async move {
+            for key in ["a", "b", "c"] {
+                write(&shard, key);
+            }
+            has_loaded(&shard.ctx, &mut shard.store().borrow_mut(), &past(RUN, 7));
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            assert_eq!(source.hello.past, Some(past(RUN, 7)));
+            assert_eq!(source.hello.session, None);
+            // It is still the same primary, and this shard has nothing that this one does not know.
+            let names = source.has_had(1, past(RUN, 9), session(3)).await;
+            assert_eq!(names.unwrap(), [""; 0]);
+            assert!(is_incomplete(&shard.ctx));
+            source.send(&[put("b", "1"), gone("c"), complete(9)]).await;
+            source.arrives(9).await;
+            assert_eq!(held(&shard), ["a=0", "b=1"]);
+
+            // For others, it is as if it had been there all the time.
+            let names = ["0 b", "0 c"].map(str::to_owned).to_vec();
+            let has_had = since(&shard, &past(RUN, 8));
+            assert_eq!(has_had, Some((names, past(RUN, 9))));
         });
     }
 

@@ -56,8 +56,8 @@ use super::hand_over::hand_over;
 use super::history::Changed;
 use super::listener::Connection;
 use super::{
-    MOST_SHARDS, PATIENCE, SIGN_OF_LIFE, STEP, Shard, closed, copy_of, history, in_time, messages,
-    read, read_block, unix_now, unknown,
+    MOST_SHARDS, Own, PATIENCE, SIGN_OF_LIFE, STEP, Shard, closed, copy_of, history, in_time,
+    messages, read, read_block, unix_now, unknown,
 };
 use crate::coordinator::{Inbox, this_shards_store};
 use crate::locks::{self, Access, Held, LockSet};
@@ -101,6 +101,8 @@ struct Session {
     on_its_way: RefCell<OnItsWay>,
     /// It has everything up to this change, and at that time this was all there was.
     done: Cell<Option<(u64, Monotonic)>>,
+    /// Everything that has changed since this change is on its way, or about to be. Before that, it had everything.
+    since: Cell<Option<u64>>,
     /// The connection ends when this is gone.
     connection: RefCell<Option<oneshot::Sender<()>>>,
     /// Since when there is no connection.
@@ -124,7 +126,7 @@ impl Session {
     /// the receiver. `leaving`: the slots that are about to move to its node, and since which change.
     fn take_up(
         ctx: &ServerContext,
-        run: u64,
+        own: Own,
         hello: &Hello,
         leaving: &BTreeMap<u16, u64>,
         wanted: impl FnOnce() -> Option<Wanted>,
@@ -138,10 +140,10 @@ impl Session {
         for session in &earlier {
             session.connection.take();
         }
-        let mut earlier = earlier.into_iter();
-        let (session, sends) = match earlier.find(|session| session.can_go_on(run, hello)) {
-            Some(session) => (session, Sends::Rest),
-            None => Session::begin(this_shards_store(ctx), hello, wanted()),
+        let goes_on = |session: &Rc<Session>| session.can_go_on(own.run, hello);
+        let (session, sends) = match earlier.iter().position(goes_on) {
+            Some(at) => (earlier.swap_remove(at), Sends::Rest),
+            None => Session::begin(this_shards_store(ctx), own, hello, wanted(), &earlier),
         };
         session.send_again();
         session.connection.replace(Some(connection));
@@ -150,23 +152,35 @@ impl Session {
         (session, sends, stopped)
     }
 
-    /// A new session, and what it sends first.
+    /// A new session, and what it sends first. The other shard has had these `earlier` ones.
     fn begin(
         store: Rc<RefCell<ShardStoreImpl>>,
+        own: Own,
         hello: &Hello,
         wanted: Option<Wanted>,
+        earlier: &[Rc<Session>],
     ) -> (Rc<Self>, Sends) {
         let past = hello.past.as_ref();
         let past = past.filter(|_| hello.wants == Wants::Everything);
-        let since = past
-            .and_then(|past| history::with(|history| history.since(&mut store.borrow_mut(), past)));
-        let Some((changed, has)) = since else {
+        let since = past.and_then(|past| {
+            let store = &mut store.borrow_mut();
+            // If it was started again with what it had saved, it still has everything that it has confirmed before that.
+            let known = |session: &Rc<Session>| {
+                let changed = session.changed_since(store, own, hello.preamble.targets, past)?;
+                Some((changed, own.now(store), session.since.get()))
+            };
+            let noted = |(changed, has)| (changed, has, None);
+            let known = earlier.iter().find_map(known);
+            known.or_else(|| history::with(|history| history.since(store, past)).map(noted))
+        });
+        let Some((changed, has, since)) = since else {
             let session = Session::new(store, hello.clone(), wanted, BeginsWith::Nothing);
             return (Rc::new(session), Sends::Everything);
         };
         let session = Session::new(store, hello.clone(), wanted, BeginsWith::Everything);
         // All of this is new for the other shard ([`Self::send_again`]).
         session.on_its_way.borrow_mut().rounds = changed;
+        session.since.set(since);
         (Rc::new(session), Sends::Difference(has))
     }
 
@@ -194,6 +208,7 @@ impl Session {
             wanted,
             on_its_way: RefCell::default(),
             done: Cell::new(None),
+            since: Cell::new(None),
             connection: RefCell::new(None),
             alone_since: Cell::new(None),
         }
@@ -259,6 +274,7 @@ impl Session {
     fn note_arrival(&self, position: u64, at: Monotonic) {
         self.on_its_way.take();
         self.done.set(Some((position, at)));
+        self.since.set(Some(position));
     }
 
     /// Nobody knows whether what is on its way has arrived, so it is new again.
@@ -270,9 +286,24 @@ impl Session {
         }
     }
 
-    /// What has changed in `store`, which is that of this shard, since the other shard has said for the last time how much it
-    /// has. `None`: there were too many names to remember them.
-    fn changed(&self, store: &mut ShardStoreImpl) -> Option<Vec<Changed>> {
+    /// The other shard, one of `targets`, has so much of this one (`its`). The answer is what has changed in this shard since
+    /// then, or a bit more: since the other one has said for the last time how much it has. `None`: that was more, or there
+    /// were too many names to remember them. This shard is `own`, and has this `store`.
+    fn changed_since(
+        &self,
+        store: &mut ShardStoreImpl,
+        own: Own,
+        targets: u32,
+        its: &Past,
+    ) -> Option<Vec<Changed>> {
+        let Hello {
+            preamble, wants, ..
+        } = &self.hello;
+        let since = self.since.get()?;
+        let is_it = preamble.targets == targets && *wants == Wants::Everything;
+        if !is_it || !own.at(since).is_within(its) {
+            return None;
+        }
         let News {
             emptied,
             table,
@@ -302,6 +333,13 @@ pub(super) fn end_all(now: Monotonic) -> bool {
                 session.alone_since.set(Some(now));
             }
         }
+    });
+    has_copies()
+}
+
+/// Whether this shard knows of anybody who has, or wants, a copy of all of it.
+pub(super) fn has_copies() -> bool {
+    SESSIONS.with_borrow(|sessions| {
         let mut sessions = sessions.iter();
         sessions.any(|session| session.hello.wants == Wants::Everything)
     })
@@ -321,24 +359,14 @@ pub(super) fn changed_since(
     (source, sources): (u32, u32),
     its: &Past,
 ) -> Option<Vec<Changed>> {
-    let run = shard.replication.run();
     let is_it = |session: &&Rc<Session>| {
-        let Hello {
-            preamble,
-            node,
-            wants,
-            ..
-        } = &session.hello;
-        let done = session.done.get();
-        let has = done.map(|(position, _)| Past::new(run, vec![(shard.index, position)]));
-        (preamble.target, preamble.targets) == (source, sources)
-            && *wants == Wants::Everything
-            && shard.map.is_replica_of(node)
-            && has.is_some_and(|has| has.is_within(its))
+        let Hello { preamble, node, .. } = &session.hello;
+        preamble.target == source && shard.map.is_replica_of(node)
     };
+    let own = shard.own();
     SESSIONS.with_borrow(|sessions| {
         let mut sessions = sessions.iter().filter(is_it);
-        sessions.find_map(|session| session.changed(store))
+        sessions.find_map(|session| session.changed_since(store, own, sources, its))
     })
 }
 
@@ -413,8 +441,12 @@ impl Source {
         let run = self.replication.run();
         let leaving = self.map.departures_to(&hello.node);
         let wanted = || wanted_by(&hello, pairing);
+        let own = Own {
+            run,
+            index: self.index,
+        };
         let (session, sends, mut stopped) =
-            Session::take_up(&self.ctx, run, &hello, &leaving, wanted);
+            Session::take_up(&self.ctx, own, &hello, &leaving, wanted);
         let progress = Progress::of(&self.replication, &hello, pairing, self.index);
         match session.done.get().filter(|_| sends == Sends::Rest) {
             Some((position, at)) => progress.complete(position, at),
@@ -1645,6 +1677,18 @@ pub(super) mod tests {
             assert_eq!(target.agree().await, Ok(Sends::Difference(past(9, 8))));
             assert_eq!(target.unit().await, ["0 a", "0 c is gone"]);
 
+            // As long as it has not confirmed anything, nobody knows what it has of the new primary.
+            let mut target = Target::new(&ctx, 0, 1);
+            target.hello.past = Some(past(9, 6));
+            assert_eq!(target.agree().await, Ok(Sends::Difference(past(9, 8))));
+            let own = Own {
+                run: ctx.replication.clone().unwrap().run(),
+                index: 0,
+            };
+            target.hello.session = None;
+            target.hello.past = Some(own.now(&this_shards_store(&ctx).borrow()));
+            assert_eq!(target.agree().await, Ok(Sends::Everything));
+
             // Slots that move always come as a whole.
             let map = ctx.cluster.clone().unwrap();
             map.give_slots(&[0], REPLICA).unwrap();
@@ -1654,6 +1698,93 @@ pub(super) mod tests {
             target.hello.past = Some(past(9, 6));
             assert_eq!(target.agree().await, Ok(Sends::Everything));
             assert_eq!(target.unit().await, ["0 a"]);
+        });
+    }
+
+    /// It has loaded what it had saved, and says how much that is. It knows nothing of the session.
+    #[test]
+    fn whoever_was_started_again_gets_what_is_new_since_its_last_word() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let shard = shard_of(ctx.clone());
+            let run = shard.replication.run();
+            let changes = || {
+                this_shards_store(&ctx)
+                    .borrow()
+                    .changes()
+                    .load(Ordering::Relaxed)
+            };
+            // One of so many shards had got something, and had confirmed that. Then came more, but nobody has heard of it.
+            let has_ended = async |targets, position: fn(u64) -> u64| {
+                for command in ["SET a 1", "SET b 1", "SET c 1"] {
+                    send(&ctx, command);
+                }
+                let mut target = Target::new(&ctx, 0, 1);
+                assert_eq!(target.connect().await, Ok(false));
+                target.unit().await;
+                let confirmed = changes();
+                let is_known = |session: &Rc<Session>| {
+                    session
+                        .done
+                        .get()
+                        .is_some_and(|(position, _)| position == confirmed)
+                };
+                until(|| SESSIONS.with_borrow(|sessions| sessions.iter().any(is_known))).await;
+                send(&ctx, "SET a 2");
+                while !target.take_next().await {}
+                send(&ctx, "DEL b");
+                let past = past(run, position(confirmed));
+                target.hello.preamble.targets = targets;
+                (target.hello.session, target.hello.past) = (None, Some(past));
+                target
+            };
+            let goes_on = || Ok(Sends::Difference(past(run, changes())));
+            for position in [|its| its, |its| its + 1] {
+                let mut target = has_ended(1, position).await;
+                assert_eq!(target.agree().await, goes_on());
+                assert_eq!(target.unit().await, ["0 a", "0 b is gone"]);
+                assert_eq!(target.differences(), [""; 0]);
+                send(&ctx, "SET d 1");
+                assert_eq!(target.changes().await, ["0 d"]);
+            }
+            // It has said before that it had more.
+            let mut target = has_ended(1, |its| its - 1).await;
+            assert_eq!(target.agree().await, Ok(Sends::Everything));
+            // It ends once more before it has got anything.
+            for has_less in [false, true] {
+                let mut target = has_ended(1, |its| its).await;
+                let its = target.hello.past.clone();
+                assert_eq!(target.agree().await, goes_on());
+                send(&ctx, "DEL c");
+                target.hello.session = None;
+                if has_less {
+                    // `c` was the last one that it had confirmed, and since then there were three changes.
+                    target.hello.past = Some(past(run, changes() - 4));
+                    assert_eq!(target.agree().await, Ok(Sends::Everything));
+                    continue;
+                }
+                target.hello.past = its;
+                assert_eq!(target.agree().await, goes_on());
+                let news = target.unit().await;
+                assert_eq!(news, ["0 a", "0 b is gone", "0 c is gone"]);
+                assert_eq!(target.differences(), [""; 0]);
+            }
+            // There are more shards over there now.
+            let mut target = has_ended(3, |its| its).await;
+            assert_eq!(target.agree().await, Ok(Sends::Everything));
+            // That was before this node was started again.
+            let mut target = has_ended(1, |its| its).await;
+            target.hello.past = Some(past(run + 1, changes()));
+            assert_eq!(target.agree().await, Ok(Sends::Everything));
+            // These are too many to remember their names.
+            let mut target = has_ended(1, |its| its).await;
+            for n in 0..15_000 {
+                write(&shard, &format!("{n:0100}"));
+            }
+            assert_eq!(target.agree().await, Ok(Sends::Everything));
+            // Nobody knows whether this one had anything at all.
+            let mut target = Target::new(&ctx, 0, 1);
+            target.hello.past = Some(past(run, changes()));
+            assert_eq!(target.agree().await, Ok(Sends::Everything));
         });
     }
 
