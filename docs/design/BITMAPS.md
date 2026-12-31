@@ -25,8 +25,9 @@ this spec REFERENCES that decision rather than restating it.
 
 A bitmap is just a string value. SETBIT on a missing key creates a string;
 GETBIT/BITCOUNT on a string read it as bits; TYPE returns string and OBJECT
-ENCODING reports a string encoding (raw or int per #40/#112), never a bespoke
-bitmap encoding [redis-bitmap-is-string-type]. There is no separate bitmap object
+ENCODING reports a string encoding, never a bespoke bitmap encoding
+[redis-bitmap-is-string-type]: whatever SETBIT, BITFIELD or BITOP have written is
+`raw`, however short it is (#40/#112). There is no separate bitmap object
 in the kvobj (#111); the bit commands are a view over the existing string bytes.
 
 ### SETBIT / GETBIT addressing and zero-fill growth
@@ -39,9 +40,11 @@ in the kvobj (#111); the bit commands are a view over the existing string bytes.
   bytes and all previously unset bits read as 0
   [redis-setbit-zerofill-growth-bigendian]. GETBIT past the end returns 0 without
   growing.
-- A grow may move the value out of the inline SSO slot (#112) into an out-of-line
-  raw buffer; the kvobj pointer is updated in place under single-owner ownership
-  (OBJECT_LAYOUT in-place resize, #111). SETBIT is an RMW verb (#34).
+- SETBIT is an RMW verb (#34) and writes to the stored bytes, so one bit costs the
+  same in a string of 512 MB as in a short one. A string that has to grow for it is
+  made longer where it is, or moved if the allocator has no room there
+  (OBJECT_LAYOUT.md, "In-place resize"). If the bit is what it should be, and the
+  string is long enough, nothing has changed, and nobody hears of a write.
 
 ### BITCOUNT / BITPOS with BYTE|BIT ranges
 
@@ -91,8 +94,8 @@ in the kvobj (#111); the bit commands are a view over the existing string bytes.
   (above). BITFIELD is an RMW verb (#34) and runs as one atomic command over the
   value.
 - What only reads (BITCOUNT, BITPOS, GETBIT, a BITFIELD with nothing but GETs, the
-  sources of a BITOP) looks at the stored bytes. The first SET or INCRBY of a
-  BITFIELD makes a copy, and that becomes the value if anything in it has changed.
+  sources of a BITOP) looks at the stored bytes. A SET or INCRBY writes to them, as
+  SETBIT does.
 
 ### Size ceiling
 
@@ -113,8 +116,6 @@ in the kvobj (#111); the bit commands are a view over the existing string bytes.
 
 ## Open questions
 
-- Whether SETBIT and BITFIELD should change the stored bytes in place instead of
-  a copy of them (see "Compression interaction"), measured on the harness (#8).
 - Whether a BITOP should also get its sources in blocks if they are on several
   shards. Those send them as a whole at the moment (COORDINATOR.md).
 

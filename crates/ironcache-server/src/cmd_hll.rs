@@ -6,10 +6,9 @@
 //!
 //! A HyperLogLog in Redis is NOT a distinct data type: it is an opaque STRING value
 //! whose bytes are the dense (or sparse) HLL object. So TYPE returns `string`, OBJECT
-//! ENCODING reports a string encoding, and these handlers operate on
-//! [`DataType::String`] only and need NO new `ValueRepr`. A fresh HLL round-trips through
-//! GET/STRLEN/TYPE like any other string value; the storage waist
-//! (`ironcache-storage::Store`) is untouched.
+//! ENCODING reports `raw`, and these handlers operate on [`DataType::String`] only and need
+//! NO new `ValueRepr`. A fresh HLL round-trips through GET/STRLEN/TYPE like any other string
+//! value; the storage waist (`ironcache-storage::Store`) knows nothing of it.
 //!
 //! ## Dense AND sparse, Redis-interoperable bytes
 //!
@@ -283,7 +282,7 @@ fn reg_block_mut(obj: &mut [u8]) -> &mut [u8] {
 
 /// Add one element to the dense object: compute `(index, count)` and bump the register
 /// to `max(old, count)`. Returns whether the register actually changed (so PFADD can
-/// decide whether to write back).
+/// say whether it has changed anything).
 fn dense_add(obj: &mut [u8], element: &[u8]) -> bool {
     let (index, count) = hll_pat_len(element);
     let p = reg_block_mut(obj);
@@ -708,95 +707,69 @@ fn regs_reghisto(regs: &[u8; HLL_REGISTERS]) -> [i32; 64] {
 // ---------------------------------------------------------------------------
 
 /// `PFADD key [element ...]` -> Integer 1 if the HLL was created OR any register
-/// changed, 0 otherwise. A missing key is created as a fresh dense HLL (even with no
-/// elements). A no-op (existing HLL, nothing changed) writes NOTHING (so a watched key
-/// stays clean and no dirty fires). WRONGTYPE on a non-string; the
-/// [`ErrorReply::hll_invalid_value`] error on a string that is not a valid dense HLL.
-/// `denyoom` (it can allocate a 12304-byte value).
+/// changed, 0 otherwise. A missing key is created as a fresh HLL (even with no
+/// elements): SPARSE when it fits (the memory win), else DENSE. A no-op (existing HLL,
+/// nothing changed) writes NOTHING (so a watched key stays clean and no dirty fires).
+/// WRONGTYPE on a non-string; the [`ErrorReply::hll_invalid_value`] error on a string that
+/// is not a valid HLL. `denyoom` (it can allocate a 12304-byte value).
 pub fn cmd_pfadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("pfadd"));
     }
-    let elements: Vec<Bytes> = req.args[2..].to_vec();
-    store.rmw(db, &req.args[1], now, move |entry| match entry {
-        RmwEntry::Vacant => {
-            // Create a fresh HLL from the elements: SPARSE when it fits (the memory win),
-            // else DENSE. The key was created, so PFADD returns 1 even when no register
-            // changed (and even with no elements -> an empty 18-byte sparse HLL).
-            let mut map = BTreeMap::new();
-            apply_sparse_adds(&mut map, &elements);
-            let nonzero: Vec<(u16, u8)> = map.into_iter().collect();
-            let obj = hll_from_nonzero(&nonzero);
-            record(EventClass::String, "pfadd", &req.args[1], db);
-            RmwStep {
-                action: RmwAction::Insert(NewValueOwned::Bytes(Bytes::from(obj))),
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(1),
+    let (key, elements) = (&req.args[1], &req.args[2..]);
+    store.rmw_mut(db, key, now, |entry| {
+        let action = match entry {
+            RmwEntry::Vacant => {
+                let mut map = BTreeMap::new();
+                apply_sparse_adds(&mut map, elements);
+                Some(RmwAction::Insert(raw_hll(map)))
             }
-        }
-        RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
-            keep_err(ErrorReply::wrong_type())
-        }
-        RmwEntry::Occupied(o) => {
-            let bytes = o.as_bytes();
-            if !is_valid_hll(bytes) {
-                return keep_err(ErrorReply::hll_invalid_value());
-            }
-            if is_sparse_encoded(bytes) {
-                // SPARSE: decode the nonzero registers, apply the adds, and rebuild the
-                // smallest valid object -- re-encoded sparse, or promoted to dense if a
-                // value now exceeds 32 or the stream would exceed hll-sparse-max-bytes.
-                let mut map: BTreeMap<u16, u8> = sparse_decode_nonzero(bytes).into_iter().collect();
-                if !apply_sparse_adds(&mut map, &elements) {
-                    // Nothing rose: NO write (Keep), so a watched key stays clean. Return 0.
-                    return RmwStep {
-                        action: RmwAction::Keep,
-                        expire: ExpireWrite::Unchanged,
-                        reply: Value::Integer(0),
-                    };
+            RmwEntry::OccupiedMut(mut entry) => {
+                let Some(string) = entry.as_string_mut() else {
+                    return keep_err(ErrorReply::wrong_type());
+                };
+                if !is_valid_hll(string.bytes()) {
+                    return keep_err(ErrorReply::hll_invalid_value());
                 }
-                let nonzero: Vec<(u16, u8)> = map.into_iter().collect();
-                let obj = hll_from_nonzero(&nonzero);
-                record(EventClass::String, "pfadd", &req.args[1], db);
-                RmwStep {
-                    action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(obj))),
-                    expire: ExpireWrite::Unchanged,
-                    reply: Value::Integer(1),
-                }
-            } else {
-                // DENSE: bump the target registers in place.
-                let mut obj = bytes.to_vec();
-                let mut changed = false;
-                for e in &elements {
-                    if dense_add(&mut obj, e) {
-                        changed = true;
-                    }
-                }
-                if changed {
-                    // A register moved: the cache is already invalid in `obj` (it was a
-                    // valid dense object whose cache we never populate). Re-assert invalid
-                    // defensively, then write back.
-                    mark_cache_invalid(&mut obj);
-                    record(EventClass::String, "pfadd", &req.args[1], db);
-                    RmwStep {
-                        action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(obj))),
-                        expire: ExpireWrite::Unchanged,
-                        reply: Value::Integer(1),
-                    }
+                let object = string.bytes_mut();
+                if is_sparse_encoded(object) {
+                    // SPARSE: decode the nonzero registers, apply the adds, and rebuild the
+                    // smallest valid object -- re-encoded sparse, or promoted to dense if a
+                    // value now exceeds 32 or the stream would exceed hll-sparse-max-bytes.
+                    let nonzero = sparse_decode_nonzero(object);
+                    let mut map: BTreeMap<u16, u8> = nonzero.into_iter().collect();
+                    let rose = apply_sparse_adds(&mut map, elements);
+                    rose.then(|| RmwAction::Replace(raw_hll(map)))
                 } else {
-                    // No register changed: NO write (Keep + Unchanged), so a watched key is
-                    // not falsely invalidated and no dirty fires. Return 0.
-                    RmwStep {
-                        action: RmwAction::Keep,
-                        expire: ExpireWrite::Unchanged,
-                        reply: Value::Integer(0),
+                    // DENSE: bump the target registers where they are.
+                    let mut rose = false;
+                    for element in elements {
+                        rose |= dense_add(object, element);
                     }
+                    rose.then(|| {
+                        mark_cache_invalid(object);
+                        RmwAction::Mutated
+                    })
                 }
             }
+            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+        };
+        let has_changed = action.is_some();
+        if has_changed {
+            record(EventClass::String, "pfadd", key, db);
         }
-        // Unreachable: PFADD uses the read-only `rmw`, never `rmw_mut`.
-        RmwEntry::OccupiedMut(_) => unreachable!("cmd_pfadd uses rmw, not rmw_mut"),
+        RmwStep {
+            action: action.unwrap_or(RmwAction::Keep),
+            expire: ExpireWrite::Unchanged,
+            reply: Value::Integer(i64::from(has_changed)),
+        }
     })
+}
+
+/// The HLL with these registers, as a new value. It is `raw` in Redis, however short it is.
+fn raw_hll(nonzero: BTreeMap<u16, u8>) -> NewValueOwned {
+    let nonzero: Vec<(u16, u8)> = nonzero.into_iter().collect();
+    NewValueOwned::Raw(Bytes::from(hll_from_nonzero(&nonzero)))
 }
 
 /// `PFCOUNT key [key ...]` -> the (approximate) cardinality as a RESP Integer.
@@ -936,7 +909,7 @@ pub fn store_merged<S: Store>(
         // In Redis it has this name too: it is as if the elements of the sources were added.
         record(EventClass::String, "pfadd", dest, db);
         RmwStep {
-            action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(merged))),
+            action: RmwAction::Replace(NewValueOwned::Raw(Bytes::from(merged))),
             expire: ExpireWrite::Unchanged,
             reply: Value::ok(),
         }
@@ -1054,7 +1027,7 @@ fn pfdebug_todense<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]
             // Sparse -> dense: decode the logical registers and pack them into a dense object.
             let dense = dense_from_nonzero(&sparse_decode_nonzero(bytes));
             RmwStep {
-                action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(dense))),
+                action: RmwAction::Replace(NewValueOwned::Raw(Bytes::from(dense))),
                 expire: ExpireWrite::Unchanged,
                 reply: Value::Integer(1),
             }
@@ -1080,7 +1053,7 @@ fn keep_err(e: ErrorReply) -> RmwStep<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ironcache_storage::{CountingAccounting, Store};
+    use ironcache_storage::{CountingAccounting, Encoding, NewValue, Store};
     use ironcache_store::ShardStore;
 
     type TestStore = ShardStore<ironcache_eviction::Policy, CountingAccounting>;
@@ -1117,6 +1090,24 @@ mod tests {
 
     fn get_bytes(store: &mut TestStore, key: &[u8]) -> Option<Vec<u8>> {
         store.read(0, key, NOW).map(|v| v.as_bytes().to_vec())
+    }
+
+    /// An HLL that came as a whole (`SET` with what `GET` has shown) is `embstr` if it is short. In Redis, a
+    /// `PFADD` makes it `raw`, also if it adds nothing.
+    #[test]
+    fn pfadd_makes_it_raw() {
+        let mut store = test_store();
+        let add = |store: &mut TestStore, key| {
+            int(&cmd_pfadd(store, 0, NOW, &req(&[b"PFADD", key, b"x"])))
+        };
+        assert_eq!(add(&mut store, b"a"), 1);
+        let hll = get_bytes(&mut store, b"a").unwrap();
+        store.upsert(0, b"b", NewValue::Bytes(&hll), ExpireWrite::Clear, NOW);
+        let encoding = |store: &mut TestStore| store.read(0, b"b", NOW).unwrap().encoding();
+        assert_eq!(encoding(&mut store), Encoding::EmbStr);
+        assert_eq!(add(&mut store, b"b"), 0);
+        assert_eq!(encoding(&mut store), Encoding::Raw);
+        assert_eq!(get_bytes(&mut store, b"b").unwrap(), hll);
     }
 
     // ---- Register bit-packing round trip (incl. the boundary register). ----

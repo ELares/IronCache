@@ -1,30 +1,26 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Bitmap command handlers over the STRING type (BITMAPS.md, COMMANDS.md bitmap
-//! semantics, ENCODINGS.md "a bitmap is a raw string"). PR-9: SETBIT, GETBIT,
-//! BITCOUNT, BITPOS, BITOP, BITFIELD, BITFIELD_RO.
+//! semantics): SETBIT, GETBIT, BITCOUNT, BITPOS, BITOP, BITFIELD, BITFIELD_RO.
 //!
 //! ## A bitmap is the string type (no new ValueRepr)
 //!
 //! A bitmap is NOT a distinct data type in Redis: it is the string value addressed
 //! at bit granularity, so TYPE returns `string` and OBJECT ENCODING reports a string
 //! encoding (BITMAPS.md "bitmaps are the string type"). These handlers therefore
-//! operate on [`DataType::String`] only and need NO new `ValueRepr`: a SETBIT on an
-//! int- or embstr-encoded value treats its decimal/inline BYTES as the bitmap and
-//! writes the result back as a RAW string.
+//! operate on [`DataType::String`] only and need NO new `ValueRepr`: a SETBIT on a
+//! number treats its decimal digits as the bitmap.
 //!
-//! ## read vs rmw (the storage-waist mapping)
+//! ## Reading, changing, storing
 //!
 //! - Reads (GETBIT, BITCOUNT, BITPOS, BITFIELD-all-GET, BITFIELD_RO) use
 //!   [`Store::read`] (a borrow of the string bytes; absent/non-string handled per
 //!   command).
-//! - Mutations (SETBIT, BITOP-destination, BITFIELD with SET/INCRBY) use the existing
-//!   [`Store::rmw`] path: the closure reads the old string bytes, modifies a
-//!   `Vec<u8>`, and returns [`RmwAction::Replace`] with the new RAW bytes (or
-//!   [`RmwAction::Delete`] when a BITOP result is empty). This is the same
-//!   rebuild-and-Replace mechanism APPEND uses; it does NOT touch the core Store
-//!   primitive signatures nor the in-place mechanism. The O(1)-amortized in-place
-//!   SETBIT (an `as_string_mut` extension to the rmw-mut surface) is a documented
-//!   EFFICIENCY follow-up (#8), NOT this PR.
+//! - SETBIT, and a BITFIELD with SET or INCRBY, change the string where it is
+//!   ([`change_string`]). So a bit of a large bitmap costs no more than one of a small
+//!   one, unless the string has to grow for it.
+//! - BITOP stores a new string ([`store_bits`]).
+//!
+//! What they have written is `raw` from then on, as in Redis, however short it is.
 //!
 //! ## The bit-offset ceiling (no huge alloc)
 //!
@@ -37,32 +33,16 @@
 //! width extends past the ceiling is allowed (a GET reads the missing bits as 0; a
 //! SET/INCRBY grows the value a bounded few bytes past 512 MB), since the start is in
 //! range.
-//!
-//! ## ENCODING DIVERGENCE (documented, identical to APPEND)
-//!
-//! Redis always reports `raw` for a SETBIT/BITOP/BITFIELD-written bitmap regardless of
-//! its length. IronCache writes the rebuilt value back through the frozen waist's
-//! `NewValueOwned::Bytes`, which the store classifies by LENGTH (ENCODINGS.md): a
-//! result `<= EMBSTR_THRESHOLD` (44) bytes is therefore `embstr`, and only a result
-//! over the threshold is `raw`. This is the SAME divergence `APPEND` documents and
-//! accepts: forcing an always-`raw` result would require a new write-value variant on
-//! the storage waist (a waist change, explicitly forbidden for this PR). The
-//! length-classified encoding is behaviorally identical for every observable bit
-//! operation (TYPE is always `string`; GETBIT/BITCOUNT/GET/STRLEN read the same bytes);
-//! the in-place SETBIT efficiency path (#8) that would also fix this is the documented
-//! follow-up. The logical type is ALWAYS `DataType::String` (a bitmap is the string
-//! type), so the divergence is purely the embstr-vs-raw internal-representation name.
 
 use crate::bits::{self, Operation};
 use crate::cmd_keyspace::remove_key;
-use crate::cmd_util::{ascii_upper, clamp_range, is_backwards};
+use crate::cmd_util::{ascii_upper, change_string, clamp_range, is_backwards};
 use bytes::Bytes;
 use ironcache_config::notify::{EventClass, record};
 use ironcache_protocol::{ErrorReply, Request, Value, parse_i64};
 use ironcache_storage::{
-    DataType, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, UnixMillis,
+    DataType, ExpireWrite, NewValueOwned, RmwAction, RmwStep, Store, StringValue, UnixMillis,
 };
-use std::borrow::Cow;
 
 // ---------------------------------------------------------------------------
 // The bit-offset ceiling (Redis proto-max-bit-offset, BITMAPS.md size ceiling).
@@ -109,26 +89,27 @@ fn get_bit(data: &[u8], offset: u64) -> u8 {
     (b >> shift) & 1
 }
 
-/// Set the bit at absolute `offset` in `data` to `value` (0 or 1), zero-extending
-/// `data` to fit the offset if needed (SETBIT zero-fill growth). Returns the OLD bit
-/// value. The caller guarantees the offset is within [`PROTO_MAX_BIT_OFFSET`] (the
-/// command handler checked the ceiling first, so this never grows unboundedly).
-fn set_bit(data: &mut Vec<u8>, offset: u64, value: u8) -> u8 {
-    let byte = (offset >> 3) as usize;
-    if byte >= data.len() {
-        // Zero-extend so the value length becomes (offset >> 3) + 1 bytes; the gap
-        // reads as 0 (SETBIT zero-fill growth).
-        data.resize(byte + 1, 0);
-    }
+/// Set the bit at absolute `offset` in `data` to `value` (0 or 1) and return the OLD bit
+/// value. `data` has to be long enough.
+fn put_bit(data: &mut [u8], offset: u64, value: u8) -> u8 {
     let shift = 7 - (offset & 7) as u32;
     let mask = 1u8 << shift;
-    let old = (data[byte] >> shift) & 1;
+    let byte = &mut data[(offset >> 3) as usize];
+    let old = (*byte >> shift) & 1;
     if value == 0 {
-        data[byte] &= !mask;
+        *byte &= !mask;
     } else {
-        data[byte] |= mask;
+        *byte |= mask;
     }
     old
+}
+
+/// The same for a string, which gets longer if it has to. The gap reads as 0 (SETBIT
+/// zero-fill growth). The caller guarantees the offset is within [`PROTO_MAX_BIT_OFFSET`]
+/// (the command handler checked the ceiling first, so this never grows unboundedly).
+fn set_bit(string: &mut dyn StringValue, offset: u64, value: u8) -> u8 {
+    string.grow((offset >> 3) as usize + 1);
+    put_bit(string.bytes_mut(), offset, value)
 }
 
 // ---------------------------------------------------------------------------
@@ -136,12 +117,11 @@ fn set_bit(data: &mut Vec<u8>, offset: u64, value: u8) -> u8 {
 // ---------------------------------------------------------------------------
 
 /// `SETBIT key offset value` -> the OLD bit value (0/1). Creates/zero-extends the
-/// string to fit `offset`; the result is a string value classified by length (raw over
-/// the embstr threshold; see the ENCODING DIVERGENCE note in the module docs). `offset`
-/// must be in `[0, PROTO_MAX_BIT_OFFSET]` ("bit offset is not an integer or out of
-/// range" otherwise); `value` must be 0 or 1 ("bit is not an integer or out of range"
-/// otherwise). WRONGTYPE on a non-string key. Mutation via the rmw rebuild-Replace
-/// path. `denyoom` (it grows memory).
+/// string to fit `offset`, which must be in `[0, PROTO_MAX_BIT_OFFSET]` ("bit offset is not
+/// an integer or out of range" otherwise); `value` must be 0 or 1 ("bit is not an integer
+/// or out of range" otherwise). WRONGTYPE on a non-string key. `denyoom` (it grows memory).
+///
+/// If the bit is what it should be, and the string need not grow for it, nothing changes.
 pub fn cmd_setbit<S: Store>(
     store: &mut S,
     db: u32,
@@ -162,38 +142,11 @@ pub fn cmd_setbit<S: Store>(
         b"1" => 1,
         _ => return Value::error(ErrorReply::bit_not_integer_or_range()),
     };
-    store.rmw(db, &req.args[1], now, move |entry| {
-        let current: &[u8] = match &entry {
-            // Create-on-write: a missing key starts as an empty string.
-            RmwEntry::Vacant => b"",
-            RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
-                return keep_err(ErrorReply::wrong_type());
-            }
-            RmwEntry::Occupied(o) => o.as_bytes(),
-            // Unreachable: SETBIT uses the read-only `rmw`, never `rmw_mut`.
-            RmwEntry::OccupiedMut(_) => unreachable!("cmd_setbit uses rmw, not rmw_mut"),
-        };
-        let old = get_bit(current, offset);
-        let reply = Value::Integer(i64::from(old));
-        if old == value && (offset >> 3) < current.len() as u64 {
-            // The bit is what it should be, and the string need not grow for it: nothing changes.
-            return RmwStep {
-                action: RmwAction::Keep,
-                expire: ExpireWrite::Unchanged,
-                reply,
-            };
-        }
-        let mut buf = current.to_vec();
-        set_bit(&mut buf, offset, value);
-        record(EventClass::String, "setbit", &req.args[1], db);
-        RmwStep {
-            // The result is a string value (length-classified embstr/raw; the module
-            // docs note the divergence from Redis's always-raw). SETBIT does NOT
-            // touch the TTL (Redis preserves the existing expire).
-            action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(buf))),
-            expire: ExpireWrite::Unchanged,
-            reply,
-        }
+    change_string(store, db, now, &req.args[1], "setbit", |string| {
+        let length = string.bytes().len();
+        let old = set_bit(string, offset, value);
+        let has_changed = old != value || string.bytes().len() != length;
+        Ok((Value::Integer(i64::from(old)), has_changed))
     })
 }
 
@@ -462,7 +415,7 @@ pub fn store_bits<S: Store>(
             RmwStep {
                 // Overwrite dest with the RAW result (a bitmap is a raw string). The dest
                 // of a BITOP has no TTL (Redis clears the dest TTL on a STORE-like write).
-                action: RmwAction::Replace(NewValueOwned::Bytes(bytes)),
+                action: RmwAction::Replace(NewValueOwned::Raw(bytes)),
                 expire: ExpireWrite::Clear,
                 reply: (),
             }
@@ -548,32 +501,29 @@ enum Overflow {
     Fail,
 }
 
-/// One parsed BITFIELD sub-operation.
-#[derive(Debug, Clone)]
-enum BitfieldOp {
-    /// GET type offset.
-    Get { ty: FieldType, offset: u64 },
-    /// SET type offset value (with the OVERFLOW mode active at this op).
-    Set {
-        ty: FieldType,
-        offset: u64,
-        value: i128,
-        overflow: Overflow,
-    },
-    /// INCRBY type offset increment (with the OVERFLOW mode active at this op).
-    Incrby {
-        ty: FieldType,
-        offset: u64,
-        incr: i128,
-        overflow: Overflow,
-    },
+/// One parsed BITFIELD sub-operation: it looks at a field, and may write to it.
+#[derive(Debug, Clone, Copy)]
+struct BitfieldOp {
+    ty: FieldType,
+    offset: u64,
+    /// `None` for a GET.
+    write: Option<FieldWrite>,
+}
+
+/// What a SET or an INCRBY writes to its field.
+#[derive(Debug, Clone, Copy)]
+struct FieldWrite {
+    /// The new value, or what to add to the old one.
+    value: i128,
+    is_increment: bool,
+    /// The OVERFLOW mode active at this op.
+    overflow: Overflow,
 }
 
 /// `BITFIELD key [GET type offset] [SET type offset value] [INCRBY type offset value]
 /// [OVERFLOW WRAP|SAT|FAIL]...` -> an array (one element per GET/SET/INCRBY). SET
-/// returns the OLD value; INCRBY the new value (or nil under OVERFLOW FAIL). Mutations
-/// use the rmw rebuild-Replace path. `denyoom` when it has any write op. WRONGTYPE on a
-/// non-string.
+/// returns the OLD value; INCRBY the new value (or nil under OVERFLOW FAIL). `denyoom`
+/// when it has any write op. WRONGTYPE on a non-string.
 pub fn cmd_bitfield<S: Store>(
     store: &mut S,
     db: u32,
@@ -598,8 +548,7 @@ pub fn cmd_bitfield_ro<S: Store>(
 
 /// Shared body for BITFIELD / BITFIELD_RO. `read_only` rejects SET/INCRBY with the
 /// Redis BITFIELD_RO error. Parses ALL sub-ops first (so a parse error reports before
-/// any mutation), then runs them as ONE atomic command over the value: reads go through
-/// `read` when there is no write op; otherwise one `rmw` observes-modifies-Replaces.
+/// any mutation), then runs them as ONE atomic command over the value.
 fn bitfield_generic<S: Store>(
     store: &mut S,
     db: u32,
@@ -618,49 +567,23 @@ fn bitfield_generic<S: Store>(
         Err(e) => return Value::error(e),
     };
 
-    // Whether any op writes (drives read vs rmw). BITFIELD_RO never writes.
-    let has_write = ops
-        .iter()
-        .any(|op| matches!(op, BitfieldOp::Set { .. } | BitfieldOp::Incrby { .. }));
-
-    if !has_write {
+    if ops.iter().all(|op| op.write.is_none()) {
         // All-GET (or BITFIELD_RO): a borrow of the string bytes is enough.
         let data = match store.read(db, &req.args[1], now) {
             Some(v) if v.data_type() == DataType::String => v.as_bytes(),
             Some(_) => return Value::error(ErrorReply::wrong_type()),
             None => b"",
         };
-        let (results, _) = run_bitfield_ops(&mut Cow::Borrowed(data), &ops);
-        return Value::Array(Some(results));
+        let fields = ops.iter().map(|op| get_field(data, op.offset, op.ty));
+        let replies = fields.map(|field| Value::Integer(field as i64)).collect();
+        return Value::Array(Some(replies));
     }
 
-    // Has at least one write: one atomic rmw observes the old bytes, runs every op on
-    // the working buffer, and writes the result back as a RAW string.
-    store.rmw(db, &req.args[1], now, move |entry| {
-        let mut buf = match &entry {
-            RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
-                return keep_err(ErrorReply::wrong_type());
-            }
-            RmwEntry::Occupied(o) => Cow::Borrowed(o.as_bytes()),
-            RmwEntry::Vacant => Cow::default(),
-            // Unreachable: BITFIELD uses the read-only `rmw`, never `rmw_mut`.
-            RmwEntry::OccupiedMut(_) => unreachable!("cmd_bitfield uses rmw, not rmw_mut"),
-        };
-        let (results, changed) = run_bitfield_ops(&mut buf, &ops);
-        // Without a change (all writes failed with an overflow, or wrote what was there), there is
-        // nothing to store. A missing key stays missing then.
-        let action = if changed {
-            record(EventClass::String, "setbit", &req.args[1], db);
-            RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(buf.into_owned())))
-        } else {
-            RmwAction::Keep
-        };
-        RmwStep {
-            action,
-            // BITFIELD does NOT touch the TTL (Redis preserves the existing expire).
-            expire: ExpireWrite::Unchanged,
-            reply: Value::Array(Some(results)),
-        }
+    // Without a change (all writes failed with an overflow, or wrote what was there), there is
+    // nothing to store. A missing key stays missing then.
+    change_string(store, db, now, &req.args[1], "setbit", |string| {
+        let (replies, has_changed) = run_bitfield_ops(string, &ops);
+        Ok((Value::Array(Some(replies)), has_changed))
     })
 }
 
@@ -678,10 +601,8 @@ fn parse_bitfield_ops(
     read_only: bool,
     ceiling: u64,
 ) -> Result<Vec<BitfieldOp>, ErrorReply> {
-    let mut ops = Vec::new();
+    let mut ops: Vec<BitfieldOp> = Vec::new();
     let mut overflow = Overflow::Wrap;
-    // Whether any SET/INCRBY (write) op appeared; gates the post-loop BITFIELD_RO error.
-    let mut saw_write = false;
     let mut i = 0;
     while i < args.len() {
         let kw = ascii_upper(&args[i]);
@@ -693,42 +614,30 @@ fn parse_bitfield_ops(
                 let ty =
                     FieldType::parse(&args[i + 1]).ok_or_else(ErrorReply::invalid_bitfield_type)?;
                 let offset = parse_field_offset(&args[i + 2], ty, ceiling)?;
-                ops.push(BitfieldOp::Get { ty, offset });
+                ops.push(BitfieldOp {
+                    ty,
+                    offset,
+                    write: None,
+                });
                 i += 3;
             }
-            b"SET" => {
-                saw_write = true;
+            word @ (b"SET" | b"INCRBY") => {
                 if i + 3 >= args.len() {
                     return Err(ErrorReply::syntax_error());
                 }
                 let ty =
                     FieldType::parse(&args[i + 1]).ok_or_else(ErrorReply::invalid_bitfield_type)?;
                 let offset = parse_field_offset(&args[i + 2], ty, ceiling)?;
-                let value =
-                    i128::from(parse_i64(&args[i + 3]).ok_or_else(ErrorReply::not_an_integer)?);
-                ops.push(BitfieldOp::Set {
+                let value = parse_i64(&args[i + 3]).ok_or_else(ErrorReply::not_an_integer)?;
+                let write = FieldWrite {
+                    value: i128::from(value),
+                    is_increment: word == b"INCRBY",
+                    overflow,
+                };
+                ops.push(BitfieldOp {
                     ty,
                     offset,
-                    value,
-                    overflow,
-                });
-                i += 4;
-            }
-            b"INCRBY" => {
-                saw_write = true;
-                if i + 3 >= args.len() {
-                    return Err(ErrorReply::syntax_error());
-                }
-                let ty =
-                    FieldType::parse(&args[i + 1]).ok_or_else(ErrorReply::invalid_bitfield_type)?;
-                let offset = parse_field_offset(&args[i + 2], ty, ceiling)?;
-                let incr =
-                    i128::from(parse_i64(&args[i + 3]).ok_or_else(ErrorReply::not_an_integer)?);
-                ops.push(BitfieldOp::Incrby {
-                    ty,
-                    offset,
-                    incr,
-                    overflow,
+                    write: Some(write),
                 });
                 i += 4;
             }
@@ -752,7 +661,7 @@ fn parse_bitfield_ops(
     // Redis precedence: only AFTER the full parse loop, a read-only command with any
     // write op present is the BITFIELD_RO error (a bad type under a RO write op already
     // returned the type error above).
-    if read_only && saw_write {
+    if read_only && ops.iter().any(|op| op.write.is_some()) {
         return Err(ErrorReply::bitfield_ro_no_writes());
     }
     Ok(ops)
@@ -792,62 +701,33 @@ fn parse_field_offset(arg: &[u8], ty: FieldType, ceiling: u64) -> Result<u64, Er
     Ok(bits)
 }
 
-/// Run the parsed BITFIELD ops over `buf`, returning the reply array (one [`Value`] per
-/// op). The first write makes a copy, which the caller will write back. GET reads the
-/// field; SET writes the new value and returns the OLD; INCRBY applies the increment
-/// under the op's overflow mode and returns the new value (or nil under FAIL). A
-/// field beyond the current end grows + zero-fills the buffer exactly as SETBIT does.
-///
-/// With the replies comes whether any op changed something.
-fn run_bitfield_ops(buf: &mut Cow<'_, [u8]>, ops: &[BitfieldOp]) -> (Vec<Value>, bool) {
-    let length = buf.len();
-    let mut changed = false;
-    let mut out = Vec::with_capacity(ops.len());
+/// Run the parsed BITFIELD ops over `string`, returning the reply array (one [`Value`] per
+/// op), and whether any of them changed something. GET reads the field; SET writes the new
+/// value and returns the OLD; INCRBY applies the increment under the op's overflow mode and
+/// returns the new value. A write that fails (OVERFLOW FAIL) leaves the field as it is and
+/// returns nil. A field beyond the current end makes the string longer exactly as SETBIT does.
+fn run_bitfield_ops(string: &mut dyn StringValue, ops: &[BitfieldOp]) -> (Vec<Value>, bool) {
+    let length = string.bytes().len();
+    let mut has_changed = false;
+    let mut replies = Vec::with_capacity(ops.len());
     for op in ops {
-        match *op {
-            BitfieldOp::Get { ty, offset } => {
-                out.push(Value::Integer(get_field(buf, offset, ty) as i64));
-            }
-            BitfieldOp::Set {
-                ty,
-                offset,
-                value,
-                overflow,
-            } => {
-                let old = get_field(buf, offset, ty);
-                match clamp_overflow(value, ty, overflow) {
-                    Some(v) => {
-                        set_field(buf.to_mut(), offset, ty, v);
-                        changed |= v != old;
-                        out.push(Value::Integer(old as i64));
-                    }
-                    None => {
-                        // FAIL: leave the field unchanged and return nil for this op.
-                        out.push(Value::Null);
-                    }
-                }
-            }
-            BitfieldOp::Incrby {
-                ty,
-                offset,
-                incr,
-                overflow,
-            } => {
-                let cur = get_field(buf, offset, ty);
-                // The wide sum cannot overflow i128 (both terms fit i64/u63 magnitudes).
-                let sum = cur + incr;
-                match clamp_overflow(sum, ty, overflow) {
-                    Some(v) => {
-                        set_field(buf.to_mut(), offset, ty, v);
-                        changed |= v != cur;
-                        out.push(Value::Integer(v as i64));
-                    }
-                    None => out.push(Value::Null),
-                }
-            }
-        }
+        let old = get_field(string.bytes(), op.offset, op.ty);
+        let Some(write) = op.write else {
+            replies.push(Value::Integer(old as i64));
+            continue;
+        };
+        // The wide sum cannot overflow i128 (both terms fit i64/u63 magnitudes).
+        let wanted = write.value + if write.is_increment { old } else { 0 };
+        let Some(new) = clamp_overflow(wanted, op.ty, write.overflow) else {
+            replies.push(Value::Null);
+            continue;
+        };
+        set_field(string, op.offset, op.ty, new);
+        has_changed |= new != old;
+        let field = if write.is_increment { new } else { old };
+        replies.push(Value::Integer(field as i64));
     }
-    (out, changed || buf.len() != length)
+    (replies, has_changed || string.bytes().len() != length)
 }
 
 /// Apply the OVERFLOW mode to a candidate field `value` for type `ty`. Returns the
@@ -898,10 +778,12 @@ fn get_field(buf: &[u8], offset: u64, ty: FieldType) -> i128 {
     }
 }
 
-/// Write the integer field of width `ty.bits` at bit `offset` into `buf` (MSB-first),
-/// zero-extending `buf` to fit the field's highest bit (a field beyond the end grows +
+/// Write the integer field of width `ty.bits` at bit `offset` into `string` (MSB-first),
+/// zero-extending it to fit the field's highest bit (a field beyond the end grows +
 /// zero-fills exactly as SETBIT). `value` is already clamped into the type's range.
-fn set_field(buf: &mut Vec<u8>, offset: u64, ty: FieldType, value: i128) {
+fn set_field(string: &mut dyn StringValue, offset: u64, ty: FieldType, value: i128) {
+    string.grow((offset + u64::from(ty.bits)).div_ceil(8) as usize);
+    let data = string.bytes_mut();
     // Mask to the field width (two's-complement low bits).
     let mask: u128 = if ty.bits >= 128 {
         u128::MAX
@@ -912,21 +794,7 @@ fn set_field(buf: &mut Vec<u8>, offset: u64, ty: FieldType, value: i128) {
     for k in 0..ty.bits {
         // Bit k from the MSB side of the field.
         let bit = ((raw >> (ty.bits - 1 - k)) & 1) as u8;
-        set_bit(buf, offset + u64::from(k), bit);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Shared rmw abort helper.
-// ---------------------------------------------------------------------------
-
-/// A no-write rmw step that just returns an error reply (value + TTL untouched). The
-/// shared abort path for the bitmap mutators (WRONGTYPE etc.).
-fn keep_err(e: ErrorReply) -> RmwStep<Value> {
-    RmwStep {
-        action: RmwAction::Keep,
-        expire: ExpireWrite::Unchanged,
-        reply: Value::error(e),
+        put_bit(data, offset + u64::from(k), bit);
     }
 }
 
@@ -1178,11 +1046,11 @@ mod tests {
             )),
             0
         );
-        // The value is the single byte 0x01. TYPE is always string; the 1-byte result is
-        // length-classified embstr (the documented divergence from Redis's always-raw).
+        // The value is the single byte 0x01. TYPE is always string, and a bitmap is `raw`,
+        // however short it is.
         assert_eq!(get_bytes(&mut s, b"k"), Some(vec![0x01]));
         assert_eq!(s.type_of(0, b"k", NOW), Some(DataType::String));
-        assert_eq!(get_encoding(&mut s, b"k"), Some(Encoding::EmbStr));
+        assert_eq!(get_encoding(&mut s, b"k"), Some(Encoding::Raw));
         // Re-set returns the old 1.
         assert_eq!(
             int(&cmd_setbit(
@@ -1204,26 +1072,6 @@ mod tests {
             0
         );
         assert_eq!(get_bytes(&mut s, b"k").unwrap().len(), 13);
-    }
-
-    #[test]
-    fn setbit_over_embstr_threshold_is_raw() {
-        let mut s = test_store();
-        // Setting a bit in byte 50 grows the value to 51 bytes, over the 44-byte embstr
-        // threshold, so it is classified raw (matching Redis's always-raw for the
-        // not-short case). bit 400 -> byte 50, len 51.
-        assert_eq!(
-            int(&cmd_setbit(
-                &mut s,
-                0,
-                NOW,
-                &req(&[b"SETBIT", b"k", b"400", b"1"])
-            )),
-            0
-        );
-        assert_eq!(get_bytes(&mut s, b"k").unwrap().len(), 51);
-        assert_eq!(get_encoding(&mut s, b"k"), Some(Encoding::Raw));
-        assert_eq!(s.type_of(0, b"k", NOW), Some(DataType::String));
     }
 
     #[test]

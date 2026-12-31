@@ -6,20 +6,11 @@
 //! own representations (ADR-0009 behavioral equivalence): clients see Redis-vocabulary
 //! names even though the internal layout differs.
 //!
-//! ## OBJECT ENCODING: the representation-to-name map and a recorded divergence
+//! ## OBJECT ENCODING: the representation-to-name map
 //!
-//! ENCODING reports `int`/`embstr`/`raw` for strings, read off the value's current
-//! [`ironcache_storage::Encoding`] via `encoding_name()` (the collection names land
-//! with collections). There is ONE KNOWN BEHAVIORAL DIVERGENCE from Redis recorded
-//! per ADR-0009: an `APPEND` whose result stays SHORT reports `embstr` (or `int`)
-//! where Redis reports `raw`. Redis converts any APPENDed string to `raw`
-//! unconditionally (a side effect of its in-place SDS growth), whereas IronCache's
-//! APPEND rebuilds-and-reclassifies through the rmw waist (PR-2b), so a short result
-//! reclassifies back to `embstr`/`int`. Fixing it needs the deferred in-place-mutation
-//! waist extension (the `Mutate` action that would let APPEND grow a buffer without
-//! reclassifying); it is deliberately NOT fixed here. A unit test asserts the CURRENT
-//! (divergent) behavior, marked as a known divergence, so the conformance suite can
-//! track it.
+//! ENCODING reports the value's current [`ironcache_storage::Encoding`] via
+//! `encoding_name()`. A string is `int`, `embstr` or `raw` by what it holds when it is set
+//! as a whole, and `raw` once a command has changed a part of it (ENCODINGS.md), as in Redis.
 //!
 //! ## REFCOUNT / IDLETIME / FREQ synthesis
 //!
@@ -74,8 +65,7 @@ pub fn cmd_object<S: Store + Admit>(
 fn object_encoding<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]) -> Value {
     match store.read(db, key, now) {
         // The encoding name is read off the value's CURRENT representation
-        // (Encoding::encoding_name) per ADR-0009. See the module docs for the recorded
-        // APPEND-stays-short divergence (embstr/int here where Redis reports raw).
+        // (Encoding::encoding_name) per ADR-0009.
         Some(v) => Value::bulk(Bytes::from_static(encoding_name_static(v.encoding()))),
         None => Value::Null,
     }

@@ -25,9 +25,6 @@
 //! NORMALIZATION / ALLOWLIST: some differences are correct-by-design, not bugs. Each is encoded as
 //! the step's [`Cmp`] policy (see the variants) and DOCUMENTED at the call site. The classes:
 //!   * server-identity replies (INFO/CLIENT/version/run_id/pid/port) -- never compared by value.
-//!   * `OBJECT ENCODING` of strings: what a command has changed in place is `raw` in Redis, so in the
-//!     corpus we assert that the reply is a NON-ERROR bulk, not its text. For collections see
-//!     `a_collection_has_the_encoding_that_it_has_in_redis`.
 //!   * SCAN/HSCAN/... cursors -- the cursor is an opaque server-internal token; we compare the
 //!     RESP SHAPE (a 2-element array whose 2nd element is an array), not the cursor value.
 //!   * error replies -- we compare the error PREFIX/code (`WRONGTYPE`, `ERR`, ...), not the full
@@ -274,8 +271,7 @@ fn redis_available() -> bool {
 ///
 /// EMPIRICAL CALIBRATION (recorded so this allowlist is not "guessed"): a side-by-side dump of the
 /// allowlisted commands against redis 8.x was run while authoring this corpus. It showed that
-/// IronCache actually AGREES with Redis on most of the allowlisted classes -- `OBJECT ENCODING`
-/// returns the same names (`embstr`/`int`/`listpack`/`intset`) for these inputs, `HGETALL` /
+/// IronCache actually AGREES with Redis on most of the allowlisted classes -- `HGETALL` /
 /// `SMEMBERS` / `SINTER` / `SUNION` / `SDIFF` come back in the same order, `TTL` matches to the
 /// second -- so the looser policies are CONSERVATIVE, not papering over a divergence. The only
 /// classes that genuinely differ are the ones the spec lets differ: `SPOP` picks a different random
@@ -290,9 +286,6 @@ enum Cmp {
     /// Redis are each free to phrase differently, so we compare only the code. A non-error on
     /// either side is still a failure (the COMMAND must error on both).
     ErrorPrefix,
-    /// `OBJECT ENCODING`: the reply must be a NON-ERROR bulk string on BOTH, but its TEXT is not
-    /// compared, since a string that was changed in place is `raw` in Redis only.
-    EncodingName,
     /// SCAN-family reply: a 2-element array `[cursor, elements]`. The CURSOR is an opaque,
     /// server-internal token (the two servers iterate their keyspaces differently), so we compare
     /// only the SHAPE: a 2-element array whose 2nd element is itself an array. The elements
@@ -391,23 +384,6 @@ fn compare(args: &[&[u8]], iron: &Resp, redis: &Resp, cmp: Cmp, out: &mut Vec<Di
                 false
             }
         },
-        Cmp::EncodingName => {
-            // Both must be a non-error bulk string. The text is allowlisted (encoding names differ
-            // by design); a nil or an error on either side is a real failure.
-            let ok = matches!(iron, Resp::Bulk(Some(_))) && matches!(redis, Resp::Bulk(Some(_)));
-            if ok {
-                true
-            } else {
-                out.push(Divergence {
-                    cmd,
-                    iron: iron.clone(),
-                    redis: redis.clone(),
-                    note: "OBJECT ENCODING: expected a non-error bulk on both (names allowlisted)"
-                        .to_owned(),
-                });
-                false
-            }
-        }
         Cmp::ScanShape => {
             let shape_ok = |r: &Resp| {
                 matches!(r, Resp::Array(Some(items))
@@ -479,7 +455,7 @@ fn bstep(head: &[&str], tail: &[u8], cmp: Cmp) -> Step {
 // which reads as a script. A `vec![..]` literal would bury those per-step comments.
 #[allow(clippy::too_many_lines, clippy::vec_init_then_push)]
 fn corpus() -> Vec<Step> {
-    use Cmp::{EncodingName, ErrorPrefix, Exact, SameKind, ScanShape};
+    use Cmp::{ErrorPrefix, Exact, SameKind, ScanShape};
     let mut v = Vec::new();
 
     // ----- STRINGS -----
@@ -936,12 +912,13 @@ fn corpus() -> Vec<Step> {
     v.push(s(&["COPY", "g:cp", "g:cp2"], Exact)); // 1
     v.push(s(&["GET", "g:cp2"], Exact));
     v.push(s(&["DEL", "g:cp", "g:cp2"], Exact)); // 2
-    v.push(s(&["OBJECT", "ENCODING", "s:1"], EncodingName));
-    v.push(s(&["OBJECT", "ENCODING", "n:1"], EncodingName));
-    v.push(s(&["OBJECT", "ENCODING", "l:src"], EncodingName));
-    v.push(s(&["OBJECT", "ENCODING", "h:1"], EncodingName));
-    v.push(s(&["OBJECT", "ENCODING", "set:a"], EncodingName));
-    v.push(s(&["OBJECT", "ENCODING", "z:1"], EncodingName));
+    // Some of these strings were changed where they are, and are `raw` although they are short.
+    for key in ["s:1", "s:pad", "n:1", "bit:1", "bit:a", "bit:and", "hll:1"] {
+        v.push(s(&["OBJECT", "ENCODING", key], Exact));
+    }
+    for key in ["l:src", "h:1", "set:a", "z:1"] {
+        v.push(s(&["OBJECT", "ENCODING", key], Exact));
+    }
     v.push(s(&["SCAN", "0"], ScanShape)); // cursor + element order are server-internal
     v.push(s(&["SCAN", "0", "MATCH", "s:*"], ScanShape));
     v.push(s(&["SCAN", "0", "COUNT", "100"], ScanShape));

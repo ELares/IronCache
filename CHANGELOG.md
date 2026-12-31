@@ -317,6 +317,10 @@ these three:
 - `keyspace_hits` and `keyspace_misses`, and with them the hit ratio in dashboards and the console, count
   every key that a command looks for in order to read it, as in Redis. Only `GET`, `GETEX` and `GETDEL`
   did, so `MGET` and all reads of hashes, lists, sets and sorted sets were missing.
+- `OBJECT ENCODING` of a string says what it says in Redis: `raw` as soon as a command has changed a
+  part of it (`APPEND`, `SETRANGE`, `SETBIT`, `BITFIELD`, `PFADD`), also if it is short, and never `int`
+  after an `INCRBYFLOAT`. After `proto-max-bulk-len` has been lowered, `SETRANGE` still works in the
+  beginning of a string that is longer.
 - `ACL SAVE` replaces the file in one step, and the server can always read it again (names with
   blanks are refused). `CONFIG SET` with several parameters changes all of them or none.
 - `COMMAND`, `COMMAND LIST` and `COMMAND GETKEYS` show the flags, categories, key positions and
@@ -334,8 +338,10 @@ these three:
   The same goes for `BITOP`, `PFCOUNT` and `PFMERGE`.
 - `BITCOUNT`, `BITPOS`, `BITFIELD_RO` and a `BITFIELD` that only reads do not copy the string any more,
   and neither does `BITOP` if all keys are on one shard. The first two and `BITOP` go many bytes at a
-  time: with 8 MB, `BITCOUNT` took 4.1 ms and now takes 0.3, `BITPOS` took 8.6 and now takes 0.4, and
-  `BITOP AND` of two strings took 17 and now takes 2.7.
+  time: with 8 MB, `BITCOUNT` took 1.4 ms and now takes 0.2, `BITPOS` took 7.3 and now takes 0.3, and
+  `BITOP AND` of two strings took 17 and now takes 1.8.
+- `SETBIT`, `BITFIELD`, `SETRANGE`, `APPEND` and `PFADD` change the string where it is. They made two or
+  three copies of it, and one bit of a string of 8 MB took 2.1 ms and now takes 0.06.
 - `RENAME` and `MOVE` take the value along instead of copying it (between two shards it is still
   copied).
 - An `HSET` with 100,000 new fields took 41 seconds, and now takes well under one. `SADD` and `ZADD`

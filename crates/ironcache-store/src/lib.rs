@@ -76,7 +76,7 @@ use freeze::may_count;
 use hash::TableHash;
 use hashbrown::HashMap;
 use hashbrown::hash_map::Entry as WatchMapEntry;
-use kvobj::CollVal;
+use kvobj::{CollVal, StoredString};
 use set::SetVal;
 use zset::ZSetVal;
 
@@ -180,16 +180,6 @@ fn slot_index(key: &[u8], slots: usize) -> usize {
     // low-bit mask. A single slot (`slots == 1`) masks to 0 (one table, the pre-#570
     // behavior).
     (scan_hash(key) as usize) & (slots - 1)
-}
-
-/// A boxed ring-drain callback for the #515 zero-copy fence, wrapped so it satisfies the
-/// `#[derive(Debug)]` on [`ShardStore`] (a closure is not `Debug`). Prints opaquely.
-struct ZcDrainCallback(Box<dyn FnMut()>);
-
-impl std::fmt::Debug for ZcDrainCallback {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ZcDrainCallback(..)")
-    }
 }
 
 /// A ZERO-COPY value PIN (#515 P4): a raw `(ptr, len)` into a live String value's inline blob PLUS a
@@ -353,24 +343,6 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     followers: Vec<follow::Follower>,
     /// The number of changes that the followers were told of, or would have been ([`Self::changes`]).
     changes: Arc<AtomicU64>,
-    /// ZERO-COPY GET in-flight count (#515 P2, INERT/default-off): the number of GET replies whose
-    /// value SEGMENT is a raw `(ptr,len)` pointing DIRECTLY at a live entry's inline value blob and
-    /// whose `writev` send has been SUBMITTED but not yet reaped (the pin window). A value pointee is
-    /// freed ONLY by an overwrite/remove/blob-realloc of its OWN key, all of which funnel through the
-    /// mutation sites guarded by [`Self::drain_barrier`]; that guard, when this count is non-zero,
-    /// reaps the outstanding send(s) BEFORE the free so the kernel never reads freed bytes. A plain
-    /// `u32` (single-writer-per-shard, ADR-0002/0005), `0` at boot and while no caller pins, so
-    /// `drain_barrier` is a single `!= 0` compare on the write hot path (the same cost profile as the
-    /// `watched_count == 0` gate). Nothing sets it yet (P4 wires the flush), so the
-    /// fence is fully INERT.
-    inflight_zc: u32,
-    /// The installed ring-DRAIN callback (#515 P2, INERT/default-off): a `FnMut()` that SYNCHRONOUSLY
-    /// reaps this shard's outstanding zero-copy send CQEs (so their pinned value pointees are no
-    /// longer referenced by the kernel). Runtime-agnostic: the store never touches the ring; serve
-    /// installs a closure over its ring driver via [`Self::install_zc_drain_callback`]. Invoked by
-    /// [`Self::drain_barrier`] only when `inflight_zc != 0`, then the count is reset to 0. `None` by
-    /// default and no caller installs it yet, so the fence never fires (INERT until P4).
-    zc_drain_callback: Option<ZcDrainCallback>,
     /// Whether this is the copy of another node's data. Then keys go only when they are gone there, as in Redis.
     /// One whose time is up is not shown any more, but it stays until then.
     passive: bool,
@@ -472,11 +444,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             may_expire: vec![Vec::new(); n],
             followers: Vec::new(),
             changes: Arc::default(),
-            // No zero-copy GET send in flight at boot (#515 P2): `0` is the fast-path gate, so
-            // `drain_barrier` is a single compare-and-return at each write-funnel free site. Nothing
-            // pins a value yet (the flush wires it in P4), so the fence is fully INERT.
-            inflight_zc: 0,
-            zc_drain_callback: None,
             passive: false,
             gone_there: None,
             // The collection-encoding thresholds default to the compiled Redis defaults (#40), so a
@@ -917,9 +884,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// `db` is the validated logical DB id passed to the hooks; `db_idx` is the
     /// (possibly clamped) Vec index for the map (see [`Self::db_index`]).
     fn put_object(&mut self, db: u32, db_idx: usize, key: &[u8], mut obj: Entry) -> bool {
-        // #515 P2 fence: an OVERWRITE (the Occupied arm below) frees the old value pointee; reap any
-        // in-flight zero-copy send that pins it first. INERT until P4 (a single `== 0` compare here).
-        self.drain_barrier();
         // WATCH notify (PR-10b): a create or overwrite of a watched key bumps its
         // version (gated behind the watched_count fast path inside touch_watch). This
         // fires for a create on a watched-ABSENT key too (a watched-absent key now
@@ -1008,10 +972,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         is_it: impl FnMut(&Entry) -> bool,
         why: Removal,
     ) -> Option<Entry> {
-        // #515 P2 fence: a REMOVAL frees the value pointee; reap any in-flight zero-copy send that
-        // pins it first. INERT until P4 (a single `== 0` compare here). This funnel covers DELETE,
-        // lazy+active expiry, eviction, and a RENAME's source removal.
-        self.drain_barrier();
         let entry = self.take_entry(place, hash, is_it)?;
         let db = place.0 as u32;
         // WATCH notify (PR-10b): a delete or expiry of a watched key bumps its version.
@@ -1039,8 +999,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// is not copied for that, and nothing has to be looked up for each key.
     fn remove_all_of(&mut self, db: u32) -> u64 {
         let db_idx = self.db_index(db);
-        // #515 P2 fence, as in `remove_entry`.
-        self.drain_barrier();
         self.touch_watches_where(|store, of, key| of == db && store.peek(db, key).is_some());
         self.tell_followers_of_flush(db_idx);
         let mut removed = 0;
@@ -1104,9 +1062,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// add/remove of the deadline rebuilds the blob (the 8-byte field appears/
     /// disappears); a deadline-only change patches in place. A no-op if the key is gone.
     fn set_entry_expire(&mut self, db_idx: usize, key: &[u8], deadline: Option<UnixMillis>) {
-        // #515 P2 fence: for a Str entry, adding/removing a TTL REBUILDS the inline blob (freeing the
-        // old value pointee), so reap any in-flight zero-copy send that pins it first. INERT until P4.
-        self.drain_barrier();
         let h = self.key_hash(key);
         let slot = slot_index(key, self.slots);
         let number = self.timers.next_number();
@@ -1136,80 +1091,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
-    /// #515 P2 (INERT): the ZERO-COPY IN-FLIGHT FENCE. Called at the TOP of every value-pointee free
-    /// site (overwrite / remove / TTL-blob-realloc / direct purge) BEFORE the free. When a zero-copy
-    /// GET send is in flight (`inflight_zc != 0`), SYNCHRONOUSLY reap it via the installed drain
-    /// callback so the kernel is done reading the pinned value bytes, THEN clear the count -- so the
-    /// subsequent free never races an in-flight send (no use-after-free). When nothing is pinned (the
-    /// default, and always in P2 since no caller sets `inflight_zc`) this is a single `== 0` compare,
-    /// byte-unchanged on the write hot path. The callback reaps the ring only; it never re-enters the
-    /// store (no recursion into these funnels).
-    #[inline]
-    fn drain_barrier(&mut self) {
-        if self.inflight_zc == 0 {
-            return;
-        }
-        if let Some(cb) = self.zc_drain_callback.as_mut() {
-            (cb.0)();
-        }
-        self.inflight_zc = 0;
-    }
-
-    /// Install the ring-DRAIN callback the zero-copy fence uses (#515). Serve installs a closure that
-    /// synchronously reaps this shard's outstanding zero-copy send CQEs; the store stays
-    /// runtime-agnostic (it never touches the ring). Replaces any prior callback.
-    pub fn install_zc_drain_callback(&mut self, cb: Box<dyn FnMut()>) {
-        self.zc_drain_callback = Some(ZcDrainCallback(cb));
-    }
-
-    /// Note that ONE more zero-copy GET value has been pinned into an in-flight send (#515): the fence
-    /// will now reap before freeing any value. The flush clears the count once the send is reaped
-    /// ([`Self::clear_zc_inflight`]), or [`Self::drain_barrier`] clears it on a conflicting mutation.
-    pub fn note_zc_inflight(&mut self) {
-        self.inflight_zc = self.inflight_zc.saturating_add(1);
-    }
-
-    /// Clear the in-flight zero-copy count after a batch's send(s) have been reaped (#515).
-    pub fn clear_zc_inflight(&mut self) {
-        self.inflight_zc = 0;
-    }
-
-    /// The current in-flight zero-copy count (#515), for the flush accounting + tests.
-    #[must_use]
-    pub fn zc_inflight(&self) -> u32 {
-        self.inflight_zc
-    }
-
-    /// PIN `key`'s STRING value for a zero-copy send (#515): return a raw `(ptr, len)` into the LIVE
-    /// entry's inline value blob, or `None` when the key is absent, logically expired at `now`, or not
-    /// a String. The pointer is STABLE across a table resize (the value bytes are OUT of the bucket:
-    /// the `Entry` is an 8-byte pointer the resize relocates, but not its pointee), so ONLY an
-    /// overwrite/remove/TTL-realloc of THIS exact key frees it -- which [`Self::drain_barrier`] reaps
-    /// the send before.
-    ///
-    /// # Safety contract (caller)
-    ///
-    /// The returned pointer aliases store-owned memory. The caller MUST NOT let it outlive the pin:
-    /// pair this with [`Self::note_zc_inflight`] before submitting the send, and rely on the store's
-    /// `drain_barrier` fence (fired at every value-pointee free) to reap the send before the value can
-    /// be freed. Reading through the pointer after the value is freed is undefined behavior.
-    #[must_use]
-    pub fn pin_value(&self, db: u32, key: &[u8], now: UnixMillis) -> Option<(*const u8, usize)> {
-        let db_idx = self.db_index(db);
-        let table = self.slot_table(db_idx, key)?;
-        let h = self.key_hash(key);
-        let obj = table.find(h, |e| e.key() == key)?;
-        if obj.data_type() != DataType::String || obj.is_expired(now) {
-            return None;
-        }
-        let bytes = obj.str_value_bytes();
-        Some((bytes.as_ptr(), bytes.len()))
-    }
-
     /// PIN `key`'s STRING value for a zero-copy send with a SLOT-`Arc`-BACKED lifetime guarantee
-    /// (#515 P4) -- the pin the serve loop actually uses. Like [`Self::pin_value`], but returns a
-    /// [`ZcPin`] that HOLDS a clone of the value's slot `Arc`. Holding the clone bumps the slot's
-    /// strong count, so any subsequent OR concurrent write to that slot COWs it ([`Self::fork_table`]
+    /// (#515 P4): a raw `(ptr, len)` into the entry's inline value blob, in a [`ZcPin`] that HOLDS a
+    /// clone of the value's slot `Arc`. Holding the clone bumps the slot's strong count, so any subsequent OR concurrent write to that slot COWs it ([`Self::fork_table`]
     /// deep-clones into a fresh table and re-points the LIVE arc, leaving THIS clone sole-owning the
     /// ORIGINAL entries + their value pointees -- the exact #576 mechanism). So the returned
     /// `(ptr, len)` stays valid + immutable for as long as the `ZcPin` is held (the io_uring send owns
@@ -1433,7 +1317,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
     }
 
     // The in-place-mutation RMW funnel: observe -> typed mutable handle -> measure delta /
-    // recompute encoding / empty-deletes-key, with the PR-10b WATCH notify on the Mutated
+    // empty-deletes-key, with the PR-10b WATCH notify on the Mutated
     // arm. The post-action match over Keep/Insert/Replace/Delete/Mutated is the intended
     // shape, so the line-count lint is allowed here (the same allowance the read-only `rmw`
     // would carry; the additive WATCH notify nudged this over the 100-line bar).
@@ -1468,15 +1352,13 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             let was = obj.accounted_bytes();
             // Read the REAL pre-edit metadata BEFORE taking the typed mutable borrow
             // (these are Copy scalars; `as_*_mut` then borrows the value mutably). The
-            // mutable handle carries the same type/encoding/TTL the read-only
-            // `view_of()` path exposes. The store still recomputes the POST-edit
-            // encoding after a `Mutated` return; this is the PRE-edit snapshot.
-            let data_type = obj.data_type();
+            // mutable handle carries the same encoding/TTL the read-only
+            // `view_of()` path exposes.
             let encoding = obj.encoding();
             let expire_at = obj.expire_at();
-            // Build the typed mutable view from the entry's collection arm: a list yields
-            // the list arm, etc.; a Str entry yields the non-collection arm (the handler's
-            // `as_*_mut` then returns None -> WRONGTYPE). The empty-collection check after
+            // Build the typed mutable view: a list yields the list arm, etc. (An `as_*_mut`
+            // of the handler for another type returns None -> WRONGTYPE.) The
+            // empty-collection check after
             // a Mutated return uses `Entry::is_empty_collection`, defined over the SAME
             // `collection_len` mapping (kvobj.rs), so the two sites cannot drift.
             //
@@ -1486,6 +1368,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             // The repr is matched ONCE (not via sequential `as_*_mut` borrows, which would
             // each take and drop a fresh `&mut` and obscure the dispatch) so each
             // collection type maps to exactly one arm.
+            let mut string;
             let entry = match obj.as_coll_val_mut() {
                 Some(CollVal::List(l)) => RmwEntry::OccupiedMut(
                     OccupiedEntryMut::list(encoding, expire_at, l).with_thresholds(thresholds),
@@ -1499,26 +1382,25 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                 Some(CollVal::ZSet(z)) => RmwEntry::OccupiedMut(
                     OccupiedEntryMut::zset(encoding, expire_at, z).with_thresholds(thresholds),
                 ),
-                // A Str entry yields the non-collection arm (the handler's `as_*_mut`
-                // then returns None -> WRONGTYPE). No conversion applies, so no thresholds.
-                None => RmwEntry::OccupiedMut(OccupiedEntryMut::non_collection(
-                    data_type, encoding, expire_at,
-                )),
+                // No conversion applies to a string, so no thresholds.
+                None => {
+                    string = StoredString(&mut *obj);
+                    RmwEntry::OccupiedMut(OccupiedEntryMut::string(
+                        encoding,
+                        expire_at,
+                        &mut string,
+                    ))
+                }
             };
             let step = f(entry);
             // This does not depend on the action asked for. LPOP, for one, takes the last element
             // out of the list and then says `Delete`, and what is deleted is an empty list.
             let is = obj.accounted_bytes();
             emptied = obj.is_empty_collection();
-            if matches!(step.action, RmwAction::Mutated) {
-                // listpack <-> quicklist, and so on.
-                obj.recompute_encoding();
-            } else {
-                debug_assert!(
-                    is == was || !matches!(step.action, RmwAction::Keep),
-                    "an edit reported as Keep would not reach a replica"
-                );
-            }
+            debug_assert!(
+                is == was || !matches!(step.action, RmwAction::Keep),
+                "an edit reported as Keep would not reach a replica"
+            );
             old_deadline = expire_at;
             self.account_change(was, is);
             step
@@ -1547,8 +1429,8 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                     self.remove_for_step(db, db_idx, key);
                 }
             }
-            // The in-place collection edit already happened on the borrowed handle, and its size
-            // and encoding have been taken in. The store now removes the key if the edit EMPTIED
+            // The in-place edit already happened on the borrowed handle, and its size
+            // has been taken in. The store now removes the key if the edit EMPTIED
             // the collection (empty-collection-deletes-key backstop), or applies any TTL effect.
             RmwAction::Mutated => {
                 if live {
@@ -2589,149 +2471,33 @@ mod slot_tests {
 }
 
 #[cfg(test)]
-mod zc_fence_tests {
-    //! #515 P2: the zero-copy in-flight fence (`inflight_zc` + `drain_barrier` + `pin_value`). Proves
-    //! (a) when a zero-copy send is pinned (`note_zc_inflight`), every value-pointee free funnel reaps
-    //! it via the installed drain callback BEFORE the free; (b) the gate is INERT when nothing is
-    //! pinned (byte-unchanged hot path); and (c) `pin_value`'s pointer is STABLE across a table resize
-    //! (the value bytes are out-of-bucket), the soundness fact the whole feature rests on.
+mod pin_tests {
+    //! #515 P4: `pin_value_frozen` lends a value to a zero-copy send. Whatever happens to the key meanwhile,
+    //! the bytes stay where and what they are.
 
     use super::*;
-    use ironcache_storage::{ExpireWrite, NewValue, Store};
-    use std::cell::Cell;
-    use std::rc::Rc;
+    use ironcache_storage::{ExpireWrite, NewValue, NewValueOwned, Store};
 
     const NOW: UnixMillis = UnixMillis(0);
 
-    /// Install a drain callback that counts its firings; returns the store + the shared counter.
-    fn store_with_counting_drain() -> (ShardStore, Rc<Cell<u32>>) {
+    #[test]
+    fn pin_value_frozen_rejects_absent_wrong_type_and_expired() {
         let mut store = ShardStore::new(2);
-        let counter = Rc::new(Cell::new(0u32));
-        let c = Rc::clone(&counter);
-        store.install_zc_drain_callback(Box::new(move || c.set(c.get() + 1)));
-        (store, counter)
-    }
-
-    #[test]
-    fn fence_reaps_before_every_free_funnel_when_armed() {
-        let (mut store, drained) = store_with_counting_drain();
-        store.upsert(0, b"k", NewValue::Bytes(b"v1"), ExpireWrite::Clear, NOW);
-        assert_eq!(
-            drained.get(),
-            0,
-            "a Vacant insert with nothing pinned does not drain"
-        );
-
-        // OVERWRITE (put_object Occupied) frees the old pointee -> must reap the pinned send first.
-        store.note_zc_inflight();
-        assert_eq!(store.zc_inflight(), 1);
-        store.upsert(0, b"k", NewValue::Bytes(b"v2"), ExpireWrite::Clear, NOW);
-        assert_eq!(drained.get(), 1, "overwrite drained the fence");
-        assert_eq!(
-            store.zc_inflight(),
-            0,
-            "the fence cleared the in-flight count"
-        );
-
-        // DELETE (remove_object) frees the pointee.
-        store.note_zc_inflight();
-        assert!(store.delete(0, b"k", NOW));
-        assert_eq!(drained.get(), 2, "delete drained");
-        assert_eq!(store.zc_inflight(), 0);
-
-        // Or because this node has no right to have it.
-        store.upsert(0, b"j", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
-        store.note_zc_inflight();
-        assert_eq!(store.remove_where(0, |key| key == b"j"), 1);
-        assert_eq!(drained.get(), 3);
-        assert_eq!(store.zc_inflight(), 0);
-    }
-
-    #[test]
-    fn fence_is_inert_when_nothing_is_pinned() {
-        // A callback is installed but NOTHING is pinned (`inflight_zc == 0`): the `== 0` gate makes
-        // every funnel a no-op, so the callback never fires -- the byte-unchanged hot path.
-        let (mut store, drained) = store_with_counting_drain();
-        store.upsert(0, b"k", NewValue::Bytes(b"v1"), ExpireWrite::Clear, NOW);
-        store.upsert(0, b"k", NewValue::Bytes(b"v2"), ExpireWrite::Clear, NOW); // overwrite
-        assert!(store.delete(0, b"k", NOW)); // remove
-        store.upsert(0, b"j", NewValue::Bytes(b"v"), ExpireWrite::Clear, NOW);
-        store.remove_where(0, |key| key == b"j");
-        assert_eq!(
-            drained.get(),
-            0,
-            "no pin -> the fence never fires (the gate is inert)"
-        );
-        assert_eq!(store.zc_inflight(), 0);
-    }
-
-    #[test]
-    fn pin_value_pointer_is_stable_across_a_table_resize() {
-        // ONE slot table per db, so all keys share it and sibling inserts GROW it -- the exact resize
-        // (rehash + bucket move) the feature's soundness depends on being harmless to the value bytes.
-        let mut store = ShardStore::new(1);
-        store.upsert(
-            0,
-            b"pinned",
-            NewValue::Bytes(b"the-value-bytes"),
-            ExpireWrite::Clear,
-            NOW,
-        );
-        let (ptr1, len1) = store
-            .pin_value(0, b"pinned", NOW)
-            .expect("a live string pins");
-        assert_eq!(len1, b"the-value-bytes".len());
-
-        // Force multiple resizes by inserting many siblings into the SAME slot table. Each grow
-        // rehashes + relocates every 8-byte Entry (incl. the pinned key's) into a new bucket array.
-        for i in 0..4096u32 {
-            store.upsert(
-                0,
-                format!("sib-{i}").as_bytes(),
-                NewValue::Bytes(b"x"),
-                ExpireWrite::Clear,
-                NOW,
-            );
-        }
-
-        let (ptr2, len2) = store
-            .pin_value(0, b"pinned", NOW)
-            .expect("still live after the resizes");
-        assert_eq!(
-            ptr2, ptr1,
-            "the value pointee is OUT of the bucket, so it is STABLE across a table resize"
-        );
-        assert_eq!(len2, len1);
-        // SAFETY: the value bytes are still valid (no free happened), so reading through the pinned
-        // pointer yields the unchanged value -- the resize did not corrupt or move the pointee.
-        let seen = unsafe { std::slice::from_raw_parts(ptr2, len2) };
-        assert_eq!(
-            seen, b"the-value-bytes",
-            "the pinned bytes survived the resizes intact"
-        );
-    }
-
-    #[test]
-    fn pin_value_rejects_absent_wrong_type_and_expired() {
-        let mut store = ShardStore::new(2);
-        // Absent.
-        assert!(store.pin_value(0, b"nope", NOW).is_none());
+        // Absent, also in a database that was never used.
+        assert!(store.pin_value_frozen(0, b"nope", NOW).is_none());
         // Expired (deadline in the past relative to a later `now`).
-        store.upsert(
-            0,
-            b"ttl",
-            NewValue::Bytes(b"v"),
-            ExpireWrite::Set(UnixMillis(10)),
-            UnixMillis(0),
-        );
-        assert!(
-            store.pin_value(0, b"ttl", UnixMillis(0)).is_some(),
-            "live before its deadline"
-        );
-        assert!(
-            store.pin_value(0, b"ttl", UnixMillis(20)).is_none(),
-            "logically expired -> not pinnable"
-        );
+        let deadline = ExpireWrite::Set(UnixMillis(10));
+        store.upsert(0, b"ttl", NewValue::Bytes(b"v"), deadline, NOW);
+        assert!(store.pin_value_frozen(0, b"nope", NOW).is_none());
+        assert!(store.pin_value_frozen(0, b"ttl", NOW).is_some());
+        assert!(store.pin_value_frozen(0, b"ttl", UnixMillis(20)).is_none());
+        // Not a string.
+        store.rmw(0, b"list", NOW, |_| RmwStep {
+            action: RmwAction::Insert(NewValueOwned::list(vec![b"v".to_vec()])),
+            expire: ExpireWrite::Clear,
+            reply: (),
+        });
+        assert!(store.pin_value_frozen(0, b"list", NOW).is_none());
     }
 
     /// #515 P4: `pin_value_frozen` holds a clone of the value's slot `Arc`, so a subsequent OVERWRITE
@@ -2779,6 +2545,25 @@ mod zc_fence_tests {
             Some(&b"a-completely-different-new-value"[..]),
             "the LIVE key has the new value, independent of the frozen pin"
         );
+
+        // The same with a change in place, first of the pinned table, then of the shard's own.
+        let pin_of_new = store.pin_value_frozen(0, b"k", NOW).unwrap();
+        for _ in 0..2 {
+            store.rmw_mut(0, b"k", NOW, |entry| {
+                let RmwEntry::OccupiedMut(mut entry) = entry else {
+                    panic!("the key is gone");
+                };
+                entry.as_string_mut().unwrap().bytes_mut().fill(b'!');
+                RmwStep {
+                    action: RmwAction::Mutated,
+                    expire: ExpireWrite::Unchanged,
+                    reply: (),
+                }
+            });
+        }
+        assert_eq!(read(&pin_of_new), b"a-completely-different-new-value");
+        assert_eq!(read(&pin), b"the-original-large-value");
+        assert_eq!(store.read(0, b"k", NOW).unwrap().as_bytes(), [b'!'; 32]);
 
         // DELETE the live key: the pin's frozen value is still valid.
         assert!(store.delete(0, b"k", NOW));

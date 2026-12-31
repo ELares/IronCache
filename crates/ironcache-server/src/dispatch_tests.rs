@@ -1339,20 +1339,24 @@ fn incrbyfloat_integer_valued_result_round_trips_to_incr() {
     let mut s = state(&c);
     let mut st = test_store(c.databases);
     let t = UnixMillis(0);
-    // 5.0e3 -> "5000" (integer-valued result, no dot), stored as a string that
-    // is int-encoded (since "5000" is a canonical integer), so a later INCR
-    // works (matching Redis INCRBYFLOAT -> INCR round-trip for integer results).
+    // 5.0e3 -> "5000" (integer-valued result, no dot). It is stored as a text, but a
+    // later INCR goes by its digits (matching Redis INCRBYFLOAT -> INCR round-trip for
+    // integer results).
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"INCRBYFLOAT", b"v", b"5.0e3"]),
         bulk(b"5000")
     );
     assert_eq!(
         encoding_of(&mut st, b"v"),
-        Some(ironcache_storage::Encoding::Int)
+        Some(ironcache_storage::Encoding::EmbStr)
     );
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"INCR", b"v"]),
         Value::Integer(5001)
+    );
+    assert_eq!(
+        encoding_of(&mut st, b"v"),
+        Some(ironcache_storage::Encoding::Int)
     );
 }
 
@@ -1420,22 +1424,6 @@ fn append_absent_existing_and_binary_safe() {
         run_on(&c, &mut s, &mut st, t, &[b"GET", b"s"]),
         bulk(b"abcde")
     );
-    // DIVERGENCE (documented in cmd_append): the frozen waist classifies the
-    // rebuilt value by LENGTH, so a SHORT append result is embstr where Redis
-    // (which never re-embstrs an appended SDS) would report raw. A result over
-    // the embstr threshold is raw, which is the promotion the brief pins; assert
-    // that explicitly below.
-    assert_eq!(
-        encoding_of(&mut st, b"s"),
-        Some(ironcache_storage::Encoding::EmbStr)
-    );
-    // Appending past the embstr threshold promotes the result to raw.
-    let big = vec![b'q'; 60];
-    run_on(&c, &mut s, &mut st, t, &[b"APPEND", b"s", &big]);
-    assert_eq!(
-        encoding_of(&mut st, b"s"),
-        Some(ironcache_storage::Encoding::Raw)
-    );
     // Binary-safe append (NUL bytes preserved).
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"APPEND", b"b", b"\x00\x01"]),
@@ -1448,37 +1436,6 @@ fn append_absent_existing_and_binary_safe() {
     assert_eq!(
         run_on(&c, &mut s, &mut st, t, &[b"GET", b"b"]),
         bulk(b"\x00\x01\x02")
-    );
-}
-
-#[test]
-fn append_promotes_int_off_the_int_encoding() {
-    let c = ctx(None);
-    let mut s = state(&c);
-    let mut st = test_store(c.databases);
-    let t = UnixMillis(0);
-    // SET n 10 is int-encoded; APPEND promotes the concatenation OFF int (to a
-    // string encoding). The exact string encoding is length-based in the frozen
-    // waist (embstr here for the short "10x"; raw past the threshold).
-    run_on(&c, &mut s, &mut st, t, &[b"SET", b"n", b"10"]);
-    assert_eq!(
-        encoding_of(&mut st, b"n"),
-        Some(ironcache_storage::Encoding::Int)
-    );
-    assert_eq!(
-        run_on(&c, &mut s, &mut st, t, &[b"APPEND", b"n", b"x"]),
-        Value::Integer(3)
-    );
-    // "10x" is not an integer -> a string encoding (no longer int), and GET sees
-    // the decimal+suffix.
-    assert_eq!(
-        run_on(&c, &mut s, &mut st, t, &[b"GET", b"n"]),
-        bulk(b"10x")
-    );
-    assert_ne!(
-        encoding_of(&mut st, b"n"),
-        Some(ironcache_storage::Encoding::Int),
-        "APPEND must promote off the int encoding"
     );
 }
 
@@ -3470,34 +3427,122 @@ fn object_encoding_int_embstr_raw() {
     );
 }
 
+/// What `OBJECT ENCODING k` says after these commands.
+const ENCODINGS_OF_STRINGS: &[(&str, &[&str])] = &[
+    (
+        "int",
+        &[
+            "SET k 12",
+            // There was nothing yet, so this is like SET.
+            "APPEND k 12",
+            // Nothing is written.
+            "SET k 12; SETRANGE k 0 ''",
+            "SET k 12; BITFIELD k GET u8 0",
+            // A string of digits counts as a number again as soon as it is set as a whole.
+            "SETRANGE k 0 12; INCR k",
+            "SETRANGE k 0 12; GETSET k 12",
+        ],
+    ),
+    (
+        "embstr",
+        &[
+            "SET k ab",
+            "APPEND k ab",
+            // The result of this is never a number.
+            "INCRBYFLOAT k 3",
+            "SET k 12; INCRBYFLOAT k 1",
+            "SET k 12; APPEND k 3; INCRBYFLOAT k 1",
+        ],
+    ),
+    (
+        // Also if it is short.
+        "raw",
+        &[
+            "SET k 12; APPEND k 3",
+            "SET k ab; APPEND k ''",
+            "SETRANGE k 0 12",
+            "SETRANGE k 3 ab",
+            "SET k 12; SETRANGE k 1 3",
+            "SETBIT k 7 1",
+            "SET k 12; SETBIT k 7 0",
+            // The bit is what it should be, so nobody hears of a change.
+            "SET k 12; SETBIT k 7 1",
+            "BITFIELD k SET u8 0 49",
+            "SET k 12; BITFIELD k INCRBY u8 0 1",
+            "SET k 12; BITFIELD k SET u8 0 49",
+            "SET a x; BITOP NOT k a",
+            "PFADD k a",
+            "PFADD k a; PFADD k b",
+            "PFADD a a; PFMERGE k a",
+            "PFADD k a; PFDEBUG TODENSE k",
+            "PFADD k a; PFDEBUG TODENSE k; PFADD k b",
+            // It stays so, whatever happens to the key.
+            "SETRANGE k 0 12; EXPIRE k 100",
+            "SETRANGE k 0 12; EXPIRE k 100; PERSIST k",
+            "SETRANGE k 0 12; GETEX k EX 100",
+            "SETRANGE a 0 12; RENAME a k",
+            "SETRANGE a 0 12; COPY a k",
+        ],
+    ),
+];
+
+/// Whoever changes a string where it is makes it `raw`, however short it is. It is the same in Redis.
 #[test]
-fn object_encoding_append_stays_short_is_a_known_divergence() {
-    // KNOWN DIVERGENCE (ADR-0009, recorded for the conformance suite): an APPEND
-    // whose result stays SHORT reports `embstr`/`int` here where REDIS reports
-    // `raw` (Redis converts any APPENDed string to raw unconditionally). IronCache's
-    // APPEND rebuilds-and-reclassifies through the rmw waist, so a short result
-    // reclassifies. The fix needs the deferred in-place-mutation waist extension; it
-    // is NOT fixed here. This test asserts the CURRENT (divergent) behavior so the
-    // conformance suite tracks it.
+fn a_string_is_called_what_it_is_called_in_redis() {
     let c = ctx(None);
-    let mut s = state(&c);
-    let mut st = test_store(c.databases);
-    let t = UnixMillis(0);
-    // APPEND to a fresh key with a short value -> Redis would report `raw`; we report
-    // `embstr` (the documented divergence).
-    run_on(&c, &mut s, &mut st, t, &[b"APPEND", b"a", b"abc"]);
-    assert_eq!(
-        run_on(&c, &mut s, &mut st, t, &[b"OBJECT", b"ENCODING", b"a"]),
-        bulk(b"embstr"),
-        "KNOWN DIVERGENCE: APPEND-stays-short reports embstr here, raw in Redis"
-    );
-    // An APPEND producing a pure-integer string reports `int` here (Redis: raw).
-    run_on(&c, &mut s, &mut st, t, &[b"APPEND", b"b", b"42"]);
-    assert_eq!(
-        run_on(&c, &mut s, &mut st, t, &[b"OBJECT", b"ENCODING", b"b"]),
-        bulk(b"int"),
-        "KNOWN DIVERGENCE: APPEND of digits reports int here, raw in Redis"
-    );
+    for (expected, scripts) in ENCODINGS_OF_STRINGS {
+        for script in *scripts {
+            let (mut s, mut st) = (state(&c), test_store(c.databases));
+            let mut run = |command: &str| {
+                let words = command.split(' ').map(|word| match word {
+                    "''" => &b""[..],
+                    word => word.as_bytes(),
+                });
+                let words: Vec<&[u8]> = words.collect();
+                let reply = run_on(&c, &mut s, &mut st, UnixMillis(0), &words);
+                assert!(!matches!(reply, Value::Error(_)), "{command}: {reply:?}");
+                reply
+            };
+            for command in script.split("; ") {
+                run(command);
+            }
+            assert_eq!(
+                run("OBJECT ENCODING k"),
+                bulk(expected.as_bytes()),
+                "{script}"
+            );
+            // Only a number can be one of those that Redis keeps for everybody.
+            let is_shared = run("OBJECT REFCOUNT k") != Value::Integer(1);
+            assert_eq!(is_shared, *expected == "int", "{script}");
+        }
+    }
+}
+
+/// The limit may have been higher when a string was made. What is there can still be changed, but nothing
+/// goes beyond the limit any more. Redis does the same.
+#[test]
+fn a_string_that_is_too_long_by_now_can_still_be_changed() {
+    let c = ctx(None);
+    let (mut s, mut st) = (state(&c), test_store(c.databases));
+    let mut run = |command: &str| {
+        let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+        text(&run_on(&c, &mut s, &mut st, UnixMillis(0), &words))
+    };
+    assert_eq!(run("SETRANGE k 2097151 x"), "2097152");
+    assert_eq!(run("CONFIG SET proto-max-bulk-len 1048576"), "OK");
+
+    assert_eq!(run("SETRANGE k 0 ab"), "2097152");
+    assert_eq!(run("SETRANGE k 1048574 ab"), "2097152");
+    assert_eq!(run("SETBIT k 8388607 1"), "0");
+    let too_long = "ERR string exceeds maximum allowed size (proto-max-bulk-len)";
+    assert!(run("SETRANGE k 1048575 ab").ends_with(too_long));
+    assert!(run("APPEND k x").ends_with(too_long));
+    let out_of_range = "ERR bit offset is not an integer or out of range";
+    assert!(run("SETBIT k 8388608 1").ends_with(out_of_range));
+
+    assert_eq!(run("STRLEN k"), "2097152");
+    assert_eq!(run("GETRANGE k 1048573 1048577"), "\0ac\0\0");
+    assert_eq!(run("BITCOUNT k"), "17");
 }
 
 #[test]
