@@ -16,7 +16,7 @@ use ironcache_env::{Clock as _, Monotonic, SystemEnv};
 use ironcache_observe::SERVER_VERSION;
 use ironcache_protocol::key_slot;
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Command;
@@ -346,11 +346,25 @@ fn only_the_members_have_a_vote_whatever_the_configurations_say() {
     });
 }
 
-/// The number of the cluster to which this node belongs.
-async fn number_of(cluster: &Processes, node: usize) -> String {
+/// The number of the cluster to which this node belongs, or `None` if it does not know that.
+async fn known_number_of(cluster: &Processes, node: usize) -> Option<String> {
     let info = cluster.nodes[node].client().await.ask("CLUSTER INFO").await;
     let (_, number) = info.split_once("cluster_raft_id:").unwrap();
-    number.chars().take(16).collect()
+    (!number.starts_with("none")).then(|| number.chars().take(16).collect())
+}
+
+/// The same, as soon as the node knows it. It may count the others already, and hear only then that this is decided.
+async fn number_of(cluster: &Processes, node: usize) -> String {
+    let asking = async {
+        loop {
+            if let Some(number) = known_number_of(cluster, node).await {
+                return number;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let in_time = timeout(AGREEMENT, asking).await;
+    in_time.unwrap_or_else(|_| panic!("node {node} does not know its cluster"))
 }
 
 /// Somebody has tried it out alone before. That was a cluster, too, and all of them begin in the same way, so to the
@@ -830,7 +844,7 @@ fn a_new_cluster_waits_for_all_of_its_nodes() {
         let in_time = timeout(AGREEMENT, says_it).await;
         in_time.expect("nobody says who is missing");
         for node in [0, 1] {
-            assert!(number_of(&cluster, node).await.starts_with("none"));
+            assert_eq!(known_number_of(&cluster, node).await, None);
             until_it_counts(&cluster, node, 0).await;
         }
         cluster.nodes[2].start();
@@ -1161,7 +1175,7 @@ fn the_other_replicas_go_on_with_what_they_have() {
         let mut client = cluster.nodes[primary].client().await;
         assert_eq!(client.ask("WAIT 2 15000").await, ":2");
         let expected = everything(&mut client).await;
-        assert!(expected.len() > 1_000, "{}", expected.len());
+        assert!(expected.len() > 100, "{}", expected.len());
         for node in &cluster.nodes {
             assert!(everything(&mut node.client().await).await == expected);
         }
@@ -1194,7 +1208,7 @@ fn nobody_copies_everything_after_a_planned_failover() {
         let mut client = cluster.nodes[2].client().await;
         assert_eq!(client.ask("WAIT 2 15000").await, ":2");
         let expected = everything(&mut client).await;
-        assert!(expected.len() > 1_000, "{}", expected.len());
+        assert!(expected.len() > 100, "{}", expected.len());
         for node in &cluster.nodes {
             assert!(everything(&mut node.client().await).await == expected);
         }
@@ -1692,8 +1706,8 @@ fn a_node_that_nobody_can_find_says_where_it_is() {
 /// Four clients that write all the time, to whatever node has the slots.
 struct Writers {
     stop: Rc<Cell<bool>>,
-    /// They say in the end how much they have written.
-    writing: [(char, JoinHandle<usize>); 4],
+    /// They say in the end how much they have written, and how long they had to wait at most.
+    writing: [(char, JoinHandle<(usize, Duration)>); 4],
 }
 
 impl Writers {
@@ -1707,27 +1721,39 @@ impl Writers {
         Writers { stop, writing }
     }
 
-    /// They stop. Returns how much each of them has written.
-    async fn end(self) -> Vec<(char, usize)> {
+    /// They stop. Returns how much each of them has written, and how long one of them had to wait at most.
+    async fn end(self) -> (Vec<(char, usize)>, Duration) {
         self.stop.set(true);
-        let mut done = Vec::new();
+        let (mut done, mut longest) = (Vec::new(), Duration::ZERO);
         for (writer, writing) in self.writing {
-            done.push((writer, writing.await.unwrap()));
+            let (count, wait) = writing.await.unwrap();
+            done.push((writer, count));
+            longest = longest.max(wait);
         }
-        done
+        (done, longest)
     }
 
     /// Everything that a node has confirmed is on the one that has the slot now. These are the nodes that have some.
-    async fn have_lost_nothing(self, cluster: &Processes, owners: &[(usize, &[[u16; 2]])]) {
-        let done = self.end().await;
+    /// Returns how long one of the writers had to wait at most.
+    async fn have_lost_nothing(
+        self,
+        cluster: &Processes,
+        owners: &[(usize, &[[u16; 2]])],
+    ) -> Duration {
+        let (done, longest) = self.end().await;
         for &(node, slots) in owners {
             let mut client = cluster.nodes[node].client().await;
             for &(writer, done) in &done {
                 check(writer, done, slots, &mut client).await;
             }
         }
+        longest
     }
 }
+
+/// Longer than a client may have to wait while a node is stopped, or while slots move. That takes some milliseconds, but
+/// the machine may be busy with other tests.
+const LONG: Duration = Duration::from_secs(5);
 
 #[test]
 fn a_primary_that_gets_a_signal_to_stop_gives_its_place_away_first() {
@@ -1758,7 +1784,8 @@ fn a_primary_gives_its_place_away_first(name: &str, stop: Option<&'static str>) 
         // It is a replica when it is back.
         cluster.nodes[0].start();
         cluster.until(&led_by(primary)).await;
-        writers.have_lost_nothing(&cluster, &[(primary, ALL)]).await;
+        let longest = writers.have_lost_nothing(&cluster, &[(primary, ALL)]).await;
+        assert!(longest < LONG, "a client had to wait for {longest:?}");
         let mut client = cluster.nodes[primary].client().await;
         assert_eq!(client.ask("WAIT 2 15000").await, ":2");
         let size = client.ask("DBSIZE").await;
@@ -1804,7 +1831,76 @@ fn nobody_waits_when_one_node_is_restarted_after_the_other() {
         let views = [led_by(1), led_by(2)];
         let views = views.each_ref().map(String::as_str);
         let primary = 1 + cluster.until_one_of(0..3, &views).await;
-        writers.have_lost_nothing(&cluster, &[(primary, ALL)]).await;
+        let longest = writers.have_lost_nothing(&cluster, &[(primary, ALL)]).await;
+        assert!(longest < LONG, "a client had to wait for {longest:?}");
+    });
+}
+
+/// Its replica hangs. It stops all the same, and when it is back, everything is there.
+#[test]
+fn a_primary_stops_although_nobody_can_have_its_place() {
+    run(async {
+        let settings = "failover_timeout_secs = 60\nshutdown_failover_timeout_secs = 2";
+        let mut cluster = Processes::new("nobody", settings, &[(2, ALL), (1, &[]), (1, &[])]);
+        cluster.start().await;
+        let copy = format!("CLUSTER REPLICATE {}", id(0));
+        change(&mut cluster.nodes[1].client().await, copy).await;
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+        cluster.nodes[1].freeze();
+        set_all(&mut client, 1_000_000).await;
+        drop(client);
+
+        cluster.nodes[0].is_to_stop();
+        cluster.nodes[0].until_stopped().await;
+        let log = cluster.log(0);
+        let warning = "this node stops without knowing that one of its replicas has its place";
+        assert!(log.contains(warning), "{log}");
+        cluster.nodes[1].thaw();
+        cluster.nodes[0].start();
+        let mut client = cluster.nodes[0].client().await;
+        until_it_serves(&mut client).await;
+        check_all(&mut client, 1_000_000).await;
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+        cluster
+            .until("0 has 0-16383, 1 copies 0, 2 has nothing")
+            .await;
+    });
+}
+
+/// With only two nodes, neither can take the place of the other one. So if the primary is gone, what its replica has gets
+/// older and older. Whoever reads there has agreed to a little of that, but not to any age.
+#[test]
+fn a_replica_does_not_answer_from_a_copy_that_is_too_old() {
+    run(async {
+        let mut cluster = Processes::new(
+            "too-old",
+            "failover_timeout_secs = 4",
+            &[(2, ALL), (3, &[])],
+        );
+        cluster.start().await;
+        let mut reader = cluster.nodes[1].client().await;
+        change(&mut reader, format!("CLUSTER REPLICATE {}", id(0))).await;
+        let mut writer = cluster.nodes[0].client().await;
+        writer.ask_well("SET a 1").await;
+        assert_eq!(writer.ask("WAIT 1 15000").await, ":1");
+        reader.ask_well("READONLY").await;
+        assert_eq!(reader.ask("GET a").await, "$1");
+
+        cluster.nodes[0].kill();
+        let clock = SystemEnv::new();
+        let killed = clock.now();
+        let mut age = Duration::ZERO;
+        while reader.ask("GET a").await == "$1" {
+            assert!(age < Duration::from_secs(20), "it still answers");
+            sleep(Duration::from_millis(50)).await;
+            age = clock.now().saturating_duration_since(killed);
+        }
+        // The limit is twice the time after which it would want the place. What it has was a second old at most.
+        assert!(age > Duration::from_secs(6), "only for {age:?}");
+        let moved = format!("-MOVED 15495 127.0.0.1:{}", cluster.nodes[0].port);
+        assert_eq!(reader.ask("GET a").await, moved);
     });
 }
 
@@ -2071,10 +2167,11 @@ async fn set_all(client: &mut Client, more: usize) {
     }
 }
 
-/// Wait until this primary, which has replicas, is in contact with the others.
+/// Wait until this primary, which has replicas, is in contact with the others. If it was only just started, it has to hear
+/// from them first that the slots are its own.
 async fn until_it_serves(client: &mut Client) {
     let is_refused = async {
-        while client.ask("GET 0").await == DOWN {
+        while client.ask("GET 0").await.starts_with("-CLUSTERDOWN ") {
             sleep(Duration::from_millis(20)).await;
         }
     };
@@ -2250,7 +2347,8 @@ fn a_cluster_grows_and_gets_smaller_again() {
         cluster.nodes[3].stop();
         let owners = nodes.iter().enumerate();
         let owners: Vec<_> = owners.map(|(node, &(_, slots))| (node, slots)).collect();
-        writers.have_lost_nothing(&cluster, &owners).await;
+        let longest = writers.have_lost_nothing(&cluster, &owners).await;
+        assert!(longest < LONG, "a client had to wait for {longest:?}");
     });
 }
 
@@ -2388,7 +2486,7 @@ fn an_upgrade_of_a_cluster_loses_nothing() {
 
         stop.set(true);
         for (writer, writing) in writers {
-            let done = writing.await.unwrap();
+            let (done, _) = writing.await.unwrap();
             for (node, slots) in [(2, LOW), (3, HIGH)] {
                 check(writer, done, slots, &mut cluster.nodes[node].client().await).await;
             }
@@ -2522,22 +2620,37 @@ impl World for &mut Restarts {
     }
 }
 
-/// The command number `n` of a writer: it writes one key after the other, and removes some of them right away.
+/// The command number `n` of a writer: it writes one key after the other, and removes some of them right away. Others
+/// get a new value again and again.
 fn command(writer: char, n: usize) -> String {
-    if n % 4 == 3 {
-        format!("DEL {writer}:{}", n - 1)
-    } else {
-        format!("SET {writer}:{n} {n}")
+    match n % 4 {
+        1 => format!("SET {writer}:again:{} {n}", n / 4 % 50),
+        3 => format!("DEL {writer}:{}", n - 1),
+        _ => format!("SET {writer}:{n} {n}"),
     }
 }
 
+/// The keys of this writer after so many commands, with their values. `$-1` is one that it has removed.
+fn written(writer: char, done: usize) -> HashMap<String, String> {
+    let mut keys = HashMap::new();
+    for n in 0..done {
+        let command = command(writer, n);
+        let mut words = command.split(' ').skip(1);
+        let key = words.next().unwrap().to_owned();
+        keys.insert(key, format!("${}", words.next().unwrap_or("-1")));
+    }
+    keys
+}
+
 /// Send the commands of this writer to a cluster with these ports, until one is done after it is time to `stop`.
-/// Returns how many are done.
+/// Returns how many are done, and how long it took at most from one to the next.
 ///
 /// If there is no answer, or the cluster is changing, the same command is sent again, to a node that may know more.
-async fn write(writer: char, ports: Rc<[u16]>, stop: Rc<Cell<bool>>) -> usize {
+async fn write(writer: char, ports: Rc<[u16]>, stop: Rc<Cell<bool>>) -> (usize, Duration) {
     let mut clients: Vec<Option<Client>> = ports.iter().map(|_| None).collect();
     let (mut node, mut done, mut tries) = (0, 0, 0);
+    let clock = SystemEnv::new();
+    let (mut last, mut longest) = (clock.now(), Duration::ZERO);
     loop {
         if clients[node].is_none() {
             clients[node] = Client::connect_if_open(ports[node]).await;
@@ -2549,8 +2662,11 @@ async fn write(writer: char, ports: Rc<[u16]>, stop: Rc<Cell<bool>>) -> usize {
         let reply = reply.as_deref().unwrap_or("nothing");
         if reply == "+OK" || reply.starts_with(':') {
             (done, tries) = (done + 1, 0);
+            let now = clock.now();
+            longest = longest.max(now.saturating_duration_since(last));
+            last = now;
             if stop.get() {
-                return done;
+                return (done, longest);
             }
         } else if let Some(place) = reply.strip_prefix("-MOVED ") {
             let mut others = ports.iter();
@@ -2576,21 +2692,15 @@ async fn write(writer: char, ports: Rc<[u16]>, stop: Rc<Cell<bool>>) -> usize {
 /// Check that a node with these slots has what is left after so many commands of this writer.
 async fn check(writer: char, done: usize, slots: &[[u16; 2]], client: &mut Client) {
     let [first, last] = slots[0];
-    let is_here = |n: &usize| {
-        let slot = key_slot(format!("{writer}:{n}").as_bytes());
-        (first..=last).contains(&slot)
-    };
-    let numbers: Vec<usize> = (0..done).filter(is_here).collect();
-    for numbers in numbers.chunks(1_000) {
-        let reads = numbers.iter().map(|n| format!("GET {writer}:{n}"));
-        client.send(reads).await;
-        for &n in numbers {
-            let is_removed = n % 4 == 2 && n + 1 < done;
-            let expected = match n % 4 {
-                0..=2 if !is_removed => format!("${n}"),
-                _ => "$-1".to_owned(),
-            };
-            assert_eq!(client.reply().await, expected, "{writer}:{n} of {done}");
+    let written = written(writer, done);
+    let is_here = |key: &&String| (first..=last).contains(&key_slot(key.as_bytes()));
+    let keys: Vec<&String> = written.keys().filter(is_here).collect();
+    for keys in keys.chunks(1_000) {
+        client
+            .send(keys.iter().map(|key| format!("GET {key}")))
+            .await;
+        for &key in keys {
+            assert_eq!(client.reply().await, written[key], "{key} after {done}");
         }
     }
 }
