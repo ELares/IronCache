@@ -64,6 +64,18 @@ impl Cluster {
 
     /// Wait until every node sees the cluster like this ([`view`]).
     pub async fn until(&self, expected: &str) {
+        let views = self.until_they_see(|view| view == expected).await;
+        views.unwrap_or_else(|views| panic!("not {expected:?}, but {views:#?}"));
+    }
+
+    /// Wait until all nodes see the same, whatever that is. Returns it.
+    pub async fn until_they_agree(&self) -> String {
+        let views = self.until_they_see(|_| true).await;
+        views.unwrap_or_else(|views| panic!("they do not agree: {views:#?}"))
+    }
+
+    /// Wait until all nodes see the same, and it is right. An error is what each of them has seen last.
+    async fn until_they_see(&self, is_right: impl Fn(&str) -> bool) -> Result<String, Vec<String>> {
         let mut clients = self.clients().await;
         let mut views = Vec::new();
         let looking = async {
@@ -72,14 +84,18 @@ impl Cluster {
                 for client in &mut clients {
                     views.push(view(client).await);
                 }
-                if views.iter().all(|view| view == expected) {
+                if views.iter().all(|view| *view == views[0]) && is_right(&views[0]) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };
         let in_time = tokio::time::timeout(AGREEMENT, looking).await.is_ok();
-        assert!(in_time, "not {expected:?}, but {views:#?}");
+        if in_time {
+            Ok(views.swap_remove(0))
+        } else {
+            Err(views)
+        }
     }
 
     /// Stop all nodes. All connections must be closed before.

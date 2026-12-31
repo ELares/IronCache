@@ -478,4 +478,10 @@ fn nobody_takes_an_element_for_a_connection_that_is_gone() {
     let (waiting, client) = a_client("BLPOP k 0");
     drop(waiting);
     assert_eq!(client.status.take(), Err(Status::OVER));
+
+    // It ends just when a shard has the client. The answer goes nowhere, and the shard goes on.
+    let (waiting, client) = a_client("BLPOP k 0");
+    assert_eq!(client.status.take(), Ok(()));
+    drop(waiting);
+    client.answer(Outcome::nothing());
 }

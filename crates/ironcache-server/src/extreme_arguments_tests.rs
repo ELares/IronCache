@@ -8,7 +8,9 @@
 //! that are good at finding these: numbers at the edges of their types, numbers that are fine until
 //! something is added to them, words that are options somewhere, keys of every type.
 //!
-//! What the commands answer is only looked at in the test with very many elements.
+//! What the commands answer is only looked at in the test with very many elements. But each of them has to work once in
+//! a while: whoever only hears of a mistake in the arguments does not get far. What only a whole server can do has a test
+//! of its own (`crates/ironcache/tests/made_up_clients.rs`).
 
 use super::*;
 use crate::command_spec::{CLIENT_COMMAND_NAMES, CommandClass, spec_of};
@@ -137,6 +139,8 @@ const FORMS: &[&str] = &[
     "SET str v PXAT #",
     "GETEX num EX #",
     "GETEX num PXAT #",
+    "SETEX str # v",
+    "PSETEX str # v",
     "EXPIRE str #",
     "PEXPIRE str #",
     "EXPIREAT str #",
@@ -147,6 +151,7 @@ const FORMS: &[&str] = &[
     "DECRBY num #",
     "INCRBYFLOAT num ?",
     "GETRANGE str # #",
+    "SUBSTR str # #",
     "SETRANGE str # x",
     "SETBIT str # 1",
     "GETBIT str #",
@@ -155,7 +160,12 @@ const FORMS: &[&str] = &[
     "BITFIELD str SET u8 # #",
     "BITFIELD str OVERFLOW SAT INCRBY i64 0 #",
     "BITFIELD str OVERFLOW FAIL INCRBY u63 1 #",
+    "BITOP AND none str num",
+    "BITOP NOT none hll",
+    "PFDEBUG GETREG hll",
+    "PFDEBUG TODENSE hll",
     "MSETEX # str v num v EX #",
+    "MSETEX 2 str v num v PXAT #",
     "LRANGE list # #",
     "LTRIM list # #",
     "LINDEX list #",
@@ -164,9 +174,16 @@ const FORMS: &[&str] = &[
     "LPOP list #",
     "LPOS list a RANK # COUNT # MAXLEN #",
     "LMPOP # list LEFT COUNT #",
+    "LMPOP 2 none list RIGHT COUNT #",
+    "LINSERT list BEFORE b ?",
+    "LMOVE list none LEFT RIGHT",
+    "BLMOVE list none RIGHT LEFT ?",
+    "BRPOPLPUSH list none ?",
+    "BLMPOP ? 2 none list RIGHT COUNT #",
     "SPOP set #",
     "SRANDMEMBER set #",
     "SINTERCARD # set LIMIT #",
+    "SINTERCARD 2 set none LIMIT #",
     "SSCAN set # COUNT #",
     "ZADD zset INCR ? a",
     "ZINCRBY zset ? c",
@@ -184,11 +201,18 @@ const FORMS: &[&str] = &[
     "ZDIFF 2 zset none WITHSCORES",
     "ZINTERCARD 2 zset set LIMIT #",
     "ZREMRANGEBYRANK zset # #",
+    "ZREMRANGEBYSCORE zset ? ?",
+    "ZREMRANGEBYLEX zset - [b",
     "ZPOPMIN zset #",
     "ZMPOP # zset MAX COUNT #",
+    "ZMPOP 2 none zset MIN COUNT #",
+    "BZMPOP ? 2 none zset MIN COUNT #",
     "ZRANDMEMBER zset #",
     "ZRANDMEMBER zset # WITHSCORES",
     "ZUNIONSTORE none 2 zset set WEIGHTS ? ?",
+    "ZINTERSTORE none 2 zset set WEIGHTS ? ?",
+    "ZDIFFSTORE none 2 zset set",
+    "ZRANGESTORE none zset # #",
     "ZUNION 2 zset set WEIGHTS 1 ?",
     "ZSCAN zset # COUNT #",
     "HINCRBY hash f #",
@@ -197,7 +221,11 @@ const FORMS: &[&str] = &[
     "HRANDFIELD hash # WITHVALUES",
     "HSCAN hash # COUNT #",
     "HEXPIRE hash # FIELDS 1 f",
+    "HPEXPIRE hash # FIELDS 1 f",
+    "HEXPIREAT hash # FIELDS 1 f",
     "HPEXPIREAT hash # FIELDS 1 f",
+    "HPERSIST hash FIELDS 1 g",
+    "HGETDEL hash FIELDS 1 f",
     "HTTL hash FIELDS 1 f",
     "HPTTL hash FIELDS 1 f",
     "HEXPIRETIME hash FIELDS 1 f",
@@ -205,8 +233,10 @@ const FORMS: &[&str] = &[
     "HGETEX hash PXAT # FIELDS 1 f",
     "HSETEX hash EX # FIELDS 1 f v",
     "SORT list ALPHA LIMIT # #",
+    "SORT_RO list ALPHA LIMIT # #",
     "COPY str none DB #",
     "MOVE str #",
+    "SELECT #",
     "SWAPDB # #",
     "SCAN # COUNT #",
     "OBJECT FREQ str",
@@ -215,7 +245,14 @@ const FORMS: &[&str] = &[
     "MEMORY USAGE str SAMPLES #",
     "RESTORE none # xx",
     "CLUSTER GETKEYSINSLOT # #",
+    "AUTH default ?",
     "SLOWLOG GET #",
+    "LATENCY HISTORY command",
+    "CONFIG SET hash-max-listpack-entries #",
+    "CLIENT PAUSE # WRITE",
+    "CLIENT LIST ID # #",
+    "CLIENT KILL MAXAGE #",
+    "WAIT # #",
     "HOTKEYS START METRICS 1 CPU COUNT # DURATION # SAMPLE #",
     "HOTKEYS START METRICS 1 CPU DURATION #",
     "HOTKEYS START METRICS 1 CPU SLOTS # #",
@@ -223,6 +260,25 @@ const FORMS: &[&str] = &[
     "HOTKEYS GET",
     // Longer than a time can be. (Any shorter one would be slept.)
     "DEBUG SLEEP 1e300",
+];
+
+/// These do not work here: they need clients that wait, other nodes or a folder for the data. And no payload for a
+/// `RESTORE` is text.
+const NOT_HERE: &[&str] = &[
+    "ACL",
+    "BGSAVE",
+    "CLUSTER",
+    "PSUBSCRIBE",
+    "PUBLISH",
+    "PUBSUB",
+    "PUNSUBSCRIBE",
+    "RESTORE",
+    "SAVE",
+    "SPUBLISH",
+    "SSUBSCRIBE",
+    "SUBSCRIBE",
+    "SUNSUBSCRIBE",
+    "UNSUBSCRIBE",
 ];
 
 /// Numbers that look random and are the same in every run (splitmix64).
@@ -319,6 +375,7 @@ fn no_command_brings_the_server_down() {
 
     let mut server = Server::with_data();
     let mut problems: Vec<String> = Vec::new();
+    let mut worked: BTreeSet<&str> = NOT_HERE.iter().copied().collect();
     let mut same_name = &by_name[0];
     for turn in 0..commands.len() * 3 {
         if turn % 50 == 0 {
@@ -334,15 +391,33 @@ fn no_command_brings_the_server_down() {
             1 => dice.below(commands.len()),
             _ => same_name[dice.below(same_name.len())],
         };
-        let command = &commands[at];
-        if catch_unwind(AssertUnwindSafe(|| server.run(command))).is_err() {
-            problems.push(command.join(" "));
-            server = Server::with_data();
+        // Now and then, twenty in a row are a transaction.
+        let command: &[&str] = match turn % 500 {
+            120 | 320 => &["MULTI"],
+            140 => &["EXEC"],
+            340 => &["DISCARD"],
+            _ => &commands[at],
+        };
+        match catch_unwind(AssertUnwindSafe(|| server.run(command))) {
+            Ok(Value::Error(_)) => {}
+            Ok(reply) if reply == Value::simple("QUEUED") => {}
+            Ok(_) => {
+                worked.insert(command[0]);
+            }
+            Err(_) => {
+                problems.push(command.join(" "));
+                server = Server::with_data();
+            }
         }
     }
     problems.sort();
     problems.dedup();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    let names = CLIENT_COMMAND_NAMES.iter();
+    let names = names.map(|name| std::str::from_utf8(name).expect("a name"));
+    let never: Vec<&str> = names.filter(|name| !worked.contains(name)).collect();
+    assert!(never.is_empty(), "only errors from {never:?}");
 }
 
 /// While a save or a copy for a replica reads the tables of a shard, the first write to each of them has
