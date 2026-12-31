@@ -141,6 +141,7 @@ async fn a_node_of_a_cluster_uses_all_its_shards() {
         host: "127.0.0.1".to_owned(),
         port,
         slots: vec![slots],
+        replica_of: None,
     };
     let nodes = vec![
         node("1", port, [0, 4095]),

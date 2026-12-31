@@ -154,3 +154,19 @@ Now this is in the log of the node.
 
 With this, none of 14,000 such clusters decided anything twice, and the two real nodes waited for the
 third one. The last of the consequences above is not true any more.
+
+## Amendment (2026-12-31): a new cluster can have replicas from the beginning
+
+The topology said which node has which slots, but not whose replica a node is. So a new cluster had
+none until somebody had sent `CLUSTER REPLICATE` to each of them. If that was forgotten, nobody
+noticed before a node was lost, and its keys with it.
+
+- A node in the topology can have `replica_of`, the id of its primary. Like the slots, that is a
+  part of the first decision in the log. Later on, only the log counts.
+- A replica gives up what it has for what its primary has. If there are keys in its snapshot,
+  `CLUSTER REPLICATE` refuses it. Such a node does not begin a new cluster either. It waits, like one
+  with `cluster_raft_joining`, and so nobody begins one. A cluster without any logs may be one that
+  has lost them, and then the snapshots are all that is left. Which of the two has what counts, only
+  a person can say.
+- The node does not refuse to start. A replica that has lost only its log has a snapshot, too. It
+  gets the log back from the others, and nobody has to do anything.

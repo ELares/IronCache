@@ -138,7 +138,7 @@ pub(crate) fn put_members_at_end(out: &mut Vec<u8>, members: &Members) {
     }
 }
 
-/// The nodes of a new cluster: how many there are, then each with its id, its address and its ranges of slots.
+/// The nodes of a new cluster: how many there are, then each with its id, its address, its ranges of slots and its primary.
 fn put_founding_nodes(out: &mut Vec<u8>, nodes: &[FoundingNode]) {
     put_u64(out, nodes.len() as u64);
     for node in nodes {
@@ -150,6 +150,7 @@ fn put_founding_nodes(out: &mut Vec<u8>, nodes: &[FoundingNode]) {
             put_u16(out, first);
             put_u16(out, last);
         }
+        put_str_if_any(out, node.replica_of.as_deref());
     }
 }
 
@@ -157,11 +158,16 @@ fn put_moves(out: &mut Vec<u8>, moves: &[SlotMove]) {
     put_u64(out, moves.len() as u64);
     for its in moves {
         put_slots(out, &its.slots);
-        out.push(u8::from(its.from.is_some()));
-        if let Some(from) = &its.from {
-            put_str(out, from);
-        }
+        put_str_if_any(out, its.from.as_deref());
         put_str(out, &its.to);
+    }
+}
+
+/// Whether there is one, then the text itself.
+fn put_str_if_any(out: &mut Vec<u8>, text: Option<&str>) {
+    out.push(u8::from(text.is_some()));
+    if let Some(text) = text {
+        put_str(out, text);
     }
 }
 
@@ -447,6 +453,7 @@ fn get_founding_nodes(cur: &mut Cursor<'_>) -> Option<Vec<FoundingNode>> {
             host,
             port,
             slots,
+            replica_of: get_string_if_any(cur)?,
         });
     }
     Some(nodes)
@@ -458,15 +465,18 @@ fn get_moves(cur: &mut Cursor<'_>) -> Option<Vec<SlotMove>> {
     for _ in 0..cur.u64()? {
         moves.push(SlotMove {
             slots: get_slots(cur)?,
-            from: if cur.bool()? {
-                Some(cur.string()?)
-            } else {
-                None
-            },
+            from: get_string_if_any(cur)?,
             to: cur.string()?,
         });
     }
     Some(moves)
+}
+
+/// Read what [`put_str_if_any`] has written. The outer `None`: that is not possible.
+#[allow(clippy::option_option)]
+fn get_string_if_any(cur: &mut Cursor<'_>) -> Option<Option<String>> {
+    let is_there = cur.bool()?;
+    Some(if is_there { Some(cur.string()?) } else { None })
 }
 
 /// The inverse of [`put_slots`].
@@ -591,6 +601,7 @@ pub(crate) mod tests {
             host: format!("node-{digit}.example"),
             port,
             slots: slots.to_vec(),
+            replica_of: slots.is_empty().then(|| "c".repeat(40)),
         };
         vec![
             LogEntry {
@@ -916,13 +927,13 @@ pub(crate) mod tests {
     fn the_bytes_of_the_entries_stay_the_same() {
         // What there is up to the entry with this index has been written by some version.
         let mut known = [
-            (31, 1817, 0x2efa_d382),
-            (33, 2006, 0x2e66_bcab),
-            (34, 2088, 0xd2cc_b71d),
-            (37, 2338, 0x8e5c_0ec2),
-            (38, 2480, 0xdd4e_bf59),
-            (39, 2563, 0xc17e_c646),
-            (40, 2643, 0x2291_5508),
+            (31, 1868, 0x6f89_9913),
+            (33, 2057, 0x3699_cf84),
+            (34, 2139, 0x60fa_b820),
+            (37, 2389, 0xe9f9_88e3),
+            (38, 2531, 0xf335_eaa1),
+            (39, 2614, 0x5662_1e80),
+            (40, 2694, 0x97b8_d11e),
         ]
         .into_iter()
         .peekable();

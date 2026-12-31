@@ -3961,6 +3961,7 @@ fn form_if_new(cluster: &mut ConfigCluster, leader: NodeId) {
         host: slot_host(id),
         port: SLOT_PORT,
         slots: vec![[nth * 5_000, nth * 5_000 + 4_999]],
+        replica_of: None,
     });
     let form = ConfigCmd::Form {
         nodes: nodes.collect(),

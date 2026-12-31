@@ -252,7 +252,9 @@ IronCache snapshot manifest version.
      are; it belongs to the `.log.snap` beside it. Without any raft files, the nodes begin
      a new cluster with the slots of the topology. If slots have moved since it was written,
      keys end up where nobody looks for them ("Keys that nobody can reach" in
-     [docs/RUNBOOK.md](../docs/RUNBOOK.md#keys-that-nobody-can-reach)).
+     [docs/RUNBOOK.md](../docs/RUNBOOK.md#keys-that-nobody-can-reach)). And a node that is a
+     replica in the topology (`replica_of`) does not begin with a restored snapshot. Its log
+     says what to do.
 4. **Boot and watch the load.** Start the pod, with the same `cluster_announce_id` as before;
    it auto-loads the snapshot on startup. The number of shards may be another one. The
    `startupProbe` suspends liveness/readiness until the reload finishes, so size its budget

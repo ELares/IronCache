@@ -587,8 +587,8 @@ pub async fn run_drain_loop(
     if let Some(setup) = &replication {
         crate::replication::start(&ctx, &inbox, shard_index, persist.clone(), setup);
     }
-    // A new cluster begins with the nodes and slots of the configuration, if it names any. One shard sees to
-    // that for the node.
+    // A new cluster begins with the nodes, slots and replicas of the configuration, if it says who has what. One
+    // shard sees to that for the node.
     if shard_index == 0 {
         if let (Some(cluster), Some(raft), Some(topology)) = (
             ctx.cluster.clone(),

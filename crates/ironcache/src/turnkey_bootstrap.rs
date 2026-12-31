@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! How a new cluster gets its nodes and slots.
+//! How a new cluster gets its nodes, slots and replicas.
 //!
 //! In raft mode, the nodes of `cluster_topology` in the configuration begin a cluster together as soon as all of them are
 //! there (ADR-0041). From then on they vote with each other. But which nodes the cluster shows to its clients, and who has
 //! which slots, is decided in the Raft log, like every change of it later on, so at first it has none. If the
-//! configuration says who gets which slots, whoever leads the cluster proposes exactly that. Otherwise it is up to the
-//! operator, with `CLUSTER MEET` and `CLUSTER ADDSLOTS`.
+//! configuration says who gets which slots, or who is a replica, whoever leads the cluster proposes exactly that. Otherwise
+//! it is up to the operator, with `CLUSTER MEET`, `CLUSTER ADDSLOTS` and `CLUSTER REPLICATE`.
 //!
 //! It is a single entry ([`ConfigCmd::Form`]), so a cluster has all of it or nothing, whoever is lost in the middle.
 //! And it has an effect only if it is the first decision about the cluster. The nodes see that when they carry it out,
@@ -24,24 +24,26 @@ use ironcache_server::{ProposeOutcome, RaftHandle, View};
 /// How often to look whether there is something to do.
 const LOOK: Duration = Duration::from_millis(200);
 
-/// See to it that a new cluster gets the nodes and slots of `topology`, in the background. One shard of the node does
-/// this for all of them.
+/// See to it that a new cluster gets the nodes, slots and replicas of `topology`, in the background. One shard of the node
+/// does this for all of them.
 pub fn spawn_on_shard(cluster: Arc<SlotMap>, raft: RaftHandle, topology: &ClusterTopology) {
-    if topology.nodes.iter().all(|node| node.slots.is_empty()) {
-        // The operator will do it.
-        return;
+    if let Some(nodes) = founding_nodes(topology) {
+        TokioRuntime::new().spawn_on_shard(form(cluster, raft, nodes));
     }
-    TokioRuntime::new().spawn_on_shard(form(cluster, raft, founding_nodes(topology)));
 }
 
-fn founding_nodes(topology: &ClusterTopology) -> Vec<FoundingNode> {
+/// `None`: it only says where the nodes are, so the operator will do the rest.
+fn founding_nodes(topology: &ClusterTopology) -> Option<Vec<FoundingNode>> {
     let nodes = topology.nodes.iter().map(|node| FoundingNode {
         id: node.id.clone(),
         host: node.host.clone(),
         port: node.port,
         slots: node.slots.clone(),
+        replica_of: node.replica_of.clone(),
     });
-    nodes.collect()
+    let nodes: Vec<FoundingNode> = nodes.collect();
+    let is_told = |node: &FoundingNode| !node.slots.is_empty() || node.replica_of.is_some();
+    nodes.iter().any(is_told).then_some(nodes)
 }
 
 /// Until something is decided about the cluster, propose this whenever this node leads it.
@@ -55,7 +57,7 @@ async fn form(cluster: Arc<SlotMap>, raft: RaftHandle, nodes: Vec<FoundingNode>)
             let outcome = raft.propose(ConfigCmd::Form { nodes }).await;
             if matches!(outcome, ProposeOutcome::Committed(_)) && cluster.current_epoch() == 1 {
                 tracing::info!(
-                    "ironcache: the new cluster has the nodes and slots of the configuration now"
+                    "ironcache: the new cluster has the nodes, slots and replicas of the configuration now"
                 );
             }
         }
@@ -71,29 +73,39 @@ mod tests {
 
     #[test]
     fn a_cluster_begins_with_the_nodes_of_the_topology() {
-        let node = |digit: &str, port, slots: &[[u16; 2]]| ClusterNode {
+        let node = |digit: &str, slots: &[[u16; 2]], primary: Option<&str>| ClusterNode {
             id: digit.repeat(40),
             host: format!("node-{digit}.example"),
-            port,
+            port: 6379,
             slots: slots.to_vec(),
+            replica_of: primary.map(|digit| digit.repeat(40)),
         };
-        let topology = ClusterTopology {
-            nodes: vec![
-                node("a", 6379, &[[0, 100], [102, 16_383]]),
-                node("b", 6380, &[]),
-            ],
-        };
-        let founding = |digit: &str, port, slots: &[[u16; 2]]| FoundingNode {
+        let founding = |digit: &str, slots: &[[u16; 2]], primary: Option<&str>| FoundingNode {
             id: digit.repeat(40),
             host: format!("node-{digit}.example"),
-            port,
+            port: 6379,
             slots: slots.to_vec(),
+            replica_of: primary.map(|digit| digit.repeat(40)),
         };
-        let expected = [
-            founding("a", 6379, &[[0, 100], [102, 16_383]]),
-            founding("b", 6380, &[]),
-        ];
-        assert_eq!(founding_nodes(&topology), expected);
+        let begin = |nodes: &[ClusterNode]| {
+            let nodes = nodes.to_vec();
+            founding_nodes(&ClusterTopology { nodes })
+        };
+
+        let ranges = [[0, 100], [102, 16_383]];
+        assert_eq!(
+            begin(&[node("a", &ranges, None), node("b", &[], None)]),
+            Some(vec![founding("a", &ranges, None), founding("b", &[], None)])
+        );
+        // The operator gives the slots to somebody later, but it is clear who copies whom.
+        assert_eq!(
+            begin(&[node("a", &[], None), node("b", &[], Some("a"))]),
+            Some(vec![
+                founding("a", &[], None),
+                founding("b", &[], Some("a"))
+            ])
+        );
+        assert_eq!(begin(&[node("a", &[], None), node("b", &[], None)]), None);
     }
 
     #[test]

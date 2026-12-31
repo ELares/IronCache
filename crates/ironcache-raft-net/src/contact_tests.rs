@@ -430,6 +430,7 @@ impl Made {
                 host: "node".to_owned(),
                 port: port(node),
                 slots: (node == 0).then_some([SLOT, SLOT]).into_iter().collect(),
+                replica_of: None,
             };
             let nodes = (0..self.nodes.len()).map(founding).collect();
             wishes.push(ConfigCmd::Form { nodes });

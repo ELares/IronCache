@@ -586,6 +586,7 @@ fn a_node_knows_where_the_others_reach_it() {
         host: host.to_owned(),
         port: 7000,
         slots: Vec::new(),
+        replica_of: None,
     };
     config.cluster_topology = Some(ironcache_config::ClusterTopology {
         nodes: vec![node(&another, "node-1"), node(&this, "node-2")],

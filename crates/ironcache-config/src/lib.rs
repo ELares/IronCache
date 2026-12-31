@@ -298,7 +298,8 @@ pub enum ConfigError {
 /// clients dial (a MOVED redirect points here, NOT at the bind address, which may be
 /// `0.0.0.0`), and `slots` is the list of inclusive `[start, end]` slot ranges this node
 /// owns. Validation (gap/overlap/dup-id/bad-range/bad-id) is delegated to
-/// `ironcache_cluster::SlotMap::build` so there is one slot-assignment validator.
+/// `ironcache_cluster::SlotMap::build` so there is one slot-assignment validator. In raft mode a node
+/// can be a replica of another one instead (`replica_of`).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct ClusterNode {
     /// The stable 40-lowercase-hex node id.
@@ -309,6 +310,9 @@ pub struct ClusterNode {
     pub port: u16,
     /// The inclusive `[start, end]` slot ranges this node owns.
     pub slots: Vec<[u16; 2]>,
+    /// The id of the node whose replica this one is at the beginning of a new cluster, in raft mode: another node of the
+    /// topology, which is no replica itself. A replica has no slots of its own.
+    pub replica_of: Option<String>,
 }
 
 /// The static cluster topology: the full set of nodes and their slot assignments
@@ -1659,14 +1663,41 @@ impl Config {
 ///
 /// Returns [`ConfigError::Invalid`] with `field = "cluster_topology"` and a `reason` derived
 /// from the [`ironcache_cluster::SlotMapError`] when the topology is not a complete, valid,
-/// self-inclusive static map.
+/// self-inclusive static map. The same if it has replicas: there are none without raft.
 pub fn validate_topology(topo: &ClusterTopology, announce_id: &str) -> Result<(), ConfigError> {
+    let invalid = |reason: String| ConfigError::Invalid {
+        field: "cluster_topology",
+        reason,
+    };
+    if topo.nodes.iter().any(|node| node.replica_of.is_some()) {
+        let why = "only a cluster with cluster_mode = \"raft\" can have replicas (replica_of)";
+        return Err(invalid(why.to_owned()));
+    }
     static_map(topo, announce_id)
         .map(|_| ())
-        .map_err(|e| ConfigError::Invalid {
-            field: "cluster_topology",
-            reason: e.to_string(),
-        })
+        .map_err(|why| invalid(why.to_string()))
+}
+
+/// Whether every replica in `topo` can be one. If not, a new cluster would begin without it, and nobody would notice before
+/// its primary is lost.
+fn check_replicas(topo: &ClusterTopology) -> Result<(), String> {
+    for node in &topo.nodes {
+        let Some(primary) = &node.replica_of else {
+            continue;
+        };
+        let why = match topo.nodes.iter().find(|other| other.id == *primary) {
+            None => "which is not in the topology",
+            Some(other) if other.id == node.id => "which is the node itself",
+            Some(other) if other.replica_of.is_some() => "which is a replica, too",
+            Some(_) if !node.slots.is_empty() => "but it has slots of its own",
+            Some(_) => continue,
+        };
+        let id = &node.id;
+        return Err(format!(
+            "node '{id}' is to be a replica of '{primary}', {why}"
+        ));
+    }
+    Ok(())
 }
 
 /// The static slot map that `topo` describes, if it does describe one.
@@ -1701,7 +1732,9 @@ fn static_map(
 ///   * the slots exist, and no two nodes have the same one. Otherwise the cluster would decide
 ///     something in its first moments that no node can carry out, and it would find that in its log
 ///     at every start from then on. Slots that nobody has are fine: the operator gives them to
-///     somebody at runtime.
+///     somebody at runtime;
+///   * a replica (`replica_of`) has no slots, and the node that it copies is another one of them, which is no
+///     replica itself.
 ///
 /// HOST FORMAT (k8s StatefulSet support): a node's `host` may be a DNS HOSTNAME (e.g. a per-pod
 /// StatefulSet name `ironcache-0.ironcache.default.svc.cluster.local`) OR an IP literal. This
@@ -1779,9 +1812,10 @@ pub fn validate_raft_topology(
         });
     }
     match static_map(topo, announce_id) {
-        Ok(_) | Err(ironcache_cluster::SlotMapError::Gap(_)) => Ok(()),
-        Err(why) => Err(invalid(why.to_string())),
+        Ok(_) | Err(ironcache_cluster::SlotMapError::Gap(_)) => {}
+        Err(why) => return Err(invalid(why.to_string())),
     }
+    check_replicas(topo).map_err(invalid)
 }
 
 /// A single layer of optional overrides. The TOML file deserializes directly into
@@ -3815,6 +3849,7 @@ mod tests {
                     host: "127.0.0.1".to_owned(),
                     port: 6379,
                     slots: vec![[0, 16383]],
+                    replica_of: None,
                 }],
             }),
             ..Config::default()
@@ -3930,6 +3965,62 @@ mod tests {
     }
 
     #[test]
+    fn a_topology_names_only_replicas_that_can_be_ones() {
+        let ids = ["a", "b", "c"].map(|digit| digit.repeat(40));
+        let [a, b, c] = &ids;
+        // What `validate` says if the three nodes copy these, and `slots_of_b` is what the second one has.
+        let check = |cluster_mode, primaries: [Option<&str>; 3], slots_of_b: &[[u16; 2]]| {
+            let nodes: [(&str, &[[u16; 2]]); 3] = [(a, &[[0, 9_999]]), (b, slots_of_b), (c, &[])];
+            let mut config = Config {
+                cluster_mode,
+                ..topology_config(true, Some(b), &nodes)
+            };
+            let nodes = &mut config.cluster_topology.as_mut().unwrap().nodes;
+            for (node, primary) in nodes.iter_mut().zip(primaries) {
+                node.replica_of = primary.map(str::to_owned);
+            }
+            match config.validate() {
+                Ok(()) => String::new(),
+                Err(ConfigError::Invalid { field, reason }) => format!("{field}: {reason}"),
+                Err(why) => panic!("{why}"),
+            }
+        };
+        let raft = |primaries, slots_of_b| check(ClusterMode::Raft, primaries, slots_of_b);
+        assert_eq!(raft([None, Some(a), Some(a)], &[]), "");
+        assert_eq!(raft([None, None, Some(b)], &[[10_000, 16_383]]), "");
+        // One without slots can get some later.
+        assert_eq!(raft([None, None, Some(b)], &[]), "");
+
+        let refusal = |node: &str, primary: &str, why: &str| {
+            format!("cluster_topology: node '{node}' is to be a replica of '{primary}', {why}")
+        };
+        let nobody = "d".repeat(40);
+        assert_eq!(
+            raft([None, Some(&nobody), None], &[]),
+            refusal(b, &nobody, "which is not in the topology")
+        );
+        assert_eq!(
+            raft([None, Some(b), None], &[]),
+            refusal(b, b, "which is the node itself")
+        );
+        assert_eq!(
+            raft([None, Some(a), Some(b)], &[]),
+            refusal(c, b, "which is a replica, too")
+        );
+        assert_eq!(
+            raft([None, Some(c), None], &[[10_000, 16_383]]),
+            refusal(b, c, "but it has slots of its own")
+        );
+
+        let all = &[[10_000, 16_383]];
+        assert_eq!(check(ClusterMode::Static, [None; 3], all), "");
+        assert_eq!(
+            check(ClusterMode::Static, [None, None, Some(a)], all),
+            "cluster_topology: only a cluster with cluster_mode = \"raft\" can have replicas (replica_of)"
+        );
+    }
+
+    #[test]
     fn raft_mode_topology_accepts_empty_slot_ranges_but_enforces_identity() {
         // In RAFT mode the operator may give the slots to the nodes at runtime, so EMPTY slot
         // ranges validate (the static-completeness rule does NOT apply).
@@ -4040,12 +4131,14 @@ mod tests {
                     host: "ironcache-0.ironcache.default.svc.cluster.local".to_owned(),
                     port: 6379,
                     slots: vec![],
+                    replica_of: None,
                 },
                 ClusterNode {
                     id: "1111111111111111111111111111111111111111".to_owned(),
                     host: "ironcache-1.ironcache.default.svc.cluster.local".to_owned(),
                     port: 6379,
                     slots: vec![],
+                    replica_of: None,
                 },
             ],
         };
@@ -4475,6 +4568,7 @@ mod tests {
         // The structured topology round-trips into the expected shape.
         let topo = o.cluster_topology.clone().expect("topology parsed");
         assert_eq!(topo.nodes.len(), 3);
+        assert!(topo.nodes.iter().all(|node| node.replica_of.is_none()));
         assert_eq!(topo.nodes[0].id, "0000000000000000000000000000000000000000");
         assert_eq!(topo.nodes[1].host, "10.0.0.11");
         assert_eq!(topo.nodes[2].slots, vec![[10923u16, 16383u16]]);
@@ -4486,6 +4580,21 @@ mod tests {
         let cfg = Config::resolve(&[o]).unwrap();
         cfg.validate()
             .expect("a full 3-way split with a matching announce id is valid");
+
+        let replica = r#"
+            [[cluster_topology.nodes]]
+            id = "3333333333333333333333333333333333333333"
+            host = "10.0.0.13"
+            port = 6379
+            slots = []
+            replica_of = "1111111111111111111111111111111111111111"
+        "#;
+        let toml_src = format!("cluster_mode = \"raft\"\n{toml_src}{replica}");
+        let o = ConfigOverlay::from_toml_str(&toml_src).unwrap();
+        let cfg = Config::resolve(&[o]).unwrap();
+        cfg.validate().expect("a node may have a replica");
+        let last = cfg.cluster_topology.unwrap().nodes.pop().unwrap();
+        assert_eq!(last.replica_of, Some("1".repeat(40)));
     }
 
     /// Runtime scale-out (#663): `cluster_raft_joining` is OPERATOR-SETTABLE via TOML. Before it
@@ -4648,6 +4757,7 @@ mod tests {
                         host: format!("10.0.0.{i}"),
                         port: 6379,
                         slots: slots.to_vec(),
+                        replica_of: None,
                     })
                     .collect(),
             }),

@@ -99,6 +99,10 @@ mechanics (#75).
   takes nothing from a leader before most of those with a vote have said in which term they are. That something may be
   missing is in its log, too (`RaftStorage::is_partial`), so a restart in between does not change anything about that.
 - With `cluster_raft_joining`, a node never begins a cluster. It asks the others all the same.
+- If a node is to be a replica by its topology (`replica_of`), and its snapshot has keys, it does not begin a cluster either
+  (`IfNew`, `if_new` in `crates/ironcache/src/raft_boot.rs`), and so nobody does. A replica gives up what it has for what its
+  primary has, and nobody else may have these keys. `CLUSTER REPLICATE` refuses such a node, too. This only matters for a new
+  cluster. In one that is there already, a replica that has lost its log comes back with a snapshot in any case.
 - A new node is let in with `CLUSTER MEET`, which names no more than an address. Whoever gets the command asks the node that
   listens for the others there (`RAFTWHO`, `crates/ironcache-raft-net/src/who.rs`) for its id, for its cluster, and whether
   it waits to be let in. If it belongs to another cluster, or is about to begin one, or can't be asked, nothing changes. At
@@ -130,12 +134,12 @@ mechanics (#75).
   them knows more, or if one of them has gone on alone before.
 - No node does that by itself, as it can't tell whether the others are gone or only cut off. It is not needed if the others
   have only lost their disks, and are all up again.
-- Which nodes the slot map has, and who owns which slots, is decided in the log, too, like every later change of it. At
-  first it has none.
-- If the topology gives slots to somebody, the leader proposes all of it as one entry (`ConfigCmd::Form`). That has
-  an effect only if it is the first decision in the log. Each node sees this when it applies the entry, so nobody has
-  to find out beforehand whether the cluster is new: the next leader may propose the same again, and so may one that
-  has just been started and does not know yet what is committed.
+- Which nodes the slot map has, who owns which slots, and who copies whom, is decided in the log, too, like every later
+  change of it. At first it has no nodes.
+- If the topology gives slots to somebody, or says whose replica somebody is, the leader proposes all of it as one entry
+  (`ConfigCmd::Form`). That has an effect only if it is the first decision in the log. Each node sees this when it
+  applies the entry, so nobody has to find out beforehand whether the cluster is new: the next leader may propose the
+  same again, and so may one that has just been started and does not know yet what is committed.
 - It was a series of entries at first, and a leader looked at its own state before it began. If that leader was lost
   in the middle, the next one saw a cluster that was not new any more, and left it as it was, without most of its
   slots.

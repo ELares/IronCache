@@ -33,8 +33,8 @@ save_min_changes = 1
 
 # WRITE-SIDE durability guardrail: require at least 1 in-sync replica before an owner
 # accepts a write to a slot it owns (so an acknowledged write survives a single-node loss).
-# The static topology assigns only primary ownership (no replicas); slot replicas come only
-# from a runtime Raft proposal, so keep this 0 (any value >= 1 fails writes with -NOREPLICAS).
+# None of these three nodes has a replica, so keep this 0 (any value >= 1 fails writes with
+# -NOREPLICAS). DEPLOY.md, "Replicas", describes how a cluster gets some.
 min_replicas_to_write = 0
 
 # --- The full cluster topology (identical on every node) ----------------------

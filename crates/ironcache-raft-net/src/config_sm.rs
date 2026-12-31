@@ -162,7 +162,7 @@ impl ConfigSm {
         self.outcomes.clone()
     }
 
-    /// A new cluster begins with these nodes, each with its slots.
+    /// A new cluster begins with these nodes, each with its slots, or as a replica of another one.
     fn form(&self, nodes: &[FoundingNode]) {
         for node in nodes {
             self.map.meet(NodeEntry {
@@ -172,6 +172,12 @@ impl ConfigSm {
             });
             let slots = node.slots.iter().flat_map(|&[first, last]| first..=last);
             let _ = self.map.give_slots(&slots.collect::<Vec<u16>>(), &node.id);
+        }
+        // Now all of them are known.
+        for node in nodes {
+            if let Some(primary) = &node.replica_of {
+                let _ = self.map.set_primary(&node.id, primary);
+            }
         }
     }
 
@@ -552,6 +558,7 @@ mod tests {
                     host: format!("node-{}", &id[..1]),
                     port: 7000,
                     slots: slots.to_vec(),
+                    replica_of: None,
                 })
                 .collect(),
         };
@@ -591,6 +598,40 @@ mod tests {
             port: 7000,
         };
         assert_eq!(after(&[&met, &first]), (2, words(["-"; 5])));
+    }
+
+    #[test]
+    fn a_new_cluster_has_its_replicas_from_the_beginning() {
+        let node = |id: &str, slots: &[[u16; 2]], primary: Option<&str>| FoundingNode {
+            id: id.to_owned(),
+            host: format!("node-{}", &id[..1]),
+            port: 7000,
+            slots: slots.to_vec(),
+            replica_of: primary.map(str::to_owned),
+        };
+        // The replica of a node may come before it. But a node with slots is no replica, and nobody copies itself.
+        let form = ConfigCmd::Form {
+            nodes: vec![
+                node(ID0, &[], Some(ID1)),
+                node(ID1, &[[0, 16_383]], Some(ID2)),
+                node(ID2, &[], Some(ID2)),
+            ],
+        };
+        let views = [ID0, ID1, ID2].map(|me| {
+            let map = Arc::new(SlotMap::empty_self(me, "node", 7000));
+            let mut sm = ConfigSm::new(Arc::clone(&map));
+            apply_all(&mut sm, 1, std::slice::from_ref(&form));
+            map
+        });
+        for map in &views {
+            let primaries = [ID0, ID1, ID2].map(|id| map.primary_of(id));
+            assert_eq!(primaries, [Some(ID1.into()), None, None]);
+            assert_eq!(map.owner_id(77).as_deref(), Some(ID1));
+        }
+        let [of_0, of_1, of_2] = &views;
+        assert!(of_0.is_replica() && of_0.copies(77) && !of_0.owns(77));
+        assert!(!of_1.is_replica() && of_1.owns(77) && of_1.is_copied());
+        assert!(!of_2.is_replica() && !of_2.copies(77));
     }
 
     /// What ID0, ID1 and ID2 have after the same log, in which each of them is added first.
@@ -932,6 +973,7 @@ mod tests {
                 host: "10.0.0.1".to_owned(),
                 port,
                 slots: slots.to_vec(),
+                replica_of: None,
             });
             let nodes = nodes.collect();
             let map = empty();

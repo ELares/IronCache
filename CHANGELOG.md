@@ -428,6 +428,8 @@ these three:
   `CLUSTER MIGRATESLOTS` and `CLUSTER CANCELSLOTMIGRATIONS` (as in Valkey 9), the form of
   `CLUSTER REPLICATE` that Redis has, and `cluster_raft_leader` and `cluster_raft_id` in
   `CLUSTER INFO`.
+- `replica_of` in the entry of a node in `cluster_topology`: a new cluster has its replicas from the
+  beginning, and nobody has to send a `CLUSTER REPLICATE` to each of them.
 - `SHUTDOWN NOW`, `CLIENT UNBLOCK`, `CLIENT REPLY`, `CLIENT GETREDIR`, `CLIENT HELP`,
   `CLIENT LIST TYPE`.
 - `RESTORE` takes what Redis before 7.0 `DUMP`s for a list, a small hash or a small sorted set. These
