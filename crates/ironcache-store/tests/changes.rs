@@ -7,10 +7,11 @@ use ironcache_eviction::Policy;
 use ironcache_storage::changes::{Changed, listen};
 use ironcache_storage::{
     ActiveExpiry, Admit, CountingAccounting, ExpireWrite, Keyspace, MoveMode, NewValue,
-    NewValueOwned, RmwAction, RmwEntry, RmwStep, SetValue, Store, UnixMillis,
+    NewValueOwned, RmwAction, RmwEntry, RmwStep, SetValue, Store, UnixMillis, Watch,
 };
-use ironcache_store::ShardStore;
+use ironcache_store::{BeginsWith, ShardStore};
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 
 const NOW: UnixMillis = UnixMillis(1_000);
 const LATER: UnixMillis = UnixMillis(2_000);
@@ -141,6 +142,48 @@ fn an_edit_in_place_is_told_once() {
         assert_eq!(heard(), ["l"]);
     }
     assert!(!store.contains(0, b"l", NOW));
+}
+
+/// Whoever has read the hash can still have the fields whose time is up. But a copy of the store knows these times.
+#[test]
+fn what_nobody_could_see_any_more_is_only_news_for_clients() {
+    let mut store = store_with(&[]);
+    let follower = store.follow(BeginsWith::Everything);
+    let fields = ["a", "b", "c"].map(|field| (field.into(), b"v".to_vec()));
+    let hash = NewValueOwned::hash(fields.to_vec());
+    step(&mut store, "h", RmwAction::Insert(hash), ExpireWrite::Clear);
+    assert_eq!(store.take_news(follower).unwrap().changed.len(), 1);
+    heard();
+    let count = store.changes();
+    for (field, expire, is_news) in [
+        ("a", ExpireWrite::Unchanged, false),
+        // The key has another deadline now.
+        ("b", ExpireWrite::Set(MUCH_LATER), true),
+        // That was the last one, so the key goes.
+        ("c", ExpireWrite::Unchanged, true),
+    ] {
+        let watched = store.watch_snapshot(0, b"h", NOW);
+        let before = count.load(Ordering::Relaxed);
+        store.rmw_mut(0, b"h", NOW, |entry| {
+            let RmwEntry::OccupiedMut(mut entry) = entry else {
+                panic!("the hash is there")
+            };
+            let hash = entry.as_hash_mut().expect("it is a hash");
+            assert!(hash.del(field.as_bytes()));
+            RmwStep {
+                action: RmwAction::Tidied,
+                expire,
+                reply: (),
+            }
+        });
+        assert_eq!(heard(), ["h"]);
+        assert!(store.watch_is_dirty(&watched, NOW));
+        let counted = count.load(Ordering::Relaxed) - before;
+        let news = store.take_news(follower).unwrap().changed.len();
+        let expected = usize::from(is_news);
+        assert_eq!((counted as usize, news), (expected, expected), "{field}");
+    }
+    assert!(!store.contains(0, b"h", NOW));
 }
 
 #[test]

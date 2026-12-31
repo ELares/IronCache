@@ -148,21 +148,34 @@ impl HashView<'_> {
     }
 }
 
-/// Remove the fields whose time is up, and record the event for it. Returns whether there were any.
+/// Remove the fields whose time is up, and record the event for it. Returns what the store has to know about that.
 ///
 /// If nothing is left of the hash then, its key has to go too.
-fn remove_expired_fields(hash: &mut dyn HashValue, now: UnixMillis, key: &[u8], db: u32) -> bool {
-    let removed = !hash.reap_expired_fields(now).is_empty();
-    if removed {
-        record(EventClass::Hash, "hexpired", key, db);
+fn remove_expired_fields(
+    hash: &mut dyn HashValue,
+    now: UnixMillis,
+    key: &[u8],
+    db: u32,
+) -> RmwAction {
+    let before = hash.len();
+    if hash.reap_expired_fields(now).is_empty() {
+        return RmwAction::Keep;
     }
-    removed
+    record(EventClass::Hash, "hexpired", key, db);
+    // A replica can do without this news: it knows when the time of a field is up. And it would get the whole hash for each
+    // field that goes. So it only gets that whenever the number of fields falls below a power of two. Then at most half of
+    // what it keeps is over. And if one field goes after the other, all of that together is less than twice the hash.
+    if before.checked_ilog2() == hash.len().checked_ilog2() {
+        RmwAction::Tidied
+    } else {
+        RmwAction::Mutated
+    }
 }
 
 /// Answer something about the hash at `key`; WRONGTYPE if it is not one.
 ///
-/// This removes the fields whose time is up, unless the store is a PASSIVE replica (HA-7d): there the removal
-/// arrives through the replication stream, and a replica that did it by itself would diverge. (#408)
+/// This removes the fields whose time is up, unless the store is that of a replica. Such a one changes nothing by itself, and
+/// leaves them out. They go when its primary sends the hash the next time, or when it becomes a primary. (#408)
 pub(crate) fn read_hash<S: Store>(
     store: &mut S,
     db: u32,
@@ -181,21 +194,16 @@ pub(crate) fn read_hash<S: Store>(
             }
         }
     }
-    // Only now is something changed.
+    // Only now is something changed. If the last field goes, the store deletes the key.
     store.rmw_mut(db, key, now, |entry| {
-        let removed = match entry {
+        let action = match entry {
             RmwEntry::OccupiedMut(mut value) => value
                 .as_hash_mut()
-                .is_some_and(|hash| remove_expired_fields(hash, now, key, db)),
-            _ => false,
+                .map(|hash| remove_expired_fields(hash, now, key, db)),
+            _ => None,
         };
         RmwStep {
-            // If that was the last field, the store deletes the key.
-            action: if removed {
-                RmwAction::Mutated
-            } else {
-                RmwAction::Keep
-            },
+            action: action.unwrap_or(RmwAction::Keep),
             expire: ExpireWrite::Unchanged,
             reply: (),
         }
@@ -267,10 +275,10 @@ fn edit_hash<S: Store>(
         }
         let action = if hash.is_empty() {
             RmwAction::Delete
-        } else if removed || changed {
+        } else if changed {
             RmwAction::Mutated
         } else {
-            RmwAction::Keep
+            removed
         };
         done(RmwStep {
             action,
@@ -1362,7 +1370,7 @@ pub fn cmd_hsetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 mod tests {
     use super::*;
     use ironcache_storage::{CountingAccounting, DataType, Store};
-    use ironcache_store::ShardStore;
+    use ironcache_store::{BeginsWith, ShardStore};
 
     type TestStore = ShardStore<ironcache_eviction::Policy, CountingAccounting>;
 
@@ -1711,6 +1719,44 @@ mod tests {
         s.set_passive(false);
         assert_eq!(int(&cmd_hlen(&mut s, 0, later, &req(&[b"HLEN", b"h"]))), 1);
         assert_eq!(int(&cmd_hlen(&mut s, 0, NOW, &req(&[b"HLEN", b"h"]))), 1);
+    }
+
+    /// Clients only read, and one field goes after the other.
+    #[test]
+    fn a_replica_seldom_gets_a_hash_because_of_fields_that_are_over() {
+        let (mut store, mut copy) = (test_store(), test_store());
+        copy.set_passive(true);
+        let follower = store.follow(BeginsWith::Everything);
+        let ask = |store: &mut TestStore, at, command: &str| {
+            let words: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
+            let (now, request) = (UnixMillis(NOW.0 + at), req(&words));
+            match words[0] {
+                b"HSET" => cmd_hset(store, 0, now, &request),
+                b"HPEXPIRE" => cmd_hpexpire(store, 0, now, &request),
+                b"HLEN" => cmd_hlen(store, 0, now, &request),
+                _ => cmd_hgetall(store, 0, now, &request),
+            }
+        };
+        for n in 1..=100 {
+            ask(&mut store, 0, &format!("HSET h f{n} {n}"));
+            ask(&mut store, 0, &format!("HPEXPIRE h {n} FIELDS 1 f{n}"));
+        }
+        // What the replica has got, and when.
+        let mut sent = Vec::new();
+        for at in 0..=101 {
+            let len = int(&ask(&mut store, at, "HLEN h"));
+            assert_eq!(len, 100_i64.saturating_sub_unsigned(at).max(0));
+            for (db, key) in store.take_news(follower).unwrap().changed.iter() {
+                sent.push(len);
+                match store.peek(db, key) {
+                    Some(entry) => copy.insert_object(db, entry.to_kvobj()),
+                    None => assert!(copy.delete(db, key, NOW)),
+                }
+            }
+            let [ours, its] = [&mut store, &mut copy].map(|store| ask(store, at, "HGETALL h"));
+            assert_eq!(ours, its, "after {at} ms");
+        }
+        assert_eq!(sent, [100, 63, 31, 15, 7, 3, 1, 0]);
     }
 
     #[test]

@@ -1589,6 +1589,10 @@ pub enum RmwAction {
     /// on the [`RmwEntry::OccupiedMut`] arm; on any other arm it is treated as
     /// [`RmwAction::Keep`] (no value was borrowed to edit).
     Mutated,
+    /// The same, but the only thing that has gone is what nobody could see any more, because its time was up: fields of a
+    /// hash. A copy of the value has these times, too, so it does not have to hear of that. If nothing is left, the key goes,
+    /// and that is news again.
+    Tidied,
 }
 
 // ---------------------------------------------------------------------------

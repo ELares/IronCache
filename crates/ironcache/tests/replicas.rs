@@ -701,6 +701,60 @@ fn nobody_takes_a_part_of_the_keys_for_all_of_them() {
     });
 }
 
+/// Clients only read a hash, and its fields go one after the other. A replica always says the same as its primary, although
+/// that one does not send the hash each time. And it goes on with it when it has the place of the primary.
+#[test]
+fn the_fields_of_a_hash_go_at_a_replica_as_well() {
+    run(async {
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 2, 1])).await;
+        let mut nodes = cluster.clients().await;
+        change(&mut nodes[1], format!("CLUSTER REPLICATE {}", id(0))).await;
+        let [primary, replica, _] = &mut nodes[..] else {
+            panic!("three nodes");
+        };
+        replica.ask_well("READONLY").await;
+        assert_eq!(primary.ask("HSET h stays 1").await, ":1");
+        for n in 1..=300 {
+            assert_eq!(primary.ask(format!("HSET h f{n} {n}")).await, ":1");
+        }
+        for n in 1..=300 {
+            let life = 1000 + 5 * n;
+            let expires = primary
+                .ask(format!("HPEXPIRE h {life} FIELDS 1 f{n}"))
+                .await;
+            assert_eq!(expires, "[:1]");
+        }
+        assert_eq!(primary.ask("WAIT 1 15000").await, ":1");
+        let changes = primary.figure("replication", "master_repl_offset").await;
+        let number = |reply: String| reply[1..].parse::<usize>().unwrap();
+        loop {
+            let before = number(primary.ask("HLEN h").await);
+            let here = number(replica.ask("HLEN h").await);
+            let after = number(primary.ask("HLEN h").await);
+            assert!(
+                (after..=before).contains(&here),
+                "{here}, not {after} to {before}"
+            );
+            if after == 1 {
+                break;
+            }
+        }
+        // It got the hash when it had 255 fields, 127, and so on.
+        let changes = primary.figure("replication", "master_repl_offset").await - changes;
+        assert!((1..=8).contains(&changes), "{changes}");
+        for node in [&mut *primary, &mut *replica] {
+            assert_eq!(node.ask("HGETALL h").await, "[$stays $1]");
+        }
+        take_over(replica).await;
+        assert_eq!(replica.ask("HINCRBY h f1 1").await, ":1");
+        assert_eq!(replica.ask("HLEN h").await, ":2");
+
+        drop(nodes);
+        cluster.stop();
+    });
+}
+
 /// These slots, and for each of them a tag that belongs to it.
 fn with_tags(slots: Range<u16>) -> Vec<(u16, String)> {
     let with_tag = slots.map(|slot| {
