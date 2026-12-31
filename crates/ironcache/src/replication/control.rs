@@ -3,7 +3,6 @@
 
 use std::mem::replace;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ironcache_cluster::NodeEntry;
@@ -11,7 +10,6 @@ use ironcache_config::Config;
 use ironcache_env::Monotonic;
 use ironcache_raft::{Claim, ConfigCmd, ProposeOutcome};
 use ironcache_repl::status::Point;
-use ironcache_repl::wire::Past;
 use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
@@ -54,8 +52,7 @@ pub(super) async fn run(shard: Rc<Shard>) {
         if has_copies {
             // Others have copies of this node, and its primary is one of them. So this shard does not have to begin from scratch.
             let mut store = store.borrow_mut();
-            let position = store.changes().load(Ordering::Relaxed);
-            let has = Past::new(shard.replication.run(), vec![(shard.index, position)]);
+            let has = shard.own().now(&store);
             history::with(|history| history.was_primary(&mut store, now, &has));
         }
         let another = || until_another_role(&shard, role.number, is_leaving);
@@ -436,12 +433,12 @@ mod tests {
     use crate::test_support::{PRIMARY, REPLICA, link_to_primary};
     use ironcache_cluster::SHORTEST_PATIENCE;
     use ironcache_raft::{EntryPayload, NodeId};
-    use ironcache_repl::wire::{Has, Question};
+    use ironcache_repl::wire::{Has, Past, Question};
     use ironcache_server::RaftHandle;
     use ironcache_storage::{Keyspace as _, Store as _};
     use std::cell::Cell;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use tokio::task::spawn_local;
 

@@ -1201,6 +1201,102 @@ fn nobody_copies_everything_after_a_planned_failover() {
     });
 }
 
+/// Every node is stopped and started again, one after the other, as for an upgrade. What it had is in its snapshot, and the
+/// others know what is new since then.
+#[test]
+fn nobody_copies_everything_after_a_restart() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("restart", [2, 3, 1], NEVER).await;
+        let writers = Writers::start(&cluster);
+        let mut client = cluster.nodes[0].client().await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        // As above.
+        sleep(Duration::from_secs(1)).await;
+        drop(client);
+        let mut primary = 0;
+        // Twice a replica, then the primary, and then the one that has its place.
+        for turn in 0..4 {
+            let node = if turn < 2 { turn + 1 } else { primary };
+            let before = [0, 1, 2].map(|node| how_often_it_copies(&cluster, node));
+            cluster.nodes[node].is_to_stop();
+            cluster.nodes[node].until_stopped().await;
+            cluster.nodes[node].start();
+            cluster.nodes[node].until_readiness(READY).await;
+            let was_primary = node == primary;
+            primary = until_somebody_has_the_place(&cluster, &[0, 1, 2]).await;
+            assert_ne!(node, primary);
+            let mut client = cluster.nodes[primary].client().await;
+            assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+            for other in (0..3).filter(|other| *other != primary) {
+                let ((begun, kept), before) = (how_often_it_copies(&cluster, other), before[other]);
+                assert_eq!(begun, before.0, "{turn}: {}", cluster.log(other));
+                let goes_on = kept > before.1;
+                assert_eq!(
+                    goes_on,
+                    other == node || was_primary,
+                    "{turn}: {}",
+                    cluster.log(other)
+                );
+            }
+        }
+        writers.have_lost_nothing(&cluster, &[(primary, ALL)]).await;
+        let mut client = cluster.nodes[primary].client().await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        let expected = everything(&mut client).await;
+        assert!(expected.len() > 100, "{}", expected.len());
+        for node in &cluster.nodes {
+            assert!(everything(&mut node.client().await).await == expected);
+        }
+    });
+}
+
+/// When a primary loads its data, it leaves out the keys whose time was up, and does not know which ones these were. Its replicas
+/// go on with what they have. They do not keep these keys either.
+#[test]
+fn nobody_keeps_what_was_over_before_the_primary_was_back() {
+    run(async {
+        let mut cluster = a_primary_with_two_replicas("over", [2, 3, 1], NEVER).await;
+        let mut client = cluster.nodes[0].client().await;
+        set_all(&mut client, 0).await;
+        fill(&mut client, "a", 1).await;
+        fill(&mut client, "b", 1).await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        let short = (0..COUNT).map(|n| format!("PEXPIRE {{a}}:{n} 5000"));
+        client.send(short).await;
+        for _ in 0..COUNT {
+            assert_eq!(client.reply().await, ":1");
+        }
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        // Whatever was changed a moment before the save, the replicas ask for by its name. After this, these keys do not belong
+        // to that any more.
+        sleep(Duration::from_secs(2)).await;
+        client.ask_well("SAVE").await;
+        drop(client);
+        let before = [1, 2].map(|replica| how_often_it_copies(&cluster, replica).0);
+        cluster.nodes[0].kill();
+        sleep(Duration::from_millis(3_100)).await;
+        for replica in 1..3 {
+            until_it_has(&cluster, replica, 3 * COUNT).await;
+        }
+
+        cluster.nodes[0].start();
+        cluster.nodes[0].until_readiness(READY).await;
+        let mut client = cluster.nodes[0].client().await;
+        until_it_serves(&mut client).await;
+        assert_eq!(client.ask("WAIT 2 15000").await, ":2");
+        for node in 0..3 {
+            until_it_has(&cluster, node, 2 * COUNT).await;
+        }
+        let expected = everything(&mut client).await;
+        for replica in 1..3 {
+            let mut client = cluster.nodes[replica].client().await;
+            assert!(everything(&mut client).await == expected);
+            let copies = how_often_it_copies(&cluster, replica).0;
+            assert_eq!(copies, before[replica - 1], "{}", cluster.log(replica));
+        }
+    });
+}
+
 /// How often shards of this node have begun to copy something from scratch, and how often they went on with what they had.
 fn how_often_it_copies(cluster: &Processes, node: usize) -> (usize, usize) {
     let log = cluster.log(node);

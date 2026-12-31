@@ -71,8 +71,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ironcache_config::Config;
-use ironcache_persist::{Fingerprint, Problem, SaveMode, SnapshotDir};
+use ironcache_persist::{Fingerprint, Origin, Problem, SaveMode, SnapshotDir};
 use ironcache_repl::status::Point;
+use ironcache_repl::wire::Past;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::{Layout, Request, Value};
@@ -82,6 +83,7 @@ use crate::boot_snapshot::{BootSnapshot, LEFT_BY_OLDER_BUILDS, left_for_this_sta
 use crate::coordinator::{self, Inbox};
 use crate::locks::LockSet;
 use crate::replication;
+use crate::serve::ShardStoreImpl;
 use crate::shards::{Here, Shards};
 
 /// The INTERNAL cross-shard SAVE verb (mirrors `__ICEXISTS` / `__ICPUBLISH`): the home core
@@ -147,12 +149,30 @@ pub struct PersistState {
 /// What a save was like, to find out later whether another one would write the same again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LastSave {
-    /// How many changes each shard had had when it was frozen ([`ironcache_store::ShardStore::changes`]).
-    changes: Vec<u64>,
+    shards: Vec<Frozen>,
     /// What the snapshot says how far it is ([`replication::point_of_a_save`]).
     point: Option<Point>,
     /// The files.
     fingerprint: Fingerprint,
+}
+
+/// What a shard was like when it was frozen for a save.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Frozen {
+    /// So many changes it had had ([`ironcache_store::ShardStore::changes`]).
+    pub changes: u64,
+    /// What the snapshot says about its data ([`replication::what_a_shard_has`]).
+    pub past: Option<Past>,
+}
+
+impl Frozen {
+    /// That of the shard with this `index`. It is the one that runs this, and this is its `store`.
+    pub(crate) fn of(ctx: &ServerContext, index: usize, store: &ShardStoreImpl) -> Self {
+        Frozen {
+            changes: store.changes().load(Ordering::Relaxed),
+            past: replication::what_a_shard_has(ctx, index, store),
+        }
+    }
 }
 
 impl PersistState {
@@ -216,7 +236,8 @@ impl PersistState {
     /// loaded. That may still turn out to be wrong until every shard has loaded its part.
     pub(crate) fn loaded_point(&self) -> Option<Point> {
         let manifest = self.boot.get()?.snapshot.manifest.as_ref()?;
-        manifest.point.filter(|_| !self.stats.load_incomplete())
+        let point = manifest.origin.point;
+        point.filter(|_| !self.stats.load_incomplete())
     }
 
     /// Whether a shard does not have all of its data yet, because this process has just started.
@@ -441,14 +462,14 @@ pub enum SaveReply {
 }
 
 /// Encode one shard's save result into the `__ICSAVE` reply Value, TAGGED so the home core knows
-/// whether the shard wrote a base or a delta (#676). Base: `*6 [:0 $file :shard :keys :crc :changes]`. Delta: `*9
-/// [:1 $file :shard :puts :tombstones :crc :base_epoch :delta_epoch :changes]`. If it needs a base: `*1 [:2]`.
-/// `changes` is how many changes the shard had had when it was frozen. Every number is a u32/u64 widened to an
+/// whether the shard wrote a base or a delta (#676). Base: `*7 [:0 $file :shard :keys :crc :changes $past]`. Delta:
+/// `*10 [:1 $file :shard :puts :tombstones :crc :base_epoch :delta_epoch :changes $past]`. If it needs a base:
+/// `*1 [:2]`. The last two are what the shard was like when it was `frozen`. Every number is a u32/u64 widened to an
 /// i64 RESP integer (lossless for realistic key counts / epochs). A shard that FAILED to write its file replies
 /// an `Error` instead, which the home core surfaces as a failed SAVE.
 #[must_use]
 #[allow(clippy::cast_possible_wrap)]
-pub fn encode_save_reply(reply: &SaveReply, changes: u64) -> Value {
+pub fn encode_save_reply(reply: &SaveReply, frozen: &Frozen) -> Value {
     let mut items = match reply {
         SaveReply::Base(e) => vec![
             Value::Integer(0), // tag: base
@@ -469,26 +490,33 @@ pub fn encode_save_reply(reply: &SaveReply, changes: u64) -> Value {
         ],
         SaveReply::NeedsBase => return Value::Array(Some(vec![Value::Integer(2)])),
     };
-    items.push(Value::Integer(changes as i64));
+    let past = frozen.past.as_ref().map(|past| {
+        let mut bytes = Vec::new();
+        past.put(&mut bytes);
+        bytes.into()
+    });
+    items.push(Value::Integer(frozen.changes as i64));
+    items.push(Value::BulkString(past));
     Value::Array(Some(items))
 }
 
-/// Decode one shard's `__ICSAVE` reply Value back into a [`SaveReply`] and the number of changes (the
+/// Decode one shard's `__ICSAVE` reply Value back into a [`SaveReply`] and what the shard was like (the
 /// inverse of [`encode_save_reply`]), or `None` if the reply is not a recognized tagged shape (a shard error /
 /// shard-unavailable / malformed reply).
 #[must_use]
-pub fn decode_save_reply(value: &Value) -> Option<(SaveReply, u64)> {
+pub fn decode_save_reply(value: &Value) -> Option<(SaveReply, Frozen)> {
     let Value::Array(Some(items)) = value else {
         return None;
     };
     if matches!(items.as_slice(), [Value::Integer(2)]) {
-        return Some((SaveReply::NeedsBase, 0));
+        return Some((SaveReply::NeedsBase, Frozen::default()));
     }
     let [
         Value::Integer(tag),
         Value::BulkString(Some(file)),
         rest @ ..,
         Value::Integer(changes),
+        Value::BulkString(past),
     ] = items.as_slice()
     else {
         return None;
@@ -529,7 +557,14 @@ pub fn decode_save_reply(value: &Value) -> Option<(SaveReply, u64)> {
         }),
         _ => return None,
     };
-    Some((reply, u64::try_from(*changes).ok()?))
+    let frozen = Frozen {
+        changes: u64::try_from(*changes).ok()?,
+        past: match past {
+            Some(bytes) => Some(Past::take(&mut &bytes[..])?),
+            None => None,
+        },
+    };
+    Some((reply, frozen))
 }
 
 /// Build the `__ICSAVE <save_unix_secs> <shard_index> <dir> <save_id> [delta_epoch]` request for one
@@ -719,7 +754,7 @@ async fn save_all_attempt(
                 &dir,
                 plan.mode,
             );
-            let Some(Written { bases, deltas, changes }) = written.await? else {
+            let Some(Written { bases, deltas, shards }) = written.await? else {
                 return Ok(false);
             };
             // Assemble the committed manifest contents (base-generation id + final base entries + final
@@ -732,15 +767,17 @@ async fn save_all_attempt(
             }
             // COMMIT: write the manifest LAST (the atomic commit point).
             let this = Arc::clone(persist);
+            let pasts = shards.iter().map(|shard| shard.past.clone()).collect();
+            let origin = Origin { point, shards: pasts };
             let fingerprint = with_snapshots(ctx, snapshots, move |snapshots| {
-                snapshots.commit(save_id, save_unix_secs, point, entries, deltas)?;
+                snapshots.commit(save_id, save_unix_secs, origin, entries, deltas)?;
                 this.delete_what_was_left();
                 Ok(snapshots.fingerprint().ok())
             })
             .await
             .map_err(|e| format!("cannot commit the snapshot: {e}"))?;
             *lock(&persist.last) = fingerprint.map(|fingerprint| LastSave {
-                changes,
+                shards,
                 point,
                 fingerprint,
             });
@@ -783,8 +820,12 @@ pub(crate) async fn is_everything_saved(
         return false;
     };
     // The question stands in the same line as what other shards have passed on to a shard. So all of that has happened.
-    let count = |here: &mut Here<'_>| here.store.changes().load(Ordering::Relaxed);
-    let work = (0..inbox.len()).map(|shard| (shard, LockSet::default(), count));
+    let look_at = |shard| {
+        let ctx = ctx.clone();
+        let look = move |here: &mut Here<'_>| Frozen::of(&ctx, shard, here.store);
+        (shard, LockSet::default(), look)
+    };
+    let work = (0..inbox.len()).map(look_at);
     let db = 0;
     let shards = Shards {
         ctx,
@@ -792,7 +833,7 @@ pub(crate) async fn is_everything_saved(
         inbox,
         db,
     };
-    let Ok(changes) = shards.on_each(work).await else {
+    let Ok(shards) = shards.on_each(work).await else {
         return false;
     };
     let point = replication::point_of_a_save(ctx, persist.loaded_point());
@@ -802,7 +843,7 @@ pub(crate) async fn is_everything_saved(
         return false;
     };
     let now = LastSave {
-        changes,
+        shards,
         point,
         fingerprint,
     };
@@ -814,8 +855,7 @@ pub(crate) async fn is_everything_saved(
 struct Written {
     bases: Vec<ironcache_persist::ShardManifestEntry>,
     deltas: Vec<ironcache_persist::DeltaManifestEntry>,
-    /// How many changes each shard had had when it was frozen.
-    changes: Vec<u64>,
+    shards: Vec<Frozen>,
 }
 
 /// Let every shard write its file for a save, and collect their manifest entries. Under a BASE mode every
@@ -851,13 +891,13 @@ async fn save_shards(
     }
 
     let mut written = Written {
-        changes: vec![0; inbox.len()],
+        shards: vec![Frozen::default(); inbox.len()],
         ..Written::default()
     };
     let mut needs_base = false;
     for (shard, reply) in replies {
-        let decoded = decode_save_reply(&reply.value).map(|(reply, changes)| {
-            written.changes[shard] = changes;
+        let decoded = decode_save_reply(&reply.value).map(|(reply, frozen)| {
+            written.shards[shard] = frozen;
             reply
         });
         match decoded {
@@ -934,8 +974,9 @@ mod tests {
             keys: 100,
             crc: 0xDEAD,
         });
-        let encoded = encode_save_reply(&base, 0);
-        assert_eq!(decode_save_reply(&encoded), Some((base, 0)));
+        let plain = Frozen::default();
+        let encoded = encode_save_reply(&base, &plain);
+        assert_eq!(decode_save_reply(&encoded), Some((base, plain.clone())));
         // A delta reply encodes + decodes back to the same DeltaManifestEntry.
         let delta = SaveReply::Delta(ironcache_persist::DeltaManifestEntry {
             shard: 2,
@@ -946,11 +987,16 @@ mod tests {
             base_epoch: 9,
             delta_epoch: 3,
         });
-        let encoded = encode_save_reply(&delta, 7);
-        assert_eq!(decode_save_reply(&encoded), Some((delta, 7)));
+        let copied = Frozen {
+            changes: 7,
+            past: Some(Past::new(u64::MAX, vec![(2, 7)])),
+        };
+        let encoded = encode_save_reply(&delta, &copied);
+        assert_eq!(decode_save_reply(&encoded), Some((delta, copied.clone())));
 
-        let encoded = encode_save_reply(&SaveReply::NeedsBase, 7);
-        assert_eq!(decode_save_reply(&encoded), Some((SaveReply::NeedsBase, 0)));
+        let encoded = encode_save_reply(&SaveReply::NeedsBase, &copied);
+        let decoded = decode_save_reply(&encoded);
+        assert_eq!(decoded, Some((SaveReply::NeedsBase, plain)));
         // A shard error / an untagged / a wrong-arity reply -> None (a failed save).
         assert!(decode_save_reply(&Value::Integer(1)).is_none());
         assert!(
@@ -1014,12 +1060,139 @@ mod tests {
             assert!(is_saved().await);
 
             // This node is a primary with a replica, so the snapshot says how far it is. Then they change their roles.
-            assert_eq!(manifest.point.unwrap().position, 2);
+            assert_eq!(manifest.origin.point.unwrap().position, 2);
             let map = ctx.cluster.as_ref().unwrap();
             map.fail_over(PRIMARY, REPLICA, None).unwrap();
             assert!(!is_saved().await);
             std::fs::remove_dir_all(&dir).ok();
         });
+    }
+
+    /// The only shard has this key now. Clients cannot write to a replica.
+    fn put(ctx: &ServerContext, key: &str) {
+        let object = ironcache_store::KvObj::from_bytes(key.as_bytes(), b"1", None);
+        let store = coordinator::this_shards_store(ctx);
+        store.borrow_mut().insert_object(0, object);
+    }
+
+    /// What a replica has is something that its primary had at a certain moment. The snapshot says which one that was.
+    #[test]
+    fn a_replica_that_is_started_again_knows_what_it_has() {
+        use crate::replication::{has_loaded, what_a_shard_has};
+        use crate::test_shard::on_a_shard;
+        use crate::test_support::{REPLICA, one_of_two_with_raft};
+        let dir = std::env::temp_dir().join(format!("ic-knows-what-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let has = |position| Past::new(5, vec![(0, position)]);
+        let (ctx, _raft) = one_of_two_with_raft(REPLICA);
+        let saved = dir.clone();
+        on_a_shard(ctx, move |ctx| async move {
+            let persist = Arc::new(PersistState::in_dir(saved.clone()));
+            let inbox = coordinator::build_inboxes(1).0;
+            let home = ShardId { index: 0, total: 1 };
+            let save = || do_save_all(&persist, &inbox, &ctx, home, 0, 1_700_000_000);
+            let is_saved = || is_everything_saved(&persist, &inbox, &ctx, home);
+            let gets = |position| {
+                let store = coordinator::this_shards_store(&ctx);
+                has_loaded(&ctx, &mut store.borrow_mut(), &has(position));
+            };
+            let says = || {
+                ironcache_persist::read_manifest(&saved)
+                    .unwrap()
+                    .origin
+                    .shards
+            };
+
+            put(&ctx, "a");
+            save().await.unwrap();
+            assert_eq!(says(), [], "nobody has a copy of the same");
+            // Here it is in the middle of something.
+            gets(7);
+            put(&ctx, "a");
+            save().await.unwrap();
+            assert_eq!(says(), []);
+            gets(8);
+            assert!(!is_saved().await);
+            save().await.unwrap();
+            assert_eq!(says(), [Some(has(8))]);
+            assert!(is_saved().await);
+            // There is something new, but nothing for this shard.
+            gets(9);
+            assert!(!is_saved().await);
+            save().await.unwrap();
+            assert_eq!(says(), [Some(has(9))]);
+        });
+
+        // Now it is started again.
+        let loads = |shards, before: fn(&Path), then: fn(&Path)| {
+            let (mut ctx, _raft) = one_of_two_with_raft(REPLICA);
+            ctx.shards = shards;
+            let from = dir.join("again");
+            std::fs::remove_dir_all(&from).ok();
+            std::fs::create_dir(&from).unwrap();
+            for file in std::fs::read_dir(&dir).unwrap() {
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_file() {
+                    std::fs::copy(file.path(), from.join(file.file_name())).unwrap();
+                }
+            }
+            before(&from);
+            let (tells, told) = std::sync::mpsc::channel();
+            on_a_shard(ctx, move |ctx| async move {
+                let persist = Arc::new(PersistState::in_dir(from.clone()));
+                // The first shard looks at the whole snapshot, and then each of them loads its part.
+                persist.boot_snapshot(&ctx.boot, ctx.layout(), UnixMillis(1_700_000_000_000));
+                then(&from);
+                let keys = coordinator::load_shard_on_boot(&ctx, &persist, 0);
+                let store = coordinator::this_shards_store(&ctx);
+                let has = what_a_shard_has(&ctx, 0, &store.borrow());
+                tells.send((keys, has)).unwrap();
+            });
+            told.recv().unwrap()
+        };
+        let nothing = |_: &Path| {};
+        assert_eq!(loads(1, nothing, nothing), (1, Some(has(9))));
+        // The shards have other keys now.
+        assert_eq!(loads(2, nothing, nothing).1, None);
+        let damages = |dir: &Path| {
+            let manifest = ironcache_persist::read_manifest(dir).unwrap();
+            std::fs::write(dir.join(&manifest.entries[0].file), "x").unwrap();
+        };
+        assert_eq!(loads(1, damages, nothing), (0, None));
+        assert_eq!(loads(1, nothing, damages), (0, None));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A replica applies what is new in units, and its clients may have their turn in between.
+    #[test]
+    fn a_save_does_not_come_in_the_middle_of_a_unit() {
+        use crate::locks::{Access, take};
+        use crate::test_shard::on_a_shard;
+        use crate::test_support::{PRIMARY, REPLICA, one_of_two_with_raft};
+        for (node, keys) in [(REPLICA, 2), (PRIMARY, 1)] {
+            let dir = std::env::temp_dir().join(format!("ic-no-half-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            let (ctx, _raft) = one_of_two_with_raft(node);
+            on_a_shard(ctx, move |ctx| async move {
+                let persist = Arc::new(PersistState::in_dir(dir.clone()));
+                let inbox = coordinator::build_inboxes(1).0;
+                let home = ShardId { index: 0, total: 1 };
+                let turn = take(LockSet::whole(Access::Write)).await;
+                put(&ctx, "a");
+                let save = {
+                    let (persist, ctx) = (Arc::clone(&persist), ctx.clone());
+                    async move { do_save_all(&persist, &inbox, &ctx, home, 0, 1_700_000_000).await }
+                };
+                let saving = tokio::task::spawn_local(save);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                put(&ctx, "b");
+                drop(turn);
+                saving.await.unwrap().unwrap();
+                let manifest = ironcache_persist::read_manifest(&dir).unwrap();
+                assert_eq!(manifest.entries[0].keys, keys);
+                std::fs::remove_dir_all(&dir).ok();
+            });
+        }
     }
 
     /// The files do not have what comes while they are written. (There are no replicas here, or the position in the snapshot
@@ -1106,7 +1279,7 @@ mod tests {
             save_unix_secs: 100,
             entries: vec![base_entry(0), base_entry(1)],
             deltas: vec![delta_entry(0, 3, 1), delta_entry(1, 3, 1)],
-            point: None,
+            origin: Origin::default(),
         };
         // This round appends delta_epoch 2 for each shard (the shards reply Delta -> no base entries).
         let (save_id, base, deltas) = assemble_commit(
@@ -1133,7 +1306,7 @@ mod tests {
             save_unix_secs: 100,
             entries: vec![base_entry(0)],
             deltas: Vec::new(),
-            point: None,
+            origin: Origin::default(),
         };
         // A delta reply carrying a base reply is a bug.
         assert!(
@@ -1278,7 +1451,11 @@ mod tests {
         };
         let manifest = ironcache_persist::Manifest::new(1, 1, Vec::new(), Vec::new());
         let mut boot = BootSnapshot::default();
-        boot.snapshot.manifest = Some(manifest.at(Some(point)));
+        let origin = Origin {
+            point: Some(point),
+            shards: Vec::new(),
+        };
+        boot.snapshot.manifest = Some(manifest.with_origin(origin));
         assert!(state.boot.set(boot).is_ok());
         assert_eq!(state.loaded_point(), Some(point));
         state.stats.set_load_incomplete();

@@ -251,10 +251,34 @@ impl Past {
         Past { run, shards }
     }
 
+    /// The run of that node.
+    #[must_use]
+    pub fn run(&self) -> u64 {
+        self.run
+    }
+
     /// So much memory the shards take.
     #[must_use]
     pub fn bytes(&self) -> usize {
         size_of_val(&*self.shards)
+    }
+
+    /// Write this to the end of `out`.
+    pub fn put(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.run.to_le_bytes());
+        out.extend_from_slice(&(self.shards.len() as u32).to_le_bytes());
+        for (shard, position) in &self.shards {
+            out.extend_from_slice(&shard.to_le_bytes());
+            out.extend_from_slice(&position.to_le_bytes());
+        }
+    }
+
+    /// Take one from the beginning of `source`. `None`: there is something else.
+    pub fn take(source: &mut &[u8]) -> Option<Self> {
+        let run = source.take_u64()?;
+        let count = source.take_u32()?;
+        let shards = (0..count).map(|_| Some((source.take_u32()?, source.take_u64()?)));
+        Some(Past::new(run, shards.collect::<Option<_>>()?))
     }
 
     /// By now, the shard also has everything up to the change `position` of this one, if it is one of them.
@@ -332,7 +356,7 @@ impl Hello {
             put_has(out, self.has);
             out.push(u8::from(self.past.is_some()));
             if let Some(past) = &self.past {
-                put_past(out, past);
+                past.put(out);
             }
         })
     }
@@ -364,7 +388,7 @@ impl Hello {
             has: take_has(source)?,
             past: match source.take_u8()? {
                 0 => None,
-                _ => Some(take_past(source)?),
+                _ => Some(Past::take(source)?),
             },
         })
     }
@@ -428,7 +452,7 @@ impl Answer {
                         Sends::Rest => out.push(REST),
                         Sends::Difference(past) => {
                             out.push(DIFFERENCE);
-                            put_past(out, past);
+                            past.put(out);
                         }
                     }
                 }
@@ -457,7 +481,7 @@ impl Answer {
                     sends: match source.take_u8()? {
                         EVERYTHING => Sends::Everything,
                         REST => Sends::Rest,
-                        DIFFERENCE => Sends::Difference(take_past(source)?),
+                        DIFFERENCE => Sends::Difference(Past::take(source)?),
                         _ => return None,
                     },
                 }),
@@ -689,22 +713,6 @@ fn put_string(out: &mut Vec<u8>, bytes: &[u8]) {
 fn put_session(out: &mut Vec<u8>, session: &Session) {
     out.extend_from_slice(&session.run.to_le_bytes());
     out.extend_from_slice(&session.number.to_le_bytes());
-}
-
-fn put_past(out: &mut Vec<u8>, past: &Past) {
-    out.extend_from_slice(&past.run.to_le_bytes());
-    out.extend_from_slice(&(past.shards.len() as u32).to_le_bytes());
-    for (shard, position) in &past.shards {
-        out.extend_from_slice(&shard.to_le_bytes());
-        out.extend_from_slice(&position.to_le_bytes());
-    }
-}
-
-fn take_past(source: &mut &[u8]) -> Option<Past> {
-    let run = source.take_u64()?;
-    let count = source.take_u32()?;
-    let shards = (0..count).map(|_| Some((source.take_u32()?, source.take_u64()?)));
-    Some(Past::new(run, shards.collect::<Option<_>>()?))
 }
 
 fn take_u16(source: &mut &[u8]) -> Option<u16> {

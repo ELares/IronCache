@@ -31,6 +31,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ironcache_env::Monotonic;
@@ -121,6 +122,10 @@ impl Marks {
     }
 }
 
+fn changes_of(store: &ShardStoreImpl) -> u64 {
+    store.changes().load(Ordering::Relaxed)
+}
+
 /// What a shard has noted. There is nothing if it has not had a complete copy of anybody.
 #[derive(Default)]
 pub(super) struct History(Option<Noted>);
@@ -134,6 +139,9 @@ struct Noted {
     rounds: VecDeque<Round>,
     /// About how much memory they take.
     bytes: usize,
+    /// So many changes there had been in the store when the shard was complete for the last time. As long as there is no
+    /// further one, it has exactly what the last round says.
+    exact_at: u64,
 }
 
 struct Round {
@@ -178,6 +186,7 @@ impl History {
             phase: 0,
             bytes: first.bytes(),
             rounds: VecDeque::from([first]),
+            exact_at: changes_of(store),
         });
     }
 
@@ -253,6 +262,12 @@ impl History {
         Some(last.has.clone())
     }
 
+    /// The same if it is exactly what this shard has at the moment.
+    pub(super) fn has_exactly(&self, store: &ShardStoreImpl) -> Option<Past> {
+        let noted = self.0.as_ref()?;
+        self.has().filter(|_| noted.exact_at == changes_of(store))
+    }
+
     /// Another shard has so much of the same primary, and wants to go on with this one. The answer is what may be different
     /// there because it has changed here, and how much this shard has had of that primary. `None`: nobody knows that any more.
     pub(super) fn since(
@@ -265,11 +280,13 @@ impl History {
 
     /// From now on this shard gets everything from another one, which has had so much of the same primary. The answer is the
     /// keys that may be different there because they have changed here. If these notes do not say it, somebody else may know
-    /// it (`known`). `None`: nobody does.
+    /// it (`known`). `None`: nobody does. `is_same`: the other one is this primary itself, so this shard goes on with whom it
+    /// was with, and misses nothing of what happens there.
     pub(super) fn go_on(
         &mut self,
         store: &mut ShardStoreImpl,
         other: &Past,
+        is_same: bool,
         known: impl FnOnce(&mut ShardStoreImpl) -> Option<Vec<Changed>>,
     ) -> Option<Vec<Rc<ChangedKeys>>> {
         // What this shard has said about itself is from the last phase.
@@ -279,7 +296,9 @@ impl History {
         // If a database was emptied here, nobody has a list of what the other shard may still have there.
         let keys = |(emptied, keys): Changed| emptied.is_empty().then_some(keys);
         let changed = changed.into_iter().map(keys).collect::<Option<_>>()?;
-        self.end_phase();
+        if !is_same {
+            self.end_phase();
+        }
         Some(changed)
     }
 
@@ -307,6 +326,7 @@ impl History {
 impl Noted {
     /// See [`History::complete`]. Whether this knows about everything that has changed.
     fn complete(&mut self, store: &mut ShardStoreImpl, now: Monotonic, has: &Past) -> bool {
+        self.exact_at = changes_of(store);
         let phase = self.phase;
         if let Some(last) = self.rounds.back_mut().filter(|last| last.phase == phase) {
             last.has.clone_from(has);
@@ -350,6 +370,7 @@ impl Noted {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Own;
     use super::*;
     use crate::serve::fresh_shard_store;
     use crate::test_shard::{Contents, contents};
@@ -359,7 +380,6 @@ mod tests {
     use ironcache_repl::wire::{self, Decoder, Message};
     use ironcache_store::{KvObj, Wanted};
     use std::mem::{replace, take};
-    use std::sync::atomic::Ordering;
 
     const NOW: UnixMillis = UnixMillis(0);
     const DATABASES: u32 = 2;
@@ -368,6 +388,8 @@ mod tests {
     struct Node {
         run: u64,
         shards: Vec<Shard>,
+        /// What they have saved for the last time.
+        saved: Vec<Saved>,
     }
 
     struct Shard {
@@ -380,6 +402,20 @@ mod tests {
         known: Vec<Known>,
     }
 
+    /// The data, and what it is ([`super::super::what_a_shard_has`]).
+    struct Saved {
+        store: ShardStoreImpl,
+        past: Option<Past>,
+    }
+
+    fn copy_of(store: &ShardStoreImpl) -> ShardStoreImpl {
+        let mut copy = fresh_shard_store(DATABASES, "noeviction");
+        for (db, entry) in store.entries() {
+            copy.insert_object(db, entry.to_kvobj());
+        }
+        copy
+    }
+
     #[derive(Default)]
     struct Stream {
         /// What the primary knows about this one, as long as it does.
@@ -389,6 +425,8 @@ mod tests {
         /// Something has arrived as a whole. The primary knows that this one has everything up to this change.
         done: Option<u64>,
         is_connected: bool,
+        /// The node was started again since then, so it knows nothing of all this.
+        is_forgotten: bool,
     }
 
     /// See [`super::super::source::changed_since`].
@@ -407,8 +445,16 @@ mod tests {
                 streams: Vec::new(),
                 known: Vec::new(),
             };
-            let shards = (0..shards).map(shard).collect();
-            Node { run, shards }
+            let shards: Vec<Shard> = (0..shards).map(shard).collect();
+            let nothing = |shard: &Shard| Saved {
+                store: copy_of(&shard.store),
+                past: None,
+            };
+            Node {
+                run,
+                saved: shards.iter().map(nothing).collect(),
+                shards,
+            }
         }
 
         fn count(&self) -> u32 {
@@ -426,8 +472,11 @@ mod tests {
             let pairing = Pairing::new(sources, self.count()).unwrap();
             for (index, shard) in (0..).zip(&mut self.shards) {
                 if !shard.known.is_empty() {
-                    let position = shard.store.changes().load(Ordering::Relaxed);
-                    let has = Past::new(self.run, vec![(index, position)]);
+                    let own = Own {
+                        run: self.run,
+                        index,
+                    };
+                    let has = own.now(&shard.store);
                     shard.history.was_primary(&mut shard.store, now, &has);
                 }
                 shard.marks = Marks::new(pairing.sources_of_each());
@@ -439,8 +488,8 @@ mod tests {
 
         /// Whether it has everything, so that it can take the place of its primary.
         fn is_complete(&self) -> bool {
-            let mut shards = self.shards.iter();
-            shards.all(|shard| shard.streams.iter().all(|stream| stream.done.is_some()))
+            let mut streams = self.shards.iter().flat_map(|shard| &shard.streams);
+            streams.all(|stream| stream.done.is_some() && !stream.is_forgotten)
         }
     }
 
@@ -481,6 +530,8 @@ mod tests {
         next: u64,
         /// Whether clients empty databases.
         may_flush: bool,
+        /// Whether nodes are started again.
+        may_restart: bool,
         /// How often a shard has gone on with what it had, and how often it began from scratch although it had something.
         kept: usize,
         begun: usize,
@@ -513,6 +564,7 @@ mod tests {
                 random: SplitMix64::new(0),
                 next: 10,
                 may_flush: false,
+                may_restart: false,
                 kept: 0,
                 begun: 0,
             }
@@ -583,7 +635,7 @@ mod tests {
             let from = &mut primary.shards[source as usize];
             let shard = &mut to.shards[target as usize];
             if !shard.streams[k as usize].is_connected {
-                match connect((self.primary, from), (to.run, shard), place) {
+                match connect((self.primary, primary.run, from), (to.run, shard), place) {
                     Some(true) => self.kept += 1,
                     Some(false) => self.begun += 1,
                     None => {}
@@ -673,6 +725,61 @@ mod tests {
             }
         }
 
+        /// The node saves what it has ([`super::super::what_a_shard_has`]).
+        fn save(&mut self, node: usize) {
+            // Whether others have copies of its shards, or want them.
+            let mut is_copied = vec![false; self.nodes[node].shards.len()];
+            for replica in self.replicas().into_iter().filter(|_| node == self.primary) {
+                for place in self.places(replica) {
+                    let shard = &self.nodes[replica].shards[place.target as usize];
+                    let is_one = shard.streams[place.k as usize].follower.is_some();
+                    is_copied[place.source as usize] |= is_one;
+                }
+            }
+            let Node { run, shards, saved } = &mut self.nodes[node];
+            for (index, shard) in shards.iter().enumerate() {
+                let own = Own {
+                    run: *run,
+                    index: index as u32,
+                };
+                let has_copies = is_copied[index] || !shard.known.is_empty();
+                saved[index] = Saved {
+                    store: copy_of(&shard.store),
+                    past: if has_copies {
+                        Some(own.now(&shard.store))
+                    } else {
+                        shard.history.has_exactly(&shard.store)
+                    },
+                };
+            }
+        }
+
+        /// The node ends, and is started again with what it has saved.
+        fn restart(&mut self, node: usize) {
+            // Then nobody knows any more how far its replicas are.
+            for replica in self.replicas().into_iter().filter(|_| node == self.primary) {
+                for shard in &mut self.nodes[replica].shards {
+                    shard.streams.fill_with(Stream::default);
+                }
+            }
+            let run = self.number();
+            let node = &mut self.nodes[node];
+            node.run = run;
+            for (shard, saved) in node.shards.iter_mut().zip(&node.saved) {
+                shard.store = copy_of(&saved.store);
+                shard.history = History::default();
+                if let Some(past) = &saved.past {
+                    let (store, history) = (&mut shard.store, &mut shard.history);
+                    history.complete(store, self.now, past);
+                }
+                shard.marks = Marks::new(shard.streams.len() as u32);
+                shard.known.clear();
+                for stream in &mut shard.streams {
+                    (stream.is_connected, stream.is_forgotten) = (false, true);
+                }
+            }
+        }
+
         /// The node comes back, with what it had, or without anything.
         fn comes_back(&mut self, node: usize, has_all: bool) {
             self.away.retain(|&away| away != node);
@@ -688,6 +795,17 @@ mod tests {
         fn step(&mut self) {
             let pause = Duration::from_millis(self.random.gen_below(200));
             self.now = self.now.saturating_add(pause);
+            if self.may_restart && self.below(20) == 0 {
+                let node = self.below(self.nodes.len());
+                let what = self.below(3);
+                if what > 0 {
+                    self.save(node);
+                }
+                if what < 2 {
+                    self.restart(node);
+                }
+                return;
+            }
             let what = self.below(100);
             if what < 40 {
                 self.write(self.primary);
@@ -718,13 +836,36 @@ mod tests {
                 self.fail_over(replica);
             }
         }
+
+        /// Clients write, and the replicas get that. In the end, any of them may lack something.
+        fn go_on(&mut self) {
+            // So whatever one of them has at the beginning of its notes, all others have it before the next failover.
+            for _ in 0..2 {
+                for replica in self.replicas() {
+                    for place in self.places(replica) {
+                        self.write(self.primary);
+                        self.unit(replica, place, true);
+                    }
+                }
+            }
+            let replicas = self.replicas();
+            for _ in 0..self.below(100) {
+                let pause = Duration::from_millis(self.random.gen_below(200));
+                self.now = self.now.saturating_add(pause);
+                self.write(self.primary);
+                let replica = replicas[self.below(replicas.len())];
+                let places = self.places(replica);
+                let (place, is_whole) = (places[self.below(places.len())], self.below(4) > 0);
+                self.unit(replica, place, is_whole);
+            }
+        }
     }
 
     /// What [`super::super::source`] and [`super::super::target`] do when there is a connection from a shard of the node with
     /// the number `node` to one of a node with this `run`. Whether that one goes on with what it has. `None`: that was
     /// clear, because the two know each other, or because it had nothing.
     fn connect(
-        (node, from): (usize, &mut Shard),
+        (node, from_run, from): (usize, u64, &mut Shard),
         (run, shard): (u64, &mut Shard),
         place: Place,
     ) -> Option<bool> {
@@ -736,22 +877,36 @@ mod tests {
             known,
         } = shard;
         let stream = &mut streams[place.k as usize];
-        stream.is_connected = true;
-        if let Some(follower) = stream.follower.filter(|_| stream.done.is_some()) {
+        let can_go_on = stream.done.is_some() && !stream.is_forgotten;
+        if let Some(follower) = stream.follower.filter(|_| can_go_on) {
             for (emptied, changed) in stream.on_its_way.drain(..) {
                 from.store.put_back(follower, &emptied, &changed);
             }
+            stream.is_connected = true;
             return None;
         }
-        *stream = Stream {
+        let connected = Stream {
             is_connected: true,
             ..Stream::default()
         };
+        let mut earlier = replace(stream, connected);
         let wanted = || Wanted::new(move |key| place.has(key));
         let past = history.has();
-        let since = past.as_ref();
-        let since = since.and_then(|past| from.history.since(&mut from.store, past));
+        let since = past.as_ref().and_then(|past| {
+            let own = Own {
+                run: from_run,
+                index: place.source,
+            };
+            let done = earlier.done.filter(|&done| own.at(done).is_within(past));
+            let known = done.and_then(|_| earlier.changed(&mut from.store));
+            let known = known.map(|changed| (changed, own.now(&from.store)));
+            known.or_else(|| from.history.since(&mut from.store, past))
+        });
+        if let Some(follower) = earlier.follower {
+            from.store.unfollow(follower);
+        }
         if let Some((changed, has)) = since {
+            let is_same = has.run() == from_run;
             let is_it = |known: &&mut Known| {
                 let its = |done| Past::new(run, vec![(place.target, done)]);
                 let its = known.stream.done.map(its);
@@ -759,7 +914,7 @@ mod tests {
                     && its.is_some_and(|its| its.is_within(&has))
             };
             let known = |store: &mut _| known.iter_mut().find(is_it)?.stream.changed(store);
-            if let Some(names) = history.go_on(store, &has, known) {
+            if let Some(names) = history.go_on(store, &has, is_same, known) {
                 marks.set(place.k, None);
                 let begins_with = BeginsWith::Everything;
                 let follower = from.store.follow_some(begins_with, wanted());
@@ -1006,19 +1161,71 @@ mod tests {
         }
     }
 
+    /// It was started again, and goes on with the same primary. So it still has all that has happened there, and can say that
+    /// to others. If somebody else has the place now, there may be changes that this one has never got.
+    #[test]
+    fn whoever_goes_on_with_the_same_primary_has_missed_nothing() {
+        for (is_same, position) in [(true, 9), (false, 5)] {
+            let (mut store, mut history) = (fresh_shard_store(1, "noeviction"), History::default());
+            let has = |position| Past::new(1, vec![(0, position)]);
+            history.complete(&mut store, Monotonic::ZERO, &has(5));
+            let names = history.go_on(&mut store, &has(9), is_same, |_| None);
+            assert!(names.is_some());
+            history.complete(&mut store, Monotonic::ZERO, &has(9));
+            let (_, its) = history.since(&mut store, &has(5)).unwrap();
+            assert_eq!(its, has(position));
+        }
+    }
+
+    #[test]
+    fn a_shard_says_only_what_it_has_exactly() {
+        let (mut store, mut history) = (fresh_shard_store(1, "noeviction"), History::default());
+        assert_eq!(history.has_exactly(&store), None);
+        let has = |position| Past::new(1, vec![(0, position), (2, 7)]);
+        history.complete(&mut store, Monotonic::ZERO, &has(5));
+        assert_eq!(history.has_exactly(&store), Some(has(5)));
+        let key = |value| KvObj::from_bytes(b"key", value, None);
+        store.insert_object(0, key(b"1"));
+        assert_eq!(history.has_exactly(&store), None);
+        assert_eq!(history.has(), Some(has(5)));
+        // This is not enough for a new round.
+        history.complete(&mut store, Monotonic::ZERO, &has(6));
+        assert_eq!(history.has_exactly(&store), Some(has(6)));
+        // There was more, but nothing for this shard.
+        history.reach(Mark {
+            run: 1,
+            source: 0,
+            position: 8,
+            gone_before: None,
+        });
+        assert_eq!(history.has_exactly(&store), Some(has(8)));
+        // Now it was a primary for a while.
+        store.insert_object(0, key(b"2"));
+        let own = Past::new(2, vec![(0, 2)]);
+        history.was_primary(&mut store, Monotonic::ZERO, &own);
+        assert_eq!(history.has_exactly(&store), Some(own));
+        history.forget(&mut store);
+        assert_eq!(history.has_exactly(&store), None);
+    }
+
     #[test]
     fn whoever_goes_on_with_another_primary_has_the_same_as_that_one() {
-        let (mut kept, mut begun) = (0, 0);
-        for seed in 0..300 {
-            let mut cluster = Cluster::new(seed, true);
-            for _ in 0..600 {
-                cluster.step();
+        for may_restart in [false, true] {
+            let (mut kept, mut begun) = (0, 0);
+            for seed in 0..300 {
+                let mut cluster = Cluster::new(seed, true);
+                cluster.may_restart = may_restart;
+                for _ in 0..600 {
+                    cluster.step();
+                }
+                kept += cluster.kept;
+                begun += cluster.begun;
             }
-            kept += cluster.kept;
-            begun += cluster.begun;
+            // The next failover often comes before all have got everything from the primary. And a node that had no time to save
+            // is too far behind when it is back.
+            let many = if may_restart { begun / 2 } else { begun };
+            assert!(kept > many, "{kept} went on, {begun} began from scratch");
         }
-        // The next failover often comes before all have got everything from the primary.
-        assert!(kept > begun, "{kept} went on, {begun} began from scratch");
     }
 
     /// Two shards may have been copies of the same node at different times. They only know that from their notes.
@@ -1052,28 +1259,10 @@ mod tests {
         for seed in 0..100 {
             let mut cluster = Cluster::new(seed, false);
             for round in 1..=5 {
-                // So whatever one of them has at the beginning of its notes, all others have it before the next failover.
-                for _ in 0..2 {
-                    for replica in cluster.replicas() {
-                        for place in cluster.places(replica) {
-                            cluster.write(cluster.primary);
-                            cluster.unit(replica, place, true);
-                        }
-                    }
-                }
-                let replicas = cluster.replicas();
-                for _ in 0..cluster.below(100) {
-                    let pause = Duration::from_millis(cluster.random.gen_below(200));
-                    cluster.now = cluster.now.saturating_add(pause);
-                    cluster.write(cluster.primary);
-                    let replica = replicas[cluster.below(replicas.len())];
-                    let places = cluster.places(replica);
-                    let (place, is_whole) =
-                        (places[cluster.below(places.len())], cluster.below(4) > 0);
-                    cluster.unit(replica, place, is_whole);
-                }
+                cluster.go_on();
                 assert_eq!(cluster.begun, 0, "seed {seed}, after {round} rounds");
-                let (before, next) = (cluster.primary, cluster.below(replicas.len()));
+                let (before, replicas) = (cluster.primary, cluster.replicas());
+                let next = cluster.below(replicas.len());
                 cluster.fail_over(replicas[next]);
                 // It may not know at once that it is not the primary any more.
                 for _ in 0..cluster.below(10) {
@@ -1082,6 +1271,45 @@ mod tests {
                 cluster.comes_back(before, true);
             }
             assert!(cluster.kept >= 12, "three replicas each time");
+        }
+    }
+
+    /// One node after the other is stopped, and started again a moment later.
+    #[test]
+    fn nobody_begins_from_scratch_because_it_was_started_again() {
+        for seed in 0..100 {
+            let mut cluster = Cluster::new(seed, false);
+            for round in 1..=6 {
+                cluster.go_on();
+                assert_eq!(cluster.begun, 0, "seed {seed}, after {round} rounds");
+                let node = cluster.below(4);
+                let is_primary = node == cluster.primary;
+                // A replica does not stop in the middle of a unit, and a primary only when all have everything.
+                let replicas = cluster.replicas();
+                for &replica in replicas
+                    .iter()
+                    .filter(|&&other| is_primary || other == node)
+                {
+                    cluster.copy(replica);
+                }
+                if is_primary && cluster.below(3) > 0 {
+                    let next = cluster.below(replicas.len());
+                    cluster.fail_over(replicas[next]);
+                }
+                cluster.save(node);
+                let saved = &cluster.nodes[node].saved;
+                assert!(saved.iter().all(|saved| saved.past.is_some()));
+                if cluster.primary != node {
+                    for _ in 0..cluster.below(20) {
+                        cluster.write(cluster.primary);
+                    }
+                }
+                cluster.restart(node);
+                if cluster.away.contains(&node) {
+                    cluster.comes_back(node, true);
+                }
+            }
+            assert!(cluster.kept >= 5, "one each time");
         }
     }
 }

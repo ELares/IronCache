@@ -8,11 +8,9 @@ use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use ironcache_repl::status::Point;
-
 use crate::check::{self, Checked, Problem};
 use crate::data::DataFile;
-use crate::format::{self, DeltaManifestEntry, Manifest, ShardManifestEntry};
+use crate::format::{self, DeltaManifestEntry, Manifest, Origin, ShardManifestEntry};
 use crate::{MAX_DELTAS_PER_BASE, SaveMode, decide_snapshot_mode};
 
 /// A directory with a snapshot, as the server knows it that saves there.
@@ -185,8 +183,8 @@ impl SnapshotDir {
             .saturating_add(1)
     }
 
-    /// Make the files in `entries` and `deltas` the snapshot, and then delete those that it replaces. They have
-    /// at least everything up to `point`, if anybody needs to know that ([`Manifest::point`]).
+    /// Make the files in `entries` and `deltas` the snapshot, and then delete those that it replaces. `origin`:
+    /// what the data in there is.
     ///
     /// # Errors
     ///
@@ -195,11 +193,11 @@ impl SnapshotDir {
         &mut self,
         save_id: u64,
         save_unix_secs: u64,
-        point: Option<Point>,
+        origin: Origin,
         entries: Vec<ShardManifestEntry>,
         deltas: Vec<DeltaManifestEntry>,
     ) -> io::Result<()> {
-        self.replace(save_id, save_unix_secs, point, entries, deltas)?;
+        self.replace(save_id, save_unix_secs, origin, entries, deltas)?;
         self.remove_leftovers();
         Ok(())
     }
@@ -215,11 +213,11 @@ impl SnapshotDir {
         &mut self,
         save_id: u64,
         save_unix_secs: u64,
-        point: Option<Point>,
+        origin: Origin,
         entries: Vec<ShardManifestEntry>,
         deltas: Vec<DeltaManifestEntry>,
     ) -> io::Result<()> {
-        let manifest = Manifest::new(save_id, save_unix_secs, entries, deltas).at(point);
+        let manifest = Manifest::new(save_id, save_unix_secs, entries, deltas).with_origin(origin);
         let mut names = manifest.files().map(DataFile::name);
         if let Some(file) = names.find(|name| !self.path.join(name).exists()) {
             return Err(io::Error::other(format!(
@@ -386,7 +384,8 @@ mod tests {
     fn save(dir: &mut SnapshotDir) -> u64 {
         let id = begin_full(dir);
         let entry = write_full(dir.path(), id);
-        dir.commit(id, 100, None, vec![entry], Vec::new()).unwrap();
+        dir.commit(id, 100, Origin::default(), vec![entry], Vec::new())
+            .unwrap();
         id
     }
 
@@ -449,7 +448,8 @@ mod tests {
         expect(&[], "at the start, as the save needs the space");
         write_old();
         let entry = write_full(&path, id);
-        dir.commit(id, 100, None, vec![entry], Vec::new()).unwrap();
+        dir.commit(id, 100, Origin::default(), vec![entry], Vec::new())
+            .unwrap();
         expect(&[&shard_file_name(0, id)], "at the end");
         std::fs::remove_dir_all(&path).ok();
     }
@@ -487,13 +487,15 @@ mod tests {
             let prior = plan.prior.unwrap();
             let mut deltas = prior.deltas;
             deltas.push(write_delta(&path, 1, epoch));
-            dir.commit(1, 100, None, prior.entries, deltas).unwrap();
+            dir.commit(1, 100, Origin::default(), prior.entries, deltas)
+                .unwrap();
             assert_eq!(names_in(&path).len() as u64, 2 + epoch);
         }
         let plan = dir.begin(true).unwrap();
         assert_eq!(plan.mode, SaveMode::Base { save_id: 2 }, "enough deltas");
         let entry = write_full(&path, 2);
-        dir.commit(2, 100, None, vec![entry], Vec::new()).unwrap();
+        dir.commit(2, 100, Origin::default(), vec![entry], Vec::new())
+            .unwrap();
         assert_eq!(names_in(&path), ["dump-shard-0-2.icss", "dump.manifest"]);
 
         // Not to a snapshot that another server has written: we do not know what is in it.
@@ -512,7 +514,7 @@ mod tests {
         let entry = write_full(&path, id);
         // Two servers with one directory: the other one has just cleaned up.
         std::fs::remove_file(path.join(&entry.file)).unwrap();
-        let commit = dir.commit(id, 200, None, vec![entry], Vec::new());
+        let commit = dir.commit(id, 200, Origin::default(), vec![entry], Vec::new());
         let error = commit.unwrap_err();
         assert!(error.to_string().contains("dump-shard-0-2.icss is gone"));
         assert_eq!(read_manifest(&path).unwrap().save_id, 1);
@@ -529,7 +531,7 @@ mod tests {
         let plan = dir.begin(true).unwrap();
         let (delta, prior) = (write_delta(&path, id, 1), plan.prior.unwrap());
         let changes = delta.file.clone();
-        dir.commit(id, 100, None, prior.entries, vec![delta])
+        dir.commit(id, 100, Origin::default(), prior.entries, vec![delta])
             .unwrap();
         let ours = dir.fingerprint().unwrap();
         assert_eq!(dir.fingerprint().unwrap(), ours);
@@ -570,7 +572,7 @@ mod tests {
         let named = read_manifest(&path).unwrap();
         let mut other = SnapshotDir::open(&path);
         other
-            .commit(id, 101, None, named.entries, named.deltas)
+            .commit(id, 101, Origin::default(), named.entries, named.deltas)
             .unwrap();
         let theirs = dir.fingerprint().unwrap();
         assert_eq!(theirs.files, ours.files);

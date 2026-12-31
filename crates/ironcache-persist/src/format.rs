@@ -40,6 +40,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use ironcache_repl::status::Point;
+use ironcache_repl::wire::Past;
 
 use crate::data::DataFile;
 
@@ -60,9 +61,9 @@ pub const MANIFEST_VERSION_BASE: u32 = 1;
 /// regresses until a delta is actually produced.
 pub const MANIFEST_VERSION_DELTA: u32 = 2;
 
-/// The MANIFEST layout version written when the snapshot also says how far it is ([`Manifest::point`]). Only a
-/// primary with replicas writes it. All others can still go back to an older version.
-pub const MANIFEST_VERSION_POINT: u32 = 3;
+/// The MANIFEST layout version written when the snapshot also says what its data is ([`Origin`]). Only primaries
+/// with replicas and those replicas write it. All others can still go back to an older version.
+pub const MANIFEST_VERSION_ORIGIN: u32 = 3;
 
 /// Why a manifest cannot be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,7 +75,7 @@ pub enum ManifestError {
     TooNew {
         /// Its format.
         found: u32,
-        /// The newest format that this version reads ([`MANIFEST_VERSION_POINT`]).
+        /// The newest format that this version reads ([`MANIFEST_VERSION_ORIGIN`]).
         supported: u32,
     },
 }
@@ -263,7 +264,7 @@ pub struct DeltaManifestEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     /// The on-disk manifest layout version: the oldest one that has room for what is in here. It is
-    /// [`MANIFEST_VERSION_POINT`] if there is a [`Self::point`], [`MANIFEST_VERSION_DELTA`] if there are
+    /// [`MANIFEST_VERSION_ORIGIN`] if there is anything in [`Self::origin`], [`MANIFEST_VERSION_DELTA`] if there are
     /// `deltas`, and [`MANIFEST_VERSION_BASE`] otherwise (a `debug_assert` in [`Self::encode`] guards that).
     /// So a base-only manifest encodes byte-identically to a pre-delta manifest, and an older binary loads
     /// it unchanged.
@@ -289,9 +290,56 @@ pub struct Manifest {
     /// order (e.g. sorted by `(shard, delta_epoch)`, mirroring how `entries` is sorted by shard),
     /// since the manifest list-order is the authoritative chain-apply order (ADR-0003).
     pub deltas: Vec<DeltaManifestEntry>,
+    /// What the data is, if other nodes have copies of the same.
+    pub origin: Origin,
+}
+
+/// What the data of a snapshot is. Other nodes may have copies of the same, and this is how the server that loads it finds
+/// out what is different there. So nobody has to begin from scratch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origin {
     /// How far the node was, if it is a primary with replicas. A replica may have got more from it by the time
     /// it is started again, and this is how it finds out. The snapshot has at least everything up to here.
     pub point: Option<Point>,
+    /// For each shard: it has exactly what some shards of a node had at these changes. That may be this node itself. `None`:
+    /// nobody knows that, or nobody needs to.
+    pub shards: Vec<Option<Past>>,
+}
+
+impl Origin {
+    /// Whether this says anything.
+    fn is_known(&self) -> bool {
+        self.point.is_some() || self.shards.iter().any(Option::is_some)
+    }
+
+    fn put(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(self.point.is_some()));
+        if let Some(Point { run, position }) = self.point {
+            out.extend_from_slice(&run.to_le_bytes());
+            out.extend_from_slice(&position.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.shards.len() as u32).to_le_bytes());
+        for past in &self.shards {
+            out.push(u8::from(past.is_some()));
+            if let Some(past) = past {
+                past.put(out);
+            }
+        }
+    }
+
+    fn read(r: &mut Reader<'_>) -> Option<Self> {
+        let mut origin = Origin::default();
+        if r.take(1)? != [0] {
+            let (run, position) = (r.u64()?, r.u64()?);
+            origin.point = Some(Point { run, position });
+        }
+        for _ in 0..r.u32()? {
+            let is_known = r.take(1)? != [0];
+            let past = if is_known { Some(r.past()?) } else { None };
+            origin.shards.push(past);
+        }
+        Some(origin)
+    }
 }
 
 impl Manifest {
@@ -324,16 +372,19 @@ impl Manifest {
             save_unix_secs,
             entries,
             deltas,
-            point: None,
+            origin: Origin::default(),
         }
     }
 
-    /// The same with a [`Self::point`].
+    /// The same with this [`Self::origin`].
     #[must_use]
-    pub fn at(self, point: Option<Point>) -> Self {
+    pub fn with_origin(self, origin: Origin) -> Self {
+        if !origin.is_known() {
+            return self;
+        }
         Manifest {
-            version: point.map_or(self.version, |_| MANIFEST_VERSION_POINT),
-            point,
+            version: MANIFEST_VERSION_ORIGIN,
+            origin,
             ..self
         }
     }
@@ -354,13 +405,13 @@ impl Manifest {
         // The guard catches a writer that set the version and the rest inconsistently (a hypothetical
         // future version is exempt, since its layout is not ours to constrain).
         let version = self.version;
-        let has_deltas = !self.deltas.is_empty();
+        let (has_deltas, has_origin) = (!self.deltas.is_empty(), self.origin.is_known());
         debug_assert!(
             match version {
-                MANIFEST_VERSION_BASE => !has_deltas && self.point.is_none(),
-                MANIFEST_VERSION_DELTA => has_deltas && self.point.is_none(),
-                MANIFEST_VERSION_POINT => self.point.is_some(),
-                _ => version > MANIFEST_VERSION_POINT,
+                MANIFEST_VERSION_BASE => !has_deltas && !has_origin,
+                MANIFEST_VERSION_DELTA => has_deltas && !has_origin,
+                MANIFEST_VERSION_ORIGIN => has_origin,
+                _ => version > MANIFEST_VERSION_ORIGIN,
             },
             "manifest version must match its contents"
         );
@@ -399,10 +450,8 @@ impl Manifest {
                 out.extend_from_slice(name);
             }
         }
-        // Only from v3 on, and then always.
-        if let Some(Point { run, position }) = self.point {
-            out.extend_from_slice(&run.to_le_bytes());
-            out.extend_from_slice(&position.to_le_bytes());
+        if version >= MANIFEST_VERSION_ORIGIN {
+            self.origin.put(&mut out);
         }
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
@@ -430,13 +479,13 @@ impl Manifest {
             return Err(ManifestError::Damaged);
         }
         match r.u32().ok_or(ManifestError::Damaged)? {
-            version @ MANIFEST_VERSION_BASE..=MANIFEST_VERSION_POINT => {
+            version @ MANIFEST_VERSION_BASE..=MANIFEST_VERSION_ORIGIN => {
                 Self::read_layout(version, r).ok_or(ManifestError::Damaged)
             }
             // Do not guess at its layout.
             found => Err(ManifestError::TooNew {
                 found,
-                supported: MANIFEST_VERSION_POINT,
+                supported: MANIFEST_VERSION_ORIGIN,
             }),
         }
     }
@@ -491,13 +540,10 @@ impl Manifest {
         } else {
             Vec::new()
         };
-        let mut point = None;
-        if version == MANIFEST_VERSION_POINT {
-            point = Some(Point {
-                run: r.u64()?,
-                position: r.u64()?,
-            });
-        }
+        let origin = match version {
+            MANIFEST_VERSION_ORIGIN => Origin::read(&mut r)?,
+            _ => Origin::default(),
+        };
         if !r.is_done() {
             return None; // trailing slop in the body is malformed
         }
@@ -508,7 +554,7 @@ impl Manifest {
             save_unix_secs,
             entries,
             deltas,
-            point,
+            origin,
         })
     }
 }
@@ -627,6 +673,13 @@ impl<'a> Reader<'a> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
 
+    fn past(&mut self) -> Option<Past> {
+        let mut rest = self.buf.get(self.pos..)?;
+        let past = Past::take(&mut rest)?;
+        self.pos = self.buf.len() - rest.len();
+        Some(past)
+    }
+
     fn is_done(&self) -> bool {
         self.pos == self.buf.len()
     }
@@ -692,7 +745,7 @@ mod tests {
                 },
             ],
             deltas: Vec::new(),
-            point: None,
+            origin: Origin::default(),
         };
         let bytes = m.encode();
         let decoded = Manifest::decode(&bytes).expect("a well-formed manifest decodes");
@@ -714,7 +767,7 @@ mod tests {
                 crc: 9,
             }],
             deltas: Vec::new(),
-            point: None,
+            origin: Origin::default(),
         };
         let good = m.encode();
 
@@ -741,7 +794,7 @@ mod tests {
     #[test]
     fn a_manifest_that_is_too_new_is_not_a_damaged_one() {
         let newer = Manifest {
-            version: MANIFEST_VERSION_POINT + 1,
+            version: MANIFEST_VERSION_ORIGIN + 1,
             shards: 1,
             save_id: 7,
             save_unix_secs: 1,
@@ -752,11 +805,11 @@ mod tests {
                 crc: 0xABCD,
             }],
             deltas: Vec::new(),
-            point: None,
+            origin: Origin::default(),
         };
         let too_new = ManifestError::TooNew {
-            found: MANIFEST_VERSION_POINT + 1,
-            supported: MANIFEST_VERSION_POINT,
+            found: MANIFEST_VERSION_ORIGIN + 1,
+            supported: MANIFEST_VERSION_ORIGIN,
         };
         assert_eq!(Manifest::read(&newer.encode()), Err(too_new));
 
@@ -801,7 +854,7 @@ mod tests {
                     delta_epoch: 11,
                 },
             ],
-            point: None,
+            origin: Origin::default(),
         };
         let bytes = m.encode();
         // The wire version is the delta version.
@@ -830,7 +883,7 @@ mod tests {
                 crc: 7,
             }],
             deltas: Vec::new(),
-            point: None,
+            origin: Origin::default(),
         };
         let bytes = base.encode();
         assert_eq!(
@@ -860,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn a_manifest_that_says_how_far_it_is_has_a_version_of_its_own() {
+    fn a_manifest_that_says_what_the_data_is_has_a_version_of_its_own() {
         let entry = ShardManifestEntry {
             shard: 0,
             file: shard_file_name(0, 42),
@@ -876,29 +929,48 @@ mod tests {
             base_epoch: 42,
             delta_epoch: 1,
         };
-        let point = Point {
+        let point = Some(Point {
             run: u64::MAX - 3,
             position: 1 << 33,
-        };
+        });
+        let past = Past::new(u64::MAX - 4, vec![(0, 1 << 34), (3, 5)]);
+        let origins = [
+            (point, vec![None, Some(past.clone())]),
+            (point, Vec::new()),
+            (None, vec![Some(past), None]),
+        ];
         for (deltas, version) in [
             (Vec::new(), MANIFEST_VERSION_BASE),
             (vec![delta], MANIFEST_VERSION_DELTA),
         ] {
             let plain = Manifest::new(42, 100, vec![entry.clone()], deltas);
             assert_eq!(plain.version, version);
-            assert_eq!(plain.clone().at(None), plain);
+            let nothing = Origin {
+                point: None,
+                shards: vec![None, None],
+            };
+            assert_eq!(plain.clone().with_origin(nothing), plain);
 
-            let with_point = plain.clone().at(Some(point));
-            assert_eq!(with_point.version, MANIFEST_VERSION_POINT);
-            let bytes = with_point.encode();
-            let read = Manifest::read(&bytes).unwrap();
-            assert_eq!(read, with_point);
-            assert_eq!((read.point, &read.deltas), (Some(point), &plain.deltas));
-            // Nobody takes it for whole if the end is not there.
-            assert_eq!(
-                Manifest::read(&bytes[..bytes.len() - 8]),
-                Err(ManifestError::Damaged)
-            );
+            for (point, shards) in origins.clone() {
+                let origin = Origin { point, shards };
+                let more = plain.clone().with_origin(origin.clone());
+                assert_eq!(more.version, MANIFEST_VERSION_ORIGIN);
+                let bytes = more.encode();
+                let read = Manifest::read(&bytes).unwrap();
+                assert_eq!((&read.origin, &read.deltas), (&origin, &plain.deltas));
+                assert_eq!(read, more);
+                // Nobody takes it for whole if the end is not there, even if the rest has the right CRC.
+                let body = &bytes[..bytes.len() - 4];
+                let end_of_plain = plain.encode().len() - 4;
+                for length in end_of_plain..body.len() {
+                    let shorter = &body[..length];
+                    let shorter = [shorter, &crc32(shorter).to_le_bytes()].concat();
+                    assert_eq!(Manifest::read(&shorter), Err(ManifestError::Damaged));
+                }
+                let longer = [body, &[0]].concat();
+                let longer = [&longer[..], &crc32(&longer).to_le_bytes()].concat();
+                assert_eq!(Manifest::read(&longer), Err(ManifestError::Damaged));
+            }
         }
     }
 
@@ -924,7 +996,7 @@ mod tests {
                 base_epoch: 1,
                 delta_epoch: 2,
             }],
-            point: None,
+            origin: Origin::default(),
         };
         let good = m.encode();
         assert!(Manifest::decode(&good).is_some());

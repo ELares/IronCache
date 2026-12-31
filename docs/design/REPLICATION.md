@@ -152,8 +152,9 @@ of them were on their way. If the replica comes back within five minutes, it get
 then everything that has changed since. It is the same if the primary itself was cut off, and has
 closed the connection because of that.
 
-It begins from scratch if one of the two was started again, if it has another number of shards
-now, or if more was on its way than names: a whole table, or more than 64 MB of them.
+It begins from scratch if it has another number of shards now, or if more was on its way than
+names: a whole table, or more than 64 MB of them. If one of the two was started again, see "When a
+node was started again" below.
 
 ### When the primary is another one
 
@@ -185,6 +186,28 @@ FAILOVER`, or when it was cut off for a while. What it has is everything up to i
 FAILOVER`, the new primary has all of that, too. Otherwise it may lack the last changes. The old one knows the names of these
 keys without any rounds: a primary keeps them for each replica until that one has confirmed that it has everything (see
 above).
+
+### When a node was started again
+
+A snapshot also says what the data in it is (PERSISTENCE.md, `what_a_shard_has` in `replication/mod.rs`). For a shard of a
+replica, that is how much it has of each shard of its primary. For a shard of a primary with replicas, it is its own last
+change. When a shard has loaded its data, it begins its notes with that (see above). So a node that was stopped in an orderly
+way goes on with what it has:
+
+- **A replica whose primary is the same as before** says how much it has. The primary still has the names of all that the
+  replica has not confirmed, as after a broken connection. The replica has not confirmed anything that is not in its last
+  snapshot (see "When a replica is stopped"), so nothing is missing in them.
+- **A replica that finds another primary,** and an old primary that has given its place away before it was stopped, do what is
+  said above. There are no changes that they would have to name.
+- **If a primary was started again and keeps its place,** its replicas say how much they have of its last run, and that is
+  what its own notes begin with.
+
+A node begins from scratch if nobody knows any more in which keys it can be different:
+
+- After a crash, its last snapshot is older than what it has confirmed. So its primary does not have all the names any more. If
+  the primary was a replica itself until a moment ago, its notes may go back far enough.
+- The names are kept for five minutes. If a node was away for longer than that, they are gone.
+- What the snapshot says is of no use if the node has another number of shards now, or if it could not load everything.
 
 ### How far a replica is
 
@@ -396,7 +419,7 @@ replica. `SHUTDOWN NOW` is without all this.
 So nobody has to wait either if all nodes are restarted one after the other, as long as each one has a complete copy again
 before the next one is stopped. That is why a replica says that it is not ready (`/readyz`) before it has one. A rolling update
 of Kubernetes waits for that, and so does whoever moves the pods away from a machine (`kubectl drain`) if there is a
-PodDisruptionBudget.
+PodDisruptionBudget. Mostly it only takes a second or two, because a node goes on with what it had when it was stopped.
 
 ### When a replica is stopped
 
@@ -505,8 +528,8 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
   same slot cannot, as long as the primary lives.
 - A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that
   change all the time, this is a lot.
-- A node that was started again makes a new copy, and so does a replica whose primary was started again. Until that is
-  complete, a node can't take over from another one.
+- A node that has crashed mostly makes a new copy, and so does one that was away for more than five minutes. Until that is
+  complete, it can't take over from another one.
 - If a primary fails for good before the first copy was complete, the replica cannot take its place, and
   has only its last snapshot. A start brings that back.
 - Both nodes need the same number of databases.
@@ -521,7 +544,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 | Names of changed keys for one connection | 1/8 of the memory of the shard, 1 to 64 MB |
 | Names that are on their way and could be sent again | 64 MB |
 | Names of changed keys that a shard of a replica keeps for the time after a failover | 1/64 of the memory of the shard, 256 KB to 8 MB, and four times as much for the last three rounds |
-| How long a new primary keeps these names | 300 s |
+| How long a new primary, or one that was started again, keeps these names | 300 s |
 | Signs of life | every second |
 | Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
 | How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
@@ -538,7 +561,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 ## Open questions
 
 - Large collections: which changes can be sent as such, instead of the whole value.
-- Going on without a new copy after a restart.
+- Going on without a new copy after a crash. The primary would have to keep the names of all that a replica has not saved yet.
 
 ## Acceptance and test hooks
 
@@ -550,8 +573,8 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
   others that agree, say nothing, or have decided something else in the meantime.
 - `tests/replicas.rs`: whole nodes with different numbers of shards, each of which is the primary once. Readers
   never see half of a transaction, and no value goes back.
-- `replication/history.rs`: made-up nodes with stores of their own write, fail, come back, and take each other's place in any
-  order. Whenever a replica has got everything from its primary, both have the same.
+- `replication/history.rs`: made-up nodes with stores of their own write, save, fail, come back, are started again, and take
+  each other's place in any order. Whenever a replica has got everything from its primary, both have the same.
 - `replication/comeback.rs`: which data is the newest after a start.
 - `replication/asking.rs`: nodes are asked how much they have of a primary.
 - `replication/hand_over.rs`: what a primary does with its clients when a replica is to have its place, also if the replica

@@ -100,9 +100,9 @@ reflects the CURRENT leader state (a node can lose its leader after boot). See
 
 ### A `/readyz` stuck at `not ready: replication: this replica does not have everything from its primary yet`
 
-After every start, a replica copies everything from scratch. How long that takes depends on the data and on the network. When
-it only gets another primary, it mostly goes on with what it has, and so does an old primary that was not started again. That
-only takes a second or two.
+A replica copies everything from scratch if it is new, has crashed, or was away from its primary for more than five minutes. How
+long that takes depends on the data and on the network. Otherwise it mostly goes on with what it has: after a failover, and
+after a restart, whichever of the two nodes that was. That only takes a second or two.
 
 - Check `INFO replication` on the replica. `master_link_status:down` with `master_sync_in_progress:1` means that it is
   copying. With `0` it has no connection with its primary: look whether that one is up, and whether the replication port
@@ -617,11 +617,12 @@ indexed below with the file that emits them. Message text is verbatim.
 
 ### Replication (`crates/ironcache/src/replication/`)
 - INFO `ironcache: this shard begins to copy from another node`, later `ironcache: this shard has a
-  complete copy now` (fields `shard`, `node`) -> a replica copies everything: it is new, or its
-  primary has been restarted or was away for too long. While it copies, it serves no reads and cannot
+  complete copy now` (fields `shard`, `node`) -> a replica copies everything: it is new, it has
+  crashed, or it was away from its primary for too long. While it copies, it serves no reads and cannot
   take over.
-- INFO `ironcache: this shard goes on with the copy that it has, because the other node was a replica of the same one`
-  (fields `shard`, `node`, `keys`: how many of its own keys may be different) -> after a failover. It only gets what is new.
+- INFO `ironcache: this shard goes on with the copy that it has, and only gets what is different at the other node`
+  (fields `shard`, `node`, `keys`: how many of its own keys may be different) -> after a failover, or after a restart of
+  one of the two nodes.
 - WARN `ironcache: this shard can't copy from the other node now, and tries again` (fields `shard`,
   `node`, `why`) -> it does not reach the replication port of its primary (its port + 20000), or that
   one refuses it. It goes on trying, and says so again only if the reason changes.

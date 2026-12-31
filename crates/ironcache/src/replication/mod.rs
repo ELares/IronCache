@@ -9,7 +9,8 @@
 //! - [`listener`] takes these connections, and gives each of them to the shard that it is for.
 //! - [`source`] is what this shard does then: it sends everything, and after that what has changed, again and again.
 //! - [`target`] is the other end. It applies what comes, so that its shard has what the source had at one moment.
-//! - [`history`] is why the replicas of a primary that is gone can go on with the next one, and do not begin from scratch.
+//! - [`history`] is why the replicas of a primary that is gone can go on with the next one, and do not begin from scratch. A
+//!   node that was started again can go on with what it had saved ([`what_a_shard_has`]).
 //! - [`control`] finds out what this node has to copy, and from which one. That is what the slot map says, and so
 //!   what the nodes have agreed on. It also notices that a primary is gone.
 //! - [`import`] does the same for slots that are about to move to this node.
@@ -57,6 +58,7 @@ use std::cell::RefCell;
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -66,7 +68,7 @@ use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_protocol::CLUSTER_SLOTS;
 use ironcache_repl::status::Replication;
-use ironcache_repl::wire::{Has, LONGEST_BLOCK, Preamble};
+use ironcache_repl::wire::{Has, LONGEST_BLOCK, Past, Preamble};
 use ironcache_runtime::tokio_rt::bind_exclusive_std;
 use ironcache_runtime::{Runtime as _, SecureStream, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
@@ -135,6 +137,51 @@ impl Setup {
     }
 }
 
+/// A shard of this node, as other nodes know it.
+#[derive(Clone, Copy)]
+struct Own {
+    /// That of this node.
+    run: u64,
+    index: u32,
+}
+
+impl Own {
+    /// What the shard has, or had, after so many changes. Whoever has a copy of it has the same up to one of them.
+    fn at(self, changes: u64) -> Past {
+        Past::new(self.run, vec![(self.index, changes)])
+    }
+
+    /// What it has now. This is its `store`.
+    fn now(self, store: &ShardStoreImpl) -> Past {
+        self.at(store.changes().load(Ordering::Relaxed))
+    }
+}
+
+/// What the shard with this `index` has, the one that runs this and has this `store`: exactly what some shards of a node had at
+/// these changes. If other nodes have copies of this one, that is this node itself. `None`: nobody knows what it is, or nobody
+/// has a copy of the same.
+///
+/// A snapshot says that. So the shard can go on with it when the node is started again ([`has_loaded`]).
+pub(crate) fn what_a_shard_has(
+    ctx: &ServerContext,
+    index: usize,
+    store: &ShardStoreImpl,
+) -> Option<Past> {
+    if source::has_copies() {
+        let run = ctx.replication.as_ref()?.run();
+        let index = index as u32;
+        return Some(Own { run, index }.now(store));
+    }
+    history::with(|history| history.has_exactly(store))
+}
+
+/// This shard has loaded its data into its `store`, and this is what it has.
+pub(crate) fn has_loaded(ctx: &ServerContext, store: &mut ShardStoreImpl, past: &Past) {
+    if let Some(replication) = &ctx.replication {
+        history::with(|history| history.complete(store, replication.now(), past));
+    }
+}
+
 /// A shard of this node that may have to copy something from another one.
 struct Shard {
     ctx: ServerContext,
@@ -154,6 +201,13 @@ impl Shard {
 
     fn store(&self) -> Rc<RefCell<ShardStoreImpl>> {
         this_shards_store(&self.ctx)
+    }
+
+    fn own(&self) -> Own {
+        Own {
+            run: self.replication.run(),
+            index: self.index,
+        }
     }
 
     /// Something has changed here under the lock `turn`. Tell those who have to know.

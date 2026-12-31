@@ -1175,7 +1175,7 @@ async fn save_as_a_shard(
     meanwhile: impl FnOnce(),
 ) {
     use crate::coordinator::{ShardReply, ShardWork};
-    use crate::persist::{SaveReply, encode_save_reply};
+    use crate::persist::{Frozen, SaveReply, encode_save_reply};
     let Some(ShardWork::Single { request, reply, .. }) = work.recv().await else {
         panic!("the shard has to save its keys");
     };
@@ -1191,7 +1191,7 @@ async fn save_as_a_shard(
         crc: 0,
     };
     let _ = reply.send(ShardReply {
-        value: encode_save_reply(&SaveReply::Base(entry), 0),
+        value: encode_save_reply(&SaveReply::Base(entry), &Frozen::default()),
         deltas: ironcache_observe::CounterDeltas::default(),
     });
 }

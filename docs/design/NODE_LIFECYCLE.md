@@ -47,10 +47,10 @@ slot-migration mechanics (#75) are owned elsewhere and only invoked here.
 - Becoming a slot owner is the last and separate step: the control plane assigns
   slots. A replica that takes the place of its primary needs a complete copy, and
   can be held to a limit of missing changes, since replication is async (ADR-0026).
-  The other replicas then make a new copy (REPLICATION.md). Redis avoids that with a
-  second replication id [redis-psync2-secondary-replid]; something with the same
-  effect is planned. Slot movement itself runs through migration (#75) under
-  MOVED/ASK.
+  The other replicas, and the old primary, go on with what they have and only get
+  what is different (REPLICATION.md, ADR-0049). Redis does that with a second
+  replication id [redis-psync2-secondary-replid]. Slot movement itself runs through
+  migration (#75) under MOVED/ASK.
 
 ### Add/remove-node operator surface
 
