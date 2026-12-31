@@ -170,3 +170,23 @@ noticed before a node was lost, and its keys with it.
   a person can say.
 - The node does not refuse to start. A replica that has lost only its log has a snapshot, too. It
   gets the log back from the others, and nobody has to do anything.
+
+## Amendment (2026-12-31): the first nodes have to agree on what each of them has
+
+By this record, the first nodes only began a cluster if all files named the same nodes. But the files
+also say which slots each node has, and now whose replica it is. Whoever led the cluster first had its
+own file decided for all of them. If one file was different, it was chance which one counted. A node
+could become a replica that was none by its own file, and give up its keys without having looked at
+them first (the amendment above).
+
+- With its answer, a node sends a number that stands for the slots and the primaries of all nodes in
+  its file. The first nodes only begin a cluster if it is the same for all. Otherwise their logs say
+  which node has something else in its file.
+- The number is a hash, so the log can't say what the difference is. Whoever corrects a file has to
+  look at both anyway.
+- Where the nodes are may differ, as before: a name in one file can be an address in another one, and
+  each node tells the others itself where it is.
+- A node goes on telling the number when it has begun the cluster, until it is started again. It may
+  hear from all others a moment before one of them does, and that one still has to know that they
+  mean the same.
+- If there is a cluster, nobody looks at the number. The files are out of date then in any case.

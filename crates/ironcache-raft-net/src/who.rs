@@ -81,6 +81,9 @@ pub struct Who {
     /// As long as it asks the others: which of them has the most in its log, if that is more than it has itself, and where
     /// that one is. So there is a cluster already.
     pub heard_from: Option<(NodeId, Option<PeerEndpoint>)>,
+    /// If there was nothing in its log when it was started: what the nodes are to have in the cluster that it would begin, or
+    /// has begun ([`crate::IfNew::Begin`]). Others that are about to begin it, too, may ask a moment later than that.
+    pub plan: Option<u64>,
 }
 
 /// What a node knows about one of the members of its cluster.
@@ -137,6 +140,7 @@ impl Who {
     const IS_WAITING: u8 = 2;
     const IS_WHOLE: u8 = 4;
     const HAS_HEARD: u8 = 8;
+    const HAS_PLAN: u8 = 16;
 
     /// What the node with this `id` says in this `life`. The others find a node where `place_of` says.
     pub(crate) fn new<S, M>(
@@ -144,6 +148,7 @@ impl Who {
         life: u64,
         raft: &RaftNode<S, M>,
         roll_call: Option<&RollCall>,
+        plan: Option<u64>,
         place_of: impl Fn(NodeId) -> Option<PeerEndpoint>,
     ) -> Self
     where
@@ -188,6 +193,7 @@ impl Who {
             is_whole: raft.is_whole(),
             members,
             heard_from,
+            plan,
         }
     }
 
@@ -237,6 +243,10 @@ impl Who {
             };
             member.put(node, &mut out);
         }
+        if let Some(plan) = self.plan {
+            out[0] |= Self::HAS_PLAN;
+            put_u64(&mut out, plan);
+        }
         out
     }
 
@@ -269,6 +279,11 @@ impl Who {
             let (node, member) = Member::get(&mut cur)?;
             Some((node, member.place))
         };
+        let plan = if flags & Self::HAS_PLAN == 0 {
+            None
+        } else {
+            Some(cur.u64()?)
+        };
         Some(Who {
             id,
             cluster,
@@ -278,6 +293,7 @@ impl Who {
             is_whole: flags & Self::IS_WHOLE != 0,
             members,
             heard_from,
+            plan,
         })
     }
 }
@@ -336,6 +352,7 @@ mod tests {
             is_whole: false,
             members: BTreeMap::new(),
             heard_from: None,
+            plan: None,
         }
     }
 
@@ -395,7 +412,7 @@ mod tests {
             let none = BTreeSet::new();
             let raft = RaftNode::new(NodeId(1), none, storage, RaftConfig::default());
             let place_of = |NodeId(node)| Some(PeerEndpoint::new("n", 7000 + node as u16));
-            let who = Who::new(ID, 7, &raft, None, place_of);
+            let who = Who::new(ID, 7, &raft, None, None, place_of);
             let third = !matches!(change, MembershipChange::RemoveVoter(_));
             for (node, expected) in [
                 (1, (true, true)),
@@ -426,6 +443,7 @@ mod tests {
                     is_whole: !is_waiting,
                     members: members(count),
                     heard_from: heard_from.clone(),
+                    plan: (count == 1).then_some(u64::MAX - 7),
                     ..who(ID, 5, 3, 9)
                 };
                 let mut bytes = who.to_bytes();

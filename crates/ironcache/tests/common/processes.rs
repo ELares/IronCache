@@ -289,7 +289,7 @@ impl Processes {
         std::fs::write(self.config(node), config.replace(&joins, &founds)).unwrap();
     }
 
-    fn config(&self, node: usize) -> PathBuf {
+    pub fn config(&self, node: usize) -> PathBuf {
         self.dir.join(format!("{node}.toml"))
     }
 

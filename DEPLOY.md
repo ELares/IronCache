@@ -804,8 +804,10 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   failover.
   The same is true of who has a vote: the first leader writes that to the log, and after
   that only `CLUSTER MEET` and `CLUSTER FORGET` change it. So the topology has to be the
-  same on all nodes when the cluster begins. Later on it only says where a node finds the
-  others, and whom it asks first if it has lost its disk.
+  same on all nodes when the cluster begins: the nodes, their slots, and who is a replica of
+  whom. If one node was told something else, none of them begins anything, and their logs
+  say which one it is. Later on the topology only says where a node finds the others, and
+  whom it asks first if it has lost its disk.
 - **Why all of them have to be up at first**: a node with nothing in its log can't tell
   whether it is new, or has lost its disk. So it asks the others how far they have got
   (ADR-0041). One that does not answer may be the only one that knows more. If that takes

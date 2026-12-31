@@ -165,6 +165,9 @@ these three:
 - Who belongs to a raft cluster is in its log, and no longer in the configuration of each node.
   Before, a changed `cluster_topology`, or more `replicas` in the Helm chart, could begin a second
   cluster (ADR-0040).
+- If the configurations of the first nodes gave them different slots, those of whoever led the new
+  cluster first counted, and nobody heard of it. Now they do not begin before all configurations say
+  the same, and their logs say which node has another one.
 - A node that has lost its log, or a part of it, asks the others how much they know before it votes.
   It could help to elect a leader that lacked something that had been decided, and it did not always
   get its log back (ADR-0041).

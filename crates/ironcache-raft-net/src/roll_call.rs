@@ -20,9 +20,10 @@
 //!     ([`RaftNode::begin_with`]). That way they get on again whoever of them has lost its disk, and nothing is forgotten that
 //!     at least one of them still knows.
 //!   - It is none. Then it waits until the cluster lets it in (`CLUSTER MEET`).
-//! - Nobody has anything in its log, nobody has heard of somebody who has, and all of them name the same nodes. Then they begin
-//!   the cluster. But a node that is meant to join one (`cluster_raft_joining`) never begins any, and neither does one that
-//!   would lose its keys there ([`IfNew`]). Then the others don't either.
+//! - Nobody has anything in its log, nobody has heard of somebody who has, and all of them name the same nodes, and the same
+//!   for each of these to begin with ([`IfNew::Begin`]). Then they begin the cluster. But a node that is meant to join one
+//!   (`cluster_raft_joining`) never begins any, and neither does one that would lose its keys there. Then the others don't
+//!   either.
 //!
 //! To begin, all of them have to be there. To take part, all who have a vote have to be there, and if most of these may have
 //! forgotten something, too, everybody else who belongs to the cluster. While one of them answers, another one may just lose
@@ -72,8 +73,9 @@ type Answer = Result<Who, String>;
 /// What a node does if nobody whom it asks knows of a cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IfNew {
-    /// It begins one with the nodes in its configuration.
-    Begin,
+    /// It begins one with the nodes in its configuration. This number stands for what these are to have there from the
+    /// beginning. Whoever leads the cluster first decides it for all of them, so it has to be the same for all.
+    Begin(u64),
     /// It waits, because it is meant to join one that is there already (`cluster_raft_joining`).
     Wait,
     /// It waits until somebody has done something about this: why it must not begin one. But first it asks all of them, since
@@ -174,9 +176,17 @@ impl RollCall {
         call
     }
 
+    /// What the nodes would have in a cluster that this one begins ([`IfNew::Begin`]), if it may.
+    fn plan(&self) -> Option<u64> {
+        match self.if_new {
+            IfNew::Begin(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
     /// Whether this node begins a cluster if there is none yet.
     fn may_begin(&self) -> bool {
-        self.if_new == IfNew::Begin
+        self.plan().is_some()
     }
 
     /// The nodes that this one would begin a cluster with.
@@ -348,7 +358,7 @@ impl RollCall {
 
     /// What is in the log of this node counts as well.
     fn note_own<S: RaftStorage, M: StateMachine>(&mut self, raft: &RaftNode<S, M>) {
-        self.note(self.me, Who::new("", 0, raft, None, |_| None));
+        self.note(self.me, Who::new("", 0, raft, None, None, |_| None));
     }
 
     fn note(&mut self, node: NodeId, who: Who) {
@@ -456,6 +466,11 @@ impl RollCall {
                         "there are other nodes in its configuration than in this one",
                     ));
                 }
+                if who.plan != self.plan() {
+                    return Err(because(
+                        "its configuration gives other slots or replicas to the nodes than this one",
+                    ));
+                }
             }
             if counts(&node) {
                 reached = reached.max(who.reached);
@@ -521,7 +536,7 @@ impl RollCall {
                         node,
                         why,
                         "raft: there was nothing in the log of this node, so it waits until all nodes in its configuration \
-                         are there, and agree on who belongs to the cluster"
+                         are there, and agree on the cluster that they begin"
                     );
                 }
             }
@@ -561,7 +576,9 @@ where
     /// Its configuration names these `nodes`. If there is no cluster yet, it does what `if_new` says.
     pub fn ask_first(&mut self, nodes: BTreeSet<NodeId>, if_new: IfNew) {
         if !self.raft.is_whole() {
-            self.roll_call = Some(RollCall::new(&self.raft, nodes, if_new));
+            let call = RollCall::new(&self.raft, nodes, if_new);
+            self.plan = call.plan();
+            self.roll_call = Some(call);
         }
     }
 
@@ -643,7 +660,8 @@ where
             }
         };
         let (name, call) = (self.name.as_ref()?, self.roll_call.as_ref());
-        Some(Who::new(name, self.life, &self.raft, call, place_of))
+        let who = Who::new(name, self.life, &self.raft, call, self.plan, place_of);
+        Some(who)
     }
 }
 
@@ -695,6 +713,9 @@ pub(crate) mod tests {
     /// The nodes that begin a cluster.
     const OURS: [u64; 3] = [1, 2, 3];
 
+    /// What they are to have there.
+    const PLAN: u64 = 5;
+
     /// The node 1. There was nothing in its log when it was started, so it asks the others.
     struct Asking {
         raft: RaftNode<MemStorage>,
@@ -729,7 +750,11 @@ pub(crate) mod tests {
         ) -> Self {
             let raft = RaftNode::new(NodeId(1), BTreeSet::new(), storage, RaftConfig::default());
             let nodes = nodes.into_iter().map(NodeId).collect();
-            let if_new = if may_begin { IfNew::Begin } else { IfNew::Wait };
+            let if_new = if may_begin {
+                IfNew::Begin(PLAN)
+            } else {
+                IfNew::Wait
+            };
             Asking {
                 call: RollCall::new(&raft, nodes, if_new),
                 raft,
@@ -835,6 +860,7 @@ pub(crate) mod tests {
             is_whole: false,
             members: voters(OURS),
             heard_from: None,
+            plan: Some(PLAN),
         }
     }
 
@@ -844,6 +870,7 @@ pub(crate) mod tests {
             reached: reached(term, index),
             is_whole: true,
             members: voters(nodes),
+            plan: None,
             ..blank(1)
         }
     }
@@ -908,8 +935,13 @@ pub(crate) mod tests {
             is_waiting: true,
             ..blank(1)
         };
+        let has_another_plan = Who {
+            plan: Some(PLAN + 1),
+            ..blank(1)
+        };
         for (other, expected) in [
             (has_others, "other nodes in its configuration"),
+            (has_another_plan, "gives other slots or replicas"),
             (waits, "it waits to be let in"),
         ] {
             let mut node = Asking::new(OURS, true);
@@ -932,6 +964,26 @@ pub(crate) mod tests {
             assert_eq!(node.round(all), Next::Wait);
             assert_eq!(node.obstacle(), Obstacle::KnowsNobody);
             assert!(node.call.has_to_be_let_in());
+        }
+    }
+
+    /// Whoever has begun it may lead it already, and has not told the others anything yet.
+    #[test]
+    fn a_node_only_joins_in_if_the_others_have_begun_the_same_cluster() {
+        for (plan, expected) in [
+            (PLAN, Next::Begin(Reached::default())),
+            (PLAN + 1, Next::Wait),
+        ] {
+            let mut node = Asking::new(OURS, true);
+            let has_begun = Who {
+                is_whole: true,
+                plan: Some(plan),
+                ..blank(1)
+            };
+            let all = || [(2, has_begun.clone()), (3, blank(1))];
+            node.round(all());
+            assert_eq!(node.round(all()), expected);
+            assert_eq!(node.raft.is_whole(), plan == PLAN);
         }
     }
 
@@ -1014,7 +1066,7 @@ pub(crate) mod tests {
             let (who, why) = node.who_and_why();
             assert!(who == 3 && why.contains("there is a cluster already"));
         }
-        let says = |node: &Asking| Who::new("", 0, &node.raft, Some(&node.call), |_| None);
+        let says = |node: &Asking| Who::new("", 0, &node.raft, Some(&node.call), None, |_| None);
         assert_eq!(says(&node).heard_from, None);
 
         let mut ninth = member((5, 4), OURS);
@@ -1242,12 +1294,12 @@ pub(crate) mod tests {
         let part = first_part(6, [1, 2, 4]);
         node.raft
             .on_message(node.now, &mut random, NodeId(2), part, &mut out);
-        let who = Who::new("", 0, &node.raft, Some(&node.call), |_| None);
+        let who = Who::new("", 0, &node.raft, Some(&node.call), None, |_| None);
         assert_eq!((who.reached, who.heard_from), (reached(5, 6), None));
         let others = || [2, 3].map(|other| (other, member((5, 4), OURS)));
         assert_eq!(node.round(others()), Next::Wait);
         assert_eq!(node.who_and_why(), (4, silence()));
-        let who = Who::new("", 0, &node.raft, Some(&node.call), |_| None);
+        let who = Who::new("", 0, &node.raft, Some(&node.call), None, |_| None);
         assert_eq!(who.heard_from, None);
 
         // After a restart it knows from the beginning whom to ask, whatever its configuration says.
@@ -1436,7 +1488,7 @@ pub(crate) mod tests {
                 assert_eq!(node.who(), None);
                 node.set_name("1".repeat(40));
                 node.set_address(("one".to_owned(), 7001));
-                node.ask_first(OURS.map(NodeId).into(), IfNew::Begin);
+                node.ask_first(OURS.map(NodeId).into(), IfNew::Begin(PLAN));
                 let effects = node.start(Monotonic::ZERO);
                 node.tell(effects);
                 node
@@ -1519,9 +1571,11 @@ pub(crate) mod tests {
                 hears(&mut node, answer(from, Ok(blank(1))));
             }
             assert!(node.roll_call.is_none());
+            // The others may ask once more, and want to know whether it has begun the same cluster as they are about to.
             let who = node.who().unwrap();
             assert!(!who.is_waiting && who.is_whole);
             assert_eq!(names(&who), OURS.map(NodeId).into());
+            assert_eq!(who.plan, Some(PLAN));
         });
     }
 

@@ -581,6 +581,7 @@ mod tests {
             is_whole: false,
             members: BTreeMap::new(),
             heard_from: None,
+            plan: None,
         };
         let lets_in = |who: &Who, is_member| objection(who, 7, is_member, &map).is_none();
         for id in [&a, &b] {

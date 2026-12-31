@@ -52,6 +52,8 @@ use ironcache_runtime::{Judgement, TokioRuntime, judge_cluster_certificate};
 
 pub use ironcache_clusterbus::bus_port;
 
+use crate::turnkey_bootstrap::plan;
+
 /// Where a node has the log of its cluster: in its `data_dir`, or else in the system's folder for temporary files, which all
 /// servers of the machine share. So the port of its cluster bus is in the name.
 #[must_use]
@@ -148,12 +150,14 @@ fn if_new(config: &Config, me: &str) -> IfNew {
     if config.cluster_raft_joining {
         return IfNew::Wait;
     }
-    let nodes = config.cluster_topology.iter().flat_map(|its| &its.nodes);
+    let topology = config.cluster_topology.as_ref();
+    let begin = IfNew::Begin(topology.map_or(0, plan));
+    let nodes = topology.iter().flat_map(|its| &its.nodes);
     let primary = nodes
         .filter(|node| node.id == me)
         .find_map(|own| own.replica_of.as_ref());
     let Some((primary, folder)) = primary.zip(config.data_dir.as_ref()) else {
-        return IfNew::Begin;
+        return begin;
     };
     let snapshot = ironcache_persist::read_manifest(folder);
     let keys = snapshot.iter().flat_map(|its| {
@@ -161,7 +165,7 @@ fn if_new(config: &Config, me: &str) -> IfNew {
         whole.chain(its.deltas.iter().map(|shard| shard.puts))
     });
     match keys.fold(0, u64::saturating_add) {
-        0 => IfNew::Begin,
+        0 => begin,
         keys => IfNew::Refuse(format!(
             "its configuration says that it is a replica of '{primary}' there, so it would give up what it has for what that \
              one has, and the snapshot in '{}' has {keys} keys. If nobody needs them, move its files (dump*) out of there, and \
@@ -747,8 +751,11 @@ mod tests {
             own.replica_of = primary.map(str::to_owned);
         };
 
+        let begins =
+            |config: &Config| IfNew::Begin(plan(config.cluster_topology.as_ref().unwrap()));
+
         save([3, 4], 5);
-        assert_eq!(if_new(&config, &me), IfNew::Begin, "it has its own keys");
+        assert_eq!(if_new(&config, &me), begins(&config), "it has its own keys");
         copies(&mut config, Some(&primary));
         let IfNew::Refuse(why) = if_new(&config, &me) else {
             panic!("it would lose them");
@@ -756,7 +763,7 @@ mod tests {
         let has = format!("the snapshot in '{}' has 12 keys", dir.display());
         assert!(why.contains(&has) && why.contains(&primary), "{why}");
         // The others lose nothing.
-        assert_eq!(if_new(&config, &primary), IfNew::Begin);
+        assert_eq!(if_new(&config, &primary), begins(&config));
 
         // It begins none anyway, and whoever lets it in has heard of its keys.
         config.cluster_raft_joining = true;
@@ -767,11 +774,15 @@ mod tests {
         config.cluster_raft_joining = false;
         copies(&mut config, Some(&primary));
         save([0, 0], 0);
-        assert_eq!(if_new(&config, &me), IfNew::Begin, "there is nothing in it");
+        assert_eq!(
+            if_new(&config, &me),
+            begins(&config),
+            "there is nothing in it"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(if_new(&config, &me), IfNew::Begin, "there is none");
+        assert_eq!(if_new(&config, &me), begins(&config), "there is none");
         config.data_dir = None;
-        assert_eq!(if_new(&config, &me), IfNew::Begin);
+        assert_eq!(if_new(&config, &me), begins(&config));
     }
 
     fn topo() -> ClusterTopology {

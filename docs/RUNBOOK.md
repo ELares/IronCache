@@ -602,7 +602,7 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `raft cluster-bus: can't take the connection of another node` (field `why`) -> too many open files,
   most likely; it tries again.
 - WARN `raft: there was nothing in the log of this node, so it waits until all nodes in its configuration are there, and
-  agree on who belongs to the cluster` (fields `node`, `why`) / WARN `raft: this node has lost its log, or a part of it, and
+  agree on the cluster that they begin` (fields `node`, `why`) / WARN `raft: this node has lost its log, or a part of it, and
   no leader has told it everything again. If the others can't elect one without its vote, it can only vote once all of them
   are there` (fields `node`, `why`) / WARN `raft: there is a cluster already, and this node does not belong to it. It waits
   until the cluster lets it in (CLUSTER MEET)` (fields `node`, `cluster`) / INFO `raft: this node waits until a cluster lets
@@ -1116,7 +1116,7 @@ recognized`, its `CLUSTER INFO` says `cluster_raft_id:none`, and its log says wh
    cluster only begins once all of its first nodes are up. Later on, a majority is enough.
 2. After 5 seconds its log says for which node it waits (`node`, the first 16 digits of an id), and for what reason (`why`).
    For a new cluster that is `raft: there was nothing in the log of this node, so it waits until all nodes in its
-   configuration are there, and agree on who belongs to the cluster`. If there is a cluster already, and this node belongs
+   configuration are there, and agree on the cluster that they begin`. If there is a cluster already, and this node belongs
    to it, it is `raft: this node has lost its log, or a part of it, and no leader has told it everything again`. These are
    the reasons:
    - `<host>:<port>: <reason>`: that node can't be asked. The port is the one of its cluster bus (client port + 10000). Is it
@@ -1125,6 +1125,10 @@ recognized`, its `CLUSTER INFO` says `cluster_raft_id:none`, and its log says wh
    - `<host>:<port>: this is the node <id>`: there is another one at this address.
    - `there are other nodes in its configuration than in this one`: the `cluster_topology` of all first nodes has to name the
      same ones. Correct it where it is wrong, and start that node again.
+   - `its configuration gives other slots or replicas to the nodes than this one`: the `slots` and the `replica_of` of each
+     of them have to be the same everywhere, too, since whoever leads the new cluster first decides them for all. The order
+     of the nodes does not matter, nor does it whether `slots` has one range or several that make the same one. Compare the
+     two configurations, correct the one that is wrong, and start that node again.
    - `it waits to be let in by a cluster, and does not begin one`: it has `cluster_raft_joining = true`, which none of the
      first nodes of a cluster may have. Or it has heard of a cluster that it does not belong to. Or it is to be a replica, and
      has keys (step 3). Its log says which of these it is.
