@@ -147,6 +147,7 @@ async fn a_peer_may_send_a_lot_before_it_reads<R: BatchedRecvSend>(
         limit: usize::MAX,
         taken: &|| steps.set(steps.get() + 1),
         arrived: &|bytes| arrived.set(arrived.get() + bytes),
+        may_go_on: &|| true,
     };
     let sending = rt.send_batch(&mut stream, vec![b'a'; TOO_MUCH], meanwhile);
     let sent = timeout(DEADLINE, sending).await;
