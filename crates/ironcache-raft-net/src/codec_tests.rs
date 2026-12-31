@@ -173,7 +173,7 @@ impl Nonsense {
     }
 
     fn command(&mut self) -> ConfigCmd {
-        match self.below(20) {
+        match self.below(21) {
             0 => ConfigCmd::Form {
                 nodes: (0..self.below(4)).map(|_| self.founding_node()).collect(),
             },
@@ -245,6 +245,10 @@ impl Nonsense {
                 to: self.name(),
                 run: self.near(1),
                 as_of: self.near(1),
+            },
+            19 => ConfigCmd::ReleaseSlots {
+                node: self.name(),
+                slots: self.slots(),
             },
             _ => ConfigCmd::SetConfigEpoch(self.near(1)),
         }

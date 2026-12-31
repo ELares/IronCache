@@ -3454,6 +3454,9 @@ impl StateMachine for ConfigSm {
                 // production ConfigSm.
                 self.map.clear_slot_owners(slots);
             }
+            ConfigCmd::ReleaseSlots { node, slots } => {
+                let _ = self.map.release_slots(node, slots);
+            }
             ConfigCmd::SetPrimary { node, primary } => {
                 let _ = self.map.set_primary(node, primary);
             }

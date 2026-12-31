@@ -29,6 +29,8 @@ nothing.
   command can be sent again at any time, for example by somebody who did not get a reply. If nothing has changed
   meanwhile, nothing new begins.
 - Slots that belong to nobody stay that way.
+- A node that is down counts like any other, because it may be back soon. What is to go there stays where it is until then.
+  A `CLUSTER FORGET` of that node ends these moves, and then the command has to be sent once more.
 - It does not matter which node is asked. They all come to the same result.
 
 It does not look at how many keys the slots have, or how busy they are. A node can't have a weight of its own either.

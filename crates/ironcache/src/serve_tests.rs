@@ -1295,22 +1295,14 @@ fn redirect_cross_slot_multi_key_is_crossslot_regardless_of_ownership() {
 }
 
 #[test]
-fn build_flushslots_unassigns_exactly_the_self_owned_slots() {
-    // FLUSHSLOTS -> UnassignSlots { every slot THIS node owns in the committed map }. The
-    // fixture map has self (RID_A) owning the LOW half [0, 8191], so the batch is exactly those
-    // 8192 slots (and NOT the high half node B owns).
-    let ctx = guardrail_ctx(0, 0); // cluster == redirect_map(): self owns [0, 8191].
-    let commands = build_flushslots(&ctx);
-    let [ironcache_raft::ConfigCmd::UnassignSlots { slots }] = commands.as_slice() else {
-        panic!("expected one UnassignSlots, got {commands:?}");
+fn a_node_gives_up_exactly_its_own_slots() {
+    // It has the lower half of them.
+    let ctx = guardrail_ctx(0, 0);
+    let expected = ironcache_raft::ConfigCmd::ReleaseSlots {
+        node: RID_A.to_owned(),
+        slots: (0..8192).collect(),
     };
-    assert_eq!(slots.len(), 8192, "self owns the low half (8192 slots)");
-    assert_eq!(*slots.first().unwrap(), 0);
-    assert_eq!(*slots.last().unwrap(), 8191);
-    assert!(
-        slots.iter().all(|&s| s <= 8191),
-        "FLUSHSLOTS must clear ONLY the self-owned half, never node B's slots"
-    );
+    assert!(build_flushslots(&ctx).unwrap() == [expected]);
 }
 
 #[test]
@@ -1816,6 +1808,78 @@ fn many_slots_begin_to_move_with_one_command() {
         // They are on their way, so there is nothing left to do.
         assert_eq!(client.ask("CLUSTER REBALANCE APPLY").await, "+OK");
         assert!(heard().is_empty());
+    });
+}
+
+/// Until the nodes have agreed on a command, a slot can go to another node. Then it stays there.
+#[test]
+fn nobody_brings_back_what_has_just_moved() {
+    use ironcache_raft::{ConfigCmd, EntryPayload, NodeId};
+    use ironcache_server::RaftHandle;
+    use std::sync::Mutex;
+
+    const THIRD: &str = "0000000000000000000000000000000000000003";
+
+    on_a_shard(one_of_two(PRIMARY), |mut ctx| async move {
+        let map = ctx.cluster.clone().unwrap();
+        map.meet(ironcache_cluster::NodeEntry {
+            id: THIRD.into(),
+            host: "10.0.0.9".into(),
+            port: 7009,
+        });
+        // Whoever has a slot is no replica.
+        map.give_slots(&[0], REPLICA).unwrap();
+        // The slots that arrive at other nodes just before the next change.
+        let arriving = Arc::new(Mutex::new(Vec::new()));
+        let (nodes, before) = (Arc::clone(&map), Arc::clone(&arriving));
+        ctx.raft = Some(RaftHandle::with_a_log(NodeId(1), map, move |log, what| {
+            for (slots, node) in std::mem::take(&mut *before.lock().unwrap()) {
+                nodes.give_slots(slots, node).unwrap();
+            }
+            match &what {
+                EntryPayload::Config(
+                    ConfigCmd::KeepSlots { .. } | ConfigCmd::ReleaseSlots { .. },
+                ) => log.append(what),
+                other => panic!("nobody wants that: {other:?}"),
+            }
+        }));
+        let map = ctx.cluster.as_ref().unwrap();
+        let begin = |slots: &[u16], to: &str| map.move_slots(&[(slots, None, to)]).unwrap();
+        let arrive = |these: &[(&'static [u16], &'static str)]| {
+            *arriving.lock().unwrap() = these.to_vec();
+        };
+        let inbox = crate::coordinator::build_inboxes(1).0;
+        let mut client = Client::connect(&ctx, &inbox).await;
+        let too_late = "-ERR Too late for slots that have just moved:";
+
+        // Nothing is wrong if a slot was not about to move, or if it still can stay.
+        let stays = "CLUSTER SETSLOT 5 STABLE";
+        assert_eq!(client.ask(stays).await, "+OK");
+        begin(&[5, 6, 7, 9, 11], REPLICA);
+        begin(&[8], THIRD);
+        assert_eq!(client.ask(stays).await, "+OK");
+        assert!(map.owns(5) && map.destination_of(5).is_none());
+        begin(&[5], REPLICA);
+        arrive(&[(&[5], REPLICA)]);
+        assert_eq!(client.ask(stays).await, format!("{too_late} 5"));
+        assert_eq!(client.ask(stays).await, "+OK", "it stays where it is now");
+
+        let all_stay = "CLUSTER CANCELSLOTMIGRATIONS";
+        arrive(&[(&[6, 7, 11], REPLICA), (&[8], THIRD)]);
+        let expected = format!("{too_late} 6-8 11. The others stay where they are");
+        assert_eq!(client.ask(all_stay).await, expected);
+        assert!(map.are_going_to(REPLICA, &[5, 6, 7, 11]) && map.are_going_to(THIRD, &[8]));
+        assert!(map.owns(9) && map.own_moves().is_empty());
+        begin(&[9, 10], REPLICA);
+        assert_eq!(client.ask(all_stay).await, "+OK");
+        begin(&[9, 10], REPLICA);
+        arrive(&[(&[9, 10], REPLICA)]);
+        assert_eq!(client.ask(all_stay).await, format!("{too_late} 9-10"));
+
+        arrive(&[(&[1], REPLICA)]);
+        assert_eq!(client.ask("CLUSTER FLUSHSLOTS").await, "+OK");
+        assert!(map.are_going_to(REPLICA, &[0, 1, 5, 6, 7, 9, 10, 11]));
+        assert_eq!(map.slots_assigned(), 9, "nobody has the others any more");
     });
 }
 

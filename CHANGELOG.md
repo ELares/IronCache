@@ -188,6 +188,8 @@ these three:
   the id of a node that nobody knows, `CLUSTER MEET` made up an id for a node that did not answer,
   and `CLUSTER FORGET` could take away so many votes that the whole cluster stopped. All four are
   errors now.
+- `CLUSTER FLUSHSLOTS` could take a slot from the node that had just got it. A node only gives up what
+  is still its own.
 - The reply to a cluster command says what has come of it. It could be an error although the change
   was made, or `OK` before the asked node knew about it.
 - Nodes that listen on all addresses told clients and other nodes `0.0.0.0` as their own one. If the

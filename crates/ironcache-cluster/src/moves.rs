@@ -618,6 +618,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_node_only_gives_up_what_it_has() {
+        let cluster = Cluster::new();
+        cluster.change(1, |map| map.move_slots(&[(&[5, 6], None, ID3)]).unwrap());
+        cluster.change(2, |map| map.give_slots(&[6], ID3).unwrap());
+        cluster.change(3, |map| map.clear_slot_owners(&[7]));
+        let owners = |map: &SlotMap| {
+            let owner = |slot| map.owner_id(slot).map(String::from);
+            [5, 6, 7, 8, 9, 6000].map(owner)
+        };
+        let [zero, one, three] = [ID0, ID1, ID3].map(|id| Some(id.to_owned()));
+        let before = [&zero, &three, &None, &zero, &zero, &one].map(Clone::clone);
+        cluster.change(4, |map| {
+            let unknown = map.release_slots("x", &[5]).unwrap_err();
+            assert_eq!(unknown, SlotMutError::UnknownNode("x".to_owned()));
+        });
+        assert!(cluster.0.iter().all(|map| owners(map) == before));
+
+        // One of them has gone to another node a moment ago, one belongs to nobody, and one was never its own.
+        let slots = [5, 6, 7, 8, 6000];
+        cluster.change(5, |map| map.release_slots(ID0, &slots).unwrap());
+        for map in &cluster.0 {
+            let expected = [&None, &three, &None, &None, &zero, &one].map(Clone::clone);
+            assert_eq!(owners(map), expected);
+            assert!(map.own_moves().is_empty());
+        }
+    }
+
+    #[test]
     fn a_move_goes_on_after_a_failover() {
         let cluster = Cluster::new();
         // The last node is a replica of the first one, then of the second one.

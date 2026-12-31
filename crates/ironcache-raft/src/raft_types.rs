@@ -289,22 +289,21 @@ pub enum ConfigCmd {
         /// The slots to assign to `node`, applied in order.
         slots: Vec<u16>,
     },
-    /// UN-assign a batch of slots: clear each slot's owner so it is owned by NOBODY (drives
-    /// `SlotMap::clear_slot_owner` per slot). This is the committed-log analog of Redis
-    /// `CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS`: once committed, EVERY node's config state
-    /// machine sets each slot UNASSIGNED, so the slot disappears from `cluster_slots_assigned` and a
-    /// key on it is served the unassigned (CLUSTERDOWN) behavior instead of being owned. The inverse
-    /// of [`ConfigCmd::AddSlots`]: a single committed entry so a whole release is one atomic log
-    /// record, applied in `slots` order, advancing the config epoch ONCE on apply.
+    /// Nobody has these slots any more, whoever had them (`CLUSTER DELSLOTS` and `DELSLOTSRANGE`; drives
+    /// `SlotMap::clear_slot_owners`). Clients that want something of them hear `-CLUSTERDOWN`. That is no error for a slot
+    /// that nobody had anyway.
     ///
-    /// On apply (in committed-log order, on EVERY node) each slot's `owner` is set UNASSIGNED and its
-    /// `mine[]` bitmap is cleared in LOCKSTEP (the same invariant every ownership mutator keeps), so
-    /// a node that previously owned a slot loses it (`owns()` goes false) and a node that did not is
-    /// unaffected. NODE-RELATIVE is automatic: every node clears the SAME slots from the shared
-    /// committed map, so no node id is carried. IDEMPOTENT: clearing an already-unassigned slot is a
-    /// no-op, so re-applying a committed entry yields the identical map.
+    /// In the logs of older versions this can also be a `CLUSTER FLUSHSLOTS`. See [`ConfigCmd::ReleaseSlots`].
     UnassignSlots {
-        /// The slots to UN-assign (clear the owner of), applied in order.
+        /// The slots.
+        slots: Vec<u16>,
+    },
+    /// `node` gives up these slots, so nobody has them any more (`CLUSTER FLUSHSLOTS`; drives `SlotMap::release_slots`).
+    /// One that belongs to another node by then stays there: whoever has asked for this could not know that yet.
+    ReleaseSlots {
+        /// The id of the node.
+        node: String,
+        /// The slots that it had when it was asked.
         slots: Vec<u16>,
     },
     /// Seed THIS node's config epoch (drives `SlotMap::set_config_epoch`, valid only

@@ -40,7 +40,7 @@ const CFG_PROMOTE_REPLICA: u8 = 6;
 const CFG_SET_SLOT_MIGRATING: u8 = 7;
 const CFG_SET_SLOT_IMPORTING: u8 = 8;
 const CFG_SET_SLOT_STABLE: u8 = 9;
-// UNASSIGN slots (CLUSTER DELSLOTS / DELSLOTSRANGE / FLUSHSLOTS): the next free discriminant.
+// Slots that nobody has from now on.
 const CFG_UNASSIGN_SLOTS: u8 = 10;
 // Replicas of whole nodes (ADR-0036).
 const CFG_SET_PRIMARY: u8 = 11;
@@ -58,6 +58,8 @@ const CFG_KEEP_SLOTS: u8 = 17;
 const CFG_HAND_OVER_SLOTS: u8 = 18;
 // A node that is somewhere else now.
 const CFG_SET_ADDRESS: u8 = 19;
+// Slots that their node gives up.
+const CFG_RELEASE_SLOTS: u8 = 20;
 
 /// Append a [`LogEntry`]: its term, index, then its payload.
 pub(crate) fn put_entry(out: &mut Vec<u8>, entry: &LogEntry) {
@@ -181,6 +183,7 @@ fn kind_of(cmd: &ConfigCmd) -> u8 {
         ConfigCmd::AddSlots { .. } => CFG_ADD_SLOTS,
         ConfigCmd::AssignSlots { .. } => CFG_ASSIGN_SLOTS,
         ConfigCmd::UnassignSlots { .. } => CFG_UNASSIGN_SLOTS,
+        ConfigCmd::ReleaseSlots { .. } => CFG_RELEASE_SLOTS,
         ConfigCmd::SetConfigEpoch(_) => CFG_SET_CONFIG_EPOCH,
         ConfigCmd::SetPrimary { .. } => CFG_SET_PRIMARY,
         ConfigCmd::FailOver { .. } => CFG_FAIL_OVER,
@@ -215,6 +218,7 @@ fn put_config(out: &mut Vec<u8>, cmd: &ConfigCmd) {
         }
         ConfigCmd::AddSlots { node, slots }
         | ConfigCmd::AssignSlots { node, slots }
+        | ConfigCmd::ReleaseSlots { node, slots }
         | ConfigCmd::AssignReplica { node, slots } => {
             put_str(out, node);
             put_slots(out, slots);
@@ -506,6 +510,10 @@ fn get_config(cur: &mut Cursor<'_>) -> Option<ConfigCmd> {
         }),
         CFG_SET_CONFIG_EPOCH => Some(ConfigCmd::SetConfigEpoch(cur.u64()?)),
         CFG_UNASSIGN_SLOTS => Some(ConfigCmd::UnassignSlots {
+            slots: get_slots(cur)?,
+        }),
+        CFG_RELEASE_SLOTS => Some(ConfigCmd::ReleaseSlots {
+            node: cur.string()?,
             slots: get_slots(cur)?,
         }),
         CFG_SET_PRIMARY => Some(ConfigCmd::SetPrimary {
@@ -868,6 +876,14 @@ pub(crate) mod tests {
                     port: 6380,
                 }),
             },
+            LogEntry {
+                term: 12,
+                index: 40,
+                payload: EntryPayload::Config(ConfigCmd::ReleaseSlots {
+                    node: "4".repeat(40),
+                    slots: vec![16_383, 0, 5],
+                }),
+            },
         ]
     }
 
@@ -906,6 +922,7 @@ pub(crate) mod tests {
             (37, 2338, 0x8e5c_0ec2),
             (38, 2480, 0xdd4e_bf59),
             (39, 2563, 0xc17e_c646),
+            (40, 2643, 0x2291_5508),
         ]
         .into_iter()
         .peekable();

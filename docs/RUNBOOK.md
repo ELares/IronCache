@@ -915,7 +915,8 @@ don't see each other at that moment, both run. Then the nodes that hear from bot
 Symptom: `CLUSTER NODES` on their owner still shows slots on their way to another node (`[5->-<id>]` at the end of its own line)
 long after `CLUSTER REBALANCE APPLY`, `MIGRATESLOTS`, or `SETSLOT`. The owner goes on with them, so nothing is lost, and there
 is time.
-1. Look at the log of the new node. `ironcache: this shard can't copy from the other node now, and tries again` says why it gets
+1. If the new node is down, they wait for it. If it is gone for good, `CLUSTER FORGET <id>` calls these moves off.
+   Otherwise look at its log. `ironcache: this shard can't copy from the other node now, and tries again` says why it gets
    nothing. Mostly it can't reach the replication port of the owner (its port + 20000). With `this node has ... databases`,
    that is the number of the owner, and the new node needs the same (`databases`). `ironcache: this node has no room for the slots
    that are about to move here` says what it means. Give the new node more memory (`CONFIG SET maxmemory`), or call the move
