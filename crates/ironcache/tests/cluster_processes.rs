@@ -2607,7 +2607,8 @@ fn a_primary_that_hears_nothing_from_the_others_stops_until_they_are_back() {
                 match write.as_deref() {
                     Some("+OK") => (last, unclear) = (last + 1, None),
                     Some(_) => return write.unwrap(),
-                    // It has written that, and then it could not say any more whether it counts.
+                    // It has written that, and then it could not say any more whether it counts. As long as it has not, the
+                    // client hears of an error instead.
                     None => {
                         unclear = Some(last + 1);
                         client = cluster.nodes[0].client().await;

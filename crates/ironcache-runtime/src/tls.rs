@@ -371,8 +371,14 @@ impl ClientStream {
         meanwhile: Meanwhile<'_>,
     ) -> io::Result<Vec<u8>> {
         match self {
-            ClientStream::Plain(s) => both_ways::write_all(s, &buf, usize::MAX, meanwhile).await?,
-            ClientStream::Tls(s) => both_ways::write_all(s, &buf, PIECE, meanwhile).await?,
+            ClientStream::Plain(s) => {
+                both_ways::write_all(s, &buf, usize::MAX, |_| false, meanwhile).await?;
+            }
+            ClientStream::Tls(s) => {
+                // If the socket is full, rustls still has the end of what it has encrypted.
+                let keeps_some = |s: &TlsStream<TcpStream>| s.get_ref().1.wants_write();
+                both_ways::write_all(s.as_mut(), &buf, PIECE, keeps_some, meanwhile).await?;
+            }
         }
         buf.clear();
         Ok(buf)
@@ -1169,6 +1175,26 @@ mod tests {
         });
     }
 
+    /// Whatever happens after its last byte is gone does not matter for a reply any more.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_that_has_its_reply_is_not_given_up() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dial = TcpStream::connect(listener.local_addr().unwrap());
+        let (_client, accepted) = tokio::join!(dial, listener.accept());
+        let mut server = ClientStream::plain(accepted.unwrap().0);
+        let is_gone = Cell::new(false);
+        let meanwhile = Meanwhile {
+            input: &mut Vec::new(),
+            limit: 0,
+            taken: &|| is_gone.set(true),
+            arrived: &|_| {},
+            may_go_on: &|| !is_gone.get(),
+        };
+        let sending = server.send(b"+OK\r\n".to_vec(), meanwhile);
+        let sent = tokio::time::timeout(Duration::from_secs(5), sending).await;
+        sent.expect("it has been held back").unwrap();
+    }
+
     /// Read `len` bytes from `stream`, a little at a time and with a pause after each.
     async fn read_slowly(mut stream: impl AsyncReadExt + Unpin, len: usize) {
         let mut chunk = vec![0u8; 16 * 1024];
@@ -1278,68 +1304,96 @@ mod tests {
         });
     }
 
-    /// The socket has room for the whole message, so rustls alone would send it in one go.
-    #[test]
-    fn with_tls_nothing_more_is_sent_either_as_soon_as_it_may_not_go_on() {
-        const PIECES: usize = 4;
+    /// A client and a server that are connected with TLS. Their sockets have room for so many bytes, more or less.
+    async fn connected(room: u32) -> (tokio_rustls::client::TlsStream<TcpStream>, ClientStream) {
         let cert = temp_pem("cert", TEST_CERT);
         let key = temp_pem("key", TEST_KEY);
         let acceptor = build_acceptor(&cert.to_string_lossy(), &key.to_string_lossy()).unwrap();
         let _ = std::fs::remove_file(&cert);
         let _ = std::fs::remove_file(&key);
         let connector = build_cluster_client_config(None, true).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        // How many bytes arrive if there may be so many writes, and whether the sending is over then.
-        let send = |writes: usize| {
-            rt.block_on(async {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let addr = listener.local_addr().unwrap();
-                let dial = async {
-                    let tcp = TcpStream::connect(addr).await.unwrap();
-                    connect_tls(&connector, tcp).await.unwrap()
-                };
-                let accept = async {
-                    let (tcp, _) = listener.accept().await.unwrap();
-                    let room = 2 * PIECES * PIECE;
-                    socket2::SockRef::from(&tcp)
-                        .set_send_buffer_size(room)
-                        .unwrap();
-                    accept_tls(&acceptor, tcp).await.unwrap()
-                };
-                let (SecureStream::ClientTls(mut client), mut server) = tokio::join!(dial, accept)
-                else {
-                    panic!("dialed without TLS");
-                };
-                let left = Cell::new(writes);
-                let meanwhile = Meanwhile {
-                    input: &mut Vec::new(),
-                    limit: 0,
-                    taken: &|| {},
-                    arrived: &|_| {},
-                    may_go_on: &|| left.replace(left.get().saturating_sub(1)) > 0,
-                };
-                let is_over = {
-                    let sending = server.send(vec![7; PIECES * PIECE], meanwhile);
-                    let mut sending = std::pin::pin!(sending);
-                    let once = core::future::poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx)));
-                    once.await.is_ready()
-                };
-                drop(server);
-                let mut received = Vec::new();
-                // The connection ends without a goodbye.
-                let end = client.read_to_end(&mut received).await.unwrap_err();
-                assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
-                (received.len(), is_over)
-            })
+        let socket = || {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_send_buffer_size(room).unwrap();
+            socket.set_recv_buffer_size(room).unwrap();
+            socket
         };
+        let listener = socket();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = listener.listen(1).unwrap();
+        let dial = async {
+            let addr = listener.local_addr().unwrap();
+            let tcp = socket().connect(addr).await.unwrap();
+            connect_tls(&connector, tcp).await.unwrap()
+        };
+        let accept = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            accept_tls(&acceptor, tcp).await.unwrap()
+        };
+        let (SecureStream::ClientTls(client), server) = tokio::join!(dial, accept) else {
+            panic!("dialed without TLS");
+        };
+        (*client, server)
+    }
+
+    /// The socket has room for the whole message, so rustls alone would send it in one go.
+    #[tokio::test(flavor = "current_thread")]
+    async fn with_tls_nothing_more_is_sent_either_as_soon_as_it_may_not_go_on() {
+        const PIECES: usize = 4;
         for writes in 0..=PIECES {
-            assert_eq!(send(writes), (writes * PIECE, false));
+            let (mut client, mut server) = connected(512 * 1024).await;
+            let left = Cell::new(writes);
+            let meanwhile = Meanwhile {
+                input: &mut Vec::new(),
+                limit: 0,
+                taken: &|| {},
+                arrived: &|_| {},
+                may_go_on: &|| left.replace(left.get().saturating_sub(1)) > 0,
+            };
+            let is_over = {
+                let sending = server.send(vec![7; PIECES * PIECE], meanwhile);
+                let mut sending = std::pin::pin!(sending);
+                let once = core::future::poll_fn(|cx| Poll::Ready(sending.as_mut().poll(cx)));
+                once.await.is_ready()
+            };
+            drop(server);
+            let mut received = Vec::new();
+            // The connection ends without a goodbye.
+            let end = client.read_to_end(&mut received).await.unwrap_err();
+            assert_eq!(end.kind(), io::ErrorKind::UnexpectedEof);
+            // After the last piece nothing is left that could be held back.
+            assert_eq!(
+                (received.len(), is_over),
+                (writes * PIECE, writes == PIECES)
+            );
         }
-        // After the last piece, everything has to be flushed.
-        assert_eq!(send(PIECES + 1), (PIECES * PIECE, true));
+    }
+
+    /// The socket is full, so rustls has taken all of the message, and still has the end of it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn with_tls_what_is_left_in_the_buffer_is_not_sent_if_it_may_not_go_on() {
+        let (mut client, mut server) = connected(16 * 1024).await;
+        let may_go_on = Cell::new(true);
+        let meanwhile = Meanwhile {
+            input: &mut Vec::new(),
+            limit: 0,
+            taken: &|| may_go_on.set(false),
+            arrived: &|_| {},
+            may_go_on: &|| may_go_on.get(),
+        };
+        let mut received = Vec::new();
+        let silence = std::time::Duration::from_millis(200);
+        let reading = async {
+            while let Ok(read) = tokio::time::timeout(silence, client.read_buf(&mut received)).await
+            {
+                assert_ne!(read.unwrap(), 0);
+            }
+        };
+        tokio::select! {
+            sent = server.send(vec![7; PIECE], meanwhile) => panic!("all of it is gone: {sent:?}"),
+            () = reading => {}
+        }
+        assert!(received.len() < PIECE, "{}", received.len());
     }
 
     // --- Intra-cluster transport security (PROD-3) ---
