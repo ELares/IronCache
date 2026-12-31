@@ -434,10 +434,9 @@ works is in [design/LIVE_UPGRADE.md](design/LIVE_UPGRADE.md).
 **What it needs**
 
 - Both versions are 2026.1224 or later. Restart the server once to get there from an older one.
-- Free memory for the data once more, and a quarter on top. The server refuses if its container or systemd unit
-  cannot have that much (`MemoryMax=`), or if the machine has less. With the packaged unit it cannot see what the
-  machine has, so look yourself (`free -m`). If the memory runs out all the same, Linux ends the new process first.
-  Most of the time the old one goes on, but it can be ended as well, right after it. With a `data_dir`, there also has
+- Free memory for the data once more, a quarter on top, and some for the server itself (about 70 MB, more on a large
+  machine). The server refuses if its container or systemd unit cannot have that much (`MemoryMax=`), or if the machine
+  has less. If others take the memory meanwhile, it ends the new process and goes on. With a `data_dir`, there also has
   to be room on the disk for a second snapshot.
 - `handoff_socket` in the configuration of the running server. This is the path of a unix socket, through which the
   new process gets the data. Every server needs its own. It has to be in a folder where only the user of the server
@@ -502,9 +501,9 @@ To go back, put the old binary in its place again and send the signal once more.
 ERROR ironcache: no live upgrade, this process goes on as before why=...
 ```
 
-For example, there may not be enough memory, or the new process does not start: then it has said more itself,
-right before that. Clients have not noticed anything, except when it was in the last step already: then writes
-were refused for up to 40 seconds.
+For example, there may not be enough memory (`not enough memory for two processes: 30 of 4096 MB are left, and 82 are
+needed`), or the new process does not start: then it has said more itself, right before that. Clients have not noticed
+anything, except when it was in the last step already: then writes were refused for up to 40 seconds.
 
 **What is different afterwards**
 

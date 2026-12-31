@@ -129,20 +129,29 @@ for the end of the server. The old process looks who that is before it does anyt
 
 ## Memory
 
-For a moment there are two processes with the same data. Beforehand the old one compares what it uses, and a quarter
-more, with what the machine has left, and with the memory limit of its container or systemd unit. If it cannot find
-out either of them, it begins anyway. The packaged unit hides `/proc/meminfo` from the server (`ProcSubset=pid`), so
-there it only knows of the limit.
+For a moment there are two processes with the same data. So the old one looks how much memory is left: on the machine,
+and up to the limit of its container, its systemd unit, or whatever that one is in (`live_upgrade/memory.rs`). What was
+only read from files counts as free, because Linux gives that to whoever needs it.
 
-So the memory can still run out. Linux ends the largest process then, and that would be the old one, together with
-everything that is in it. Therefore the new process raises its `oom_score_adj` to 1000 when it starts, so that Linux
-ends it before any other one. When it takes over it gets back the number that it had, and the old one, which nobody
-needs any more, has 1000 for the rest of its time. systemd stops a whole unit when Linux has ended one of its
-processes, unless the unit has `OOMPolicy=continue`, as the packaged one does.
+- Beforehand there has to be enough for what the server uses, a quarter more, 32 MB, and what always has to stay:
+  32 MB and 1 MB for each shard, or 2 % of the whole if that is more, but at most 1 GB. The server goes on all the time
+  and needs that, and nobody can look all the time.
+- Until the new process has taken over, the main thread looks every 10 ms. That is enough for what clients and other
+  programs do, but data can go to the new process faster than that. So the threads that send it look as well: after an
+  eighth of what is left was sent, or before a long value, for which the new process needs memory twice for a moment.
+- If less is left than what has to stay, the old process ends the new one and goes on.
 
-This helps most of the time, but not always. The memory of a process that Linux has ended comes back a few milliseconds
-later. If the old process needs some in the meantime, Linux does not wait, and ends it as well: with a service that had
-too little memory for both that happened in 8 of 48 tries. So there really should be enough.
+The packaged unit hides `/proc/meminfo` from the server (`ProcSubset=pid`). Then it adds up what
+`/sys/devices/system/node` says about the parts of the machine. If it finds nothing at all it begins anyway: that is so
+on other systems than Linux.
+
+If the memory runs out all the same, for example because another program takes a lot at once, Linux ends the largest
+process. That would be the old one, together with everything that is in it. Therefore the new process raises its
+`oom_score_adj` to 1000 when it starts, so that Linux ends it before any other one. When it takes over it gets back the
+number that it had, and the old one, which nobody needs any more, has 1000 for the rest of its time. systemd stops a
+whole unit when Linux has ended one of its processes, unless the unit has `OOMPolicy=continue`, as the packaged one
+does. This helps most of the time, but not always: the memory of a process that Linux has ended comes back a few
+milliseconds later. If the old process needs some in the meantime, Linux does not wait, and ends it as well.
 
 ## Security
 
@@ -175,4 +184,4 @@ server can create files.
   systemd hears which process is the main one.
 - `live_upgrade/send.rs` compares what both sides have after random commands, and after more changes than any
   log had room for.
-- `live_upgrade/old.rs` lets the new process hang, give up and crash at each step.
+- `live_upgrade/old.rs` lets the new process hang, give up, crash, and take all the memory at each step.

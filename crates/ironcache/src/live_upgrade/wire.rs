@@ -339,11 +339,18 @@ impl<R: Read> Reader<R> {
         (self.at, self.end) = (0, self.end - self.at);
         // It gets larger for a long string, and then smaller again.
         let size = count.max(BUFFER);
-        if self.buffer.len() != size {
-            self.buffer.resize(size, 0);
+        if self.buffer.len() > size {
+            self.buffer.truncate(size);
             self.buffer.shrink_to_fit();
         }
+        self.buffer.reserve_exact(size - self.buffer.len());
         while self.end < count && self.error.is_none() {
+            if self.end == self.buffer.len() {
+                // The system only gives the memory when something is written there. So this takes no more than what has
+                // come, and the old process can see in time whether there is enough for it.
+                let len = size.min(self.end + BUFFER);
+                self.buffer.resize(len, 0);
+            }
             match self.source.read(&mut self.buffer[self.end..]) {
                 Ok(0) => self.error = Some(io::ErrorKind::UnexpectedEof.into()),
                 Ok(more) => self.end += more,
@@ -520,6 +527,26 @@ mod tests {
         assert!(found.is_sorted());
         assert_eq!((found[0], found.last()), (0, Some(&11)));
         assert_eq!(messages(&sent), 12);
+    }
+
+    #[test]
+    fn a_long_value_takes_no_memory_before_it_is_there() {
+        let sent = vec![1; 3 * BUFFER];
+        let mut reader = Reader::new(&sent[..]);
+        assert_eq!(reader.take_bytes(100 * BUFFER), None);
+        assert_eq!(reader.buffer.len(), 4 * BUFFER);
+        // It does not have to move while it gets larger.
+        assert!(reader.buffer.capacity() >= 100 * BUFFER);
+    }
+
+    #[test]
+    fn a_long_value_does_not_keep_its_memory() {
+        let sent = vec![1; 12 * BUFFER];
+        let mut reader = Reader::new(&sent[..]);
+        assert_eq!(reader.take_bytes(10 * BUFFER).unwrap().len(), 10 * BUFFER);
+        assert!(reader.buffer.capacity() >= 10 * BUFFER);
+        assert_eq!(reader.take_bytes(BUFFER).unwrap().len(), BUFFER);
+        assert!(reader.buffer.capacity() < 2 * BUFFER);
     }
 
     #[test]

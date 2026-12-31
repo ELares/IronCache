@@ -11,7 +11,6 @@ use std::os::unix::net::UnixStream;
 use std::pin::pin;
 use std::process::{Child, ExitStatus};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ironcache_env::{Clock as _, SystemEnv};
@@ -20,6 +19,7 @@ use ironcache_server::dispatch::ServerContext;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, sleep, timeout};
 
+use super::memory::Watch;
 use super::oom;
 use super::send::{Phase, Task, open_line};
 use super::start::{self, Door, Program};
@@ -85,6 +85,7 @@ async fn upgrade(
         limits: LIMITS,
         persist: server.persist.clone(),
         stopped,
+        memory: Arc::new(Watch::new(ctx.shards)),
         new: None,
     };
     let latch = host.keep_the_data_dir_free().await?;
@@ -101,7 +102,7 @@ async fn upgrade(
         "ironcache: live upgrade: started the new process"
     );
     host.new = Some(new);
-    let mut shards = Shards::new(ctx.shards);
+    let mut shards = Shards::new(ctx.shards, &host.memory);
     let handed_over = host
         .hand_over(ctx, &server.inbox, &server.accept_gate, door, &mut shards)
         .await;
@@ -146,6 +147,7 @@ struct Host {
     persist: Option<Arc<PersistState>>,
     /// Whether somebody wants to stop the server.
     stopped: watch::Receiver<bool>,
+    memory: Arc<Watch>,
     /// The new process, as long as there is one.
     new: Option<Child>,
 }
@@ -218,16 +220,16 @@ impl Host {
             takeover,
             ..
         } = self.limits;
-        let moved = Arc::clone(&shards.moved);
+        let memory = Arc::clone(&self.memory);
         let start = clock.now();
-        self.wait(shards.all_done(), stands_still(standstill, &moved))
+        self.wait(shards.all_done(), stands_still(standstill, &memory))
             .await??;
         // As long as this gets shorter, so does the time without writes.
         let mut before = Duration::MAX;
         for _ in 0..ROUNDS {
             let begin = clock.now();
             shards.phases.send_replace(Phase::Round);
-            self.wait(shards.all_done(), stands_still(standstill, &moved))
+            self.wait(shards.all_done(), stands_still(standstill, &memory))
                 .await??;
             let took = clock.now().saturating_duration_since(begin);
             if took <= SHORT || took > before / 2 {
@@ -245,7 +247,7 @@ impl Host {
         self.wait(shards.all_done(), is_late).await??;
         let ms_since = |time| clock.now().saturating_duration_since(time).as_millis() as u64;
         tracing::info!(
-            bytes = moved.load(Ordering::Relaxed),
+            bytes = memory.moved(),
             took_ms = ms_since(start),
             without_writes_ms = ms_since(last_round),
             "ironcache: live upgrade: the new process has everything"
@@ -278,6 +280,7 @@ impl Host {
                 let told = timeout(Duration::from_secs(1), work).await;
                 return told.map_err(|_| GONE.into());
             }
+            self.memory.is_enough()?;
             if let Some(why) = is_late() {
                 return Err(why);
             }
@@ -348,12 +351,12 @@ fn after(limit: Duration, why: &str) -> impl FnMut() -> Option<String> {
     move || (clock.now().saturating_duration_since(start) > limit).then(|| why.to_owned())
 }
 
-/// Says so once `moved` has stayed the same for this long.
-fn stands_still(limit: Duration, moved: &AtomicU64) -> impl FnMut() -> Option<String> {
+/// Says so once nothing has gone to the new process or come from it for this long.
+fn stands_still(limit: Duration, memory: &Watch) -> impl FnMut() -> Option<String> {
     let clock = SystemEnv::new();
-    let mut last = (moved.load(Ordering::Relaxed), clock.now());
+    let mut last = (memory.moved(), clock.now());
     move || {
-        let moved = moved.load(Ordering::Relaxed);
+        let moved = memory.moved();
         let now = clock.now();
         if moved != last.0 {
             last = (moved, now);
@@ -369,19 +372,18 @@ struct Shards {
     phases: watch::Sender<Phase>,
     /// See [`Task`].
     reports: mpsc::UnboundedReceiver<Result<(), String>>,
-    /// How many bytes have gone to the new process or have come from it.
-    moved: Arc<AtomicU64>,
+    memory: Arc<Watch>,
     /// The connections to the new process, to close them.
     lines: Vec<UnixStream>,
 }
 
 impl Shards {
-    fn new(count: usize) -> Self {
+    fn new(count: usize, memory: &Arc<Watch>) -> Self {
         Shards {
             count,
             phases: watch::Sender::new(Phase::Copy),
             reports: mpsc::unbounded_channel().1,
-            moved: Arc::default(),
+            memory: Arc::clone(memory),
             lines: Vec::new(),
         }
     }
@@ -398,8 +400,8 @@ impl Shards {
         for (shard, line) in lines.into_iter().enumerate() {
             let problem = |e: io::Error| format!("shard {shard} cannot begin: {e}");
             self.lines.push(line.try_clone().map_err(problem)?);
-            let moved = Arc::clone(&self.moved);
-            let line = open_line(shard, line, moved, &ctx.boot.persist_cpu).map_err(problem)?;
+            let memory = Arc::clone(&self.memory);
+            let line = open_line(shard, line, memory, &ctx.boot.persist_cpu).map_err(problem)?;
             let task = Task::new(shard, line, self.phases.subscribe(), report.clone());
             if !inbox.send(shard, ShardWork::LiveUpgrade(task)).await {
                 return Err(format!("shard {shard} is gone"));
@@ -458,6 +460,7 @@ impl Shards {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_upgrade::memory::tests::{unlimited, with_left};
     use crate::live_upgrade::wire::{Answer, Message, Question, Reader};
     use crate::serve::run_server_observed;
     use crate::test_support::test_config;
@@ -466,6 +469,7 @@ mod tests {
     use std::net::TcpStream;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const SHARDS: usize = 2;
 
@@ -518,6 +522,7 @@ mod tests {
                 },
                 persist: self.handles.persist.clone(),
                 stopped: self.stop.subscribe(),
+                memory: unlimited(),
                 new: None,
             }
         }
@@ -542,7 +547,7 @@ mod tests {
                 accept_gate,
                 ..
             } = &self.handles;
-            let mut shards = Shards::new(SHARDS);
+            let mut shards = Shards::new(SHARDS, &host.memory);
             let begun = shards.begin(ctx, inbox, vec![first, second]).await;
             begun.unwrap();
             let sent = host.send_everything(&mut shards, accept_gate).await;
@@ -631,6 +636,7 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Problem {
         Hangs,
+        TakesAll,
         GivesUp,
         Crashes,
     }
@@ -643,6 +649,17 @@ mod tests {
             (Question::Stage, Problem::Hangs, "nothing has happened"),
             (Question::Cutover, Problem::Hangs, "has taken too long"),
             (Question::Commit, Problem::Hangs, "has not taken over"),
+            (Question::Stage, Problem::TakesAll, "20 of 1000 MB are left"),
+            (
+                Question::Cutover,
+                Problem::TakesAll,
+                "20 of 1000 MB are left",
+            ),
+            (
+                Question::Commit,
+                Problem::TakesAll,
+                "20 of 1000 MB are left",
+            ),
             (Question::Stage, Problem::GivesUp, "says: no room"),
             (Question::Cutover, Problem::GivesUp, "says: no room"),
             (Question::Commit, Problem::GivesUp, "says: no room"),
@@ -659,6 +676,8 @@ mod tests {
                     _ => host.limits.takeover = short,
                 }
             }
+            let left = Arc::new(AtomicU64::new(500));
+            host.memory = with_left(1_000, &left);
             let new = idle_process();
             let pid = new.id();
             host.new = Some(new);
@@ -667,7 +686,10 @@ mod tests {
                     return true;
                 }
                 match problem {
-                    Problem::Hangs => {
+                    Problem::Hangs | Problem::TakesAll => {
+                        if problem == Problem::TakesAll {
+                            left.store(20, Ordering::Relaxed);
+                        }
                         // This comes to an end when the old process closes the connection.
                         let _ = link.read(&mut [0]);
                         // If the new one might have begun to serve, it must be gone before the old one goes on.
@@ -692,7 +714,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn the_reason_comes_from_the_shard_that_knows_it() {
-        let mut shards = Shards::new(3);
+        let mut shards = Shards::new(3, &unlimited());
         let (report, reports) = mpsc::unbounded_channel();
         shards.reports = reports;
         let closed = |shard: usize| Err(format!("shard {shard}: {}", wire::CLOSED));

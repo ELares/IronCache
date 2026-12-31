@@ -110,8 +110,9 @@ these three:
 - With `systemctl kill -s USR1` a live upgrade often did not work: systemd sends the signal to the
   new process as well, and that was ended by it.
 - If there was not enough memory for the two processes of a live upgrade, Linux ended the old one, with
-  everything that was in it. Now the new one goes first, which is enough most of the time. A copy of the
-  unit needs `OOMPolicy=continue`, or systemd stops the server then.
+  everything that was in it. Now the old one looks how much is left all the time, also of the limit of
+  its container or systemd unit, and ends the new one if it gets too little. If Linux is faster, the new
+  one goes first. A copy of the unit needs `OOMPolicy=continue`, or systemd stops the server then.
 - `ironcache upgrade --cluster` could lose confirmed writes when a replica took over, and could not
   do clusters with several primaries. It is written anew, prints every step, and can be stopped and
   run again.
