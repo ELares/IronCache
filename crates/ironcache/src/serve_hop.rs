@@ -89,7 +89,7 @@ impl Hop {
         conn.end_caching(self.request.command());
         if self.slow_threshold >= 0 {
             let threshold = self.slow_threshold;
-            record_slow_command(ctx, env, conn, &self.request, self.begin, threshold);
+            record_slow_command(ctx, env, conn, &self.request, elapsed_us, threshold);
         }
         number
     }

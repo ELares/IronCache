@@ -19,8 +19,9 @@
 
 mod common;
 
-use common::{Client, boot, keys_of_each_shard, run};
+use common::{Client, Reply, boot, keys_of_each_shard, run};
 use ironcache::test_support::run_server_for_test;
+use ironcache_env::{Clock, SystemEnv};
 use ironcache_runtime::test_ports::free_port;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -198,6 +199,83 @@ fn debug_object_finds_a_key_on_every_shard() {
             drop(client);
             server.shutdown_and_join().unwrap();
         }
+    });
+}
+
+/// One entry of `SLOWLOG GET`: what the command was, when it ran (in seconds), and how many microseconds it took.
+fn slow(entry: &Reply) -> (String, u64, u64) {
+    let Reply::Array(entry) = entry else {
+        panic!("{entry}");
+    };
+    let number = |at: usize| entry[at].to_string()[1..].parse().unwrap();
+    (entry[3].to_string(), number(1), number(2))
+}
+
+/// `SLOWLOG` has the commands that take long enough, wherever their keys are. Each one took as long there as in
+/// `INFO commandstats`.
+#[test]
+fn a_command_that_takes_long_is_in_the_slow_log() {
+    run(async {
+        let (server, port) = boot(2);
+        let mut client = Client::connect(port).await;
+        let keys = keys_of_each_shard(2, 1);
+        client
+            .ask_well("CONFIG SET slowlog-log-slower-than 1000000")
+            .await;
+        client.ask_well("CONFIG RESETSTAT").await;
+        for key in &keys {
+            client.ask_well(format!("SET {key} 1")).await;
+        }
+        assert_eq!(client.ask("SLOWLOG LEN").await, ":0");
+
+        let clock = SystemEnv::new();
+        let begin = clock.now_unix_millis() / 1000;
+        client.ask_well("DEBUG SLEEP 1.1").await;
+        let end = clock.now_unix_millis() / 1000;
+        client.send(["SLOWLOG GET"]).await;
+        let Reply::Array(entries) = client.value().await else {
+            panic!("no list");
+        };
+        assert_eq!(entries.len(), 1);
+        let (command, time, micros) = slow(&entries[0]);
+        assert_eq!(command, "[$DEBUG $SLEEP $1.1]");
+        assert!((begin..=end).contains(&time), "{begin} {time} {end}");
+        assert!(micros >= 1_100_000, "{micros}");
+        let stats = client.ask("INFO commandstats").await;
+        let line = format!("cmdstat_debug:calls=1,usec={micros},");
+        assert!(stats.contains(&line), "{line} {stats}");
+        let spikes = client.ask("LATENCY LATEST").await;
+        let millis = micros / 1000;
+        assert!(spikes.ends_with(&format!(" :{millis}]]")), "{spikes}");
+
+        // Now all commands are in it, also those that another shard has run.
+        client
+            .ask_well("CONFIG SET slowlog-log-slower-than 0")
+            .await;
+        for key in &keys {
+            client.ask_well("CONFIG RESETSTAT").await;
+            client.ask_well(format!("SET {key} 2")).await;
+            client.send(["SLOWLOG GET 1", "INFO commandstats"]).await;
+            let Reply::Array(entries) = client.value().await else {
+                panic!("no list");
+            };
+            let (command, _, micros) = slow(&entries[0]);
+            assert_eq!(command, format!("[$SET ${key} $2]"));
+            let stats = client.reply().await;
+            let line = format!("cmdstat_set:calls=1,usec={micros},");
+            assert!(stats.contains(&line), "{line} {stats}");
+        }
+
+        client
+            .ask_well("CONFIG SET slowlog-log-slower-than -1")
+            .await;
+        client.ask_well("SLOWLOG RESET").await;
+        for key in &keys {
+            client.ask_well(format!("GET {key}")).await;
+        }
+        assert_eq!(client.ask("SLOWLOG LEN").await, ":0");
+        drop(client);
+        server.shutdown_and_join().unwrap();
     });
 }
 

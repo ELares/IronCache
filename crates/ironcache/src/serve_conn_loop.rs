@@ -320,16 +320,11 @@ pub(crate) async fn serve_connection<C: Connection>(
                             continue;
                         }
                     }
-                    // SLOWLOG TIMING HOOK (PROD-7). When the SLOWLOG is ENABLED (threshold >= 0) read
-                    // the monotonic clock ONCE before dispatch; when DISABLED (-1, the default) this
-                    // is a single relaxed atomic load + branch and NOTHING else runs (no clock read,
-                    // no ring touch), so the hot path is byte-unchanged. The threshold is read from
-                    // the runtime overlay (the canonical CONFIG source); `ctx.slowlog` mirrors it for
-                    // the hot-path copy, but reading the overlay directly here keeps a single source.
+                    // The SLOWLOG (PROD-7) has a command that takes this long, by the setting of the moment
+                    // when it begins. There is none if this is negative.
                     let slow_threshold = ctx.slowlog.log_slower_than_micros();
-                    // COMMANDSTATS timing (#413): capture the monotonic start ALWAYS (one read),
-                    // SHARED with the SLOWLOG hook below so the slowlog-enabled path adds no start
-                    // read. The end is read once after dispatch to record this command's usec.
+                    // COMMANDSTATS (#413): each command is timed once, for this and for all other hooks,
+                    // since each look at the clock is a few percent of what a small one costs.
                     let cmd_start = env.borrow().now();
                     turn.goes_on(cmd_start);
                     // The offset where THIS command's reply will be appended, so the commandstats
@@ -391,14 +386,8 @@ pub(crate) async fn serve_connection<C: Connection>(
                     if C::SENDS_FROM_STORE {
                         large.add_new();
                     }
-                    // SLOWLOG record (PROD-7): only reached when the SLOWLOG was enabled at the start
-                    // of this command. Measure elapsed micros through the SAME Env clock seam
-                    // (ADR-0003), and if it met the threshold, push the command (args + this
-                    // connection's addr/name) into the node-level ring and feed the LATENCY
-                    // `command` event. This whole block is skipped entirely when SLOWLOG is disabled.
                     // COMMANDSTATS / ERRORSTATS (#413): record this command's elapsed micros +
                     // outcome on the serving shard (ALWAYS, the call/usec/failed tally INFO reads).
-                    // The end clock read is shared with the slowlog hook (same `cmd_start`).
                     let cmd_end = env.borrow().now();
                     turn.goes_on(cmd_end);
                     let cmd_elapsed_us =
@@ -419,7 +408,14 @@ pub(crate) async fn serve_connection<C: Connection>(
                     }
                     conn.end_caching(request.command());
                     if slow_threshold >= 0 {
-                        record_slow_command(&ctx, &env, &conn, &request, cmd_start, slow_threshold);
+                        record_slow_command(
+                            &ctx,
+                            &env,
+                            &conn,
+                            &request,
+                            cmd_elapsed_us,
+                            slow_threshold,
+                        );
                     }
                     let silent = hides_reply(&mut conn, &request, &out[out_before..]);
                     if silent {
