@@ -19,28 +19,15 @@
 //!   owning core with exclusive access, so observe-and-write is atomic by
 //!   construction with no lock (ADR-0002/0005).
 //!
-//! ## What `rmw` supports today, and the additive collection extension
+//! ## A new value, or a change in place
 //!
-//! In PR-2a the [`RmwAction`] surface is `Insert`/`Replace`/`Keep`/`Delete`: the
-//! closure decides on a WHOLE owned value (`Replace(NewValueOwned)`), so an in
-//! -place value mutation is expressed as rebuild-and-`Replace`. This is the right
-//! and complete surface for strings. It is NOT yet a value-internal in-place edit:
-//! the closure cannot reach into a stored collection and push one list element
-//! without handing back a whole rebuilt value.
-//!
-//! VALUE-INTERNAL in-place mutation (LPUSH appending to a list, HSET setting one
-//! field, and the APPEND/SETRANGE efficiency path) is an ADDITIVE extension to the
-//! RMW surface, LANDED in PR-5 for collections: a new action variant
-//! [`RmwAction::Mutated`] (carries no value: the edit already happened on the
-//! borrowed handle), a new entry arm [`RmwEntry::OccupiedMut`] carrying a typed
-//! mutable view [`OccupiedEntryMut`], a per-type abstract op vocabulary ([`ListValue`]
-//! for PR-5; the hash/set/zset traits are added in PR-6/7/8), and a convenience
-//! primitive [`Store::rmw_mut`] that hands out the mutable arm. The store measures
-//! the byte delta around the closure (it does not trust the handler), recomputes the
-//! encoding, and deletes the key if the edit empties the collection. The extension
-//! adds capability without churning existing string callers or PR-3's eviction/
-//! accounting callers (they bind only `Vacant`/`Occupied` and return the existing
-//! value actions), so it does not reopen the FROZEN four primitives.
+//! A command that knows the whole new value hands it in ([`RmwAction::Replace`], or [`RmwAction::Insert`] if
+//! there was nothing). One that only changes a part of what is there uses [`Store::rmw_mut`]: LPUSH appends to
+//! the list, HSET sets one field, SETBIT writes one byte of the string. There the closure gets a typed mutable
+//! view ([`OccupiedEntryMut`]) with the operations of that type ([`StringValue`], [`ListValue`],
+//! [`HashValue`], [`SetValue`], [`ZSetValue`]), and says [`RmwAction::Mutated`] afterwards. The store measures
+//! what the edit does to the size (it does not trust the handler), and deletes the key if the edit empties a
+//! collection.
 //!
 //! [`Store::contains`] and [`Store::type_of`] are cheap convenience entry points
 //! for EXISTS/TYPE (each is `read().is_some()` / the read's data type), provided so
@@ -51,10 +38,8 @@
 //!
 //! The FROZEN surface is: the key-level primitives (read/upsert/delete/rmw), the
 //! TTL effect ([`ExpireWrite`] and the per-entry `expire_at` deadline), the
-//! accounting hook, and the eviction hook ([`EvictionHook`]). The
-//! value-internal in-place mutation described above, and the store-internal
-//! snapshot pre-image hook (see [`Store`]), are ADDITIVE extensions that land with
-//! their features without reopening this waist.
+//! accounting hook, and the eviction hook ([`EvictionHook`]). The in-place mutation
+//! described above is an ADDITIVE extension that did not reopen this waist.
 //!
 //! ## Determinism and shared-nothing (ADR-0002/0003/0005)
 //!
@@ -511,6 +496,12 @@ pub enum NewValue<'a> {
 pub enum NewValueOwned {
     /// Owned bytes; the store classifies int/embstr/raw (ENCODINGS.md).
     Bytes(Bytes),
+    /// A string that a command has put together byte by byte (`SETBIT`, `PFADD`). It is `raw`, however short
+    /// it is and whatever it holds, as in Redis.
+    Raw(Bytes),
+    /// The text of a number that may have a fraction (`INCRBYFLOAT`): `embstr` or `raw`, but never `int`, as
+    /// in Redis.
+    Text(Bytes),
     /// An already-parsed integer; stored as the int encoding with no value alloc.
     Int(i64),
     /// A new LIST value (PR-5 create-on-missing path: LPUSH/RPUSH/LMOVE-push on a
@@ -591,7 +582,10 @@ impl NewValueOwned {
     #[must_use]
     pub fn is_empty_collection(&self) -> bool {
         match self {
-            NewValueOwned::Bytes(_) | NewValueOwned::Int(_) => false,
+            NewValueOwned::Bytes(_)
+            | NewValueOwned::Raw(_)
+            | NewValueOwned::Text(_)
+            | NewValueOwned::Int(_) => false,
             NewValueOwned::List(elements) | NewValueOwned::Set(elements) => elements.is_empty(),
             NewValueOwned::Hash(pairs) | NewValueOwned::HashEx(pairs, _) => pairs.is_empty(),
             NewValueOwned::ZSet(pairs) => pairs.is_empty(),
@@ -605,7 +599,7 @@ impl NewValueOwned {
 /// - `EX`/`PX`/`EXAT`/`PXAT` map to [`ExpireWrite::Set`] with the absolute
 ///   deadline (the command layer converts relative EX/PX against `now`).
 /// - a default SET (no TTL option) maps to [`ExpireWrite::Clear`].
-/// - an in-place edit that must not touch the TTL (e.g. a future APPEND) maps to
+/// - an in-place edit that must not touch the TTL (APPEND) maps to
 ///   [`ExpireWrite::Unchanged`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpireWrite {
@@ -620,31 +614,24 @@ pub enum ExpireWrite {
 }
 
 // ---------------------------------------------------------------------------
-// RMW: the atomic write funnel (STORAGE_API.md). In PR-2a the closure decides on a
-// whole owned value (Insert/Replace/Keep/Delete); value-internal in-place mutation
-// for collections is the additive extension noted in the module docs.
+// RMW: the atomic write funnel (STORAGE_API.md). The closure decides on a whole owned
+// value (Insert/Replace/Keep/Delete), or changes the value where it is (Mutated).
 // ---------------------------------------------------------------------------
 
 /// The entry handed to an [`Store::rmw`] closure: either the key is absent
 /// ([`RmwEntry::Vacant`]), present and observed READ-ONLY ([`RmwEntry::Occupied`]),
-/// or present and held with a TYPED MUTABLE view ([`RmwEntry::OccupiedMut`], the
-/// PR-5 collection in-place-mutation arm). A lazily-expired key is presented as
-/// `Vacant` (the backstop ran before the closure).
+/// or present and held with a TYPED MUTABLE view ([`RmwEntry::OccupiedMut`]). A
+/// lazily-expired key is presented as `Vacant` (the backstop ran before the closure).
 ///
-/// ## The OccupiedMut arm (PR-5, the in-place-mutation extension)
+/// ## The OccupiedMut arm
 ///
-/// `OccupiedMut` is ADDITIVE: the existing string command handlers bind only
-/// `Vacant`/`Occupied` and are unaffected. A handler that wants to edit a stored
-/// COLLECTION in place (LPUSH appending one element, LSET rewriting one) asks the
-/// store for the mutable arm by requesting it via [`Store::rmw_mut`] (a thin
-/// convenience over `rmw` that hands out `OccupiedMut` instead of `Occupied`), then
-/// edits through a typed view ([`OccupiedEntryMut::as_list_mut`]) and returns
-/// [`RmwAction::Mutated`] to signal "the edit already happened on the borrowed
-/// handle". The STORE measures the accounting delta around the closure (it does NOT
-/// trust the handler), recomputes the encoding from the post-edit representation, and
-/// removes the key if the edit emptied the collection. This mechanism is the FROZEN surface all four collection types build
-/// on (lists in PR-5; hashes/sets/zsets in PR-6/7/8 add `as_hash_mut`/`as_set_mut`/
-/// `as_zset_mut` to [`OccupiedEntryMut`] additively).
+/// A handler that wants to edit a stored value in place (LPUSH appending one element,
+/// SETBIT writing one byte) asks the store for the mutable arm via [`Store::rmw_mut`]
+/// (it hands out `OccupiedMut` instead of `Occupied`), then edits through a typed view
+/// ([`OccupiedEntryMut::as_list_mut`]) and returns [`RmwAction::Mutated`] to signal "the
+/// edit already happened on the borrowed handle". The STORE measures the accounting
+/// delta around the closure (it does NOT trust the handler), and removes the key if the
+/// edit emptied the collection.
 pub enum RmwEntry<'a> {
     /// No live value for the key.
     Vacant,
@@ -652,7 +639,7 @@ pub enum RmwEntry<'a> {
     /// the write (the string-command path: the write is a whole owned value).
     Occupied(ValueRef<'a>),
     /// A live value held with a TYPED MUTABLE view ([`OccupiedEntryMut`]) for a
-    /// value-internal in-place edit (the collection path, PR-5). The handler edits
+    /// value-internal in-place edit. The handler edits
     /// through the typed accessor and returns [`RmwAction::Mutated`]; the store
     /// measures the byte delta. Produced only by [`Store::rmw_mut`].
     OccupiedMut(OccupiedEntryMut<'a>),
@@ -685,6 +672,45 @@ impl core::fmt::Debug for RmwEntry<'_> {
 // analog of the `Keyspace` side-trait. The per-command `dyn` indirection is off the
 // string hot path and is an accepted cost; a #8 perf follow-up may monomorphize it.
 // ---------------------------------------------------------------------------
+
+/// A string that a command changes where it is: a `SETBIT` in a value of 8 MB writes one byte of it.
+///
+/// A string in the store is `raw` as soon as somebody may write to it, whatever it holds then, as in Redis. A
+/// command that knows the whole new value does not need this. It hands the value in ([`RmwAction::Replace`]).
+pub trait StringValue {
+    /// What it holds. If it is a number, these are its digits.
+    fn bytes(&self) -> &[u8];
+
+    /// The same, to be overwritten.
+    fn bytes_mut(&mut self) -> &mut [u8];
+
+    /// Put `more` at its end.
+    fn append(&mut self, more: &[u8]);
+
+    /// Make it `len` bytes long, unless it is as long already. The new bytes are 0.
+    fn grow(&mut self, len: usize);
+}
+
+/// A string that is not in the store yet, so that a command can put a new one together in the same way.
+impl StringValue for Vec<u8> {
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self
+    }
+
+    fn append(&mut self, more: &[u8]) {
+        self.extend_from_slice(more);
+    }
+
+    fn grow(&mut self, len: usize) {
+        if len > self.len() {
+            self.resize(len, 0);
+        }
+    }
+}
 
 /// The abstract LIST mutation + read vocabulary the command layer calls through the
 /// in-place-mutation arm (COLLECTIONS.md, COMMANDS.md list semantics). The concrete
@@ -1308,28 +1334,21 @@ pub trait ZSetValue {
     ) -> ScanCursor;
 }
 
-/// A MUTABLE observation of an occupied entry inside a [`Store::rmw_mut`] closure
-/// (the collection in-place-mutation arm, PR-5). It exposes the same read accessors
-/// as [`ValueRef`] PLUS typed mutable views of the stored collection.
+/// A MUTABLE observation of an occupied entry inside a [`Store::rmw_mut`] closure. It
+/// exposes the same read accessors as [`ValueRef`] PLUS typed mutable views of the
+/// stored value.
 ///
 /// A handler edits through the typed accessor (e.g. [`Self::as_list_mut`]) and
 /// returns [`RmwAction::Mutated`]; the store measures the byte delta around the
-/// closure, recomputes the encoding, and deletes the key if the edit emptied the
+/// closure, and deletes the key if the edit emptied the
 /// collection (the empty-collection-deletes-key backstop). A type mismatch
 /// ([`Self::as_list_mut`] on a non-list) returns `None`, and the handler returns
 /// WRONGTYPE + [`RmwAction::Keep`] with no edit.
-///
-/// The `as_zset_mut` accessor is RESERVED for PR-8: it is added additively (alongside
-/// the `ZSetValue` trait, which is NOT defined yet) without changing this struct's
-/// existing surface. PR-6 added the `as_hash_mut` accessor (with the [`ValueMut::Hash`]
-/// arm and the [`HashValue`] trait) that way; PR-7 adds [`Self::as_set_mut`] (with the
-/// [`ValueMut::Set`] arm and the [`SetValue`] trait) the same way.
 pub struct OccupiedEntryMut<'a> {
     data_type: DataType,
     encoding: Encoding,
     expire_at: Option<UnixMillis>,
-    /// The typed mutable view of the stored value. PR-5 carries only the list arm;
-    /// the other collection arms are added in their PRs.
+    /// The typed mutable view of the stored value.
     value: ValueMut<'a>,
     /// The LIVE collection-encoding thresholds (#40), set by the store from its cached snapshot when
     /// it builds this view. A mutating collection handler reads them via [`Self::thresholds`] and
@@ -1341,17 +1360,10 @@ pub struct OccupiedEntryMut<'a> {
     thresholds: EncodingThresholds,
 }
 
-/// The typed mutable value view behind an [`OccupiedEntryMut`]. PR-5 has the list
-/// arm and a `NonCollection` arm (a string/int/embstr/raw value, for which the
-/// typed collection accessors all return `None` -> WRONGTYPE). PR-6 adds the [`Hash`]
-/// arm; PR-7 adds the [`Set`] arm; the zset arm is added additively in PR-8.
-///
-/// [`Hash`]: ValueMut::Hash
-/// [`Set`]: ValueMut::Set
+/// The typed mutable value view behind an [`OccupiedEntryMut`].
 pub enum ValueMut<'a> {
-    /// A non-collection value (string family). No typed collection view applies; the
-    /// `as_*_mut` accessors all return `None` so the handler returns WRONGTYPE.
-    NonCollection,
+    /// A string, borrowed mutably for the closure (SETBIT/APPEND/... edits).
+    String(&'a mut dyn StringValue),
     /// A list value, borrowed mutably for the closure (LPUSH/LPOP/LSET/... edits).
     List(&'a mut dyn ListValue),
     /// A hash value, borrowed mutably for the closure (HSET/HDEL/HINCRBY/... edits,
@@ -1435,20 +1447,18 @@ impl<'a> OccupiedEntryMut<'a> {
         }
     }
 
-    /// Construct a mutable view over a NON-collection value (string family): the
-    /// typed collection accessors return `None`, so a collection handler returns
-    /// WRONGTYPE without editing.
+    /// Construct a mutable view over a string.
     #[must_use]
-    pub fn non_collection(
-        data_type: DataType,
+    pub fn string(
         encoding: Encoding,
         expire_at: Option<UnixMillis>,
+        string: &'a mut dyn StringValue,
     ) -> Self {
         OccupiedEntryMut {
-            data_type,
+            data_type: DataType::String,
             encoding,
             expire_at,
-            value: ValueMut::NonCollection,
+            value: ValueMut::String(string),
             thresholds: EncodingThresholds::defaults(),
         }
     }
@@ -1470,8 +1480,7 @@ impl<'a> OccupiedEntryMut<'a> {
         self.data_type
     }
 
-    /// The internal encoding (read off the PRE-edit representation; the store
-    /// recomputes the post-edit encoding after the closure returns `Mutated`).
+    /// The internal encoding, read off the PRE-edit representation.
     #[must_use]
     pub fn encoding(&self) -> Encoding {
         self.encoding
@@ -1493,15 +1502,22 @@ impl<'a> OccupiedEntryMut<'a> {
         self.expire_at
     }
 
+    /// The string, to be changed where it is, or `None` if the value is something else (the handler returns
+    /// WRONGTYPE + [`RmwAction::Keep`] then).
+    pub fn as_string_mut(&mut self) -> Option<&mut dyn StringValue> {
+        match &mut self.value {
+            ValueMut::String(string) => Some(&mut **string),
+            ValueMut::List(_) | ValueMut::Hash(_) | ValueMut::Set(_) | ValueMut::ZSet(_) => None,
+        }
+    }
+
     /// The typed mutable LIST view, or `None` if the stored value is not a list (the
     /// handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`). PR-5's list
     /// commands edit through this.
     pub fn as_list_mut(&mut self) -> Option<&mut dyn ListValue> {
         match &mut self.value {
             ValueMut::List(l) => Some(&mut **l),
-            ValueMut::NonCollection | ValueMut::Hash(_) | ValueMut::Set(_) | ValueMut::ZSet(_) => {
-                None
-            }
+            ValueMut::String(_) | ValueMut::Hash(_) | ValueMut::Set(_) | ValueMut::ZSet(_) => None,
         }
     }
 
@@ -1511,9 +1527,7 @@ impl<'a> OccupiedEntryMut<'a> {
     pub fn as_hash_mut(&mut self) -> Option<&mut dyn HashValue> {
         match &mut self.value {
             ValueMut::Hash(h) => Some(&mut **h),
-            ValueMut::NonCollection | ValueMut::List(_) | ValueMut::Set(_) | ValueMut::ZSet(_) => {
-                None
-            }
+            ValueMut::String(_) | ValueMut::List(_) | ValueMut::Set(_) | ValueMut::ZSet(_) => None,
         }
     }
 
@@ -1523,9 +1537,7 @@ impl<'a> OccupiedEntryMut<'a> {
     pub fn as_set_mut(&mut self) -> Option<&mut dyn SetValue> {
         match &mut self.value {
             ValueMut::Set(s) => Some(&mut **s),
-            ValueMut::NonCollection | ValueMut::List(_) | ValueMut::Hash(_) | ValueMut::ZSet(_) => {
-                None
-            }
+            ValueMut::String(_) | ValueMut::List(_) | ValueMut::Hash(_) | ValueMut::ZSet(_) => None,
         }
     }
 
@@ -1538,9 +1550,7 @@ impl<'a> OccupiedEntryMut<'a> {
     pub fn as_zset_mut(&mut self) -> Option<&mut dyn ZSetValue> {
         match &mut self.value {
             ValueMut::ZSet(z) => Some(&mut **z),
-            ValueMut::NonCollection | ValueMut::List(_) | ValueMut::Hash(_) | ValueMut::Set(_) => {
-                None
-            }
+            ValueMut::String(_) | ValueMut::List(_) | ValueMut::Hash(_) | ValueMut::Set(_) => None,
         }
     }
 }
@@ -1559,11 +1569,7 @@ pub struct RmwStep<R> {
     pub reply: R,
 }
 
-/// The value mutation an [`RmwStep`] requests. PR-2a operates on the WHOLE owned
-/// value: an in-place value edit is expressed as rebuild-and-[`RmwAction::Replace`].
-/// A value-internal in-place variant for collections (and the APPEND/SETRANGE
-/// efficiency path) is the additive extension noted in the module docs; it is not
-/// present yet, to avoid freezing a half-designed mutation surface.
+/// The value mutation an [`RmwStep`] requests.
 #[derive(Debug)]
 pub enum RmwAction {
     /// Leave the value untouched (the TTL may still change via `expire`).
@@ -1576,13 +1582,10 @@ pub enum RmwAction {
     Replace(NewValueOwned),
     /// Delete the entry.
     Delete,
-    /// The value was edited IN PLACE on the [`OccupiedEntryMut`] handle (PR-5
-    /// collection in-place mutation): the edit already happened, so this variant
-    /// carries NO value (it adds no generic parameter and does not touch the
-    /// existing variants). The store measures the byte delta around the closure,
-    /// recomputes the encoding from the
-    /// post-edit representation, and -- if the edit EMPTIED the collection --
-    /// removes the key (the empty-collection-deletes-key backstop). Meaningful only
+    /// The value was edited IN PLACE on the [`OccupiedEntryMut`] handle: the edit
+    /// already happened, so this variant carries NO value. The store measures the byte
+    /// delta around the closure, and -- if the edit EMPTIED the collection -- removes the
+    /// key (the empty-collection-deletes-key backstop). Meaningful only
     /// on the [`RmwEntry::OccupiedMut`] arm; on any other arm it is treated as
     /// [`RmwAction::Keep`] (no value was borrowed to edit).
     Mutated,
@@ -1797,24 +1800,24 @@ pub trait Store {
         f: impl FnOnce(RmwEntry<'_>) -> RmwStep<R>,
     ) -> R;
 
-    /// The atomic read-modify-write primitive WITH the collection in-place-mutation
-    /// arm (PR-5, COLLECTIONS.md). Identical to [`Store::rmw`] except a live entry is
-    /// presented as [`RmwEntry::OccupiedMut`] (a typed MUTABLE view) instead of
-    /// [`RmwEntry::Occupied`] (a read-only view), so the closure can edit a stored
-    /// collection in place and return [`RmwAction::Mutated`].
+    /// The atomic read-modify-write primitive for edits in place. Identical to
+    /// [`Store::rmw`] except a live entry is presented as [`RmwEntry::OccupiedMut`] (a
+    /// typed MUTABLE view) instead of [`RmwEntry::Occupied`] (a read-only view), so the
+    /// closure can edit the stored value where it is and return [`RmwAction::Mutated`].
     ///
-    /// This is NOT one of the frozen four primitives: it is the ADDITIVE in-place
-    /// -mutation extension the storage waist module docs reserved. It is a `Store`
+    /// Asking for the mutable view alone has a price while a save is reading the table that the key is in: the
+    /// table is copied first, as for any other write.
+    ///
+    /// It is a `Store`
     /// trait method (not a separate side-trait) because it shares the exact same
     /// write-funnel + TTL-resolution + hook-firing body as `rmw`; the only difference
     /// is which observation handle the closure sees and the [`RmwAction::Mutated`]
-    /// post-processing (measure delta / recompute encoding / empty-deletes-key).
+    /// post-processing (measure delta / empty-deletes-key).
     ///
     /// THE STORE MEASURES THE ACCOUNTING DELTA (it does not trust the handler): it
     /// takes what the entry costs BEFORE handing out the mutable handle and AFTER the
-    /// closure returns, then charges the signed difference. On `Mutated` it recomputes the
-    /// stored `encoding` from the post-edit representation, and if the edit emptied the
-    /// collection it removes the key. A handler that already knows the post-edit count is
+    /// closure returns, then charges the signed difference. On `Mutated` it removes the key
+    /// if the edit emptied the collection. A handler that already knows the post-edit count is
     /// zero may return [`RmwAction::Delete`] directly instead; both are supported. A
     /// lazily-expired key is presented as `Vacant` and removed before the closure runs.
     fn rmw_mut<R>(

@@ -350,6 +350,9 @@ const FORMS: &[&str] = &[
     "SET {string} [{element}|{word}][| EX 5000]",
     "APPEND {string} {word}",
     "SETBIT {string} {element} 1",
+    "SETRANGE {string} [0|2|50] {word}",
+    "BITFIELD {string} [SET|INCRBY] i8 {element} {element}",
+    "INCRBYFLOAT {string} 1",
     "PFADD {hll} {element} {element} {word}",
     "HSET {hash} field {element}",
     "MSET weight:1 {element} weight:2 {element} weight:3 {element} weight:4 {element} weight:5 {element}",
@@ -359,6 +362,7 @@ const FORMS: &[&str] = &[
     // The same for each key.
     "[DEL|UNLINK|EXISTS|TOUCH] {any} {any}",
     "[EXISTS|TOUCH] {any} {any} {any} {any}",
+    "OBJECT ENCODING [{string}|{hll}]",
     "MGET {string} {any} {string} {string}",
     "MSET {string} {element} {string} {word}",
     // All or none.

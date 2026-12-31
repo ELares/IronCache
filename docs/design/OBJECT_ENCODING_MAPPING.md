@@ -29,12 +29,10 @@ it does not decide the representation.
   acceptance table collapsed embstr/raw into a single bullet and left the
   embstr-vs-raw split as an open decision; this spec keeps both names, matching
   ENCODINGS.md, which reports out-of-line strings as the `raw`-class.
-- String types: a pointer-tagged inline integer (#112) reports `int`; an inline
-  short string (SSO, the embstr-class up to the inline threshold
-  [redis-embstr-threshold-44]) reports `embstr`; an out-of-line string with a
-  variable-width header [redis-sds-header-variants] reports `raw`. The embstr/raw
-  boundary is the inline-value threshold (#111), reported off the current
-  representation, not recomputed from config.
+- String types: a canonical integer that fits into 64 bits reports `int`, another
+  string of up to 44 bytes `embstr` [redis-embstr-threshold-44], and a longer one
+  `raw` [redis-sds-header-variants]. That goes by what the string is when it is
+  set as a whole. All three are stored in the same way (OBJECT_LAYOUT.md).
 - Collection types: a small hash, list, set or sorted set reports `listpack`,
   and `listpackex` if it is a hash in which a field has a deadline. A set of
   whole numbers, which is an array of them in order [redis-intset-layout],
@@ -44,6 +42,13 @@ it does not decide the representation.
 
 ### The name comes from what a value has been, not from the thresholds
 
+- Once a command has changed a string where it is (`APPEND`, `SETRANGE`,
+  `SETBIT`, `BITFIELD`, `PFADD`), it reports `raw`, however short it is and also if
+  it consists of digits. So does the result of `BITOP` and `PFMERGE`. That of
+  `INCRBYFLOAT` reports `embstr`, or `raw` from 45 bytes on, but never `int`. A
+  key keeps the name when it gets another name or deadline, is copied, saved, or
+  sent to a replica, and gets a new one when it is set as a whole. Numbers go by
+  the digits, so `INCR` works with all of them.
 - A value converts at the moment when something is added that goes over a
   threshold (ADR-0018), and hashes, sets and sorted sets never convert back.
   A list does when something is removed and what is left is no more than half of

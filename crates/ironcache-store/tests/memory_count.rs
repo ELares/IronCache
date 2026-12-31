@@ -195,7 +195,7 @@ impl Bench {
                 });
                 "EXPIRE or PERSIST"
             }
-            24..=71 => self.edit_collection(db, key),
+            24..=71 => self.edit_in_place(db, key),
             72..=77 => {
                 let (dst_db, dst) = (self.rng.below(u64::from(DATABASES)) as u32, self.key());
                 let mode = if self.rng.below(2) == 0 {
@@ -277,10 +277,10 @@ impl Bench {
         }
     }
 
-    /// Edit the collection at `key`, or put one there.
-    fn edit_collection(&mut self, db: u32, key: &[u8]) -> &'static str {
+    /// Edit what is at `key`, or put something there.
+    fn edit_in_place(&mut self, db: u32, key: &[u8]) -> &'static str {
         // The kind goes by the key, so that a key mostly keeps its kind.
-        let kind = key.iter().map(|&b| u64::from(b)).sum::<u64>() % 4;
+        let kind = key.iter().map(|&b| u64::from(b)).sum::<u64>() % 5;
         let (now, deadline, expire) = (self.now, self.deadline(), self.expire());
         let rng = &mut self.rng;
         self.store.rmw_mut(db, key, now, |entry| {
@@ -290,10 +290,10 @@ impl Bench {
                         Some(true) => RmwAction::Delete,
                         Some(false) => RmwAction::Mutated,
                         // It holds something else.
-                        None => RmwAction::Replace(collection(kind, rng, deadline)),
+                        None => RmwAction::Replace(new_value(kind, rng, deadline)),
                     }
                 }
-                _ => RmwAction::Insert(collection(kind, rng, deadline)),
+                _ => RmwAction::Insert(new_value(kind, rng, deadline)),
             };
             RmwStep {
                 action,
@@ -301,7 +301,7 @@ impl Bench {
                 reply: (),
             }
         });
-        ["list", "hash", "set", "sorted set"][kind as usize]
+        ["list", "hash", "set", "sorted set", "string"][kind as usize]
     }
 
     /// Put a new collection at `key`, as the commands do that combine others.
@@ -357,8 +357,8 @@ impl Bench {
     }
 }
 
-/// A new collection of 1 to 20 elements.
-fn collection(kind: u64, rng: &mut Rng, deadline: UnixMillis) -> NewValueOwned {
+/// A new collection of 1 to 20 elements, or a string.
+fn new_value(kind: u64, rng: &mut Rng, deadline: UnixMillis) -> NewValueOwned {
     let elements: Vec<Vec<u8>> = (0..=rng.below(20)).map(|_| rng.element()).collect();
     match kind {
         0 => NewValueOwned::List(elements),
@@ -371,15 +371,20 @@ fn collection(kind: u64, rng: &mut Rng, deadline: UnixMillis) -> NewValueOwned {
             )
         }
         2 => NewValueOwned::Set(elements),
-        _ => {
+        3 => {
             let scored = elements.into_iter().map(|m| (m, rng.below(50) as f64));
             NewValueOwned::ZSet(scored.collect())
         }
+        _ => match rng.below(3) {
+            0 => NewValueOwned::Bytes(rng.text().into()),
+            1 => NewValueOwned::Raw(rng.text().into()),
+            _ => NewValueOwned::Text(rng.element().into()),
+        },
     }
 }
 
-/// Make a few random edits to a collection of `kind`. Returns whether it is empty then, or `None`
-/// if it is something else.
+/// Make a few random edits to a value of `kind`. Returns whether it is an empty collection then, or
+/// `None` if it is something else.
 fn edit(
     entry: &mut OccupiedEntryMut<'_>,
     kind: u64,
@@ -441,7 +446,7 @@ fn edit(
             }
             Some(set.is_empty())
         }
-        _ => {
+        3 => {
             let zset = entry.as_zset_mut()?;
             for _ in 0..edits {
                 let (member, score) = (rng.element(), rng.below(50) as f64);
@@ -455,7 +460,54 @@ fn edit(
             }
             Some(zset.is_empty())
         }
+        _ => {
+            let string = entry.as_string_mut()?;
+            for _ in 0..edits {
+                match rng.below(3) {
+                    0 => string.append(&rng.text()),
+                    1 => string.grow(rng.below(3_000) as usize),
+                    _ => string.bytes_mut().fill(b'x'),
+                }
+            }
+            Some(false)
+        }
     }
+}
+
+/// jemalloc makes a block a good bit larger than asked for. So a string that gets one byte after the other
+/// stays where it is nearly always, and an `APPEND` does not cost more the longer the string is.
+#[test]
+fn a_string_that_grows_in_small_steps_is_seldom_moved() {
+    let (mut store, now) = (ShardStore::new(1), UnixMillis(0));
+    store.upsert(0, b"log", NewValue::Bytes(b""), ExpireWrite::Clear, now);
+    let (mut place, mut moves) = (std::ptr::null(), 0);
+    let bytes = 1_000_000;
+    for n in 0..bytes {
+        store.rmw_mut(0, b"log", now, |entry| {
+            let RmwEntry::OccupiedMut(mut entry) = entry else {
+                panic!("the string is gone");
+            };
+            let string = entry.as_string_mut().expect("a string");
+            string.append(&[n as u8]);
+            moves += usize::from(string.bytes().as_ptr() != place);
+            place = string.bytes().as_ptr();
+            RmwStep {
+                action: RmwAction::Mutated,
+                expire: ExpireWrite::Unchanged,
+                reply: (),
+            }
+        });
+    }
+    let value = store.read(0, b"log", now).unwrap();
+    assert!(
+        value
+            .as_bytes()
+            .iter()
+            .copied()
+            .eq((0..bytes).map(|n| n as u8))
+    );
+    // Four sizes of blocks for each power of two, from 16 bytes to a megabyte.
+    assert!(moves <= 70, "{moves} moves");
 }
 
 #[test]

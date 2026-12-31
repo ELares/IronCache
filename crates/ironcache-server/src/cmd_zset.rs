@@ -6,8 +6,7 @@
 //! Every MUTATING zset command routes through [`Store::rmw_mut`] (the collection
 //! in-place-mutation arm): the closure edits the stored zset through the typed
 //! [`ZSetValue`] view on [`RmwEntry::OccupiedMut`] and returns [`RmwAction::Mutated`]
-//! (the store measures the byte delta, recomputes the encoding, and deletes the key if
-//! the edit emptied the zset), or [`RmwAction::Insert`] to create the zset on a missing
+//! (the store measures the byte delta, and deletes the key if the edit emptied the zset), or [`RmwAction::Insert`] to create the zset on a missing
 //! key (ZADD/ZINCRBY/*STORE on a vacant key), or [`RmwAction::Delete`] when the handler
 //! knows the post-edit count is zero (e.g. ZREM/ZPOPMIN that drains the last member).
 //! READ-ONLY zset commands only borrow the zset ([`Store::read`]).

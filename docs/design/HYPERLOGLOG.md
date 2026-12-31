@@ -71,10 +71,11 @@ three PF commands, and the round-trip contract. Out of scope: the SIMD kernels
   the trailing version and CRC. Because the in-memory bytes already match Redis,
   DUMP is a copy of the raw encoding and RESTORE accepts a Redis-produced blob
   unchanged, validated against the differential oracle (#97).
-- OBJECT ENCODING returns a string for an HLL (HLL is a string-typed value). The
-  exact encoding-name token IronCache reports is owned by the OBJECT ENCODING /
-  DEBUG OBJECT mapping in #40; this spec only fixes that the type is a string and
-  the byte layout is the two forms above.
+- OBJECT ENCODING returns `raw` for an HLL, which is a string-typed value, however
+  short the sparse form is (OBJECT_ENCODING_MAPPING.md, #40).
+- PFADD writes the registers of the dense form where they are. The sparse form is
+  made anew by each PFADD that changes something, since its parts have different
+  lengths.
 
 ## Open questions
 

@@ -6,9 +6,8 @@
 //! Every MUTATING hash command routes through [`Store::rmw_mut`] (the collection
 //! in-place-mutation arm): the closure edits the stored hash through the typed
 //! [`HashValue`] view on [`RmwEntry::OccupiedMut`] and returns [`RmwAction::Mutated`]
-//! (the store measures the byte delta, recomputes the encoding, and deletes the key
-//! if the edit emptied the hash), or [`RmwAction::Insert`] to create the hash on a
-//! missing key (HSET/HSETNX/HINCRBY/... on a vacant key), or [`RmwAction::Delete`]
+//! (the store measures the byte delta, and deletes the key if the edit emptied the
+//! hash), or [`RmwAction::Insert`] to create the hash on a missing key (HSET/HSETNX/HINCRBY/... on a vacant key), or [`RmwAction::Delete`]
 //! when the handler knows the post-edit count is zero (e.g. HDEL that drains the last
 //! field). READ-ONLY hash commands (HGET/HMGET/HGETALL/HKEYS/HVALS/HLEN/HEXISTS/
 //! HSTRLEN/HRANDFIELD/HSCAN) only borrow the hash ([`Store::read`]).

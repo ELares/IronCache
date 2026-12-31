@@ -3,7 +3,9 @@
 > **Status: not built, but for the names.** A string is one allocation together with its key
 > ([OBJECT_LAYOUT.md](OBJECT_LAYOUT.md)), and its value is always in there, never behind a second
 > pointer. Numbers are kept as their digits. `OBJECT ENCODING` says `int`, `embstr` or `raw` as in
-> Redis.
+> Redis: what a string holds decides that when it is set as a whole. Once a command has changed a part
+> of it (`APPEND`, `SETRANGE`, `SETBIT`, `BITFIELD`, `PFADD`), it is `raw`, also if it is short or
+> consists of digits. The result of `INCRBYFLOAT` is never `int`.
 
 Issue: #112 (split from #35). Decisions: ADR-0009 (behavioral equivalence via
 OBJECT ENCODING), ADR-0018 (encoding thresholds). Related: #35 (index), #111

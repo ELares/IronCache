@@ -5,9 +5,13 @@
 
 use crate::replies::Allowance;
 use bytes::Bytes;
-use ironcache_protocol::ErrorReply;
+use ironcache_config::notify::{EventClass, record};
 pub use ironcache_protocol::parse_i64;
-use ironcache_storage::{RmwEntry, RmwStep, Store, UnixMillis, ValueRef};
+use ironcache_protocol::{ErrorReply, Value};
+use ironcache_storage::{
+    ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store, StringValue, UnixMillis,
+    ValueRef,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Each of `keys` once, in the order in which they come up first. No key is copied.
@@ -158,6 +162,49 @@ pub(crate) fn read_and_change<S: Store, R>(
     });
     store.lookups().count(is_there);
     reply
+}
+
+/// Change the string at `key` where it is, for a command like `SETBIT`.
+///
+/// `change` gets the string, or an empty one if nothing is there. It says what to reply, and whether the string
+/// is another one now. If not, nothing has happened: no key is made, and nobody hears of an `event`. An error
+/// has to come before the first change.
+///
+/// A string that `change` could write to is `raw` from then on, however short it is and whatever it holds, also
+/// if nothing in it has changed. It keeps its deadline. Both are as in Redis.
+pub(crate) fn change_string<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    event: &'static str,
+    change: impl FnOnce(&mut dyn StringValue) -> Result<(Value, bool), ErrorReply>,
+) -> Value {
+    store.rmw_mut(db, key, now, |entry| {
+        let mut new = Vec::new();
+        let is_new = matches!(entry, RmwEntry::Vacant);
+        let result = match entry {
+            RmwEntry::Vacant => change(&mut new),
+            RmwEntry::OccupiedMut(mut entry) => match entry.as_string_mut() {
+                Some(string) => change(string),
+                None => Err(ErrorReply::wrong_type()),
+            },
+            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+        };
+        let (reply, has_changed) = result.unwrap_or_else(|error| (Value::error(error), false));
+        if has_changed {
+            record(EventClass::String, event, key, db);
+        }
+        RmwStep {
+            action: match (has_changed, is_new) {
+                (false, _) => RmwAction::Keep,
+                (true, true) => RmwAction::Insert(NewValueOwned::Raw(new.into())),
+                (true, false) => RmwAction::Mutated,
+            },
+            expire: ExpireWrite::Unchanged,
+            reply,
+        }
+    })
 }
 
 /// Do `work`, where each lookup counts `times` times ([`Store::lookups`]). That is as often as the client has

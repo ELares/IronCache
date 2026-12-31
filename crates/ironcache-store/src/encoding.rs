@@ -57,9 +57,15 @@ impl Classified {
 /// matching Redis's `string2ll` canonical-form rule.
 #[must_use]
 pub fn classify(bytes: &[u8]) -> Classified {
-    if let Some(n) = parse_canonical_i64(bytes) {
-        return Classified::Int(n);
+    match parse_canonical_i64(bytes) {
+        Some(n) => Classified::Int(n),
+        None => without_number(bytes),
     }
+}
+
+/// The same for bytes that are no number, or should not count as one.
+#[must_use]
+pub fn without_number(bytes: &[u8]) -> Classified {
     if bytes.len() <= EMBSTR_THRESHOLD {
         Classified::EmbStr
     } else {

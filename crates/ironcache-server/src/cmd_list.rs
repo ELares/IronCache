@@ -5,9 +5,8 @@
 //! Every MUTATING list command routes through [`Store::rmw_mut`] (the collection
 //! in-place-mutation arm): the closure edits the stored list through the typed
 //! [`ListValue`] view on [`RmwEntry::OccupiedMut`] and returns [`RmwAction::Mutated`]
-//! (the store measures the byte delta, recomputes the encoding, and deletes the key
-//! if the edit emptied the list), or [`RmwAction::Insert`] to create the list on a
-//! missing key (LPUSH/RPUSH/... on a vacant key), or [`RmwAction::Delete`] when the
+//! (the store measures the byte delta, and deletes the key if the edit emptied the
+//! list), or [`RmwAction::Insert`] to create the list on a missing key (LPUSH/RPUSH/... on a vacant key), or [`RmwAction::Delete`] when the
 //! handler knows the post-edit count is zero (e.g. LPOP that drains the last element).
 //! READ-ONLY list commands (LLEN/LRANGE/LINDEX/LPOS) only borrow the list
 //! ([`Store::read`]).

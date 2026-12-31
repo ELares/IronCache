@@ -7,12 +7,15 @@
 //!
 //! Every handler is a composition of the four storage primitives (STORAGE_API.md):
 //! GET/STRLEN use `read`; plain SET uses `upsert`; conditional SET / SETNX / GETSET
-//! use `rmw` so the observe-then-conditionally-write is atomic on the owning core.
+//! use `rmw` so the observe-then-conditionally-write is atomic on the owning core;
+//! APPEND and SETRANGE change the string where it is (`rmw_mut`).
 //! WRONGTYPE is checked before any mutation (COMMANDS.md error contract). Time
 //! enters only as the `now` deadline basis (ADR-0003); the command layer converts
 //! relative EX/PX against `now` into the absolute [`UnixMillis`] the waist stores.
 
-use crate::cmd_util::{clamp_range, is_backwards, parse_f64, parse_i64, read_and_change};
+use crate::cmd_util::{
+    change_string, clamp_range, is_backwards, parse_f64, parse_i64, read_and_change,
+};
 use crate::decimal;
 use crate::replies::{Allowance, Values};
 use crate::string_options::{Condition, Of, StringOptions};
@@ -90,9 +93,9 @@ pub fn cmd_substr<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 ///   0 and creates nothing).
 /// - Otherwise the value is created/extended (zero-padded up to `offset`), the bytes are
 ///   overwritten, and the new length is returned. The TTL is preserved (Redis SETRANGE
-///   does not touch the expire). WRONGTYPE on a non-string. The result is capped at the LIVE
-///   `proto-max-bulk-len` (`max_bulk_len`, default 512 MB, runtime-settable), matching Redis
-///   `checkStringLength`.
+///   does not touch the expire). WRONGTYPE on a non-string. What is written has to end within
+///   the LIVE `proto-max-bulk-len` (`max_bulk_len`, default 512 MB, runtime-settable), matching
+///   Redis `checkStringLength`.
 pub fn cmd_setrange<S: Store>(
     store: &mut S,
     db: u32,
@@ -111,47 +114,21 @@ pub fn cmd_setrange<S: Store>(
     if offset < 0 {
         return Value::error(ErrorReply::err("offset is out of range"));
     }
-    let offset = offset as usize;
-    let value = req.args[3].clone();
-    store.rmw(db, &req.args[1], now, move |entry| {
-        // The current bytes (absent -> empty), with the WRONGTYPE check first.
-        let current: &[u8] = match &entry {
-            RmwEntry::Vacant => b"",
-            RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
-                return keep_err(ErrorReply::wrong_type());
-            }
-            RmwEntry::Occupied(o) => o.as_bytes(),
-            RmwEntry::OccupiedMut(_) => unreachable!("cmd_setrange uses rmw, not rmw_mut"),
-        };
+    let (offset, value) = (offset as usize, &req.args[3]);
+    change_string(store, db, now, &req.args[1], "setrange", |string| {
+        let length = string.bytes().len();
         // An empty value is a no-op: return the CURRENT length, write nothing (Redis returns
         // the existing length and does NOT create a missing key).
         if value.is_empty() {
-            return RmwStep {
-                action: RmwAction::Keep,
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(current.len() as i64),
-            };
+            return Ok((Value::Integer(length as i64), false));
         }
-        // The result length is max(current_len, offset + value_len). Reject if it would
-        // exceed proto-max-bulk-len (Redis checkStringLength), before allocating.
         let end = offset.saturating_add(value.len());
-        let new_len = current.len().max(end);
-        if new_len > max_bulk_len {
-            return keep_err(ErrorReply::string_exceeds_max());
+        if end > max_bulk_len {
+            return Err(ErrorReply::string_exceeds_max());
         }
-        // Build the new value: the prefix (old bytes, zero-padded up to offset), then the
-        // overwrite, then any old tail beyond the overwrite (preserved).
-        let mut buf = vec![0u8; new_len];
-        buf[..current.len()].copy_from_slice(current);
-        buf[offset..end].copy_from_slice(&value);
-        record(EventClass::String, "setrange", &req.args[1], db);
-        RmwStep {
-            // The TTL is PRESERVED (Redis SETRANGE keeps the existing expire); a created
-            // key has no TTL, which Unchanged also yields on the Vacant path.
-            action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(buf))),
-            expire: ExpireWrite::Unchanged,
-            reply: Value::Integer(new_len as i64),
-        }
+        string.grow(end);
+        string.bytes_mut()[offset..end].copy_from_slice(value);
+        Ok((Value::Integer(length.max(end) as i64), true))
     })
 }
 
@@ -739,9 +716,8 @@ pub fn cmd_decrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 /// result is `-ERR increment would produce NaN or Infinity`. The checks run in
 /// Redis order (type -> existing value -> increment argument), so a non-string key
 /// is WRONGTYPE even when the increment argument is itself malformed. The result is stored
-/// as a STRING (its human-formatted decimal, classified embstr/raw by length, so a
-/// later INCR on an integer-valued result still works), NOT int-encoded
-/// (ENCODINGS.md: the INCRBYFLOAT result is a string). The TTL is left unchanged.
+/// as a STRING (its human-formatted decimal), NOT int-encoded (ENCODINGS.md: the
+/// INCRBYFLOAT result is a string). The TTL is left unchanged.
 ///
 /// See [`decimal::sum`] for how the numbers are added and written.
 pub fn cmd_incrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
@@ -773,46 +749,18 @@ pub fn cmd_incrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &
         let Some(sum) = decimal::sum(current, increment) else {
             return keep_err(ErrorReply::increment_nan_or_inf());
         };
-        // Store the result as a STRING (the human-formatted decimal). It is
-        // classified int/embstr/raw by the store, so an integer-valued result like
-        // "5" is int-encoded and a later INCR on it still works (matching Redis,
-        // where INCRBYFLOAT then INCR round-trips for integer-valued results).
+        // Store the result as a STRING (the human-formatted decimal), also if it is a
+        // whole number like "5". INCR goes by the digits, so it still works on that.
         let bytes = Bytes::from(sum);
         record(EventClass::String, "incrbyfloat", &req.args[1], db);
         RmwStep {
-            action: RmwAction::Replace(NewValueOwned::Bytes(bytes.clone())),
+            action: RmwAction::Replace(NewValueOwned::Text(bytes.clone())),
             expire: ExpireWrite::Unchanged,
             reply: Value::BulkString(Some(bytes)),
         }
     })
 }
 
-/// `APPEND key value` -> the new string length as a RESP integer.
-///
-/// If `key` is absent, APPEND behaves like SET (creates `key = value`) and returns
-/// `len(value)`. If `key` holds a string, `value` is appended and the new length is
-/// returned; an int-encoded value is promoted OFF the int encoding (the
-/// concatenation of decimal digits + suffix is no longer a canonical integer).
-/// WRONGTYPE if the existing value is not a string. The TTL is left unchanged
-/// (Redis APPEND preserves it).
-///
-/// ENCODING DIVERGENCE (documented): Redis always reports `raw` after APPEND
-/// (an appended SDS is never re-`embstr`'d). IronCache writes the rebuilt value
-/// back through the frozen waist's `NewValueOwned::Bytes`, which the store
-/// classifies by LENGTH (ENCODINGS.md): a short append result is therefore `embstr`
-/// and only a result over the embstr threshold is `raw`. Forcing an always-`raw`
-/// result would require a new write-value variant on the waist (a waist change,
-/// out of scope and explicitly forbidden for PR-2b); the in-place spare-capacity
-/// append that would also fix this is the #8/Efficiency follow-up below. OBJECT
-/// ENCODING is a later PR, so this internal-representation difference is not yet
-/// observable through a command.
-///
-/// FOLLOW-UP (#8/Efficiency): PR-2b implements APPEND as read-old + concat +
-/// Replace (one owned rebuilt value through the frozen waist). The in-place spare
-/// -capacity append (growing the existing buffer without a full rebuild) is the
-/// documented value-internal-mutation extension to the waist (STORAGE_API.md notes
-/// the "APPEND/SETRANGE efficiency path" as the additive `RmwAction` follow-up); it
-/// is intentionally NOT done here.
 /// The DEFAULT `proto-max-bulk-len` string ceiling (512 MB, the Redis default). A single
 /// string value may not exceed this; the only commands that can grow a value are APPEND /
 /// SETRANGE, capped exactly like Redis `checkStringLength` (src/t_string.c). The LIVE
@@ -842,6 +790,13 @@ pub(crate) fn append_would_exceed_max(
         .is_none_or(|total| total > max_bulk_len)
 }
 
+/// `APPEND key value` -> the new string length as a RESP integer.
+///
+/// If `key` is absent, APPEND behaves like SET (creates `key = value`) and returns
+/// `len(value)`. If `key` holds a string, `value` is appended where it is, and the new
+/// length is returned; the string is `raw` from then on, as in Redis, also if it was a
+/// number and is still nothing but digits. WRONGTYPE if the existing value is not a string.
+/// The TTL is left unchanged (Redis APPEND preserves it).
 pub fn cmd_append<S: Store>(
     store: &mut S,
     db: u32,
@@ -849,51 +804,39 @@ pub fn cmd_append<S: Store>(
     req: &Request,
     max_bulk_len: usize,
 ) -> Value {
-    if req.args.len() != 3 {
+    let [_, key, suffix] = &req.args[..] else {
         return Value::error(ErrorReply::wrong_arity("append"));
-    }
-    let suffix = req.args[2].clone();
-    store.rmw(db, &req.args[1], now, move |entry| match entry {
-        // Absent: APPEND behaves like SET, returns len(value), clears TTL (SET
-        // semantics on create). The suffix alone is bounded by the per-bulk decode
-        // limit (proto-max-bulk-len), so no ceiling check is needed on create.
-        RmwEntry::Vacant => {
-            let len = suffix.len() as i64;
-            record(EventClass::String, "append", &req.args[1], db);
-            RmwStep {
-                action: RmwAction::Insert(NewValueOwned::Bytes(suffix)),
-                expire: ExpireWrite::Clear,
-                reply: Value::Integer(len),
+    };
+    store.rmw_mut(db, key, now, |entry| {
+        let (action, expire, length) = match entry {
+            // The suffix alone is bounded by the per-bulk decode limit (proto-max-bulk-len),
+            // so no ceiling check is needed on create.
+            RmwEntry::Vacant => {
+                let value = NewValueOwned::Bytes(suffix.clone());
+                (RmwAction::Insert(value), ExpireWrite::Clear, suffix.len())
             }
-        }
-        // Non-string: WRONGTYPE, no write.
-        RmwEntry::Occupied(o) if o.data_type() != DataType::String => {
-            keep_err(ErrorReply::wrong_type())
-        }
-        // String: concatenate old + value (binary-safe), return the new length.
-        // The TTL is preserved (Redis APPEND does not touch the expire).
-        RmwEntry::Occupied(o) => {
-            let old = o.as_bytes();
-            // Reject (BEFORE allocating the combined buffer) when the result would
-            // exceed proto-max-bulk-len, exactly like Redis checkStringLength. This
-            // both matches Redis and keeps the value below the store's 4 GiB blob
-            // limit; no write occurs.
-            if append_would_exceed_max(old.len(), suffix.len(), max_bulk_len) {
-                return keep_err(ErrorReply::string_exceeds_max());
+            RmwEntry::OccupiedMut(mut entry) => {
+                let Some(string) = entry.as_string_mut() else {
+                    return keep_err(ErrorReply::wrong_type());
+                };
+                // Reject when the result would exceed proto-max-bulk-len, exactly like Redis
+                // checkStringLength. This both matches Redis and keeps the value below the
+                // store's 4 GiB blob limit; no write occurs.
+                if append_would_exceed_max(string.bytes().len(), suffix.len(), max_bulk_len) {
+                    return keep_err(ErrorReply::string_exceeds_max());
+                }
+                string.append(suffix);
+                let length = string.bytes().len();
+                (RmwAction::Mutated, ExpireWrite::Unchanged, length)
             }
-            let mut combined = Vec::with_capacity(old.len() + suffix.len());
-            combined.extend_from_slice(old);
-            combined.extend_from_slice(&suffix);
-            let len = combined.len() as i64;
-            record(EventClass::String, "append", &req.args[1], db);
-            RmwStep {
-                action: RmwAction::Replace(NewValueOwned::Bytes(Bytes::from(combined))),
-                expire: ExpireWrite::Unchanged,
-                reply: Value::Integer(len),
-            }
+            RmwEntry::Occupied(_) => unreachable!("rmw_mut never yields Occupied"),
+        };
+        record(EventClass::String, "append", key, db);
+        RmwStep {
+            action,
+            expire,
+            reply: Value::Integer(length as i64),
         }
-        // Unreachable: APPEND uses the read-only `rmw`, never `rmw_mut`.
-        RmwEntry::OccupiedMut(_) => unreachable!("cmd_append uses rmw, not rmw_mut"),
     })
 }
 

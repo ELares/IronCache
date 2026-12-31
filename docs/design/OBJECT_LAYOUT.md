@@ -80,6 +80,11 @@ cannot invalidate a concurrently-held `Read` view (this is the borrow-lifetime
 contract STORAGE_API specifies). The trade-off (reallocate-on-grow vs reserve
 slack) is tuned against write-heavy workloads on the harness.
 
+As built, a string that gets longer is reallocated for exactly what it needs. No
+slack is reserved, because the allocator has some: jemalloc has four sizes of
+blocks for each doubling, so a string that grows byte by byte to a megabyte is
+moved less than 70 times. What that rounding costs is counted (ADR-0034).
+
 ## Open questions
 
 - The exact inline-key and inline-value thresholds (bytes), and whether they are

@@ -67,6 +67,11 @@ coordinator (#29) into per-shard primitive calls.
 - Because access is exclusive, `Read` can hand out a borrow into the stored bytes
   (zero-copy to the serializer) for the duration of the command, and `RMW` can
   mutate in place.
+- `RMW` has two forms. With `rmw`, the command looks at the value and hands in a
+  whole new one. With `rmw_mut`, it gets a view that it can change, with the
+  operations of that type: LPUSH adds an element to the list, HSET sets one field,
+  and SETBIT writes one byte of the string, without a copy of the rest. APPEND makes
+  the string longer, and it only has to move if there is no room behind it.
 - A command that only reads uses `Read`, for a collection too: the view that it
   gets has the reading half of the collection's operations. `RMW` is not a
   substitute. While a save or a copy for a replica reads the same table on

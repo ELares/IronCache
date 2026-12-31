@@ -6,8 +6,7 @@
 //! Every MUTATING set command routes through [`Store::rmw_mut`] (the collection
 //! in-place-mutation arm): the closure edits the stored set through the typed
 //! [`SetValue`] view on [`RmwEntry::OccupiedMut`] and returns [`RmwAction::Mutated`]
-//! (the store measures the byte delta, recomputes the encoding, and deletes the key if
-//! the edit emptied the set), or [`RmwAction::Insert`] to create the set on a missing
+//! (the store measures the byte delta, and deletes the key if the edit emptied the set), or [`RmwAction::Insert`] to create the set on a missing
 //! key (SADD/SMOVE-into-dst/*STORE on a vacant key), or [`RmwAction::Delete`] when the
 //! handler knows the post-edit count is zero (e.g. SREM/SPOP that drains the last
 //! member). READ-ONLY set commands (SMEMBERS/SISMEMBER/SMISMEMBER/SCARD/SRANDMEMBER/

@@ -24,7 +24,7 @@
 //! command layer. The folded-header metadata (below) is laid out as the FAM
 //! version will pack it, so that follow-up is a representation change only.
 
-use crate::encoding::{Classified, classify};
+use crate::encoding::{Classified, classify, without_number};
 pub use crate::fields::HashVal;
 use crate::members::array_bytes;
 pub use crate::set::SetVal;
@@ -37,9 +37,9 @@ use bytes::Bytes;
 use ironcache_config::DEFAULT_LIST_MAX_LISTPACK_SIZE_BYTES;
 use ironcache_storage::{
     DataType, Encoding, EncodingThresholds, HashValue, ListValue, MAX_FREQ, NewValueOwned,
-    SetValue, UnixMillis, ZSetValue, allocated_size,
+    SetValue, StringValue, UnixMillis, ZSetValue, allocated_size,
 };
-use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::collections::VecDeque;
 use std::ptr::NonNull;
 
@@ -610,6 +610,10 @@ impl KvObj {
         match value {
             NewValueOwned::Int(n) => KvObj::from_int(key, n, expire_at),
             NewValueOwned::Bytes(b) => KvObj::from_bytes(key, &b, expire_at),
+            NewValueOwned::Raw(b) => KvObj::from_classified(key, Classified::Raw, &b, expire_at),
+            NewValueOwned::Text(b) => {
+                KvObj::from_classified(key, without_number(&b), &b, expire_at)
+            }
             // The PR-5 create-on-missing LIST path: build the list value from the
             // head-to-tail elements. Subsequent edits go through the in-place
             // RmwAction::Mutated path, not this rebuild.
@@ -710,11 +714,10 @@ impl KvObj {
         }
     }
 
-    /// Recompute and store `header.encoding` from the CURRENT value representation
-    /// (PR-5: called by the store after an in-place collection edit, so a list that
-    /// crossed the listpack->quicklist threshold, or a hash that crossed listpack->
-    /// hashtable, reports the new name). A no-op for a string value whose encoding is
-    /// already in lockstep with its repr.
+    /// Recompute and store `header.encoding` from the CURRENT value representation, after an
+    /// edit of this object (so that a list that crossed the listpack->quicklist threshold, or a
+    /// hash that crossed listpack->hashtable, reports the new name). A no-op for a string value
+    /// whose encoding is already in lockstep with its repr.
     pub fn recompute_encoding(&mut self) {
         self.header.encoding = self.value.encoding();
     }
@@ -905,6 +908,8 @@ mod blob {
     pub const HEADER_LEN: usize = 3;
     /// The byte offset of [`Entry::timer`](super::Entry::timer) within the blob.
     pub const TIMER_OFFSET: usize = 0;
+    /// The byte offset of the encoding within the blob.
+    pub const ENCODING_OFFSET: usize = 1;
     /// The TTL deadline (u64 little-endian milliseconds), present iff the
     /// [`FLAG_HAS_TTL`] bit is set in the flags byte.
     pub const TTL_LEN: usize = 8;
@@ -1125,31 +1130,37 @@ const _: () = assert!(
 );
 
 impl Entry {
-    /// Allocate a Str thin blob: a `u32` total-length prefix followed by the Round-3
-    /// blob bytes, with alignment [`STR_ALIGN`] (so the pointer is even and tag-free).
-    /// Returns an even (low-bit-0) `NonNull<u8>` to the start of the allocation.
+    /// The `Layout` of a Str allocation of `total` bytes, the length prefix included.
+    fn str_layout(total: usize) -> Layout {
+        Layout::from_size_align(total, STR_ALIGN)
+            .expect("Str blob layout: align 8 is valid and size is bounded")
+    }
+
+    /// The length prefix of a Str allocation of `total` bytes.
     ///
-    /// The blob bytes are produced by [`Self::build_str_blob_bytes`] (the SAFE layout
-    /// builder); this function only does the manual allocation + copy + length prefix.
-    fn alloc_str_blob(blob_bytes: &[u8]) -> NonNull<u8> {
-        let total = STR_BLOB_OFFSET + blob_bytes.len();
-        // The u32 length prefix MUST equal the real allocation size, because `Drop`
-        // recovers the dealloc `Layout` from it: if the prefix were SATURATED (clamped to
-        // u32::MAX) while the allocation is `total > u32::MAX` bytes, `dealloc` would run
-        // with a size-mismatched Layout = undefined behavior. So this is a HARD invariant,
-        // not a saturating cast. It is unreachable in practice: a single value is bounded
-        // by proto-max-bulk-len (512 MB) and the only unbounded-growth command (APPEND)
-        // rejects a result past that ceiling (see `cmd_append`), so `total` never
-        // approaches 4 GiB. The `expect` is the soundness backstop for the manual-alloc
-        // boundary: a panic on a >4 GiB blob is strictly better than heap corruption.
-        let total_u32 = u32::try_from(total).expect(
-            "Str blob total length must fit u32 (4 GiB); values are bounded by \
-             proto-max-bulk-len (512 MB) and APPEND rejects larger, so this is unreachable",
-        );
-        // A Layout with size == total (>= STR_BLOB_OFFSET == 4, never zero) and align 8.
-        // align 8 is a valid power-of-two; size is rounded-up implicitly by alloc.
-        let layout = Layout::from_size_align(total, STR_ALIGN)
-            .expect("Str blob layout: align 8 is valid and size is bounded");
+    /// It MUST equal the real allocation size, because `Drop` recovers the dealloc `Layout` from it: if it were
+    /// SATURATED (clamped to `u32::MAX`) while the allocation is larger, `dealloc` would run with a
+    /// size-mismatched Layout = undefined behavior. So this is a HARD invariant, not a saturating cast. It is
+    /// unreachable in practice: a single value is bounded by proto-max-bulk-len (512 MB, at most 1 GB), and the
+    /// commands that make one longer reject a result past that ceiling, so `total` never approaches 4 GiB. A
+    /// panic on a >4 GiB blob is strictly better than heap corruption.
+    fn str_prefix(total: usize) -> [u8; 4] {
+        u32::try_from(total)
+            .expect("a string must be shorter than 4 GiB; proto-max-bulk-len sees to it")
+            .to_le_bytes()
+    }
+
+    /// Allocate a Str thin blob: a `u32` total-length prefix followed by `parts`, one after the other, with
+    /// alignment [`STR_ALIGN`] (so the pointer is even and tag-free). Returns an even (low-bit-0)
+    /// `NonNull<u8>` to the start of the allocation.
+    ///
+    /// The parts go straight to where they stay, so a large value is copied only once.
+    fn alloc_str_blob(parts: &[&[u8]]) -> NonNull<u8> {
+        let total = parts.iter().fold(STR_BLOB_OFFSET, |total, part| {
+            total.saturating_add(part.len())
+        });
+        let prefix = Entry::str_prefix(total);
+        let layout = Entry::str_layout(total);
         // SAFETY: `layout` has a non-zero size (total >= STR_BLOB_OFFSET == 4 > 0) and a
         // valid power-of-two alignment (8), the two requirements of `alloc`. The returned
         // pointer is either null (handled below via `handle_alloc_error`) or points to
@@ -1161,18 +1172,20 @@ impl Entry {
             handle_alloc_error(layout);
         };
         // SAFETY: `ptr` points to `total` writable bytes we just allocated and uniquely
-        // own. The two writes stay within `[0, total)`: the 4-byte length prefix occupies
-        // `[0, 4)`, and the `blob_bytes` copy occupies `[4, 4 + blob_bytes.len()) ==
-        // [STR_BLOB_OFFSET, total)`. `write_unaligned` is used for the prefix because the
-        // `u32` is written through a `*mut u8` (byte pointer); align 8 actually makes it
-        // aligned, but `write_unaligned` is correct regardless and avoids any aliasing
-        // assumption. Source and destination of the copy do not overlap (a fresh alloc).
+        // own. All writes stay within `[0, total)`: the 4-byte length prefix occupies
+        // `[0, 4)`, and the parts fill `[STR_BLOB_OFFSET, total)` without a gap, because
+        // `total` is STR_BLOB_OFFSET plus the lengths of these same slices (it did not
+        // saturate, or `str_prefix` would have panicked). `write_unaligned` is used for the
+        // prefix because the `u32` is written through a `*mut u8` (byte pointer); align 8
+        // actually makes it aligned, but `write_unaligned` is correct regardless. Sources
+        // and destination do not overlap (a fresh alloc).
         unsafe {
-            let len_bytes = total_u32.to_le_bytes();
-            ptr.as_ptr().cast::<[u8; 4]>().write_unaligned(len_bytes);
-            ptr.as_ptr()
-                .add(STR_BLOB_OFFSET)
-                .copy_from_nonoverlapping(blob_bytes.as_ptr(), blob_bytes.len());
+            ptr.as_ptr().cast::<[u8; 4]>().write_unaligned(prefix);
+            let mut end = ptr.as_ptr().add(STR_BLOB_OFFSET);
+            for part in parts {
+                end.copy_from_nonoverlapping(part.as_ptr(), part.len());
+                end = end.add(part.len());
+            }
         }
         // The alloc returned an 8-aligned pointer, so the low bit is 0 (the Str tag).
         debug_assert_eq!(
@@ -1183,13 +1196,51 @@ impl Entry {
         ptr
     }
 
-    /// Construct a Str [`Entry`] from already-built Round-3 blob bytes (the single place
-    /// a Str pointer is tagged). The pointer is even out of [`Self::alloc_str_blob`], so
-    /// the Str tag (low bit 0) needs no bit-set.
-    fn str_from_blob_bytes(blob_bytes: &[u8]) -> Self {
-        let ptr = Entry::alloc_str_blob(blob_bytes);
-        // Low bit already 0 == Str; store the provenance-carrying pointer verbatim.
-        Entry(ptr)
+    /// Construct a Str [`Entry`] from the parts of its Round-3 blob (the single place a Str
+    /// pointer is tagged). The pointer is even out of [`Self::alloc_str_blob`], so the Str
+    /// tag (low bit 0) needs no bit-set.
+    fn str_from_parts(parts: &[&[u8]]) -> Self {
+        Entry(Entry::alloc_str_blob(parts))
+    }
+
+    /// Make a string longer: `more` comes after what it holds. The block stays where it is if the allocator
+    /// has room behind it, and is moved otherwise.
+    ///
+    /// The allocator rounds the size of a block up, by a tenth on average ([`allocated_size`]). So a string that
+    /// grows in many small steps is moved only now and then.
+    fn lengthen(&mut self, more: &More<'_>) {
+        assert!(!self.is_coll(), "only a string can become longer");
+        let was = self.str_total();
+        let added = match more {
+            More::Bytes(bytes) => bytes.len(),
+            More::Zeros(count) => *count,
+        };
+        let total = was.saturating_add(added);
+        let prefix = Entry::str_prefix(total);
+        let layout = Entry::str_layout(total);
+        // SAFETY: this is a Str entry, so `self.0` was returned by `alloc` or `realloc` with the layout of
+        // `was` bytes, which is what its length prefix says, and is still live and owned by this Entry.
+        // `total` is not zero, and `str_layout` has checked that it is a valid size for this alignment.
+        // `&mut self` guarantees that nobody has a view of the block, which may move.
+        let raw = unsafe { realloc(self.0.as_ptr(), Entry::str_layout(was), total) };
+        let Some(ptr) = NonNull::new(raw) else {
+            // The old block is as it was, but this does not come back.
+            handle_alloc_error(layout);
+        };
+        self.0 = ptr;
+        // SAFETY: `ptr` points to `total` bytes that we uniquely own, of which the first `was` are as before
+        // and the others are uninitialized. The writes stay within them: the prefix is in `[0, 4)`, and the
+        // new bytes fill `[was, total)`, because `total` is `was + added` (it did not saturate, or `str_prefix`
+        // would have panicked). `more` is borrowed from somebody else, so it does not overlap with the block.
+        unsafe {
+            ptr.as_ptr().cast::<[u8; 4]>().write_unaligned(prefix);
+            let end = ptr.as_ptr().add(was);
+            match more {
+                More::Bytes(bytes) => end.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()),
+                More::Zeros(count) => end.write_bytes(0, *count),
+            }
+        }
+        self.make_raw();
     }
 
     /// Construct a Coll [`Entry`] from a `Box<CollEntry>` (the single place a Coll
@@ -1219,6 +1270,19 @@ impl Entry {
         (self.0.as_ptr().addr() & TAG_COLL) == TAG_COLL
     }
 
+    /// The size of a Str allocation, the length prefix included. The caller MUST have checked that this is
+    /// one ([`Self::is_coll`]).
+    #[inline]
+    fn str_total(&self) -> usize {
+        debug_assert!(!self.is_coll(), "a collection has no length prefix");
+        // SAFETY: this is a Str entry (low bit 0), so `self.0` points to the start of a
+        // Str allocation we own: a `u32` LE total-length prefix at offset 0 followed by
+        // the blob bytes. The prefix was written when the block was allocated or made longer
+        // and is always initialized. We read it unaligned-safe through a byte pointer.
+        let prefix = unsafe { self.0.as_ptr().cast::<[u8; 4]>().read_unaligned() };
+        u32::from_le_bytes(prefix) as usize
+    }
+
     /// The Str blob (the Round-3 bytes WITHOUT the length prefix) as a shared slice, or
     /// `None` if this is a Coll entry. The returned slice borrows `self`.
     ///
@@ -1230,40 +1294,24 @@ impl Entry {
             return None;
         }
         let ptr = self.0.as_ptr();
-        // SAFETY: this is a Str entry (low bit 0), so `self.0` points to the start of a
-        // Str allocation we own: a `u32` LE total-length prefix at offset 0 followed by
-        // the blob bytes. The prefix was written in `alloc_str_blob` and is always
-        // initialized. We read it (unaligned-safe through a byte pointer) to recover the
-        // allocation length, then form a slice over the blob region `[STR_BLOB_OFFSET,
-        // total)`, which lies entirely within the allocation (`total` is the full size).
-        // The borrow is tied to `&self`, so the allocation outlives the slice and is not
-        // mutated through another path while the slice lives.
-        let total = unsafe {
-            let len_bytes = ptr.cast::<[u8; 4]>().read_unaligned();
-            u32::from_le_bytes(len_bytes) as usize
-        };
-        let blob_len = total - STR_BLOB_OFFSET;
+        let blob_len = self.str_total() - STR_BLOB_OFFSET;
         // SAFETY: `ptr.add(STR_BLOB_OFFSET)` is in-bounds (STR_BLOB_OFFSET == 4 <= total),
         // `blob_len == total - STR_BLOB_OFFSET` bytes from there stay within the
-        // allocation, the bytes were initialized by `alloc_str_blob`'s copy, and the
-        // resulting `&[u8]` borrows `self` (so the allocation stays alive and un-aliased).
+        // allocation (`total` is the full size), all of them have been initialized
+        // (`alloc_str_blob`, `lengthen`), and the resulting `&[u8]` borrows `self` (so the
+        // allocation stays alive and is not mutated through another path meanwhile).
         let slice = unsafe { std::slice::from_raw_parts(ptr.add(STR_BLOB_OFFSET), blob_len) };
         Some(slice)
     }
 
-    /// The Str blob as a MUTABLE slice (for the in-place TTL patch), or `None` for a Coll
+    /// The Str blob as a MUTABLE slice (for changes in place), or `None` for a Coll
     /// entry. Borrows `self` mutably so no shared `str_blob()` borrow can co-exist.
     fn str_blob_mut(&mut self) -> Option<&mut [u8]> {
         if self.is_coll() {
             return None;
         }
         let ptr = self.0.as_ptr();
-        // SAFETY: Str entry; same length-prefix recovery as `str_blob`. See its SAFETY.
-        let total = unsafe {
-            let len_bytes = ptr.cast::<[u8; 4]>().read_unaligned();
-            u32::from_le_bytes(len_bytes) as usize
-        };
-        let blob_len = total - STR_BLOB_OFFSET;
+        let blob_len = self.str_total() - STR_BLOB_OFFSET;
         // SAFETY: same in-bounds + initialized reasoning as `str_blob`, but `&mut self`
         // guarantees this is the UNIQUE borrow of the allocation for the slice's lifetime,
         // so a `&mut [u8]` is sound (no aliasing). The slice covers `[STR_BLOB_OFFSET,
@@ -1317,51 +1365,34 @@ impl Entry {
         Some(unsafe { &mut *ce })
     }
 
-    /// Assemble the Round-3 Str blob BYTES (header, optional TTL, key-len, key, value).
-    /// SAFE: pure `Vec<u8>` construction, identical layout to the prior `build_str_blob`.
-    /// The thin-pointer allocation (length prefix + this) happens in
-    /// [`Self::alloc_str_blob`]; this is just the byte layout.
-    fn build_str_blob_bytes(
-        encoding: Encoding,
-        expire_at: Option<UnixMillis>,
-        key: &[u8],
-        value_bytes: &[u8],
-    ) -> Vec<u8> {
-        let has_ttl = expire_at.is_some();
-        let ttl_len = if has_ttl { blob::TTL_LEN } else { 0 };
-        let total = blob::HEADER_LEN + ttl_len + blob::KEYLEN_LEN + key.len() + value_bytes.len();
-        let mut buf = Vec::with_capacity(total);
-        // Header: timer, encoding, flags. A new entry has no timer yet.
-        buf.push(0);
-        buf.push(encoding_to_u8(encoding));
-        buf.push(if has_ttl { blob::FLAG_HAS_TTL } else { 0 });
-        // Optional TTL deadline (u64 LE).
-        if let Some(UnixMillis(deadline)) = expire_at {
-            buf.extend_from_slice(&deadline.to_le_bytes());
-        }
-        // Key length (u32 LE) + key bytes. A key longer than u32::MAX is not
-        // representable; Redis keys are bounded far below this, and the command
-        // layer rejects oversize keys, so the cast is safe in practice. Saturate
-        // defensively rather than wrap.
-        let key_len = u32::try_from(key.len()).unwrap_or(u32::MAX);
-        buf.extend_from_slice(&key_len.to_le_bytes());
-        buf.extend_from_slice(key);
-        // Value bytes (the rest of the blob).
-        buf.extend_from_slice(value_bytes);
-        buf
-    }
-
     /// Assemble a Str [`Entry`] from its parts (the single write site for the Str blob
-    /// layout). `value_bytes` are the bytes stored after the key: for int the canonical
-    /// decimal digits, for embstr/raw the string bytes.
+    /// layout: header, optional TTL, key-len, key, value). `value_bytes` are the bytes
+    /// stored after the key: for int the canonical decimal digits, for embstr/raw the
+    /// string bytes.
     fn build_str_blob(
         encoding: Encoding,
         expire_at: Option<UnixMillis>,
         key: &[u8],
         value_bytes: &[u8],
     ) -> Self {
-        let bytes = Entry::build_str_blob_bytes(encoding, expire_at, key, value_bytes);
-        Entry::str_from_blob_bytes(&bytes)
+        let deadline = expire_at.map(|UnixMillis(deadline)| deadline.to_le_bytes());
+        let flags = if deadline.is_some() {
+            blob::FLAG_HAS_TTL
+        } else {
+            0
+        };
+        // A key longer than u32::MAX is not representable; Redis keys are bounded far
+        // below this, and the command layer rejects oversize keys. Saturate defensively
+        // rather than wrap.
+        let key_len = u32::try_from(key.len()).unwrap_or(u32::MAX);
+        Entry::str_from_parts(&[
+            // A new entry has no timer yet.
+            &[0, encoding_to_u8(encoding), flags],
+            deadline.as_ref().map_or(&[], |deadline| &deadline[..]),
+            &key_len.to_le_bytes(),
+            key,
+            value_bytes,
+        ])
     }
 
     /// Build a STRING entry from a key and an already-[`classify`]d value.
@@ -1422,6 +1453,12 @@ impl Entry {
         match value {
             NewValueOwned::Int(n) => Entry::str_from_int(key, n, expire_at),
             NewValueOwned::Bytes(b) => Entry::str_from_bytes(key, &b, expire_at),
+            NewValueOwned::Raw(b) => {
+                Entry::str_from_classified(key, Classified::Raw, &b, expire_at)
+            }
+            NewValueOwned::Text(b) => {
+                Entry::str_from_classified(key, without_number(&b), &b, expire_at)
+            }
             NewValueOwned::List(elems) => {
                 let mut list = ListVal::new();
                 for e in &elems {
@@ -1582,6 +1619,25 @@ impl Entry {
         }
     }
 
+    /// Call this string `raw` from now on, however short it is and whatever it holds. As in Redis, that is
+    /// what comes of a string that a command changes where it is.
+    fn make_raw(&mut self) {
+        let blob = self.str_blob_mut();
+        if let Some(encoding) = blob.and_then(|blob| blob.get_mut(blob::ENCODING_OFFSET)) {
+            *encoding = encoding_to_u8(Encoding::Raw);
+        }
+    }
+
+    /// The same as [`Self::str_value_bytes`], to be overwritten.
+    fn str_value_bytes_mut(&mut self) -> &mut [u8] {
+        self.make_raw();
+        let Some(blob) = self.str_blob_mut() else {
+            return &mut [];
+        };
+        let val_off = Entry::str_key_offset(blob) + Entry::str_key_len(blob);
+        blob.get_mut(val_off..).unwrap_or_default()
+    }
+
     /// The logical data type (for TYPE / WRONGTYPE / the SCAN type filter).
     #[must_use]
     pub fn data_type(&self) -> DataType {
@@ -1594,7 +1650,7 @@ impl Entry {
     #[must_use]
     pub fn encoding(&self) -> Encoding {
         if let Some(blob) = self.str_blob() {
-            encoding_from_u8(blob.get(1).copied().unwrap_or(1))
+            encoding_from_u8(blob.get(blob::ENCODING_OFFSET).copied().unwrap_or(1))
         } else {
             self.coll_ref()
                 .map_or(Encoding::EmbStr, |c| c.value.encoding())
@@ -1650,14 +1706,11 @@ impl Entry {
             // Add or remove the TTL field: the blob length changes, so rebuild (the old
             // allocation is freed when the old `self` is dropped by the assignment).
             _ => {
-                let encoding = self.encoding();
-                // Carry the usage counter across the rebuild: it is the same key and value.
-                let freq = self.freq();
-                // Re-extract key + value from the OLD blob before rebuilding.
-                let key = self.key().to_vec();
-                let value = self.str_value_bytes().to_vec();
-                *self = Entry::build_str_blob(encoding, expire_at, &key, &value);
-                self.set_freq(freq);
+                let (encoding, value) = (self.encoding(), self.str_value_bytes());
+                let new = Entry::build_str_blob(encoding, expire_at, self.key(), value);
+                // It is the same key and value, so the usage counter stays, too.
+                new.set_freq(self.freq());
+                *self = new;
             }
         }
     }
@@ -1805,18 +1858,6 @@ impl Entry {
         self.collection_len() == Some(0)
     }
 
-    /// Recompute and store the encoding for a COLLECTION entry from its current repr
-    /// (after an in-place edit a list may cross listpack->quicklist, etc.). A no-op
-    /// for a Str entry (its encoding is fixed at write time and patched by
-    /// `set_value_bytes`). Mirrors the old `KvObj::recompute_encoding`.
-    pub fn recompute_encoding(&mut self) {
-        // The Coll encoding is a PURE FUNCTION of the live value (read via
-        // `c.value.encoding()`), so there is nothing cached to update: `encoding()`
-        // already reflects the post-edit repr; a Str entry's encoding is fixed at write
-        // time. An explicit no-op, kept so the store's call site reads the same as the
-        // old KvObj path.
-    }
-
     /// A mutable borrow of the stored collection value as a `&mut ListVal`, or `None`
     /// if this entry is not a list.
     pub fn as_list_mut(&mut self) -> Option<&mut ListVal> {
@@ -1883,6 +1924,37 @@ impl Entry {
     }
 }
 
+/// What a string gets at its end.
+enum More<'a> {
+    Bytes(&'a [u8]),
+    /// So many bytes that are 0.
+    Zeros(usize),
+}
+
+/// An entry that is a string, for a command that changes it in place (`rmw_mut` of the store).
+pub(crate) struct StoredString<'a>(pub(crate) &'a mut Entry);
+
+impl StringValue for StoredString<'_> {
+    fn bytes(&self) -> &[u8] {
+        self.0.str_value_bytes()
+    }
+
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self.0.str_value_bytes_mut()
+    }
+
+    fn append(&mut self, more: &[u8]) {
+        self.0.lengthen(&More::Bytes(more));
+    }
+
+    fn grow(&mut self, len: usize) {
+        let more = len.saturating_sub(self.bytes().len());
+        if more > 0 {
+            self.0.lengthen(&More::Zeros(more));
+        }
+    }
+}
+
 impl Drop for Entry {
     /// Free the owned allocation: a Coll reconstructs and drops the `Box<CollEntry>`; a
     /// Str recovers the `Layout` from the total-length prefix and `dealloc`s. Exactly one
@@ -1903,26 +1975,15 @@ impl Drop for Entry {
             }
         } else {
             // Str: read the total-length prefix to rebuild the exact allocation Layout,
-            // then dealloc the whole block.
-            let ptr = self.0.as_ptr();
-            // SAFETY: Str entry (low bit 0); `self.0` points at the start of a Str
-            // allocation whose first 4 bytes are the LE `u32` total length written by
-            // `alloc_str_blob`. Reading them (unaligned-safe) recovers the original
-            // allocation size.
-            let total = unsafe {
-                let len_bytes = ptr.cast::<[u8; 4]>().read_unaligned();
-                u32::from_le_bytes(len_bytes) as usize
-            };
-            // The Layout MUST match the one `alloc_str_blob` used: size == total, align
-            // == STR_ALIGN. `expect` cannot fire (the same args succeeded at alloc time).
-            let layout = Layout::from_size_align(total, STR_ALIGN)
-                .expect("Str blob layout matches the allocation-time layout");
-            // SAFETY: `ptr` was returned by `alloc(layout)` in `alloc_str_blob` with this
-            // exact `layout` (same size recovered from the prefix, same STR_ALIGN), and is
-            // still live and owned by this Entry. `dealloc` runs once per value (Drop
-            // contract), so the block is freed exactly once.
+            // then dealloc the whole block. The Layout MUST match the one that the block has:
+            // size == total, align == STR_ALIGN.
+            let layout = Entry::str_layout(self.str_total());
+            // SAFETY: `self.0` was returned by `alloc` (`alloc_str_blob`) or `realloc`
+            // (`lengthen`) for this exact `layout` (the same size as in the prefix, the same
+            // STR_ALIGN), and is still live and owned by this Entry. `dealloc` runs once per
+            // value (Drop contract), so the block is freed exactly once.
             unsafe {
-                dealloc(ptr, layout);
+                dealloc(self.0.as_ptr(), layout);
             }
         }
     }
@@ -1942,8 +2003,7 @@ impl Clone for Entry {
         } else {
             // Copy the blob bytes into a fresh thin allocation (the length prefix is
             // re-derived from the byte length, so the clone is layout-identical).
-            let blob = self.str_blob().unwrap_or(&[]);
-            Entry::str_from_blob_bytes(blob)
+            Entry::str_from_parts(&[self.str_blob().unwrap_or(&[])])
         }
     }
 }
