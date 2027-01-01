@@ -390,7 +390,7 @@ mod tests {
     use ironcache_storage::{
         EncodingThresholds, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep,
     };
-    use ironcache_store::{ChangedKey, KvObj, Wanted};
+    use ironcache_store::{ChangedKey, Elements, KvObj, Wanted};
     use std::mem::{replace, take};
 
     const NOW: UnixMillis = UnixMillis(0);
@@ -547,8 +547,8 @@ mod tests {
         /// How often a shard has gone on with what it had, and how often it began from scratch although it had something.
         kept: usize,
         begun: usize,
-        /// How often it has got only a few fields of a hash.
-        parts: usize,
+        /// How often it has got only a few elements of a hash, and of a list.
+        parts: [usize; 2],
     }
 
     impl Cluster {
@@ -581,7 +581,7 @@ mod tests {
                 may_restart: false,
                 kept: 0,
                 begun: 0,
-                parts: 0,
+                parts: [0; 2],
             }
         }
 
@@ -596,8 +596,10 @@ mod tests {
 
         /// A client of this node does something.
         fn write(&mut self, node: usize) {
-            if self.below(3) == 0 {
-                return self.write_field(node);
+            match self.below(12) {
+                0..4 => return self.write_field(node),
+                4..6 => return self.write_to_list(node),
+                _ => {}
             }
             let key = self.below(30).to_string();
             let key = key.as_bytes();
@@ -664,6 +666,35 @@ mod tests {
             });
         }
 
+        /// A client of this node does something to a large list.
+        fn write_to_list(&mut self, node: usize) {
+            let key = format!("list:{}", self.below(4)).into_bytes();
+            let (what, count) = (self.below(8), self.below(4) as i64);
+            let element = format!("{:060}", self.number()).into_bytes();
+            let store = &mut self.nodes[node].shard_of(&key).store;
+            let limits = &EncodingThresholds::defaults();
+            store.rmw_mut(0, &key, NOW, |entry| {
+                let action = if let RmwEntry::OccupiedMut(mut entry) = entry {
+                    entry.as_list_mut().map_or(RmwAction::Delete, |list| {
+                        match what {
+                            0..3 => list.push_front(&element, limits),
+                            3..6 => list.push_back(&element, limits),
+                            6 => drop(list.set(count, &element, limits)),
+                            _ => list.trim(count, -2, limits),
+                        }
+                        RmwAction::Mutated
+                    })
+                } else {
+                    RmwAction::Insert(NewValueOwned::list(vec![element; 20]))
+                };
+                RmwStep {
+                    action,
+                    expire: ExpireWrite::Unchanged,
+                    reply: (),
+                }
+            });
+        }
+
         fn replicas(&self) -> Vec<usize> {
             let is_one = |node: &usize| *node != self.primary && !self.away.contains(node);
             (0..self.nodes.len()).filter(is_one).collect()
@@ -712,7 +743,9 @@ mod tests {
                 shard.marks.set(k, None);
             }
             for change in changes.into_iter().take(part) {
-                self.parts += usize::from(matches!(change, Change::Part(..)));
+                if let Change::Part(_, part) = &change {
+                    self.parts[usize::from(part.key().starts_with(b"list"))] += 1;
+                }
                 let (store, its) = (&mut shard.store, |key: &[u8]| place.has(key));
                 let history = &mut shard.history;
                 assert!(history.apply(store, change, NOW, its, place.is_alone()));
@@ -1028,8 +1061,11 @@ mod tests {
                 }
                 for ChangedKey { db, key, elements } in news.changed.with_elements() {
                     match (from.store.peek(db, key), elements) {
-                        (Some(entry), Some(elements)) => {
-                            wire::part(out, db, entry, elements.names(), now).unwrap();
+                        (Some(entry), Some(Elements::Named(of))) => {
+                            wire::part(out, db, entry, of.names(), now).unwrap();
+                        }
+                        (Some(entry), Some(Elements::List(kept))) => {
+                            wire::part_of_list(out, db, entry, kept).unwrap();
                         }
                         (Some(entry), None) => wire::put(out, db, entry).unwrap(),
                         (None, _) => wire::gone(out, db, key),
@@ -1283,7 +1319,7 @@ mod tests {
     #[test]
     fn whoever_goes_on_with_another_primary_has_the_same_as_that_one() {
         for may_restart in [false, true] {
-            let (mut kept, mut begun, mut parts) = (0, 0, 0);
+            let (mut kept, mut begun, mut parts) = (0, 0, [0; 2]);
             for seed in 0..300 {
                 let mut cluster = Cluster::new(seed, true);
                 cluster.may_restart = may_restart;
@@ -1292,9 +1328,9 @@ mod tests {
                 }
                 kept += cluster.kept;
                 begun += cluster.begun;
-                parts += cluster.parts;
+                parts = [0, 1].map(|kind| parts[kind] + cluster.parts[kind]);
             }
-            assert!(parts > 3_000, "{parts}");
+            assert!(parts.iter().all(|&parts| parts > 1_500), "{parts:?}");
             // The next failover often comes before all have got everything from the primary. And a node that had no time to save
             // is too far behind when it is back.
             let many = if may_restart { begun / 2 } else { begun };

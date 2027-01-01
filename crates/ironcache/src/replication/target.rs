@@ -850,8 +850,8 @@ impl Copying<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::made_up::{
-        RUN, Source, complete, complete_after, complete_without, emptied, gone, hash, held, part,
-        ping, put, put_until, session, with_a_primary, write,
+        RUN, Source, complete, complete_after, complete_without, emptied, gone, hash, held, list,
+        part, part_of_list, ping, put, put_until, session, with_a_primary, write,
     };
     use super::super::{has_loaded, is_current, is_incomplete, may_read};
     use super::*;
@@ -861,7 +861,8 @@ mod tests {
     use ironcache_protocol::ErrorReply;
     use ironcache_raft::NodeId;
     use ironcache_repl::status::{NodeCopy, Point};
-    use ironcache_storage::{ActiveExpiry as _, HashValue as _};
+    use ironcache_storage::{ActiveExpiry as _, HashValue as _, ListValue as _};
+    use ironcache_store::Kept;
     use ironcache_store::kvobj::CollVal;
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -1158,6 +1159,19 @@ mod tests {
         fields
     }
 
+    /// All elements of the list at `key`.
+    fn elements(shard: &Shard, key: &str) -> Vec<String> {
+        let store = shard.store();
+        let store = store.borrow();
+        let list = store.peek(0, key.as_bytes()).unwrap().as_coll_val();
+        let Some(CollVal::List(list)) = list else {
+            panic!("{list:?}");
+        };
+        let all = list.elements(0..list.len());
+        all.map(|element| element.escape_ascii().to_string())
+            .collect()
+    }
+
     /// One of the two may have left out a key because its time was up, although the other one still has it.
     #[test]
     fn a_collection_that_is_not_the_same_comes_again_as_a_whole() {
@@ -1195,6 +1209,31 @@ mod tests {
                 assert_eq!(fields(&shard, key), ["f=3", "h=1", "i=1"]);
                 assert!(may_read(&shard.ctx, 15495));
             }
+
+            // A list that is longer there.
+            let kept = |count| Kept {
+                count,
+                gone: [1, 0],
+                new: [0, 1],
+            };
+            let before = [list("a", &["x", "1", "2"]), complete(30)];
+            source.send(&before).await;
+            source.arrives(30).await;
+            let now = ["1", "2", "new"];
+            let unit = [part_of_list("a", &now, kept(2)), complete(31)];
+            source.send(&unit).await;
+            source.arrives(31).await;
+            assert_eq!(elements(&shard, "a"), now);
+            let now = ["1", "2", "3", "new"];
+            let unit = [part_of_list("a", &now, kept(3)), complete(32)];
+            source.send(&unit).await;
+            source.until_closed().await;
+            source = primary.accept().await;
+            let names = source.has_had(1, past(RUN, 32), session(32)).await;
+            assert!(names.unwrap().contains(&"0 a".to_owned()));
+            source.send(&[list("a", &now), complete(32)]).await;
+            source.arrives(32).await;
+            assert_eq!(elements(&shard, "a"), now);
         });
     }
 

@@ -16,7 +16,7 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{
     EncodingThresholds, ExpireWrite, NewValue, NewValueOwned, Store as _, UnixMillis,
 };
-use ironcache_store::{Entry, KvObj, ShardStore};
+use ironcache_store::{Entry, Kept, KvObj, ShardStore};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -304,6 +304,25 @@ pub(super) fn part(key: &str, fields: &[(&str, &str)], names: &[&str]) -> Vec<u8
             UnixMillis(0),
         )
     })
+}
+
+/// This list is at a key now.
+pub(super) fn list(key: &str, elements: &[&str]) -> Vec<u8> {
+    about(key, list_of(elements), None, |out, entry| {
+        wire::put(out, 0, entry)
+    })
+}
+
+/// The same, but for somebody who has it as it was before, and some of it is `kept`.
+pub(super) fn part_of_list(key: &str, elements: &[&str], kept: Kept) -> Vec<u8> {
+    about(key, list_of(elements), None, |out, entry| {
+        wire::part_of_list(out, 0, entry, kept)
+    })
+}
+
+fn list_of(elements: &[&str]) -> NewValueOwned {
+    let elements = elements.iter().map(|element| (*element).into());
+    NewValueOwned::list(elements.collect())
 }
 
 fn hash_of(fields: &[(&str, &str)]) -> NewValueOwned {

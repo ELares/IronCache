@@ -4,9 +4,11 @@
 //!
 //! ## The layout
 //!
-//! A part begins like the record of the key ([`crate::kvcodec`]), up to the value. After that comes the number of elements that
-//! the whole collection has, and a time, both as a u64. The fields of a hash whose time was up by then do not count: maybe only
-//! one side has removed them so far. The rest is one element after the other, up to the end:
+//! A part begins like the record of the key ([`crate::kvcodec`]), up to the value.
+//!
+//! **A hash, a set or a sorted set.** After that comes the number of elements that the whole collection has, and a time, both
+//! as a u64. The fields of a hash whose time was up by then do not count: maybe only one side has removed them so far. The rest
+//! is one element after the other, up to the end:
 //!
 //! | element | what it says |
 //! |---|---|
@@ -16,21 +18,25 @@
 //! | `[name]` `[1]` | a member of a set |
 //! | `[name]` `[1]` `[score f64]` | a member of a sorted set |
 //!
+//! **A list.** Here come four numbers, each as a u64: how many elements the list had before, how many have gone from its front
+//! and how many from its back, and how many are new at the front. The rest is one new element after the other, up to the end.
+//! Those at the front come first, and each of them goes in front of the one before. All others go to the back.
+//!
 //! ## A part that does not fit
 //!
 //! If the copy is not what the other side thinks it is, the part can't make it right. Mostly that shows: there is no such
-//! collection, or it does not have that many elements afterwards. Then [`Part::apply`] says so, and somebody has to ask for all
-//! of it. That should only happen if a key has been left out on one side because its time was up, but by the clock of the other
-//! one it was not.
+//! collection, or it does not have that many elements. Then [`Part::apply`] says so, and somebody has to ask for all of it.
+//! That should only happen if a key has been left out on one side because its time was up, but by the clock of the other one it
+//! was not.
 
 use std::io;
 
 use ironcache_storage::{
     AccountingHook, DataType, Encoding, EncodingThresholds, EvictionHook, HashValue as _,
-    SetValue as _, UnixMillis, ZSetValue as _,
+    ListValue as _, SetValue as _, UnixMillis, ZSetValue as _,
 };
-use ironcache_store::kvobj::CollVal;
-use ironcache_store::{Entry, ShardStore};
+use ironcache_store::kvobj::{CollVal, ListVal};
+use ironcache_store::{Entry, Kept, ShardStore};
 
 use crate::kvcodec::{RecordHead, RecordSource, put_bytes, take_score, write_head};
 
@@ -90,6 +96,28 @@ fn write_element(out: &mut Vec<u8>, value: &CollVal, name: &[u8]) -> io::Result<
     Ok(())
 }
 
+/// Add to `out` what is new in the list `entry`, for somebody who has it as it was before, when it had these elements that are
+/// `kept`, and others.
+///
+/// # Errors
+///
+/// If this is no list, or not the one that they are of, or if an element of it is longer than 4 GiB.
+pub(crate) fn write_list(out: &mut Vec<u8>, entry: &Entry, kept: Kept) -> io::Result<()> {
+    let list = match entry.as_coll_val() {
+        Some(CollVal::List(list)) if list.len() == kept.after() => list,
+        _ => return Err(no_parts()),
+    };
+    write_head(out, entry)?;
+    let ([front, back], [new_front, new_back]) = (kept.gone, kept.new);
+    for number in [kept.before(), front, back, new_front] {
+        out.extend_from_slice(&(number as u64).to_le_bytes());
+    }
+    let mut at_front = list.elements(0..new_front).rev();
+    at_front.try_for_each(|element| put_bytes(out, element))?;
+    let mut at_back = list.elements(list.len() - new_back..list.len());
+    at_back.try_for_each(|element| put_bytes(out, element))
+}
+
 /// How many elements it has, without the fields whose time is up.
 fn count(value: &CollVal, now: UnixMillis) -> usize {
     match value {
@@ -99,7 +127,7 @@ fn count(value: &CollVal, now: UnixMillis) -> usize {
 }
 
 fn no_parts() -> io::Error {
-    let why = "only hashes, sets and sorted sets can be passed on in parts";
+    let why = "these are no elements of what is at the key";
     io::Error::new(io::ErrorKind::InvalidInput, why)
 }
 
@@ -108,10 +136,19 @@ fn no_parts() -> io::Error {
 pub struct Part {
     head: RecordHead,
     kind: DataType,
-    /// How many elements the collection has at this time ([`count`]).
-    count: (u64, UnixMillis),
+    about: About,
     /// One after the other. All of them can be read.
     elements: Box<[u8]>,
+}
+
+/// What a part says about the whole collection.
+#[derive(Debug, Clone, Copy)]
+enum About {
+    /// It has so many elements at this time ([`count`]).
+    Has(u64, UnixMillis),
+    /// This list had so many elements. So many of them have gone from its front and its back, and so many of the new ones are
+    /// at its front. Something is left of it.
+    Had(u64, [u64; 2], u64),
 }
 
 /// What an element is now, if it is still there.
@@ -127,15 +164,34 @@ impl Part {
     pub(crate) fn read(mut bytes: &[u8]) -> Option<Self> {
         let head = RecordHead::read(&mut bytes)?;
         let kind = head.data_type()?;
-        let count = (bytes.take_u64()?, UnixMillis(bytes.take_u64()?));
-        let mut rest = bytes;
+        let number = bytes.take_u64()?;
+        let about = if kind == DataType::List {
+            let (front, back) = (bytes.take_u64()?, bytes.take_u64()?);
+            let gone = front.checked_add(back)?;
+            let new = bytes.take_u64()?;
+            (gone < number).then_some(About::Had(number, [front, back], new))?
+        } else {
+            About::Has(number, UnixMillis(bytes.take_u64()?))
+        };
+        let (mut rest, mut elements) = (bytes, 0);
         while !rest.is_empty() {
-            take_element(&mut rest, kind)?;
+            let is_one = match about {
+                About::Had(..) => split_string(&mut rest).is_some(),
+                About::Has(..) => take_element(&mut rest, kind).is_some(),
+            };
+            if !is_one {
+                return None;
+            }
+            elements += 1;
         }
-        Some(Part {
+        let is_whole = match about {
+            About::Had(_, _, at_front) => at_front <= elements,
+            About::Has(..) => true,
+        };
+        is_whole.then(|| Part {
             head,
             kind,
-            count,
+            about,
             elements: bytes.into(),
         })
     }
@@ -146,20 +202,46 @@ impl Part {
         &self.head.key
     }
 
-    /// Do this to the copy of the collection in the database `db` of `store`. `false`: there is none, or it is not the same as the
-    /// other one now.
+    /// Do this to the copy of the collection in the database `db` of `store`. `false`: there is none, or it is not the same as
+    /// the other one now.
     pub fn apply<E: EvictionHook, A: AccountingHook>(
         &self,
         store: &mut ShardStore<E, A>,
         db: u32,
     ) -> bool {
-        store.change_object(db, self.key(), self.head.expire_at, |value| {
-            value.data_type() == self.kind && {
-                self.change(value);
-                let (all, now) = self.count;
-                count(value, now) as u64 == all
+        let deadline = self.head.expire_at;
+        store.change_object(db, self.key(), deadline, |value| {
+            match (self.about, value) {
+                (About::Had(before, gone, at_front), CollVal::List(list)) => {
+                    list.len() as u64 == before && {
+                        self.change_list(list, gone, at_front);
+                        true
+                    }
+                }
+                (About::Has(all, now), value) if value.data_type() == self.kind => {
+                    self.change(value);
+                    count(value, now) as u64 == all
+                }
+                _ => false,
             }
         })
+    }
+
+    /// Take so many elements from both ends of a list, and add the new ones, so many of them at the front.
+    fn change_list(&self, list: &mut ListVal, [front, back]: [u64; 2], at_front: u64) {
+        let limits = &EncodingThresholds::unlimited();
+        // Something is left between them, so these are places in the list.
+        list.trim(front as i64, -1 - back as i64, limits);
+        let (mut rest, mut count) = (&*self.elements, 0);
+        while let Some(element) = split_string(&mut rest) {
+            if count < at_front {
+                list.push_front(element, limits);
+            } else {
+                list.push_back(element, limits);
+            }
+            count += 1;
+        }
+        list.set_quicklist(self.head.encoding() == Encoding::QuickList);
     }
 
     fn change(&self, value: &mut CollVal) {
@@ -408,6 +490,131 @@ mod tests {
         });
     }
 
+    fn list_of(numbers: std::ops::Range<usize>) -> NewValueOwned {
+        NewValueOwned::list(names(numbers).collect())
+    }
+
+    fn list_in(value: &mut CollVal) -> &mut ListVal {
+        match value {
+            CollVal::List(list) => list,
+            other => panic!("{other:?} is no list"),
+        }
+    }
+
+    fn part_of_list(store: &ShardStore, kept: Kept) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        write_list(&mut bytes, store.peek(0, KEY).unwrap(), kept).unwrap();
+        bytes
+    }
+
+    /// Do `change` to a list in one store, which leaves this of it, and pass it on to another one.
+    fn check_list(
+        elements: usize,
+        deadline: Option<UnixMillis>,
+        (gone, new): ([usize; 2], [usize; 2]),
+        change: impl FnOnce(&mut ListVal, &EncodingThresholds),
+    ) {
+        let limits = &EncodingThresholds::defaults();
+        let [mut store, mut copy] = [(); 2].map(|()| store_with(list_of(0..elements)));
+        store.change_object(0, KEY, deadline, |value| {
+            change(list_in(value), limits);
+            true
+        });
+        let count = elements - gone[0] - gone[1];
+        let bytes = part_of_list(&store, Kept { count, gone, new });
+        // If something is missing at the end, those are whole elements that go to the back, or this is no part.
+        let lengths = (0..=bytes.len()).filter(|&len| Part::read(&bytes[..len]).is_some());
+        assert_eq!(lengths.count(), new[1] + 1);
+        let part = Part::read(&bytes).unwrap();
+        assert_eq!(part.key(), KEY);
+        assert!(part.apply(&mut copy, 0));
+        assert_eq!(shown(&store), shown(&copy));
+        assert_eq!(copy.used_memory(), copy.recounted_memory());
+    }
+
+    #[test]
+    fn a_copy_of_a_list_gets_what_is_new_at_its_ends() {
+        for elements in [5, 100, 5000] {
+            check_list(elements, None, ([2, 1], [2, 3]), |list, limits| {
+                list.trim(2, -2, limits);
+                for name in ["a", "b"] {
+                    list.push_front(name.as_bytes(), limits);
+                }
+                for name in ["c", "", "d"] {
+                    list.push_back(name.as_bytes(), limits);
+                }
+            });
+            check_list(elements, None, ([0, 0], [0, 1]), |list, limits| {
+                list.push_back(b"new", limits);
+            });
+            check_list(
+                elements,
+                None,
+                ([elements - 1, 0], [0, 0]),
+                |list, limits| {
+                    list.trim(-1, -1, limits);
+                },
+            );
+            // Only the key has another deadline.
+            let later = Some(UnixMillis(77));
+            check_list(elements, later, ([0, 0], [0, 0]), |_, _| {});
+        }
+    }
+
+    /// Both can be another one than what this server would choose.
+    #[test]
+    fn a_copy_of_a_list_has_the_form_that_it_has_there() {
+        let long = vec![b'x'; 10_000];
+        let form = |list: &ListVal| list.encoding();
+        check_list(5, None, ([0, 0], [0, 1]), |list, _| {
+            list.push_back(&long, &EncodingThresholds::unlimited());
+            assert_eq!(form(list), Encoding::ListPack);
+        });
+        check_list(5, None, ([0, 0], [1, 0]), |list, limits| {
+            list.push_back(&long, limits);
+            assert!(list.pop_back(&EncodingThresholds::unlimited()).is_some());
+            list.set_quicklist(true);
+            list.push_front(b"short", limits);
+            assert_eq!(form(list), Encoding::QuickList);
+        });
+        check_list(5_000, None, ([0, 4_990], [0, 0]), |list, limits| {
+            assert_eq!(form(list), Encoding::QuickList);
+            list.trim(0, 9, limits);
+            assert_eq!(form(list), Encoding::ListPack);
+        });
+    }
+
+    #[test]
+    fn a_part_of_another_list_says_so() {
+        let store = store_with(list_of(0..50));
+        let kept = Kept {
+            count: 47,
+            gone: [3, 2],
+            new: [2, 1],
+        };
+        let part = Part::read(&part_of_list(&store, kept)).unwrap();
+        // It had 52 elements.
+        let others = [list_of(0..51), list_of(0..53), list_of(0..1), set_of(52)];
+        for other in others {
+            let mut copy = store_with(other);
+            let before = shown(&copy);
+            assert!(!part.apply(&mut copy, 0));
+            assert_eq!(before, shown(&copy));
+        }
+        assert!(!part.apply(&mut ShardStore::new(1), 0));
+        let mut copy = store_with(list_of(0..52));
+        assert!(part.apply(&mut copy, 0));
+        // Unlike the elements that have names, nobody may get these twice.
+        assert!(!part.apply(&mut copy, 0));
+        // And nobody can say what has become of a list that is another one now.
+        let entry = store.peek(0, KEY).unwrap();
+        let more = Kept { count: 48, ..kept };
+        assert!(write_list(&mut Vec::new(), entry, more).is_err());
+        let set = store_with(set_of(50));
+        let entry = set.peek(0, KEY).unwrap();
+        assert!(write_list(&mut Vec::new(), entry, kept).is_err());
+    }
+
     #[test]
     fn a_part_that_does_not_fit_says_so() {
         for value in [hash_of(50), set_of(50), zset_of(50)] {
@@ -553,7 +760,36 @@ mod tests {
         assert!(part(set_of(1), b"\0\0\0\0\x01").is_some());
         assert!(part(set_of(1), b"\0\0\0\0\x02").is_none());
 
-        // There are no parts of these.
+        // Something has to be left of a list, and it has as many new elements as it says.
+        let list = |numbers: [u64; 4], new: &str| {
+            let (store, mut bytes) = (store_with(list_of(0..1)), Vec::new());
+            write_head(&mut bytes, store.peek(0, KEY).unwrap()).unwrap();
+            for number in numbers {
+                bytes.extend_from_slice(&number.to_le_bytes());
+            }
+            for element in new.split_whitespace() {
+                put_bytes(&mut bytes, element.as_bytes()).unwrap();
+            }
+            Part::read(&bytes)
+        };
+        for (numbers, new, is_one) in [
+            ([5, 2, 2, 0], "", true),
+            ([5, 3, 2, 0], "", false),
+            ([5, 6, 0, 0], "", false),
+            ([0, 0, 0, 0], "", false),
+            ([5, u64::MAX, 1, 0], "", false),
+            ([5, 0, 0, 2], "a b", true),
+            ([5, 0, 0, 2], "a b c", true),
+            ([5, 0, 0, 2], "a", false),
+            ([5, 0, 0, u64::MAX], "a", false),
+        ] {
+            assert_eq!(list(numbers, new).is_some(), is_one, "{numbers:?} {new}");
+        }
+        // This one could be there, but nobody has such a list.
+        let long = list([u64::MAX, u64::MAX - 1, 0, 0], "").unwrap();
+        assert!(!long.apply(&mut store_with(list_of(0..5)), 0));
+
+        // There are no parts of a string, and the elements of a list have no names.
         for value in [
             NewValueOwned::bytes("a string"),
             NewValueOwned::list(vec![b"one".to_vec()]),
