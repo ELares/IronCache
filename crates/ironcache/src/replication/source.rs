@@ -262,6 +262,16 @@ impl Session {
             && !self.on_its_way.borrow().is_lost
     }
 
+    /// Whether the other shard is one of a replica. Then it gets whatever is here, also if its time is up.
+    ///
+    /// A replica only hides such a key, until it hears that it is gone. What it gets can be from a while ago
+    /// ([`Values::Frozen`]), so a command may have given the key another deadline in time. If the key is a large collection,
+    /// only that is news then, and the replica has to have the rest. Whoever gets some slots always gets whole keys, and has no
+    /// use for one that is over.
+    fn is_of_replica(&self) -> bool {
+        self.hello.wants == Wants::Everything
+    }
+
     /// `news` is on its way now, as far as it can be sent again.
     fn note_names(&self, emptied: Vec<u32>, changed: &Rc<ChangedKeys>) {
         let mut on_its_way = self.on_its_way.borrow_mut();
@@ -1043,6 +1053,7 @@ impl Service {
         is_enough: impl Fn(usize) -> bool,
     ) -> io::Result<bool> {
         let (began, now) = (self.now(), unix_now());
+        let is_replica = self.session.is_of_replica();
         let mut store = self.session.store.borrow_mut();
         let mut largest = 0;
         let is_all = loop {
@@ -1061,12 +1072,14 @@ impl Service {
             };
             let before = piece.len();
             match (entry, elements) {
-                // Also if its time is up: the other shard has it, and hears of it when it is gone here.
+                // Only a replica gets parts.
                 (Some(entry), Some(elements)) if elements.are_of(entry) => match elements {
                     Elements::Named(of) => wire::part(piece, db, entry, of.names(), now)?,
                     Elements::List(kept) => wire::part_of_list(piece, db, entry, kept)?,
                 },
-                (Some(entry), _) if !entry.is_expired(now) => wire::put(piece, db, entry)?,
+                (Some(entry), _) if is_replica || !entry.is_expired(now) => {
+                    wire::put(piece, db, entry)?;
+                }
                 _ => wire::gone(piece, db, key),
             }
             largest = largest.max(piece.len() - before);
@@ -1189,6 +1202,7 @@ impl Service {
         let (tell, end) = oneshot::channel();
         let cpus = self.source.ctx.boot.persist_cpu.clone();
         let wanted = self.session.wanted.clone();
+        let is_replica = self.session.is_of_replica();
         let mut pieces = Pieces {
             piece: Vec::new(),
             line: line.clone(),
@@ -1197,7 +1211,8 @@ impl Service {
             .name(format!("ic-replicate-{}", self.source.index))
             .spawn(move || {
                 crate::affinity::apply_persist_pin(&cpus);
-                let _ = tell.send(do_jobs(&mut to_do, wanted.as_ref(), &mut pieces));
+                let end = do_jobs(&mut to_do, wanted.as_ref(), is_replica, &mut pieces);
+                let _ = tell.send(end);
             })?;
         Ok(Thread { jobs, end })
     }
@@ -1206,6 +1221,7 @@ impl Service {
 fn do_jobs(
     jobs: &mut mpsc::Receiver<Job>,
     wanted: Option<&Wanted>,
+    is_replica: bool,
     out: &mut Pieces,
 ) -> io::Result<()> {
     while let Some(job) = jobs.blocking_recv() {
@@ -1215,7 +1231,7 @@ fn do_jobs(
                 let now = unix_now();
                 let is_sent = |entry: &&Entry| {
                     let is_wanted = wanted.is_none_or(|wanted| wanted.has(entry.key()));
-                    is_wanted && !entry.is_expired(now)
+                    is_wanted && (is_replica || !entry.is_expired(now))
                 };
                 for entry in table.entries().filter(is_sent) {
                     wire::put(out, table.db(), entry)?;
@@ -1285,8 +1301,8 @@ pub(super) mod tests {
     use ironcache_repl::wire::Has;
     use ironcache_server::RaftHandle;
     use ironcache_storage::{
-        ActiveExpiry as _, ExpireWrite, HashValue as _, Keyspace as _, NewValue, SetValue as _,
-        Store as _, UnixMillis,
+        ActiveExpiry as _, ExpireWrite, HashValue as _, Keyspace as _, NewValue, RmwAction,
+        RmwEntry, RmwStep, SetValue as _, Store as _, UnixMillis,
     };
     use ironcache_store::kvobj::CollVal;
     use std::sync::atomic::AtomicUsize;
@@ -2129,6 +2145,61 @@ pub(super) mod tests {
                 }
             };
             assert!(!part.apply(&mut target.store, 0));
+        });
+    }
+
+    /// What is sent of a key can be from a while ago. If its time is up by now, a command may have given it another deadline in
+    /// time. Only that is news for a replica then, so it has to have the rest. (Here, these commands go by another clock, so
+    /// that nobody has to wait.)
+    #[test]
+    fn a_replica_also_gets_what_is_about_to_go() {
+        fn set_deadline(ctx: &ServerContext, now: u64, deadline: u64) {
+            let store = this_shards_store(ctx);
+            store.borrow_mut().rmw(0, b"a", UnixMillis(now), |entry| {
+                assert!(matches!(entry, RmwEntry::Occupied(_)));
+                RmwStep {
+                    action: RmwAction::Keep,
+                    expire: ExpireWrite::Set(UnixMillis(deadline)),
+                    reply: (),
+                }
+            });
+        }
+
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let fields: Vec<String> = (0..200).map(|n| format!("field-{n} 1")).collect();
+            let begin = || {
+                send(&ctx, &format!("HSET a {}", fields.join(" ")));
+                set_deadline(&ctx, 0, 1_000);
+            };
+            begin();
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            assert_eq!(target.unit().await, ["0 a"], "with its table");
+            set_deadline(&ctx, 500, u64::MAX / 2);
+            assert_eq!(target.changes().await, ["0 a in part"]);
+            assert_eq!(target.differences(), [""; 0]);
+
+            send(&ctx, "DEL a");
+            begin();
+            assert_eq!(target.changes().await, ["0 a"], "because it is new");
+            set_deadline(&ctx, 500, u64::MAX / 2);
+            assert_eq!(target.changes().await, ["0 a in part"]);
+            assert_eq!(target.differences(), [""; 0]);
+
+            // Whoever only gets some slots always gets whole keys, so this can wait until there is a new deadline.
+            set_deadline(&ctx, 500, 1_000);
+            let map = ctx.cluster.clone().unwrap();
+            map.give_slots(&[0], REPLICA).unwrap();
+            map.set_committed_epoch(5);
+            map.move_slots(&[(&[15495], None, REPLICA)]).unwrap();
+            let mut target = Target::new(&ctx, 0, 1).wants(&[15495], 5);
+            target.connect().await.unwrap();
+            assert_eq!(target.unit().await, [""; 0]);
+            set_deadline(&ctx, 500, 2_000);
+            assert_eq!(target.changes().await, ["0 a is gone"]);
+            set_deadline(&ctx, 500, u64::MAX / 2);
+            assert_eq!(target.changes().await, ["0 a"]);
+            assert_eq!(target.differences(), [""; 0]);
         });
     }
 

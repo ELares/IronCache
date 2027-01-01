@@ -113,6 +113,9 @@ only that is sent (`crates/ironcache-repl/src/part.rs`).
 - It only works if the replica has the rest of the collection as the primary had it. So all of it
   is sent in the first copy, if the key was set anew, and if the replica only knows that there may be
   a difference (after a failover or a restart, see below).
+- A key whose time is up is sent as well, as long as the primary has it. What is sent can be from a
+  while ago, and if a command has given the key another deadline since then, only that comes next. The
+  replica hides such a key until it hears that it is gone.
 - After a broken connection, the primary does not know how much of the last unit has arrived. For
   names that does not matter, but nobody may take the same three elements from a list twice. So then
   the list is sent as a whole.

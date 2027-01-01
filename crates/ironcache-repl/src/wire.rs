@@ -29,10 +29,11 @@
 //! sends the last such time back with `[4]` (0: there was none on this connection). The change was the last one at some later
 //! time than that.
 //!
-//! **Keys whose time is up.** When the source removes one, it says so, like with any other key. But when it was started again, it
-//! does not know which ones it has left out of what it has loaded. So with every `[4]` it also says up to which deadline
-//! (in milliseconds since 1970) it has no key any more, and the target removes those that it still has. 0: it does not know
-//! that at the moment.
+//! **Keys whose time is up.** A target that wants everything also gets those, and hides them: what is sent can be from a while
+//! ago, and if the key has got another deadline since, maybe only that is sent next. When the source removes one, it says
+//! so, like with any other key. But when it was started again, it does not know which ones it has left out of what it has
+//! loaded. So with every `[4]` it also says up to which deadline (in milliseconds since 1970) it has no key any more, and the
+//! target removes those that it still has. 0: it does not know that at the moment.
 //!
 //! **Slots that move.** A node that copies slots because they are about to move to it also says with every `[1]` how many of
 //! them still are. So the source knows whether the other node has heard of it when some have moved, and serves them. And it
