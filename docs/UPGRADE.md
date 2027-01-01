@@ -29,7 +29,7 @@ peer of `docs/RUNBOOK.md` (symptom-to-action) and `DEPLOY.md` (install / config)
 | One node + `data_dir` + `ironcache.socket` | socket-activation handoff | [Single node](#single-node-rolling-upgrade) -- zero refused connections, warm restart |
 | One node that cannot wait until its data is loaded again, and has memory for it twice | a second process | [Live upgrade](#live-upgrade-sigusr1), with or without a `data_dir` |
 | A raft cluster (`cluster_mode = raft`) with replicas | replica failover | [HA cluster](#ha-cluster-rolling-upgrade) -- ownership moves off the node before you touch it |
-| A raft cluster with replicas or a `cluster_secret`, of a release before 2026.1224 | none: all nodes stop | [All nodes at once](#from-an-older-release-all-nodes-at-once) |
+| A raft cluster with replicas or a `cluster_secret`, of a release up to 2026.0921.1 | none: all nodes stop | [All nodes at once](#from-an-older-release-all-nodes-at-once) |
 | A Kubernetes StatefulSet (the Helm chart) | replica failover with `cluster.replicasPerPrimary`; without it none (each node is away once, one after the other) | [Kubernetes](#kubernetes-helm-rolling-upgrades) -- `helm upgrade` |
 | The same with the image `0.1.0` | none: all pods stop | [From 0.1.0](#from-010) |
 
@@ -64,7 +64,7 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    ```
 
    Give it the options and the environment of the server. It is stricter than 0.1.0 and the
-   rolling builds before 2026.1224, which ignored these things:
+   rolling builds up to 2026.0921.1, which ignored these things:
 
    - A file named with `--config` has to exist. They ran with the defaults if it did not.
    - No setting of the server may stand below the nodes of `cluster_topology`, for example at the end of the
@@ -145,7 +145,7 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    > server answers at that address: each answer of the endpoint says which process it comes from.
 
 5. **The users have the rights you expect.** Every command and subcommand is in the ACL
-   categories that it has in Redis 7.4. 0.1.0 and the rolling builds before 2026.1224 have some
+   categories that it has in Redis 7.4. 0.1.0 and the rolling builds up to 2026.0921.1 have some
    of them in others, so a user whose rules name a category (`ACL LIST` shows them) can have
    other rights on the new version:
 
@@ -184,7 +184,7 @@ or `IRONCACHE_CLUSTER_MODE` / `IRONCACHE_DATA_DIR`). Confirm your posture with
    A version that does not know such a variable only says so in its log.
 
 7. **`maxmemory` is large enough.** It counts what the data really takes now. 0.1.0 and the rolling
-   builds before 2026.1224 only counted the bytes of the keys and values. So a server of theirs that is at
+   builds up to 2026.0921.1 only counted the bytes of the keys and values. So a server of theirs that is at
    its `maxmemory` takes more than that: a tenth more with values of 100 KB, a third more with
    values of 256 bytes, and two to three times as much with values of 16 bytes or with hashes. At the
    first start with this version, everything above the limit is evicted, or writes are refused if the
@@ -343,7 +343,7 @@ and `./ironcache check --config ...`), put it in the place of the old one, and s
 > file wins:
 >
 > - The file gives `default` a password of its own: use that one in `--auth-file`. 0.1.0 and the
->   rolling builds before 2026.1224 ignore it, so when you upgrade from one of them, first run
+>   rolling builds up to 2026.0921.1 ignore it, so when you upgrade from one of them, first run
 >   `CONFIG SET requirepass <the password from the file>` on the running server. Otherwise one of
 >   the two servers refuses the login, and the old binary is put back.
 > - The file switches `default` off: give the command another user with `--user`, and the password
@@ -441,7 +441,7 @@ works is in [design/LIVE_UPGRADE.md](design/LIVE_UPGRADE.md).
 
 **What it needs**
 
-- Both versions are 2026.1224 or later. Restart the server once to get there from an older one.
+- Both versions are later than 2026.0921.1. Restart the server once to get there from an older one.
 - Free memory for the data once more, a quarter on top, and some for the server itself (about 70 MB, more on a large
   machine). The server refuses if its container or systemd unit cannot have that much (`MemoryMax=`), or if the machine
   has less. If others take the memory meanwhile, it ends the new process and goes on. With a `data_dir`, there also has
@@ -555,8 +555,8 @@ The strategy: **before a primary is stopped, one of its replicas takes its place
 
 ### From an older release: all nodes at once
 
-Three things have changed since the releases before 2026.1224 that keep a cluster from running
-with both:
+Three things have changed since 2026.0921.1 that keep a cluster from running with an older release
+and this one:
 
 - With a `cluster_secret`, a node of theirs and one of this version do not talk to each other.
   They sent the secret itself, and now the nodes only prove that they know it (`docs/TLS.md`).
@@ -1102,7 +1102,7 @@ or restore the `ironcache.old` slot beside the target and `systemctl restart iro
 program that was different: to install the same version once more leaves it as it is.
 For a persisted node, the working set reloads from the last committed snapshot.
 
-**From this version to one before 2026.1224:** copy the `data_dir` first, when the server is stopped.
+**From this version to 2026.0921.1 or an older one:** copy the `data_dir` first, when the server is stopped.
 
 - They can load the snapshot of a single server, and of a node without replicas.
 - They cannot load that of a primary with replicas or of a replica. They start without any data then, say that they are
@@ -1128,7 +1128,7 @@ version of IronCache has written it: this version reads formats up to 2, and it 
   EMPTY keyspace. It first puts the newer snapshot into a folder of its own,
   `snapshot-set-aside-<id>` in the data dir, so no save can overwrite it. To get the data back, go
   BACK UP to the newer binary, with the files from the folder in the data dir again
-  (`docs/RUNBOOK.md`, "Damaged snapshot"). **A version before 2026.1224 does not put it aside**: its next
+  (`docs/RUNBOOK.md`, "Damaged snapshot"). **A version up to 2026.0921.1 does not put it aside**: its next
   save overwrites it, also the one when it is stopped. So copy the `data_dir` before you go back, or set the
   key below. They know it, too.
 - **Fail-closed (`refuse_empty_start_on_version_mismatch = true`):** the node REFUSES to
