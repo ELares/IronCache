@@ -49,6 +49,8 @@ pub struct TopologyHandle {
     pub cluster: Option<Arc<ironcache_cluster::SlotMap>>,
     /// Who has a copy of this node, and whose copy it is itself. `Some` in raft-governance mode.
     pub replication: Option<Arc<Replication>>,
+    /// Whether a new cluster gives out its slots by itself ([`crate::turnkey_bootstrap`]).
+    pub gives_out_slots: bool,
 }
 
 impl TopologyHandle {
@@ -64,6 +66,7 @@ impl TopologyHandle {
             shards,
             cluster: None,
             replication: None,
+            gives_out_slots: false,
         }
     }
 }
@@ -278,6 +281,7 @@ pub(crate) mod tests {
             shards: ctx.shards,
             cluster: ctx.cluster.clone(),
             replication: ctx.replication.clone(),
+            gives_out_slots: false,
         }
     }
 
@@ -406,6 +410,7 @@ pub(crate) mod tests {
             shards: 1,
             cluster: Some(map),
             replication: None,
+            gives_out_slots: false,
         };
         let json = render_topology_json(&h, None);
         assert!(json.contains("\"mode\":\"static\""), "{json}");

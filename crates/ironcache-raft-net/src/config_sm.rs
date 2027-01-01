@@ -297,10 +297,18 @@ impl StateMachine for ConfigSm {
         // `bump_epoch` / `set_config_epoch` (whose Redis admin semantics would let distinct
         // ownership states share an epoch).
         self.epoch = self.epoch.saturating_add(1);
-        self.map.set_committed_epoch(self.epoch);
+        // While a change is carried out, the map writes down for some slots since which one that is so. But a new cluster
+        // only gets its number when it is complete: whoever waits for it can use it at once.
+        let is_new = matches!(cmd, ConfigCmd::Form { .. });
+        if !is_new {
+            self.map.set_committed_epoch(self.epoch);
+        }
         // A command about slots that do not exist has no effect. No node of this version proposes one.
         if has_real_slots(cmd) {
             self.outcomes.note(entry.index, self.carry_out(cmd));
+        }
+        if is_new {
+            self.map.set_committed_epoch(self.epoch);
         }
         self.show();
     }

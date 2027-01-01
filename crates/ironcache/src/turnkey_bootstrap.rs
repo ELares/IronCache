@@ -34,6 +34,11 @@ pub fn spawn_on_shard(cluster: Arc<SlotMap>, raft: RaftHandle, topology: &Cluste
     }
 }
 
+/// Whether a new cluster with this `topology` gives out its slots by itself.
+pub(crate) fn gives_out_slots(topology: &ClusterTopology) -> bool {
+    founding_nodes(topology).is_some()
+}
+
 /// `None`: it only says where the nodes are, so the operator will do the rest.
 fn founding_nodes(topology: &ClusterTopology) -> Option<Vec<FoundingNode>> {
     let nodes = topology.nodes.iter().map(|node| FoundingNode {

@@ -28,7 +28,7 @@ dedicated port (`--metrics-addr`). It serves four fixed routes:
 |--------------|---------------------------------------|---------|
 | `GET /metrics`  | `text/plain; version=0.0.4`        | Prometheus text exposition (all `ironcache_*` series below). |
 | `GET /livez`    | `text/plain`                       | Liveness: `200` once the process is serving, else `503`. |
-| `GET /readyz`   | `text/plain`                       | Readiness: `200` when load-on-boot is done and (raft mode) a leader is recognized, the node knows the state of the cluster, and has a complete copy if it is a replica, else `503`. With `?exclude=copy` a replica does not need the copy. |
+| `GET /readyz`   | `text/plain`                       | Readiness: `200` when load-on-boot is done and (raft mode) a leader is recognized, the node knows the state of the cluster, a new cluster has its slots, and a replica has a complete copy, else `503`. With `?exclude=copy` a replica does not need the copy. |
 | `GET /topology` | `application/json`                 | Structured membership/slots/epoch (the console reads this instead of parsing text). |
 
 Every answer has a header `X-IronCache-Process-Id`, with the same number as `process_id` in `INFO`. So whoever

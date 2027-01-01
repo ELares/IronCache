@@ -868,6 +868,35 @@ fn a_new_cluster_waits_for_all_of_its_nodes() {
     });
 }
 
+/// Whoever starts a cluster waits until the nodes are ready, and then uses it. When they have a leader, it takes another
+/// moment until they have their slots.
+#[test]
+fn a_new_cluster_is_ready_when_it_has_its_slots() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("usable", "", nodes);
+        for node in &mut cluster.nodes {
+            node.start();
+        }
+        for node in &cluster.nodes {
+            let mut client = node.client().await;
+            // Without a break, or this would not notice if it is ready a little too early.
+            let asking = async {
+                loop {
+                    let is_ready = node.readiness().await.starts_with(READY);
+                    let answer = client.ask("GET b").await;
+                    if is_ready {
+                        return answer;
+                    }
+                }
+            };
+            let answer = timeout(AGREEMENT, asking).await;
+            let answer = answer.expect("it is never ready");
+            assert!(!answer.starts_with("-CLUSTERDOWN"), "{answer}");
+        }
+    });
+}
+
 /// Nobody has to tell the nodes whose replica they are, since their configuration says so. So a new cluster can do without
 /// any of its nodes as soon as the replicas have their copies.
 #[test]
