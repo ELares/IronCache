@@ -915,11 +915,13 @@ fn what_is_removed_is_off_the_count_at_once_and_goes_piece_by_piece() {
             "{way} {what}: {others} of {before}"
         );
         while bench.store.free_some() {
-            let freed = others - bench.others();
+            // The first step may only take a collection apart, and that needs a few bytes.
+            let left = bench.others();
+            let freed = others.saturating_sub(left);
             // The array of the list is one allocation, and so is the first part of a large table.
             let most = if what == "a list" { 530_000 } else { 350_000 };
             assert!(freed < most, "{way} {what}: {freed} bytes at once");
-            (others, held) = (others - freed, bench.told.held.get());
+            (others, held) = (left, bench.told.held.get());
             // The array of a table goes when its last key has gone, and is only then off the count.
             assert!(
                 others < held + 4_000,
@@ -971,14 +973,20 @@ fn many_large_things_can_go_one_after_the_other() {
 #[test]
 fn what_is_small_is_freed_at_once() {
     for (count, is_small) in [(1_000, true), (1_001, false)] {
-        for kind in 0..3 {
+        for kind in 0..4 {
             let mut bench = Bench::new("noeviction", 9);
             match kind {
                 0 => bench.insert(b"list", NewValueOwned::list(elements(count))),
                 1 => bench.insert(b"set", NewValueOwned::set(elements(count))),
-                _ => {
+                2 => {
                     for key in elements(count) {
-                        bench.insert(&key, NewValueOwned::list(vec![vec![1; 99]]));
+                        bench.insert(&key, NewValueOwned::Bytes(vec![1; 99].into()));
+                    }
+                }
+                // None of these is large, but there are several.
+                _ => {
+                    for part in elements(count).chunks(200) {
+                        bench.insert(&part[0], NewValueOwned::set(part.to_vec()));
                     }
                 }
             }
