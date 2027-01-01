@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// PROD-8 ioredis compatibility driver (issue #158).
+// ioredis compatibility driver (issue #158).
 //
 // Runs the real `ioredis` client against a live IronCache, in TWO modes:
 //

@@ -34,7 +34,7 @@ so a reader does not take a sketch for current truth:
 - **A single TLS-only client port, not a separate `tls-port`.** The shipped model is
   `tls = off | on` on the one client port (TLS-only when on); a second plaintext port
   alongside a `tls-port` is a documented follow-up (`crates/ironcache-config/src/lib.rs`).
-- **The intra-cluster (bus + replication) links DID ship TLS (PROD-3),** which this
+- **The intra-cluster (bus + replication) links DID ship TLS,** which this
   spec listed only as a follow-up. `cluster_tls = on` encrypts the RAFTMSG bus and the
   replication stream, with CA-verified peer certs and a shared secret that both ends have
   to know (see "The secret of a cluster"; `crates/ironcache-clusterbus/src/security.rs`,

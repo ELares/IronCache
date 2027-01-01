@@ -1,5 +1,7 @@
 # Experiment: Long-horizon soak and memory-stability correctness gate
 
+**Status: a plan.** Nobody has run it yet, and there is no program for it.
+
 Issue: #161. Provisional decision: the steady-state posture pinned by
 docs/design/DEFRAG.md (#43), docs/design/EXPIRATION.md (#51), and
 docs/design/CLIENT_TRACKING.md (#21), bounded by the ADR-0006 allocator

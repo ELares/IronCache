@@ -98,7 +98,7 @@ three PF commands, and the round-trip contract. Out of scope: the SIMD kernels
 ## Implementation status
 
 - DONE (dense): PFADD/PFCOUNT/PFMERGE over the real Redis dense byte layout,
-  MurmurHash64A, and the Ertl estimator (PR-11, #241).
+  MurmurHash64A, and the Ertl estimator (#241).
 - DONE (sparse, #242): a fresh HLL is created SPARSE (18 bytes: header + one
   XZERO(16384), byte-identical to a redis-server fresh HLL); PFADD keeps it sparse and
   PROMOTES one-way to dense when a register would exceed the VAL cap of 32 or the stream

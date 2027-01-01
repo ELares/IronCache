@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# systemd SOCKET-ACTIVATION unit for the IronCache RESP port (#389 Phase 2a).
+# systemd SOCKET-ACTIVATION unit for the IronCache RESP port (#389).
 # See docs/design/PACKAGING.md and packaging/README.md.
 #
 # Why: systemd OWNS this listening socket and keeps it open ACROSS an
@@ -37,10 +37,8 @@ Documentation=https://github.com/ELares/IronCache
 ListenStream=127.0.0.1:6379
 
 # Name this fd `resp` so the service adopts the RESP CLIENT listener unambiguously via
-# LISTEN_FDNAMES, rather than positionally. Today there is exactly one socket, so this is
-# equivalent to "adopt fd 3"; naming it future-proofs a second [Socket] (e.g. the replication /
-# cluster-bus port as FileDescriptorName=repl), whose adoption is a deliberate follow-up -- this
-# unit activates the CLIENT listener only.
+# LISTEN_FDNAMES, rather than positionally. This is the only port that systemd can open for
+# it: those between the nodes of a cluster the server always opens itself.
 FileDescriptorName=resp
 
 # The kernel listen backlog. systemd silently CAPS this at net.core.somaxconn, so
