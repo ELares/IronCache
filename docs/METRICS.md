@@ -87,6 +87,7 @@ monotonic; graph them with `rate()`.
 | `ironcache_hops_sent_total`            | counter | (none) | Cross-shard requests dispatched to a peer shard (the hop paid) (#556, the #517 zero-hop measurement harness). |
 | `ironcache_hops_served_total`          | counter | (none) | Cross-shard requests received and served for a peer shard. |
 | `ironcache_local_served_total`         | counter | (none) | Keyed requests served locally (owner is the home shard, no hop). |
+| `ironcache_cpu_seconds_total`          | counter | `mode` | Processor time of the process since its start: in its own code (`user`), and in the system for it (`system`). |
 
 ### Node rollup -- gauges
 
@@ -177,7 +178,7 @@ The depth is SAMPLED from the channel length at scrape time (`render_inbox_depth
 `crates/ironcache-observe/src/lib.rs`), so the gauge costs the cross-shard hop path
 nothing; the hop COUNTERS above are the monotonic view of the same coordinator traffic.
 
-That is the complete set: 42 metric families -- 11 node counters, 12 node gauges, the 4
+That is the complete set: 43 metric families -- 12 node counters, 12 node gauges, the 4
 `ironcache_raft_*` gauges (raft-governance mode ONLY; a standalone node emits none), the
 2 inbox-depth gauges, 9 per-shard counters, 2 per-shard gauges, and the 2 latency
 histograms. Everything except the raft gauges is always emitted.
@@ -212,6 +213,7 @@ IronCache actually emits are listed.
 | `# Stats`        | `keyspace_hits` / `keyspace_misses` | Match the `ironcache_keyspace_*_total` counters. |
 | `# Stats`        | `total_error_replies` | Matches the `ironcache_error_replies_total` counter. |
 | `# Stats`        | `tracking_total_keys` / `tracking_total_items` / `tracking_total_prefixes` | Keys that the node remembers for clients with `CLIENT TRACKING`, the same with each key counted once for each of its readers, and the prefixes of clients with `BCAST`. |
+| `# CPU`          | `used_cpu_sys` / `used_cpu_user` | Seconds of processor time since start (match `ironcache_cpu_seconds_total`). |
 | `# Replication`  | `role` | `master` or `slave`. |
 | `# Replication`  | `connected_slaves` / `slaveN` | The replicas that are connected, and `ip/port/state/offset/lag` of each. The `lag` is the age of its copy in seconds. |
 | `# Replication`  | `master_link_status` (replica) | `up` if it is connected and has a complete copy (matches `ironcache_replication_link_up`). |
@@ -234,6 +236,9 @@ histogram_quantile(0.99, sum(rate(ironcache_shard_command_duration_seconds_bucke
 
 # Operations per second (node-wide).
 sum(rate(ironcache_commands_processed_total[1m]))
+
+# How many processors the node keeps busy.
+sum(rate(ironcache_cpu_seconds_total[1m])) by (instance)
 
 # Keyspace hit ratio over 5m (clamp_min avoids 0/0 while idle).
 sum(rate(ironcache_keyspace_hits_total[5m]))

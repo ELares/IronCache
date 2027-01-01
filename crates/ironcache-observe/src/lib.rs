@@ -8,6 +8,7 @@
 //! Whoever asks adds up what the shards have.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::time::Duration;
 use ironcache_env::Clock;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError}; // lint-allow: shared-nothing -- for node-level state off the per-command hot path: see `OpsPerSecSampler` and `ProcessMemoryGauge`.
@@ -1035,6 +1036,8 @@ pub struct MetricsGauges {
     pub used_memory: u64,
     /// `used_memory_rss`: the resident set size in bytes.
     pub used_memory_rss: u64,
+    /// The processor time of the process.
+    pub cpu_time: CpuTime,
     /// The current effective `maxmemory` ceiling in bytes (`0` = unlimited).
     pub maxmemory: u64,
     /// Unix seconds of the last successful save (`0` when persistence is off / no save yet).
@@ -1139,6 +1142,16 @@ pub fn render_prometheus(counters: CounterSnapshot, gauges: MetricsGauges) -> St
         "Keyed requests served locally (owner is the home shard, no hop).",
         counters.local_served,
     );
+    let CpuTime { user, system } = gauges.cpu_time;
+    let name = "ironcache_cpu_seconds_total";
+    let _ = writeln!(
+        o,
+        "# HELP {name} Processor time of the process since its start, in its own code and in the system for it."
+    );
+    let _ = writeln!(o, "# TYPE {name} counter");
+    for (mode, time) in [("user", user), ("system", system)] {
+        let _ = writeln!(o, "{name}{{mode=\"{mode}\"}} {}", seconds(time));
+    }
 
     // A gauge family: HELP + TYPE gauge + one sample.
     let mut gauge = |name: &str, help: &str, value: u64| {
@@ -1643,6 +1656,20 @@ pub struct MemoryInfo {
     pub used_memory_rss: u64,
 }
 
+/// The processor time that the process has used since its start, all of its threads together.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTime {
+    /// In its own code.
+    pub user: Duration,
+    /// In the system, for this process.
+    pub system: Duration,
+}
+
+/// `time` in seconds, down to the microsecond.
+fn seconds(time: Duration) -> String {
+    format!("{}.{:06}", time.as_secs(), time.subsec_micros())
+}
+
 /// A replica of this node, as its INFO shows it (`slave0:ip=..,port=..,state=..,offset=..,lag=..`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicaLine {
@@ -1774,6 +1801,8 @@ pub struct RuntimeStats {
     pub instantaneous_ops_per_sec: u64,
     /// `rejected_connections`: connections refused by the `maxclients` gate since boot.
     pub rejected_connections: u64,
+    /// `used_cpu_sys` and `used_cpu_user`.
+    pub cpu_time: CpuTime,
 }
 
 /// The facts the INFO `# Persistence` section renders, mirroring Redis
@@ -2621,13 +2650,10 @@ pub fn build_info<C: Clock>(
         out.push_str("\r\n");
     }
     if want("cpu") {
-        // The `# CPU` section (completeness). Redis reports `used_cpu_sys`/`used_cpu_user`
-        // from getrusage; IronCache does not read the OS clock outside the Env seam (ADR-0003) and
-        // has no rusage seam yet, so it emits the section with `0.0` placeholders -- the SHAPE
-        // dashboards / `redis_exporter` expect, without a false figure.
+        let CpuTime { user, system } = runtime_stats.cpu_time;
         out.push_str("# CPU\r\n");
-        out.push_str("used_cpu_sys:0.000000\r\n");
-        out.push_str("used_cpu_user:0.000000\r\n");
+        let _ = write!(out, "used_cpu_sys:{}\r\n", seconds(system));
+        let _ = write!(out, "used_cpu_user:{}\r\n", seconds(user));
         out.push_str("\r\n");
     }
     if want("keyspace") {
@@ -3079,6 +3105,7 @@ mod tests {
             shards: 2,
             used_memory: 0,
             used_memory_rss: 0,
+            cpu_time: CpuTime::default(),
             maxmemory: 0,
             last_save_unix: 0,
             last_save_ok: false,
@@ -3924,6 +3951,10 @@ mod tests {
             shards: 4,
             used_memory: 1024,
             used_memory_rss: 2048,
+            cpu_time: CpuTime {
+                user: Duration::from_millis(61_500),
+                system: Duration::from_micros(20),
+            },
             maxmemory: 0,
             last_save_unix: 0,
             last_save_ok: true,
@@ -3935,6 +3966,14 @@ mod tests {
         };
         let body = render_prometheus(counters, gauges);
         assert!(body.contains("# TYPE ironcache_commands_processed_total counter\n"));
+        assert!(
+            body.contains(
+                "# TYPE ironcache_cpu_seconds_total counter\n\
+                 ironcache_cpu_seconds_total{mode=\"user\"} 61.500000\n\
+                 ironcache_cpu_seconds_total{mode=\"system\"} 0.000020\n"
+            ),
+            "{body}"
+        );
         // #549: the replication gauges appear in the scrape (a standalone master: link up, no lag).
         assert!(
             body.contains("# TYPE ironcache_replication_link_up gauge\n"),
@@ -3995,6 +4034,7 @@ mod tests {
             shards: 1,
             used_memory: 0,
             used_memory_rss: 0,
+            cpu_time: CpuTime::default(),
             maxmemory: 0,
             last_save_unix: 0,
             last_save_ok: true,

@@ -106,6 +106,7 @@ pub(crate) fn context_of(boot: Config) -> ironcache_server::dispatch::ServerCont
         conn_gate: Arc::new(ironcache_observe::ConnectionGate::new()),
         slowlog: Arc::new(ironcache_observe::SlowLog::new()),
         latency: Arc::new(ironcache_observe::LatencyMonitor::new()),
+        cpu_time: ironcache_observe::CpuTime::default,
         clients: Arc::new(ironcache_observe::ClientRegistry::new()),
         hotkeys: Arc::new(ironcache_observe::Hotkeys::new()),
         boot,

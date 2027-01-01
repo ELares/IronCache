@@ -125,8 +125,26 @@ async fn metrics_endpoint_serves_prometheus_and_reflects_commands() {
     }
     drop(c);
     // The counter publish is in the per-command fold (synchronous), so a scrape now sees them.
+    let cpu_before = ironcache_runtime::cpu_time();
     let (code, body) = http_get(metrics_port, "/metrics").await;
+    let cpu_after = ironcache_runtime::cpu_time();
     assert_eq!(code, 200, "body: {body}");
+    // The server is in the process of this test, so the test can ask the system itself how long it has worked.
+    for (mode, before, after) in [
+        ("user", cpu_before.0, cpu_after.0),
+        ("system", cpu_before.1, cpu_after.1),
+    ] {
+        let name = format!("ironcache_cpu_seconds_total{{mode=\"{mode}\"}} ");
+        let value = body.lines().find_map(|line| line.strip_prefix(&name));
+        let time =
+            Duration::from_secs_f64(value.unwrap_or_else(|| panic!("{body}")).parse().unwrap());
+        // What `f64` can't say exactly is less than this.
+        let a_bit = Duration::from_micros(1);
+        assert!(
+            time + a_bit >= before && time <= after + a_bit,
+            "{mode}: {time:?} of {after:?}"
+        );
+    }
     // Valid Prometheus exposition: HELP/TYPE headers + the expected metric names.
     assert!(
         body.contains("# TYPE ironcache_commands_processed_total counter"),

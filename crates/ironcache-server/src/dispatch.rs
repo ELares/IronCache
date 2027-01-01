@@ -197,6 +197,8 @@ pub struct ServerContext {
     /// when a sample exceeds a floor), read only by the `LATENCY` admin command, so it is off the
     /// per-command hot path.
     pub latency: Arc<ironcache_observe::LatencyMonitor>,
+    /// Asks the system for the processor time of this process, for `INFO`.
+    pub cpu_time: fn() -> ironcache_observe::CpuTime,
     /// The node-level live-connection REGISTRY: the directory `CLIENT LIST` / `CLIENT KILL`
     /// / `CLIENT PAUSE` operate over. ONE per node, shared by `Arc`. A connection registers itself
     /// on accept and deregisters on close (cold paths, not per command). Apart from these commands, the

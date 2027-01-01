@@ -257,6 +257,8 @@ pub mod affinity;
 pub use affinity::{AFFINITY_SUPPORTED, current_thread_cpus, pin_thread_to_cpus};
 
 // Here because these are system calls, and the crate that needs them has no `unsafe` code.
+mod cpu_time;
+pub use cpu_time::cpu_time;
 #[cfg(unix)]
 pub mod folder_lock;
 #[cfg(unix)]

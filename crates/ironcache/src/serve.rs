@@ -264,6 +264,12 @@ fn node_id_hex(rng: &mut impl Rng) -> String {
     format!("{a:016x}{b:016x}{:08x}", c as u32)
 }
 
+/// The processor time that this process has used.
+pub(crate) fn cpu_time() -> ironcache_observe::CpuTime {
+    let (user, system) = ironcache_runtime::cpu_time();
+    ironcache_observe::CpuTime { user, system }
+}
+
 /// The concrete per-shard store the binary wires: the `ShardStore` over the
 /// configured eviction [`Policy`] and the hook that adds what the shard counts to the total
 /// of the node. The generic dispatch runs against this through the `Store` + `Admit` waist
@@ -865,6 +871,7 @@ pub fn run_server_observed(
         // over the one node-wide connection registry every connection registers itself in.
         slowlog: slowlog.clone(),
         latency: latency.clone(),
+        cpu_time,
         clients: clients.clone(),
         hotkeys: hotkeys.clone(),
     };

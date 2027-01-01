@@ -93,6 +93,7 @@ fn ctx_full(pass: Option<&str>, maxmemory: u64, policy: &str) -> ServerContext {
         conn_gate: std::sync::Arc::new(ironcache_observe::ConnectionGate::new()),
         slowlog: std::sync::Arc::new(ironcache_observe::SlowLog::new()),
         latency: std::sync::Arc::new(ironcache_observe::LatencyMonitor::new()),
+        cpu_time: ironcache_observe::CpuTime::default,
         clients: std::sync::Arc::new(ironcache_observe::ClientRegistry::new()),
         hotkeys: std::sync::Arc::new(ironcache_observe::Hotkeys::new()),
         boot,
@@ -6906,7 +6907,11 @@ fn latency_reset_latest_history_doctor() {
 
 #[test]
 fn info_completeness_has_new_fields_and_sections() {
-    let c = ctx_full(None, 1024, "allkeys-lru");
+    let mut c = ctx_full(None, 1024, "allkeys-lru");
+    c.cpu_time = || ironcache_observe::CpuTime {
+        user: std::time::Duration::from_micros(3_000_450),
+        system: std::time::Duration::from_micros(12),
+    };
     let mut s = state(&c);
     let body = info_text(&c, &mut s, &[]);
     for field in [
@@ -6921,8 +6926,7 @@ fn info_completeness_has_new_fields_and_sections() {
         "maxmemory:",
         "mem_fragmentation_ratio:",
         // The processor.
-        "# CPU\r\n",
-        "used_cpu_sys:",
+        "# CPU\r\nused_cpu_sys:0.000012\r\nused_cpu_user:3.000450\r\n",
     ] {
         assert!(body.contains(field), "{field}");
     }
