@@ -222,7 +222,7 @@ fn no_leader(ctx: &ServerContext) -> ErrorReply {
             format!("NOTLEADER the current raft leader is {addr}; reissue the CLUSTER write there")
         }
         LeaderHint::NodeId(id) => format!(
-            "NOTLEADER this node is not the raft leader; the leader is raft node {id} (its client address is not yet known here); retry the CLUSTER write against the leader"
+            "NOTLEADER this node is not the raft leader; the leader is the node whose id begins with {id} (its client address is not yet known here); retry the CLUSTER write against the leader"
         ),
     })
 }
