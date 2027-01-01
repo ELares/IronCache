@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! INDEX-BACKEND growth tests (#285 Stage 3): force the per-slot index through heavy
+//! INDEX-BACKEND growth tests (#285): force the per-slot index through heavy
 //! growth and assert reads / SCAN / flush stay correct.
 //!
 //! WHY A SEPARATE FILE from keyspace.rs's resize tests: those are calibrated to hashbrown

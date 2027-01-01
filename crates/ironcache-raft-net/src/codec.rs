@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A compact, hand-rolled binary codec for [`RaftMsg`] (HA-4a).
+//! A compact, hand-rolled binary codec for [`RaftMsg`].
 //!
 //! The pure engine ([`ironcache_raft`]) models a Raft RPC as a plain `RaftMsg`
 //! value; to drive it over the real cluster bus the adapter must serialize that
@@ -8,16 +8,16 @@
 //! wire-level mistake could silently corrupt consensus (a flipped field, a
 //! mis-framed entry vector, a truncated payload), so it is deliberately simple,
 //! self-delimiting, and round-trip tested over EVERY variant
-//! ([`super::tests::codec_round_trips_every_raftmsg_variant`]).
+//! (`codec_round_trips_every_raftmsg_variant`).
 //!
 //! ## Why hand-rolled (no serde)
 //!
 //! The workspace carries no serde dependency on the engine crates; adding one to a
 //! boundary adapter would pull a derive-macro tree into the consensus path for no
-//! benefit. The `RaftMsg` surface is small and stable (four RPC variants plus the
-//! local `Propose`, a handful of scalar fields, and a `Vec<LogEntry>` whose payload
-//! is one of three shapes), so a fixed-layout binary encoding is both smaller and
-//! easier to audit than a generic format.
+//! benefit. The `RaftMsg` surface is small and stable (about ten variants, most of them
+//! with a handful of scalar fields, and the entries of the log, which are in `entry.rs`),
+//! so a fixed-layout binary encoding is both smaller and easier to audit than a generic
+//! format.
 //!
 //! ## Layout
 //!
@@ -50,13 +50,13 @@ const MSG_REQUEST_VOTE_RESP: u8 = 2;
 const MSG_APPEND_ENTRIES: u8 = 3;
 const MSG_APPEND_ENTRIES_RESP: u8 = 4;
 const MSG_PROPOSE: u8 = 5;
-// HA-9 leader-forwarding: new transport-level message tags continue from 6 (the next free value).
+// Leader-forwarding: new transport-level message tags continue from 6 (the next free value).
 const MSG_FORWARD_PROPOSE: u8 = 6;
 const MSG_FORWARD_PROPOSE_RESULT: u8 = 7;
-// HA-3c snapshot install: new RPC message tags continue from 8 (the next free value).
+// Snapshot install: new RPC message tags continue from 8 (the next free value).
 const MSG_INSTALL_SNAPSHOT: u8 = 8;
 const MSG_INSTALL_SNAPSHOT_RESP: u8 = 9;
-// PROD-9 Pre-Vote (Ongaro section 9.6): additive RPC tags continue from 10 (the next free
+// Pre-Vote (Ongaro section 9.6): additive RPC tags continue from 10 (the next free
 // value). A peer that predates pre-vote returns None on these unknown discriminants (a
 // dropped frame), so a mixed-version cluster mid-upgrade degrades to no-pre-vote rather than
 // misparsing -- the frames are strictly additive and never collide with an existing tag.
@@ -79,7 +79,7 @@ const OUTCOME_TOO_FEW: u8 = 3;
 /// byte-for-byte (the codec round-trip test is the gate). The output is a fresh
 /// `Vec<u8>` the adapter hands to [`ironcache_clusterbus::encode_command`] as a
 /// bulk-string argument.
-// One flat match arm per `RaftMsg` variant (PROD-9 added the two Pre-Vote arms), so the
+// One flat match arm per `RaftMsg` variant, so the
 // function is long by construction; the per-variant layout is the clearest form and the
 // decode mirror is held in lockstep, so the length is intentional rather than refactorable.
 #[allow(clippy::too_many_lines)]
@@ -110,7 +110,7 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
             last_log_index,
             last_log_term,
         } => {
-            // PROD-9 Pre-Vote: byte-identical layout to RequestVote (term, candidate, the
+            // Pre-Vote: byte-identical layout to RequestVote (term, candidate, the
             // two up-to-date fields), distinguished only by the MSG_PRE_VOTE tag.
             out.push(MSG_PRE_VOTE);
             put_u64(&mut out, *term);
@@ -159,7 +159,7 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
             put_payload(&mut out, payload);
         }
         RaftMsg::ForwardPropose { corr, payload } => {
-            // HA-9: the correlation id then the opaque payload to propose on the leader.
+            // The correlation id then the opaque payload to propose on the leader.
             out.push(MSG_FORWARD_PROPOSE);
             put_u64(&mut out, *corr);
             put_payload(&mut out, payload);
@@ -179,14 +179,11 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
             done,
             members,
         } => {
-            // HA-3c: term, leader, the snapshot's (index, term). PROD-9: the chunk OFFSET,
-            // the chunk bytes as a length-prefixed blob, and the `done` last-chunk flag (a
-            // single byte). HA-3d: the members (voter + learner node sets) as of the
+            // Term, leader, the snapshot's (index, term), the chunk OFFSET,
+            // the chunk bytes as a length-prefixed blob, the `done` last-chunk flag (a
+            // single byte), and the members (voter + learner node sets) as of the
             // snapshot, each a length-prefixed list of NodeIds, so an installing
             // follower can rebuild its configuration (its log below the snapshot is gone).
-            // The new `offset` / `done` fields are positioned BETWEEN the meta and the
-            // members; they extend the frame additively (an old peer that predates chunking
-            // returns None on decode rather than misparsing, see decode_raft_msg).
             out.push(MSG_INSTALL_SNAPSHOT);
             put_u64(&mut out, *term);
             put_node(&mut out, *leader_id);
@@ -203,8 +200,8 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
             installed,
             next_offset,
         } => {
-            // HA-3c: the follower's term (the leader steps down on a higher one) PLUS the
-            // ECHOED snapshot index. PROD-9: the `installed` flag (the final chunk was
+            // The follower's term (the leader steps down on a higher one) PLUS the
+            // ECHOED snapshot index, the `installed` flag (the final chunk was
             // applied) and the `next_offset` the follower next expects (for a buffered /
             // rejected chunk). The leader advances match_index/next_index from the echoed
             // index only on `installed`, NOT from its own current snapshot meta, so a second
@@ -307,8 +304,8 @@ pub fn decode_raft_msg(buf: &[u8]) -> Option<RaftMsg> {
             outcome: get_outcome(&mut cur)?,
         },
         MSG_INSTALL_SNAPSHOT => RaftMsg::InstallSnapshot {
-            // Read in WIRE order: term, leader, (index, term), PROD-9 (offset, data blob,
-            // done), then the HA-3d members (voters then learners). Field order in
+            // Read in WIRE order: term, leader, (index, term), (offset, data blob,
+            // done), then the members (voters then learners). Field order in
             // this literal matches the encode order so the cursor reads sequentially correct;
             // a truncated frame (e.g. an old encoder that omitted offset/done) returns None at
             // the first missing field, dropping the frame rather than misparsing.

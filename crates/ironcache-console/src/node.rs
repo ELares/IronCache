@@ -906,7 +906,7 @@ mod tests {
     }
 
     /// A stub server that answers PING with an arbitrary (non-PONG) simple string:
-    /// `ping` must REJECT it rather than treat any reply as success (Fix 6).
+    /// `ping` must REJECT it rather than treat any reply as success.
     #[tokio::test]
     async fn ping_rejects_a_non_pong_reply() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

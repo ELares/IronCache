@@ -51,7 +51,7 @@ pub const ICPUBLISH: &[u8] = b"__ICPUBLISH";
 pub const ICSPUBLISH: &[u8] = b"__ICSPUBLISH";
 
 /// The INTERNAL token the cross-shard coordinator uses to ask the shard that OWNS a key whether
-/// that key is PRESENT and LIVE (HA-6 online slot migration on a MULTI-SHARD node, COORDINATOR.md
+/// that key is PRESENT and LIVE (online slot migration on a MULTI-SHARD node, COORDINATOR.md
 /// #107). NOT a client command: like for `__ICPUBLISH`, a client
 /// sending it gets `unknown command`; only the coordinator issues it (`__ICEXISTS <key>` to the
 /// key's owner shard, which replies `:1` / `:0` from a pure
@@ -198,7 +198,7 @@ pub struct CommandSpec {
     pub class: CommandClass,
     /// The key-extraction pattern (see [`KeySpecKind`]).
     ///
-    /// CLUSTER (CLUSTER_CONTRACT.md, slice 2): adding a keyed
+    /// CLUSTER (CLUSTER_CONTRACT.md): adding a keyed
     /// (`KeyedSingle`/`KeyedMulti`) command requires choosing the CORRECT `KeySpecKind` so the
     /// cluster slot check (`serve::cluster_redirect`) extracts the right keys; a wrong kind
     /// yields the wrong slot (wrong MOVED / missing CROSSSLOT / local exec of a foreign key).
@@ -211,7 +211,7 @@ pub struct CommandSpec {
     /// (MULTI/EXEC/DISCARD/RESET/QUIT/WATCH); these fall through to their dispatch arms
     /// instead of being staged.
     pub control: bool,
-    /// `true` iff this command MUTATES the keyspace (HA-7d replica-read gate, REPLICA_READ.md
+    /// `true` iff this command MUTATES the keyspace (replica-read gate, REPLICA_READ.md
     /// #147). A REPLICA serves a keyed command locally (under the connection READONLY bit) ONLY
     /// when `is_write == false`; a write (`is_write == true`) always returns `-MOVED` to the slot
     /// owner, never a stale local mutation. CONSERVATIVE: an unknown command (no registry entry)
@@ -221,7 +221,7 @@ pub struct CommandSpec {
     pub is_write: bool,
 }
 
-/// Whether `cmd_upper` (UPPERCASE token) MUTATES the keyspace (HA-7d replica-read gate). A thin
+/// Whether `cmd_upper` (UPPERCASE token) MUTATES the keyspace (replica-read gate). A thin
 /// wrapper over the registry's [`CommandSpec::is_write`]; an UNKNOWN command (no registry entry)
 /// is conservatively treated as a write (`true`), so the replica-read router never serves an
 /// unrecognized command locally on a replica. Pure function of the bytes (no I/O, no state).
@@ -311,9 +311,7 @@ fn unknown_command(cmd_upper: &[u8], request: &Request) -> ErrorReply {
 }
 
 /// Extract the routing KEY(s) of a command from `req` per its [`KeySpecKind`]
-/// (COORDINATOR.md #107, Stage 1). This is the GENERIC extraction keyed by pattern: it
-/// preserves EXACTLY the per-pattern logic the legacy `command_keys` match used (the
-/// `numkeys` parse, the MSET stride, the BITOP/dest+sources walk), now in one place.
+/// (COORDINATOR.md #107): the `numkeys` parse, the MSET stride, the BITOP/dest+sources walk, and so on.
 ///
 /// A malformed/short request (an index past the end, an unparseable `numkeys`) yields
 /// [`KeySpec::None`] so the home handler emits the proper error rather than
@@ -485,7 +483,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         SortKeys, TwoKeysArg1Arg2, ZstoreDestNumkeysAtArg2,
     };
     let spec: &'static CommandSpec = match cmd_upper {
-        // -- Tier-0 / connection (dispatch.rs). --
+        // -- About the connection and the server (dispatch.rs). --
         b"PING" => &CommandSpec {
             name: b"PING",
             arity: Min(1),
@@ -596,12 +594,9 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: false,
         },
-        // -- Operability / admin introspection (PROD-7). All AlwaysHome admin containers (like
-        // CONFIG/CLIENT): they own no routable key (MEMORY USAGE reads its key on the HOME shard --
-        // a foreign-shard MEMORY USAGE is a documented single-shard-scope limitation, consistent
-        // with how the default deployment serves a key's owner). arity Min(2) (token + subcommand);
-        // none denyoom; none a txn control verb; none a write. The @admin/@dangerous/@slow ACL
-        // categories are assigned in acl/categories.rs. --
+        // -- Operability / admin introspection. Only `MEMORY USAGE` has a key. arity Min(2) (token +
+        // subcommand); none denyoom; none a txn control verb; none a write. The
+        // @admin/@dangerous/@slow ACL categories are assigned in acl/categories.rs. --
         b"SLOWLOG" => &CommandSpec {
             name: b"SLOWLOG",
             arity: Min(2),
@@ -656,8 +651,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: false,
         },
-        // CLUSTER (CLUSTER_CONTRACT.md #70, slice 1): the read-only/introspection CLUSTER
-        // surface. Like CONFIG it is an admin container command: AlwaysHome (never
+        // CLUSTER (CLUSTER_CONTRACT.md #70). Like CONFIG it is an admin container command: AlwaysHome (never
         // key-routed -- KEYSLOT computes the slot of an ARGUMENT but the command itself
         // owns no key), arity Min(2) (the token plus a subcommand), not denyoom, not a txn
         // control verb.
@@ -711,10 +705,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
         // NOSAVE/SAVE modifier; src/commands.def gives SHUTDOWN arity -1), not denyoom (it allocates
         // no keyspace), not a txn control verb, and NOT is_write (it does not mutate the keyspace --
         // it optionally DUMPs it then exits, exactly like SAVE; the replica-read gate must not treat
-        // SHUTDOWN as a write). The actual save-on-exit + the process exit-0 live in the binary's
-        // serve layer (it owns the per-shard stores, the data_dir, and the env Clock for the save
-        // timestamp); the serve router INTERCEPTS SHUTDOWN before this generic dispatch, so this arm
-        // is only the never-intercepted fallback (a SHUTDOWN inside MULTI, a documented divergence).
+        // SHUTDOWN as a write). The serve layer carries it out.
         b"SHUTDOWN" => &CommandSpec {
             name: b"SHUTDOWN",
             arity: Min(1),
@@ -782,7 +773,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: false,
         },
-        // READONLY / READWRITE (REPLICA_READ.md #147, HA-7d): connection commands that set/clear
+        // READONLY / READWRITE (REPLICA_READ.md #147): connection commands that set/clear
         // the per-connection read-only bit. AlwaysHome (no key), arity 1, not a write.
         b"READONLY" => &CommandSpec {
             name: b"READONLY",
@@ -802,7 +793,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: false,
         },
-        // ASKING (HA-6 online slot migration): the one-shot connection command a client sends after
+        // ASKING (online slot migration): the one-shot connection command a client sends after
         // an -ASK redirect, before re-issuing the command at the destination. AlwaysHome (no key),
         // arity 1, not a write. Intercepted by the serve router (which owns the one-shot flag), but
         // registered here so COMMAND/arity see it and the home dispatch has a real arm.
@@ -1447,7 +1438,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: true,
         },
-        // -- BLOCKING list pops (PROD-9). These are SERVE-LAYER routed (intercepted in
+        // -- BLOCKING list pops. These are SERVE-LAYER routed (intercepted in
         // `route_and_dispatch` like SUBSCRIBE), because their connection may have to wait. Only from
         // a transaction, where they do not block, do they get to `dispatch_inner`. They are
         // `AlwaysHome` because the serve layer finds the shards of their keys itself
@@ -2204,7 +2195,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: true,
         },
-        // -- BLOCKING zset pops (PROD-9). SERVE-LAYER routed exactly like the blocking list pops
+        // -- BLOCKING zset pops. SERVE-LAYER routed exactly like the blocking list pops
         // above. A WRITE; NOT denyoom. Arity mirrors src/commands.def (BZPOPMIN/BZPOPMAX -3,
         // BZMPOP -5).
         b"BZPOPMIN" => &CommandSpec {
@@ -2234,7 +2225,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
             control: false,
             is_write: true,
         },
-        // WAIT numreplicas timeout (PROD-9): block until at least `numreplicas` replicas have
+        // WAIT numreplicas timeout: block until at least `numreplicas` replicas have
         // acknowledged this connection's writes, or `timeout` ms elapse; reply the integer count
         // of acked replicas. SERVE-LAYER routed (it reads the runtime in-sync replica ack count +
         // the timer seam, neither in `dispatch_inner`): AlwaysHome, no dispatch arm, no keys (it
@@ -2530,12 +2521,12 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
 }
 
 /// The CLIENT-VISIBLE command tokens this server implements, in a stable order, for the
-/// `COMMAND` / `COMMAND COUNT` / `COMMAND INFO` introspection (#158, PROD-8 driver matrix).
+/// `COMMAND` / `COMMAND COUNT` / `COMMAND INFO` introspection (#158).
 ///
 /// CLUSTER-AWARE CLIENT REQUIREMENT: a cluster client (redis-py `RedisCluster`, go-redis,
 /// ioredis) calls bare `COMMAND` at connect to build its command -> key-position table so it can
 /// compute the slot of each command's keys and route to the owning node. An EMPTY `COMMAND` reply
-/// (the prior PR-1 stub) makes redis-py raise `"<CMD> command doesn't exist in Redis commands"`
+/// makes redis-py raise `"<CMD> command doesn't exist in Redis commands"`
 /// and refuse to route ANY keyed op. Surfacing the real table from this single-source registry
 /// fixes that without touching the data path.
 ///
@@ -2545,7 +2536,7 @@ pub fn spec_of(cmd_upper: &[u8]) -> Option<&'static CommandSpec> {
 /// entry is included. The list is asserted to match the registry (minus the internal verbs) by
 /// `tests::client_command_names_match_registry`, so it cannot drift.
 pub const CLIENT_COMMAND_NAMES: &[&[u8]] = &[
-    // Tier-0 / connection / admin.
+    // About the connection and the server.
     b"PING",
     b"ECHO",
     b"LOLWUT",
@@ -3108,7 +3099,7 @@ mod tests {
         assert_eq!(n_control, control_verbs.len(), "exactly 6 control verbs");
     }
 
-    /// CLUSTER SLOT-CHECK GUARD (CLUSTER_CONTRACT.md #70, slice 2). The per-command
+    /// CLUSTER SLOT-CHECK GUARD (CLUSTER_CONTRACT.md #70). The per-command
     /// `KeySpecKind` is the SINGLE chokepoint the cluster redirect check
     /// (`serve::cluster_redirect`) reads to extract a command's keys and compute its slot. A
     /// future multi-key / odd-key-position command (SORT, EVAL, GEORADIUS ... STORE, LMPOP,

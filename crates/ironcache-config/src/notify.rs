@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Keyspace notifications (PROD-8, SERVER_PUSH.md "keyspace notifications off by
+//! Keyspace notifications (SERVER_PUSH.md "keyspace notifications off by
 //! default", the pinned claim [keyspace-notifications-off-by-default]).
 //!
 //! On a successful key MUTATION (and on a TTL expiry / a maxmemory eviction), Redis
@@ -47,7 +47,7 @@
 
 use std::cell::{Cell, RefCell};
 
-/// The `notify-keyspace-events` flag bits (PROD-8). A compact bitset parsed from /
+/// The `notify-keyspace-events` flag bits. A compact bitset parsed from /
 /// rendered to the Redis flag STRING (`K`/`E` + the class letters). The whole set
 /// fits in a `u16`; it is stored as a `u32` in the runtime overlay's atomic so the
 /// per-command hot-path read is a single relaxed load (0 == disabled).

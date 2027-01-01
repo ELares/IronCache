@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Ubiquitous serve-path leaf helpers split out of `serve.rs` (#625): the reply-encoder shim and the
-//! routing-token uppercaser. Both are called from nearly every serve submodule (`encode_into` from
-//! ~28 sites, `ascii_upper` from ~10 plus `crate::coordinator`) and depend on nothing else in
-//! `serve`, so they live together in one leaf module. Behavior-preserving relocation: the fn bodies
-//! are byte-identical to their former in-`serve.rs` definitions.
+//! Two small helpers that nearly every serve submodule calls: the reply-encoder shim and the
+//! routing-token uppercaser.
 
 use ironcache_server::ProtoVersion;
 

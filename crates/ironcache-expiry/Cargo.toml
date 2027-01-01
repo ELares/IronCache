@@ -14,7 +14,7 @@ publish = false
 workspace = true
 
 [dependencies]
-# The frozen storage waist supplies the UnixMillis deadline basis (ADR-0003): the
+# The storage waist supplies the UnixMillis deadline basis (ADR-0003): the
 # wheel reads time ONLY through the `now` argument the caller passes, never a clock.
 # No hashbrown, no concrete store type, no std::sync/time/rand cross this edge.
 ironcache-storage = { workspace = true }

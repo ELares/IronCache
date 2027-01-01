@@ -21,7 +21,7 @@
 //! factor). That is a DELIBERATE behavioral-equivalence choice (AUTH.md / ADR-0009):
 //! Redis stores the default-user password as SHA-256, and IronCache matches that stored
 //! form. The threat model (#142) records the weaker-than-KDF storage and the
-//! compare-side-channel as accepted risks for this milestone. Do NOT reach for this as
+//! compare-side-channel as accepted risks. Do NOT reach for this as
 //! a general KDF.
 //!
 //! Correctness is anchored by the NIST FIPS 180-4 known-answer vectors in the tests

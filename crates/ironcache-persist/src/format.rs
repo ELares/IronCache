@@ -49,7 +49,7 @@ use crate::data::DataFile;
 pub const MAGIC: [u8; 4] = *b"ICSS";
 
 /// The MANIFEST layout version written for a BASE-ONLY snapshot (no delta chain): byte-identical to
-/// every pre-delta manifest (#676 Phase 1b), so an OLDER binary loads it unchanged. [`Manifest::read`]
+/// every pre-delta manifest (#676), so an OLDER binary loads it unchanged. [`Manifest::read`]
 /// tells a version that it does not know from a damaged file, so a mismatch fails LOUDLY instead of
 /// silently starting empty (#530).
 pub const MANIFEST_VERSION_BASE: u32 = 1;
@@ -234,7 +234,7 @@ pub struct ShardManifestEntry {
     pub crc: u32,
 }
 
-/// One DELTA file's entry in a v2 manifest CHAIN (#676 Phase 1b): which file holds the delta, its
+/// One DELTA file's entry in a v2 manifest CHAIN (#676): which file holds the delta, its
 /// record counts, its body CRC (recomputed on load to catch a torn delta), and the two epochs that
 /// BIND it -- `base_epoch` (the base snapshot it applies onto; must match the base's epoch) and
 /// `delta_epoch` (its position in the shard's chain; the loader asserts these are strictly
@@ -282,9 +282,9 @@ pub struct Manifest {
     pub save_unix_secs: u64,
     /// The per-shard entries (file + key count + CRC), in shard order.
     pub entries: Vec<ShardManifestEntry>,
-    /// The per-shard DELTA CHAIN (#676 Phase 1b): the deltas that apply onto the base `entries`,
-    /// in chain (apply) order. EMPTY for a base-only snapshot (the overwhelming default while the
-    /// save-path delta build ships dark), in which case the manifest encodes byte-identically to a
+    /// The per-shard DELTA CHAIN (#676): the deltas that apply onto the base `entries`,
+    /// in chain (apply) order. EMPTY for a base-only snapshot (the usual case: delta
+    /// snapshots are off by default), in which case the manifest encodes byte-identically to a
     /// pre-delta (v1) manifest. Non-empty only once a save actually produces deltas, which flips the
     /// wire version to [`MANIFEST_VERSION_DELTA`]. The save-path MUST emit these in a DETERMINISTIC
     /// order (e.g. sorted by `(shard, delta_epoch)`, mirroring how `entries` is sorted by shard),

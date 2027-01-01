@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! HA-4a acceptance test: the pure Raft engine forms a cluster and commits over
+//! Acceptance test: the pure Raft engine forms a cluster and commits over
 //! REAL TCP, driven by the production [`RaftClusterBusNode`] adapter.
 //!
 //! This is the loopback proof that the DST-verified engine works on the real
@@ -377,7 +377,7 @@ fn a_node_that_says_nothing_holds_nobody_up() {
     }
 }
 
-/// HA-prod-commit-ack over real TCP: a `propose()` resolves `Committed` only AFTER a MAJORITY
+/// Over real TCP, a `propose()` resolves `Committed` only AFTER a MAJORITY
 /// commit, and a majority does NOT require ALL voters. We elect a 3-voter leader, STOP one
 /// follower (so only leader + 1 follower remain = 2 of 3 = a majority), then propose on the
 /// leader. With the ack now resolving on the COMMIT-ADVANCE (not at append), the propose must
@@ -453,7 +453,7 @@ fn propose_commits_on_majority_with_one_follower_down() {
     }
 }
 
-/// HA-9 LEADER-FORWARDING over real TCP: a `propose()` issued to a FOLLOWER is transparently
+/// LEADER-FORWARDING over real TCP: a `propose()` issued to a FOLLOWER is transparently
 /// forwarded to the leader, commits, and applies on EVERY node (so a follower no longer has to
 /// be the leader for a proposal to land). This is the headline property forwarding unlocks.
 #[test]
@@ -524,7 +524,7 @@ fn follower_propose_forwards_to_leader_commits_and_converges() {
     }
 }
 
-/// HA-9: a `propose()` on a node that recognizes NO leader returns `None` AT ONCE (no hang). A
+/// A `propose()` on a node that recognizes NO leader returns `None` AT ONCE (no hang). A
 /// single node booted into a THREE-voter set can never reach a majority, so it never elects a
 /// leader and never learns one: its `leader_id` stays `None`. A propose there must resolve
 /// `None` promptly (the caller retries), not block waiting for a leader that will never appear.
@@ -561,7 +561,7 @@ fn propose_with_no_known_leader_returns_none_without_hanging() {
     lone.stop();
 }
 
-/// HA-9: the forward await is BOUNDED. After a leader is elected and a follower has learned it,
+/// The forward await is BOUNDED. After a leader is elected and a follower has learned it,
 /// we KILL a quorum (the leader + the other follower) so (a) no new leader can be elected and
 /// (b) the recognized leader is unreachable. A `propose()` on the surviving follower must still
 /// RETURN (resolving `None`) within a bounded time -- via the forward timeout if the forward was

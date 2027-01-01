@@ -433,7 +433,7 @@ async fn woken(
     }
 }
 
-/// How much longer the client may do nothing (the `timeout` setting, PROD-SAFETY #4). `None` means as long
+/// How much longer the client may do nothing (the `timeout` setting). `None` means as long
 /// as it likes. That also goes for one that is subscribed to something or has to wait, as in Redis.
 fn time_to_be_idle(
     ctx: &ServerContext,

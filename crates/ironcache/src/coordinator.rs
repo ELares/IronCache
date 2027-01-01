@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The cross-shard coordinator substrate (COORDINATOR.md #107, PASS 1).
+//! The cross-shard coordinator substrate (COORDINATOR.md #107).
 //!
 //! The server is shared-nothing thread-per-core (ADR-0002): each shard owns a
 //! PARTITION of the keyspace (by [`ironcache_server::Layout`]) and per-shard state
@@ -63,8 +63,8 @@ use tokio::sync::{mpsc, oneshot};
 /// rather than growing an unbounded backlog under a cross-shard hot-key flood. 1024 is a
 /// deliberate first cut: deep enough that a momentary burst does not serialize home
 /// cores, shallow enough to bound memory. A fast `-BUSY`-style rejection threshold (fail
-/// rather than await past a high-water mark) is a deferred knob (the open `-BUSY` knob,
-/// COORDINATOR.md); PASS 1 uses pure await-on-full.
+/// rather than await past a high-water mark) does not exist (the open `-BUSY` knob,
+/// COORDINATOR.md).
 pub const INBOX_DEPTH: usize = 1024;
 
 /// One unit of cross-shard work: a single-key command to run on the shard that OWNS its
@@ -524,7 +524,7 @@ pub async fn run_drain_loop(
     // builds the `ShardState` (whose `ShardCounters` must wrap the adopted cell). A no-op when
     // the `/metrics` endpoint is disabled (`metrics_registry` is `None`).
     crate::serve::adopt_metrics_cell(ctx.metrics_registry.as_ref(), shard_index);
-    // Adopt the shared process-global allocator-memory gauge (PROD-SAFETY #1/#2) at shard boot so a
+    // Adopt the shared process-global allocator-memory gauge at shard boot so a
     // key-owning shard's expiry tick publishes the live jemalloc figure even if it never accepts a
     // connection. A no-op once adopted; the figure feeds the maxmemory admission gate.
     crate::serve::adopt_process_memory_gauge(&ctx.process_memory);
@@ -544,7 +544,7 @@ pub async fn run_drain_loop(
         }
     }
     if let Some(persist) = persist.as_ref().filter(|_| shard_index == 0) {
-        // LASTSAVE seed (durability footgun fix #2): once, on shard 0, seed the node-level last-save
+        // LASTSAVE seed: once, on shard 0, seed the node-level last-save
         // time from the LOADED snapshot's `dump.manifest` save timestamp, so `LASTSAVE` and the INFO
         // `rdb_last_save_time` reflect the on-disk snapshot the node booted from instead of `0` (an
         // operator's "snapshot stale" monitor would otherwise misfire the instant the node boots). A
@@ -556,7 +556,7 @@ pub async fn run_drain_loop(
         // not N). It is spawned whenever PERSISTENCE is enabled (a data_dir exists) and reads the
         // LIVE save policy from the runtime overlay (`ctx.runtime.save_policy()`) each tick, so a
         // runtime `CONFIG SET save "900 1"` takes effect even on a node booted with the policy OFF
-        // (the durability footgun fix: the policy is no longer frozen at boot). While the policy is
+        // (the policy is not frozen at boot). While the policy is
         // OFF (interval 0) the loop just idles on a coarse poll and never saves, so a default
         // persistence-off node (no data_dir -> no PersistState) still has NO timer at all. Shard
         // 0's executor (this drain loop) is the natural home-core host for the fan-out (it OWNS the
@@ -1048,7 +1048,7 @@ fn run_remote(ctx: &ServerContext, request: &Request, db: u32, in_session: bool)
     // async. A stray `__ICSAVE` reaching here would fall through to the keyed dispatcher, which
     // defensively refuses a mis-routed internal verb -- but `run_shard_work` intercepts it first.
 
-    // INTERNAL `__ICEXISTS <key>` (HA-6 online slot migration on a MULTI-SHARD node,
+    // INTERNAL `__ICEXISTS <key>` (online slot migration on a MULTI-SHARD node,
     // COORDINATOR.md #107): the cross-shard PRESENCE query. The migration SOURCE shard's ASK
     // decision needs to know whether a migrating-slot key is still PRESENT on the shard that
     // OWNS it, which on a multi-shard node may be a SIBLING of the
@@ -1313,7 +1313,7 @@ pub async fn run_on_owner(
     }
 }
 
-/// CROSS-SHARD KEY-PRESENCE query (HA-6 online slot migration on a MULTI-SHARD node,
+/// CROSS-SHARD KEY-PRESENCE query (online slot migration on a MULTI-SHARD node,
 /// COORDINATOR.md #107): ask the shard that OWNS `key` whether it is PRESENT and LIVE, returning
 /// the bool. This is the cross-shard counterpart of a local `contains_live`, reusing the EXACT
 /// single-target hop mechanism a coordinated single-key op already uses ([`dispatch_one_value`]):
@@ -1327,12 +1327,11 @@ pub async fn run_on_owner(
 /// shard's drain loop runs on a SEPARATE LocalSet / core and answers `__ICEXISTS` in [`run_remote`]
 /// (a synchronous `contains_live` read that holds no borrow across an `.await`), so the awaiting
 /// source shard never blocks the owner's progress and the owner never re-enters the source. This is
-/// byte-for-byte the [`dispatch_one_value`] pattern that Stage 1 routing already
-/// proved deadlock-free; the presence verb is just a different, side-effect-free unit of work.
+/// the same as [`dispatch_one_value`]; the presence verb is just a different, side-effect-free unit of work.
 ///
 /// On a dead owner shard (send error / cancelled oneshot, only at shutdown or a shard panic) it
 /// returns `false` -- "treat as absent" -- so the SOURCE emits the SAFE, idempotent `-ASK` the
-/// client retries (the pre-fix conservative behavior), never a wrong-owner serve.
+/// client retries, never a wrong-owner serve.
 pub async fn presence_via(inbox: &Inbox, target: usize, key: &[u8], db: u32) -> bool {
     let request = Request {
         args: vec![
@@ -1435,7 +1434,7 @@ pub async fn fan_out_all(
 }
 
 /// SCATTER a DIFFERENT sub-request to each participating shard concurrently and gather
-/// the per-shard replies (COORDINATOR.md #107, Stage 2a -- the multi-key DATA fan-out).
+/// the per-shard replies (COORDINATOR.md #107): the multi-key DATA fan-out.
 ///
 /// This GENERALIZES [`fan_out_all`] (which broadcasts the SAME request to every shard)
 /// to the multi-key case, where each shard must run a DIFFERENT sub-request (only the
@@ -1583,7 +1582,7 @@ pub async fn fan_out_save(
 }
 
 /// Run ONE keyed sub-request's subset against THIS (home) shard's thread-local state,
-/// SYNCHRONOUSLY, for the multi-key DATA fan-out (COORDINATOR.md #107, Stage 2a). This is
+/// SYNCHRONOUSLY, for the multi-key DATA fan-out (COORDINATOR.md #107). This is
 /// the `local` closure [`fan_out_split`] runs for the home shard: the home core does NOT
 /// round-trip its OWN subset through its channel; it runs it inline, exactly like the
 /// single-key local fast path and [`run_local_whole_keyspace`].
@@ -2049,7 +2048,7 @@ const PERIODIC_SAVE_POLL: std::time::Duration = std::time::Duration::from_secs(1
 /// Spawn the PERIODIC SAVE timer (#58 save policy) on SHARD 0's executor (one timer per node). It
 /// reads the LIVE save policy from the runtime overlay (`ctx.runtime.save_policy()`) so a runtime
 /// `CONFIG SET save "<seconds> <changes>"` takes effect even on a node booted with the policy OFF
-/// (the durability footgun fix). It ticks on a coarse poll and, once the configured `interval_secs`
+/// It ticks on a coarse poll and, once the configured `interval_secs`
 /// of wall-clock has elapsed AND at least `min_changes` writes happened since the last save, it
 /// triggers a full cross-shard save (the SAME [`crate::persist::do_save_all`] SAVE/BGSAVE use).
 /// While the policy is OFF (interval 0) it simply idles -- no save. This is spawned whenever

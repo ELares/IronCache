@@ -8,9 +8,8 @@
 //! `error` string, never a panic and never a hang (every node operation is bounded
 //! by the timeouts the caller passes through to [`crate::node::NodeClient`]).
 //!
-//! [`Topology`] is the cluster-wide view the poller publishes. The MVP models the
-//! single-node case: a standalone node when `cluster_enabled` is false, with room
-//! for a clustered mode later ([`TopologyMode`]).
+//! [`Topology`] is the view the poller publishes: what the first seed that answers
+//! says about itself, and what it knows about its cluster, if it is in one.
 //!
 //! ## Determinism (ADR-0003)
 //!
@@ -61,21 +60,19 @@ pub struct NodeSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TopologyMode {
-    /// A single standalone node (`cluster_enabled = false`). The MVP shape.
+    /// A single standalone node (`cluster_enabled = false`).
     Standalone,
-    /// A clustered deployment (`cluster_enabled = true`). Modeled minimally here
-    /// (the seed reports cluster mode); full multi-node discovery lands later.
+    /// A clustered deployment (`cluster_enabled = true`). All that this
+    /// says is that the seed reports cluster mode: the console does not go on to the other nodes.
     Clustered,
 }
 
-/// The cluster-wide view the poll loop publishes for the REST/UI layers to read.
-/// The single-node MVP holds exactly one node; the shape leaves room to grow to a
-/// list of nodes once cluster discovery lands.
+/// The view the poll loop publishes for the REST/UI layers to read.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Topology {
     /// The deployment mode inferred from the acquired node(s).
     pub mode: TopologyMode,
-    /// The acquired node snapshots. The MVP has exactly one (the first seed).
+    /// The acquired node snapshots: exactly one, of the first seed that answers.
     pub nodes: Vec<NodeSnapshot>,
     /// The cluster topology discovered from the seed's structured `/topology` endpoint (#354/#365):
     /// membership + slot-to-owner + committed epoch + raft state. `None` when no node HTTP URL is
@@ -177,8 +174,8 @@ fn unreachable_snapshot(addr: &str, error: &str, fetched_unixtime: u64) -> NodeS
 
 /// Assemble a single-node [`Topology`] from one acquired snapshot. The mode is
 /// [`TopologyMode::Clustered`] when the node reports `cluster_enabled`, else
-/// [`TopologyMode::Standalone`] (the MVP default, including for an unreachable
-/// node where the mode is unknown).
+/// [`TopologyMode::Standalone`] (also for an unreachable node, whose mode is
+/// unknown).
 #[must_use]
 pub fn single_node_topology<C: Clock>(clock: &C, snapshot: NodeSnapshot) -> Topology {
     let fetched_unixtime = clock.now_unix_millis() / 1000;

@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Inter-node transport (HA-1, the first slice of the full-HA clustering build).
+//! How the nodes of a cluster get connections to each other.
 //!
-//! The shipped sharded cluster (slices 1-3) routes clients across nodes but the
-//! server itself has no way to talk to a peer: the [`ironcache_runtime::Runtime`]
-//! seam was inbound-only (accept/recv/send). The control plane (CONTROL_PLANE.md
-//! #73), replication (REPLICATION.md #77), and online migration (MIGRATION.md #75)
-//! all need a node to act as a client to its peers. This crate is that substrate:
-//! an outbound RESP connection ([`PeerConn`]) built ENTIRELY on the
-//! [`ironcache_runtime::Runtime`] seam (via the new [`Runtime::connect`]), so it
-//! runs over the production tokio backend today and over a deterministic-simulation
-//! `Runtime` (TESTING.md) for replayable multi-node tests later.
+//! - [`PeerEndpoint`]: where another node is. Its name is looked up anew for every connection.
+//! - [`ClusterSecurity`]: TLS, and the proof that both sides know the secret of the cluster.
+//! - [`PeerConn`]: a connection for commands and their replies. The nodes agree on the cluster's log over such
+//!   connections (`ironcache-raft-net`). Copies of the data and slots that move go over connections of their own, in
+//!   the format of `ironcache-repl`.
 //!
-//! Scope is deliberately minimal: a connection, a one-command request/reply, and a
-//! small RESP reply decoder covering the reply kinds the control plane probes use
-//! (simple string, error, integer, bulk string). It is NOT a full client codec; the
-//! richer cluster-bus framing and timeouts arrive with the consumers that need them.
+//! All of this only uses the [`ironcache_runtime::Runtime`] seam (with [`Runtime::connect`]). It is NOT a full client:
+//! the decoder for replies knows the kinds that the nodes send each other (simple string, error, integer, bulk
+//! string).
 //!
 //! [`Runtime::connect`]: ironcache_runtime::Runtime::connect
 
@@ -220,7 +215,7 @@ pub enum BusError<E> {
     /// StatefulSet support): a DNS name with no record, or a not-yet-up pod. Surfaced loudly by
     /// the dial path (logged + reconnect) instead of the old silent peer drop.
     Resolve(ResolveError),
-    /// The intra-cluster SECURITY handshake failed (PROD-3): a TLS handshake error (an untrusted
+    /// The intra-cluster SECURITY handshake failed: a TLS handshake error (an untrusted
     /// peer cert, a plaintext peer to a TLS port, a handshake timeout) OR the shared-secret peer
     /// authentication mismatch / malformed-frame. The connection MUST be dropped (and re-dialed):
     /// a peer that cannot complete the secure handshake is not a trusted cluster member. The string
@@ -290,7 +285,7 @@ where
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
 {
     /// Open a connection to a peer by its advertised [`PeerEndpoint`], applying the optional cluster
-    /// transport SECURITY (PROD-3): when `security` is `Some`, the dialed `TcpStream` is TLS-wrapped
+    /// transport SECURITY: when `security` is `Some`, the dialed `TcpStream` is TLS-wrapped
     /// (if a connector is configured) and the shared-secret peer-authentication handshake runs
     /// BEFORE any RAFTMSG byte; when `None`, the connection is plaintext over the runtime seam.
     ///

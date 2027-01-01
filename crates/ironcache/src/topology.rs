@@ -19,7 +19,7 @@
 //! migrating in/out of this node, #354). The `replication` object reports the node role plus this
 //! node's view of replication (#365, REPL_FIDELITY.md): a REPLICA carries its master endpoint + link;
 //! a MASTER carries one entry per connected replica (N-replica) with each replica's RESOLVED endpoint
-//! + offset + lag. The cross-node replica state in CLUSTER SHARDS is the remaining #365 follow-up.
+//! + offset + lag.
 
 use std::sync::Arc;
 

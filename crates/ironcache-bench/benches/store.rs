@@ -6,10 +6,7 @@
 //! (no RNG, no clock); `now` is a fixed constant. The read bench reads a key that
 //! is always present (a hot key), so it measures the live-hit path, not a miss.
 //!
-//! NOTE: eviction (`evict_to_fit`) and TTL (`TimingWheel`) micro-benches are
-//! DEFERRED from PR-A1 (the brief marks them optional). They are not required for
-//! the A1 green bar and are tracked for a later PR in the performance track so the
-//! eviction-budget and timing-wheel-advance hot paths get coverage too.
+//! There are no micro-benches for eviction (`evict_to_fit`) and for the timers (`TimingWheel`) yet.
 
 #![forbid(unsafe_code)]
 

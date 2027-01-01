@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The PR-5 in-place-mutation RMW mechanism, exercised at the store level
+//! The in-place-mutation RMW mechanism, exercised at the store level
 //! (STORAGE_API.md "the RMW in-place-mutation contract", COLLECTIONS.md). These
 //! drive the concrete [`ShardStore`] through the additive `rmw_mut` / `OccupiedMut` /
 //! `RmwAction::Mutated` surface and assert:

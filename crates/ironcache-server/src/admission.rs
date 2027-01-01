@@ -14,7 +14,7 @@
 /// Whether `cmd` (the UPPERCASED command token) is a `denyoom` write that the memory
 /// ceiling gates (ADMISSION.md). `true` for the write/RMW commands that can grow memory;
 /// `false` for reads, the EXISTS/TYPE/STRLEN introspection, the memory-RELEASING `DEL`,
-/// the Tier-0 connection commands, and the EXPIRE/TTL/PERSIST family (those do not
+/// the commands about the connection, and the EXPIRE/TTL/PERSIST family (those do not
 /// allocate value bytes).
 ///
 /// This is now a THIN WRAPPER over the #89 single-source-of-truth command registry
@@ -63,7 +63,7 @@ mod tests {
             b"MSET",
             b"MSETEX",
             b"COPY",
-            // List writes (PR-5).
+            // List writes.
             b"LPUSH",
             b"RPUSH",
             b"LPUSHX",
@@ -74,29 +74,29 @@ mod tests {
             b"RPOPLPUSH",
             b"BLMOVE",
             b"BRPOPLPUSH",
-            // Hash writes (PR-6).
+            // Hash writes.
             b"HSET",
             b"HMSET",
             b"HSETNX",
             b"HINCRBY",
             b"HINCRBYFLOAT",
-            // Set writes (PR-7).
+            // Set writes.
             b"SADD",
             b"SINTERSTORE",
             b"SUNIONSTORE",
             b"SDIFFSTORE",
-            // Sorted-set writes (PR-8).
+            // Sorted-set writes.
             b"ZADD",
             b"ZINCRBY",
             b"ZRANGESTORE",
             b"ZUNIONSTORE",
             b"ZINTERSTORE",
             b"ZDIFFSTORE",
-            // Bitmap writes (PR-9).
+            // Bitmap writes.
             b"SETBIT",
             b"BITOP",
             b"BITFIELD",
-            // HyperLogLog writes (PR-11).
+            // HyperLogLog writes.
             b"PFADD",
             b"PFMERGE",
         ] {
@@ -119,7 +119,7 @@ mod tests {
             b"UNLINK",
             b"FLUSHDB",
             b"FLUSHALL",
-            // generic keyspace reads / non-allocating (PR-4a)
+            // generic keyspace reads / non-allocating
             b"KEYS",
             b"SCAN",
             b"DBSIZE",
@@ -129,7 +129,7 @@ mod tests {
             // MOVE relocates rather than duplicates (write fast, not denyoom in Redis)
             b"MOVE",
             b"SWAPDB",
-            // Tier-0 / connection
+            // About the connection and the server
             b"INFO",
             b"PING",
             b"HELLO",
@@ -141,7 +141,7 @@ mod tests {
             b"PTTL",
             b"PERSIST",
             b"EXPIREAT",
-            // List reads + memory-releasing list writes (PR-5): not denyoom.
+            // List reads + memory-releasing list writes: not denyoom.
             b"LPOP",
             b"RPOP",
             b"LREM",
@@ -150,7 +150,7 @@ mod tests {
             b"LRANGE",
             b"LINDEX",
             b"LPOS",
-            // Hash reads + memory-releasing HDEL (PR-6): not denyoom.
+            // Hash reads + memory-releasing HDEL: not denyoom.
             b"HGET",
             b"HMGET",
             b"HGETALL",
@@ -162,7 +162,7 @@ mod tests {
             b"HRANDFIELD",
             b"HSCAN",
             b"HDEL",
-            // Set reads + memory-releasing SREM/SPOP (PR-7): not denyoom. SMOVE RELOCATES
+            // Set reads + memory-releasing SREM/SPOP: not denyoom. SMOVE RELOCATES
             // an existing member (write fast, not denyoom in Redis, like MOVE).
             b"SREM",
             b"SPOP",
@@ -177,7 +177,7 @@ mod tests {
             b"SDIFF",
             b"SINTERCARD",
             b"SSCAN",
-            // Sorted-set reads + memory-releasing zset writes (PR-8): not denyoom.
+            // Sorted-set reads + memory-releasing zset writes: not denyoom.
             b"ZREM",
             b"ZPOPMIN",
             b"ZPOPMAX",
@@ -203,12 +203,12 @@ mod tests {
             b"ZINTER",
             b"ZDIFF",
             b"ZINTERCARD",
-            // Bitmap reads (PR-9): GETBIT/BITCOUNT/BITPOS and BITFIELD_RO never grow.
+            // Bitmap reads: GETBIT/BITCOUNT/BITPOS and BITFIELD_RO never grow.
             b"GETBIT",
             b"BITCOUNT",
             b"BITPOS",
             b"BITFIELD_RO",
-            // HyperLogLog read (PR-11): PFCOUNT always recomputes, never writes.
+            // HyperLogLog read: PFCOUNT always recomputes, never writes.
             b"PFCOUNT",
         ] {
             assert!(!is_denyoom(r), "{r:?} must not be denyoom");

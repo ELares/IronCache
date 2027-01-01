@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Raft determinism seams split out of `lib.rs` (#625): the `RaftRng` random-draw seam and the `StateMachine` apply seam plus its `CountingSm` test impl. Behavior-preserving relocation; re-exported from the crate root.
+//! Where the engine gets random numbers from ([`RaftRng`]), and where the committed entries go ([`StateMachine`], and
+//! [`CountingSm`] for tests).
 
 use core::time::Duration;
 
@@ -30,7 +31,7 @@ impl<R: ironcache_env::Rng> RaftRng for R {
 }
 
 // ---------------------------------------------------------------------------
-// State-machine seam (3e).
+// State-machine seam.
 // ---------------------------------------------------------------------------
 
 /// The replicated state machine a [`RaftNode`] drives from its committed log
@@ -131,16 +132,13 @@ pub trait StateMachine {
 }
 
 /// The trivial default [`StateMachine`]: it interprets NO payload and merely counts
-/// the entries applied to it, reproducing 3b's apply-sink behavior verbatim.
+/// the entries applied to it.
 ///
 /// This is the `M` the election / log-replication tests use, where the payload is
-/// opaque and only the apply WATERMARK matters. Keeping a real (if trivial) state
-/// machine here is what let 3e generalize [`RaftNode`] over `M` without perturbing
-/// those tests: the count this keeps is surfaced through
-/// [`RaftNode::applied_count`], exactly as the 3b sink was.
+/// opaque and only the apply WATERMARK matters.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CountingSm {
-    /// How many entries have been applied (the 3b sink counter).
+    /// How many entries have been applied.
     applied: u64,
 }
 

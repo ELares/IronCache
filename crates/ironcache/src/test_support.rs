@@ -261,7 +261,7 @@ pub fn run_server_for_test(port: u16, shards: usize) -> ShardSet {
 }
 
 /// Boot a real server on `127.0.0.1:port` across `shards` shards with the CONNECTION-SAFETY limits
-/// set (PROD-SAFETY #3/#4/#5): `maxclients` (the simultaneous-connection ceiling; `0` disables),
+/// set: `maxclients` (the simultaneous-connection ceiling; `0` disables),
 /// `timeout_secs` (the idle timeout; `0` disables), and `output_buffer_limit` (the per-connection
 /// output-buffer hard cap in bytes; `0` disables). Lets an integration test prove each limit is
 /// enforced over real sockets (the Nth+1 connection rejected, an idle connection closed, an
@@ -531,7 +531,7 @@ pub fn run_tls_server_with_reload_for_test(
 
 /// Boot a real CLUSTER-mode server on `127.0.0.1:port` (single shard) with a static slot
 /// `topology` and this node's `announce_id`, returning the running [`ShardSet`]
-/// (CLUSTER_CONTRACT.md #70, slice 2). The topology is shared by every node in a cluster
+/// (CLUSTER_CONTRACT.md #70). The topology is shared by every node in a cluster
 /// integration test; each node passes its OWN matching announce id, so the same map yields a
 /// different `self` per node and thus the right MOVED targets.
 ///
@@ -557,7 +557,7 @@ pub fn run_cluster_node_for_test(
     run_server(&config).expect("test cluster node failed to bind")
 }
 
-/// Like [`run_cluster_node_for_test`] but across `shards` shards (HA-6 multi-shard online slot
+/// Like [`run_cluster_node_for_test`] but across `shards` shards (multi-shard online slot
 /// migration, COORDINATOR.md #107): the migration ASK decision must resolve a key's presence on the
 /// shard that OWNS it, which on a multi-shard node may be a SIBLING of the
 /// connection's accept shard. A static cluster node lets a test drive the migration state machine
@@ -654,7 +654,7 @@ pub fn run_shard_owners_node_with_metrics_for_test(
     (handles.set, config.port)
 }
 
-/// The configuration of a node of a cluster with Raft (HA-4c). `topology` names the first voters and says where
+/// The configuration of a node of a cluster with Raft. `topology` names the first voters and says where
 /// to find them. Slots that it gives to a node belong to that one as soon as the cluster has formed; without
 /// any, `CLUSTER ADDSLOTS` has to do that.
 #[must_use]
@@ -715,7 +715,7 @@ pub fn run_raft_node_for_test_min_replicas(
 }
 
 /// Like [`run_raft_node_for_test`], but also returns the [`RaftHandle`](ironcache_server::RaftHandle), which
-/// shows the voters and learners that Raft has (HA-prod-membership).
+/// shows the voters and learners that Raft has.
 ///
 /// # Panics
 ///
@@ -731,8 +731,8 @@ pub fn run_raft_node_with_handle(
     crate::serve::run_server_inner(&config).expect("the server does not start")
 }
 
-/// Like [`run_raft_node_with_handle`], but the node joins a cluster that has formed already
-/// (HA-prod-membership): it is no voter and does not campaign, and learns that it is a member when the entry
+/// Like [`run_raft_node_with_handle`], but the node joins a cluster that has formed already:
+/// it is no voter and does not campaign, and learns that it is a member when the entry
 /// with which the leader adds it arrives, after a `CLUSTER MEET`. `topology` names ALL nodes.
 ///
 /// # Panics

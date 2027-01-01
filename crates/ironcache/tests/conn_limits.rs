@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Connection / output safety-limit regression tests (PROD-SAFETY #3/#4/#5 + #528/#529).
+//! Connection / output safety-limit regression tests (#528, #529).
 //!
 //! A production-readiness audit found five connection-side DoS gaps the cache could not protect
 //! itself from:
@@ -89,7 +89,7 @@ fn rt() -> (tokio::runtime::Runtime, tokio::task::LocalSet) {
     (rt, local)
 }
 
-/// PROD-SAFETY #3: with `maxclients = 2`, the first two connections are admitted and serve PING,
+/// With `maxclients = 2`, the first two connections are admitted and serve PING,
 /// but the THIRD (the Nth+1 over the cap) gets `-ERR max number of clients reached` and is closed.
 /// After one of the admitted connections closes, a new connection is admitted again (the released
 /// slot frees capacity). Single shard so the global cap is exercised deterministically.
@@ -148,7 +148,7 @@ fn maxclients_rejects_connections_over_the_cap() {
     });
 }
 
-/// PROD-SAFETY #4: with a SHORT idle `timeout`, a connection that sits idle past the timeout is
+/// With a SHORT idle `timeout`, a connection that sits idle past the timeout is
 /// CLOSED by the server (a clean EOF), while a connection that stays ACTIVE (keeps issuing commands
 /// within the window) is NOT closed. The idle timeout uses the Runtime timer seam with a per-command
 /// deadline reset, so the active connection's deadline keeps re-arming.
@@ -193,7 +193,7 @@ fn idle_timeout_closes_idle_connection_but_not_an_active_one() {
     });
 }
 
-/// PROD-SAFETY #5: with a SMALL output-buffer cap, a single reply (or a pipelined batch) whose
+/// With a SMALL output-buffer cap, a single reply (or a pipelined batch) whose
 /// rendered output exceeds the cap causes the server to CLOSE the connection rather than buffer it
 /// unbounded. We set the lowest cap there can be, store a value LARGER than it, then GET it: the reply would
 /// exceed the cap, so the connection is closed (EOF) without the server growing its output without
@@ -568,14 +568,14 @@ fn output_buffer_limit_makes_it_an_error_if_many_values_are_too_much() {
 
 /// DEFAULTS UNCHANGED: with NO connection limits beyond the high defaults (maxclients disabled here
 /// to prove the unlimited path, timeout off, output cap off), many connections all serve normally
-/// and stay open -- the default posture is byte-for-byte the pre-fix behavior. This guards against a
-/// regression where the new gates would reject / close a legitimate default-config connection.
+/// and stay open. This guards against gates that
+/// reject / close a legitimate default-config connection.
 #[test]
 fn defaults_do_not_reject_or_close_legitimate_connections() {
     let (r, local) = rt();
     local.block_on(&r, async {
         let port = free_port();
-        // All three limits DISABLED (0): the pre-fix unlimited behavior.
+        // All three limits DISABLED (0).
         let server = run_server_with_limits_for_test(port, 2, 0, 0, 0);
 
         // Open many connections; every one serves PING + a SET/GET round-trip (none rejected).

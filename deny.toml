@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
 # cargo-deny policy (supply-chain gate, SUPPLY_CHAIN.md / #144). Licenses are an
-# allowlist matching the dual-licensed posture; advisories warn (they are a
-# release gate, not a per-commit blocker in PR-1); sources restrict to crates.io.
+# allowlist matching the dual-licensed posture; a known vulnerability fails the
+# check; sources restrict to crates.io.
 
 [graph]
 all-features = true
@@ -28,15 +28,14 @@ allow = [
 confidence-threshold = 0.9
 
 [advisories]
-# Warn in PR-1; the release pipeline (release.yml) tightens this to deny
-# (SUPPLY_CHAIN.md: advisories are a release gate, not a per-commit blocker yet).
+# In this version of the format, a known vulnerability is always an error.
 version = 2
 yanked = "warn"
 # Only flag `unmaintained` advisories for crates we directly own (workspace),
 # not transitive deps we cannot replace today. The one transitive case is `paste`
 # (RUSTSEC-2024-0436, unmaintained, no safe upgrade), pulled in by
 # tikv-jemalloc-ctl (the ADR-0006 mallctl accounting path); tracked for a
-# `paste` -> `pastey` follow-up. The release pipeline re-evaluates this posture.
+# `paste` -> `pastey` follow-up.
 unmaintained = "workspace"
 
 [bans]

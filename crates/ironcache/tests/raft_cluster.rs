@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! HA-4c acceptance test: the merged, DST-verified Raft control plane GOVERNS a live
+//! Acceptance test: the merged, DST-verified Raft control plane GOVERNS a live
 //! IronCache cluster over the real serve path, strictly behind `cluster_mode = raft`.
 //!
 //! It boots THREE real `run_server` nodes in RAFT-GOVERNANCE mode on the loopback (each on its
 //! own OS threads via the thread-per-core topology, each with its own Raft
 //! control-plane thread + RAFTMSG listener, the same multi-node-on-loopback shape as
-//! `cluster_slice2.rs` and the HA-4a `loopback_cluster.rs` proof). It then drives the cluster
+//! `cluster_slice2.rs` and the `loopback_cluster.rs` proof). It then drives the cluster
 //! OVER REAL CLIENT SOCKETS:
 //!
 //!   1. FORMATION: a node that ACCEPTS a CLUSTER write emerges (discovered over the wire: until a
@@ -19,7 +19,7 @@
 //!   3. SERVE + MOVED: a key in an owned slot is SET/GET-served on the owner; after it SETSLOTs a
 //!      specific slot to a peer (committed), a key in that slot returns `-MOVED <slot> <peer
 //!      host:port>`.
-//!   4. HA-9 FORWARDING: a CLUSTER write issued to a FOLLOWER now returns `+OK` (the follower
+//!   4. FORWARDING: a CLUSTER write issued to a FOLLOWER now returns `+OK` (the follower
 //!      transparently forwards the proposal to the leader, which commits it), NOT the old
 //!      `-CLUSTERDOWN` redirect. CLUSTER INFO still converges on all nodes.
 //!
@@ -276,7 +276,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
         let env = SystemEnv::new();
 
         // ---- (1) FORMATION + writer discovery over the wire. Until a leader exists, EVERY node
-        // returns -CLUSTERDOWN; once one is elected its writes commit (+OK), and after HA-9 a
+        // returns -CLUSTERDOWN; once one is elected its writes commit (+OK), and a
         // follower that has learned the leader also returns +OK by forwarding. We poll until SOME
         // node accepts and use it as the owner for every owning op below (it becomes the committed
         // owner regardless of whether it is the physical leader). We probe with a MEET of a peer (a
@@ -306,7 +306,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
             found.expect("a node must emerge that accepts a CLUSTER write")
         };
 
-        // HA-9: the OTHER two nodes are FOLLOWERS, and a CLUSTER write to a follower now COMMITS by
+        // The OTHER two nodes are FOLLOWERS, and a CLUSTER write to a follower now COMMITS by
         // FORWARDING to the leader (it returns +OK), instead of the old -CLUSTERDOWN redirect. Poll
         // until each follower accepts (it must first learn the leader to forward to it); a MEET of
         // the leader is idempotent, so re-trying is harmless.
@@ -336,7 +336,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
             };
             assert!(
                 forwarded_ok,
-                "HA-9: a follower must FORWARD a CLUSTER write to the leader and reply +OK"
+                "a follower must FORWARD a CLUSTER write to the leader and reply +OK"
             );
         }
 
@@ -439,7 +439,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
              list each node ONCE under its announce id"
         );
 
-        // ---- (2c) PROD-9 LEADER MARKING IN INTROSPECTION (over the wire). With the cluster formed,
+        // ---- (2c) LEADER MARKING IN INTROSPECTION (over the wire). With the cluster formed,
         // EVERY node recognizes one raft leader, so a CLIENT can DISCOVER the leader without trial-
         // and-error: CLUSTER INFO carries a `cluster_raft_leader:<announce-id>` line naming a REAL
         // node id (ID0/ID1/ID2, not `none`), and CLUSTER NODES marks EXACTLY ONE node with the
@@ -476,7 +476,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
         };
         assert!(
             leader_marked,
-            "PROD-9: every node must report the raft leader in CLUSTER INFO (cluster_raft_leader:\
+            "every node must report the raft leader in CLUSTER INFO (cluster_raft_leader:\
              <real-id>) and mark EXACTLY ONE node with the `,leader` flag in CLUSTER NODES"
         );
 
@@ -540,8 +540,8 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
             "expected {expect_moved:?}, got {moved:?}"
         );
 
-        // ---- (4) HA-9 FORWARDING: a CLUSTER write to a FOLLOWER now COMMITS by forwarding to the
-        // leader (it replies +OK), repurposing the old "follower -> -CLUSTERDOWN" assertion. We
+        // ---- (4) FORWARDING: a CLUSTER write to a FOLLOWER COMMITS by forwarding to the
+        // leader (it replies +OK). We
         // assign slot 5 to ID0 through the FOLLOWER (peer_idx); the follower forwards the proposal
         // to the leader, which commits it, so the write succeeds from any node. Poll until accepted
         // (the follower must recognize the leader to forward; SETSLOT NODE is idempotent).
@@ -562,7 +562,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
         };
         assert!(
             follower_forward_ok,
-            "HA-9: a CLUSTER write to a follower must FORWARD to the leader and reply +OK"
+            "a CLUSTER write to a follower must FORWARD to the leader and reply +OK"
         );
     });
 
@@ -571,7 +571,7 @@ fn raft_mode_forms_assigns_converges_serves_moved_and_redirects() {
     clean_raft_logs(ports);
 }
 
-// `too_many_lines` + `needless_range_loop` allowed: ONE end-to-end HA-7d acceptance flow
+// `too_many_lines` + `needless_range_loop` allowed: ONE end-to-end acceptance flow
 // (formation, owner+replica assignment, write-to-owner, replica attach + READONLY serve, MOVED on
 // write / non-READONLY read), read in sequence, indexing parallel `clients[i]`/`ports[i]`.
 #[test]
@@ -1068,7 +1068,7 @@ fn raft_mode_delslotsrange_unassigns_a_range_and_converges() {
 }
 
 // ============================================================================================
-// HA-prod-membership: operator-driven dynamic Raft membership over the live serve path.
+// Operator-driven dynamic Raft membership over the live serve path.
 //
 // Form a 3-VOTER raft cluster; bring up a 4th node as a JOINER (a non-voter); MEET the 4th from
 // the cluster (CLUSTER MEET -> committed node-table AddNode + a proposed AddLearner). Assert the

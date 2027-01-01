@@ -4,8 +4,8 @@
 //! The console exposes its OWN `/metrics` so an operator can alert on a stale
 //! view: poll success/failure counters and an always-present last-successful-poll
 //! unix-time gauge (the central hazard is a console that silently stops
-//! refreshing). In PR-1 there is no poller yet, so the counters read zero and the
-//! last-poll gauge reads 0 (never) until the first poll lands in #355.
+//! refreshing). Before the first poll, the counters read zero and the last-poll
+//! gauge reads 0 (never).
 //!
 //! All time is taken through the determinism seam (`ironcache-env`), never
 //! `Instant::now`/`SystemTime::now` directly, so the invariant lint is satisfied.

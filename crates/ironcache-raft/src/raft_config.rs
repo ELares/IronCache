@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Raft config + timer tokens split out of `lib.rs` (#625): the `RaftConfig` timing parameters. Re-exported from the crate root.
+//! How long the engine waits for what ([`RaftConfig`]), and its timers.
 
 use core::time::Duration;
 
@@ -32,7 +32,7 @@ pub struct RaftConfig {
     /// behaviour), which keeps every existing DST scenario byte-identical: they all use
     /// [`RaftConfig::default`], whose value is below.
     pub snapshot_threshold: u64,
-    /// PROD-9 CHUNKED InstallSnapshot: the MAXIMUM number of snapshot bytes a single
+    /// CHUNKED InstallSnapshot: the MAXIMUM number of snapshot bytes a single
     /// [`RaftMsg::InstallSnapshot`] chunk carries (Raft Figure 13's chunk size). The leader
     /// slices the snapshot into sequential chunks of at most this many bytes so no install
     /// frame approaches the cluster-bus max-frame length (a multi-hundred-MB snapshot would
@@ -41,7 +41,7 @@ pub struct RaftConfig {
     /// [`DEFAULT_SNAPSHOT_CHUNK_BYTES`] is. A function of the
     /// snapshot bytes + this constant only, so chunk boundaries are fully DETERMINISTIC (no
     /// time / RNG) and replay identically. A value at or above the snapshot size sends the
-    /// whole snapshot in one chunk (byte-equivalent to the pre-PROD-9 path); `0` is treated
+    /// whole snapshot in one chunk (one message with everything); `0` is treated
     /// as a single chunk (never a zero-length-chunk loop). Because the same bytes are sliced
     /// and reassembled, the chunk size NEVER changes the installed state -- only the
     /// framing -- so a follower installs a byte-identical snapshot at any chunk size.
@@ -74,7 +74,7 @@ pub struct RaftConfig {
 /// (e.g. a few hundred) without the size of a snapshot being a concern.
 pub const DEFAULT_SNAPSHOT_THRESHOLD: u64 = 0;
 
-/// The default PROD-9 chunked-InstallSnapshot chunk size ([`RaftConfig::snapshot_chunk_bytes`]):
+/// The default chunk size of an InstallSnapshot ([`RaftConfig::snapshot_chunk_bytes`]):
 /// 64 KiB. Comfortably under the cluster-bus max-frame length
 /// (`ironcache_runtime::MAX_CLUSTER_FRAME_LEN`, 512 MiB) with room for the chunk's framing
 /// overhead. Everything else that the leader says waits behind a chunk, and it steps down if it
@@ -111,7 +111,7 @@ pub const ELECTION_TIMEOUT: u64 = 0;
 /// broadcasts an empty [`RaftMsg::AppendEntries`].
 pub const HEARTBEAT: u64 = 1;
 
-/// The learner CATCH-UP LAG GATE (HA-3d, Raft section 6's round-based caught-up
+/// The learner CATCH-UP LAG GATE (Raft section 6's round-based caught-up
 /// check, simplified to a fixed lag bound). A leader will only propose
 /// [`MembershipChange::PromoteLearner`] for a learner whose tracked `match_index` is
 /// within this many entries of the leader's last log index. The paper bounds the join

@@ -857,7 +857,7 @@ fn shard_env_rng_is_reachable_as_wired() {
 
 #[test]
 fn dbsize_flush_do_not_advance_rng_only_randomkey_does() {
-    // FIX 3 (deterministic regression guard): the whole-keyspace fan-out's RNG-draw
+    // The whole-keyspace fan-out's RNG-draw
     // decision -- the EXACT gate `route_and_dispatch` uses -- must draw the home Env
     // RNG ONLY for RANDOMKEY. Drawing for DBSIZE / FLUSHALL / FLUSHDB (all arity-1)
     // would advance the per-shard SplitMix64 stream that RANDOMKEY / SPOP / *-random
@@ -910,7 +910,7 @@ fn dbsize_flush_do_not_advance_rng_only_randomkey_does() {
         assert_eq!(
             before.next_u64(),
             after.next_u64(),
-            "{} must NOT advance the RNG stream (FIX 3)",
+            "{} must NOT advance the RNG stream",
             String::from_utf8_lossy(cmd)
         );
     }
@@ -1017,7 +1017,7 @@ fn run_id_is_a_distinct_per_boot_draw_from_the_same_seam() {
     );
 }
 
-// ----- cluster_redirect / moved_if_unowned (CLUSTER_CONTRACT.md #70, slice 2) -----
+// ----- cluster_redirect / moved_if_unowned (CLUSTER_CONTRACT.md #70) -----
 //
 // `cluster_redirect` is PURE over (map, route, cmd, request), so it is tested directly
 // without a socket. The fixture is a TWO-node map: node A (self) owns the LOW half
@@ -1908,7 +1908,7 @@ fn redirect_for_keys_empty_is_none() {
     );
 }
 
-// ----- HA-7d replica-read routing (REPLICA_READ.md #147) -----
+// ----- Replica-read routing (REPLICA_READ.md #147) -----
 //
 // `self` = node A is a REPLICA of node B, which owns all slots. We assert: a READONLY read is served
 // locally (None), a WRITE is MOVED to B even under READONLY, and a non-READONLY read is MOVED to B.
@@ -2555,7 +2555,7 @@ fn a_replica_that_has_taken_over_serves_everything() {
 
 #[test]
 fn replica_read_past_the_lag_bound_moves_to_owner() {
-    // HA-8 staleness bound (REPLICA_READ.md): a READONLY read for a slot this node replicates is
+    // Staleness bound (REPLICA_READ.md): a READONLY read for a slot this node replicates is
     // served LOCALLY only while the copy is good enough (`replication::may_read`). When it is not,
     // the SAME read returns MOVED to the OWNER -- a stale replica never serves a stale read.
     let (map, key) = redirect_map_of_a_replica();
@@ -2592,7 +2592,7 @@ fn replica_moves_non_readonly_read() {
     assert_eq!(reply.line(), format!("-MOVED {slot} 10.0.0.2:7002"));
 }
 
-// ----- HA-6 online slot migration: the ASK / ASKING / MOVED / TRYAGAIN decision table -----
+// ----- Online slot migration: the ASK / ASKING / MOVED / TRYAGAIN decision table -----
 //
 // `self` = node A owns the low half [0,8191]; node B owns [8192,16383] advertised on
 // 10.0.0.2:7002. These pin the migration redirect over every case in `migration_decision`,
@@ -2739,7 +2739,7 @@ fn post_flip_source_serves_moved_not_ask() {
     );
 }
 
-// ----- HA-6 MULTI-SHARD presence exactness: the `xshard_presence_keys` routing predicate -----
+// ----- MULTI-SHARD presence exactness: the `xshard_presence_keys` routing predicate -----
 //
 // It decides WHEN the migration ASK decision needs a CROSS-SHARD presence hop (vs the
 // byte-identical local read). `home(index, total)` builds the accept shard's identity.
@@ -2749,7 +2749,7 @@ fn home(index: usize, total: usize) -> ShardId {
 }
 
 /// SINGLE-SHARD short-circuit: `home.total == 1` always returns None (every key is home-owned),
-/// so the resolver stays the pure local `contains_live` -- byte-identical to pre-fix. This is the
+/// so the resolver stays the pure local `contains_live`. This is the
 /// FIRST gate, checked before the slot map or the keys are even looked at.
 #[test]
 fn xshard_presence_single_shard_is_always_none() {
@@ -2867,7 +2867,7 @@ fn no_migration_state_is_byte_identical_to_static_redirect() {
     }
 }
 
-// ----- HA-6 Finding 1: the one-shot ASKING is consumed EXACTLY ONCE PER COMMAND, before any
+// ----- The one-shot ASKING is consumed EXACTLY ONCE PER COMMAND, before any
 // early return -- so a flag set by `ASKING` can never LEAK past a pubsub / in_multi / WATCH
 // early return into a later command (which would serve a key on a non-owner -> divergence). -----
 
@@ -2925,8 +2925,8 @@ fn consume_asking_does_not_clear_on_the_asking_command_itself() {
 
 /// THE LEAK-CLOSED INVARIANT: after `ASKING`, the VERY NEXT command -- including an early-
 /// returning one (a pubsub command like SUBSCRIBE, or a no-op) -- CONSUMES the flag. So a third
-/// command can never see a stale `asking == true`. This is exactly the sequence the Finding 1
-/// hole allowed: `ASKING; SUBSCRIBE ch; GET <importing-slot key>` previously left the flag set
+/// command can never see a stale `asking == true`. This is about the sequence
+/// `ASKING; SUBSCRIBE ch; GET <importing-slot key>`, which previously left the flag set
 /// for the GET because SUBSCRIBE returned early before the (old) consume site.
 #[test]
 fn consume_asking_clears_on_an_early_returning_command_no_leak() {
@@ -2971,7 +2971,7 @@ fn reset_clears_a_pending_asking() {
     assert!(!conn.asking, "RESET clears the one-shot ASKING");
 }
 
-// ----- HA-6 ASKING-IN-MULTI: the PRE-MULTI one-shot ASKING is carried into the transaction it
+// ----- ASKING-IN-MULTI: the PRE-MULTI one-shot ASKING is carried into the transaction it
 // opens (`conn.txn_asking`) so the in-MULTI QUEUE-TIME cluster redirect honors it, and it is
 // cleared on EXEC / DISCARD / RESET so it can NEVER leak past the transaction. These pin the
 // connection-state side of the fix (the router records `txn_asking` for the opening MULTI; the
@@ -3053,16 +3053,16 @@ fn in_multi_importing_slot_honors_transaction_scoped_asking() {
 }
 
 /// THE DEFAULT-PATH IDENTITY for the in-MULTI redirect: on a NON-migrating slot, the migration
-/// context the in-MULTI path now passes (`Some(ctx)`, with the transaction-scoped ASKING) is
-/// BYTE-IDENTICAL to the pre-fix `None`, for both an owned (proceed) and a foreign (MOVED) key --
-/// so a transaction over non-migrating slots queues / redirects EXACTLY as before HA-6.
+/// context the in-MULTI path passes (`Some(ctx)`, with the transaction-scoped ASKING) makes no
+/// difference to `None`, for both an owned (proceed) and a foreign (MOVED) key --
+/// so a transaction over non-migrating slots queues / redirects EXACTLY as without any migration.
 #[test]
-fn in_multi_non_migrating_slot_is_byte_identical_to_pre_fix() {
+fn in_multi_a_slot_that_does_not_move_is_as_without_any_migration() {
     let map = redirect_map();
     let owned = key_in_slot_range(0, 8191);
     let foreign = key_in_slot_range(8192, 16383);
     // An ASKING + present resolver that WOULD matter on a migrating/importing slot; with no tag
-    // neither is consulted, so the migration-aware call must equal the old `None` call.
+    // neither is consulted, so the call with them must equal the one with `None`.
     let key_present = |_k: &[u8]| true;
     let ctx_ask = MigrationCtx {
         asking: true,
@@ -3072,10 +3072,10 @@ fn in_multi_non_migrating_slot_is_byte_identical_to_pre_fix() {
         let req = rreq(&[b"GET", key.as_bytes()]);
         let route = route::classify(b"GET");
         let with_mig = cluster_redirect(&map, route, b"GET", &req, None, Some(&ctx_ask), None);
-        let pre_fix = cluster_redirect(&map, route, b"GET", &req, None, None, None);
+        let without = cluster_redirect(&map, route, b"GET", &req, None, None, None);
         assert_eq!(
-            with_mig, pre_fix,
-            "no migration state -> the in-MULTI Some(ctx) must equal the pre-fix None for {key}"
+            with_mig, without,
+            "no migration state -> the in-MULTI Some(ctx) must equal None for {key}"
         );
     }
 }

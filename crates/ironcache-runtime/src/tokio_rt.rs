@@ -120,7 +120,7 @@ pub fn bind_exclusive_std(addr: SocketAddr) -> io::Result<std::net::TcpListener>
     listen().map_err(|e| io::Error::new(e.kind(), format!("cannot listen on {addr}: {e}")))
 }
 
-/// Adopt an INHERITED listening-socket fd (systemd socket-activation, #389 Phase 2a) as a `std`
+/// Adopt an INHERITED listening-socket fd (systemd socket-activation, #389) as a `std`
 /// `TcpListener`, instead of binding our own. `sd_listen_fds` (parsed by [`crate::listen_fds`]) hands
 /// the fd that SYSTEMD opened + kept open across the upgrade restart, so the listen queue is never
 /// closed and clients QUEUE in the backlog instead of getting `ECONNREFUSED`.

@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Home-core SCATTER-GATHER for the whole-keyspace commands (COORDINATOR.md #107, the
-//! final piece of coordinator Stage 1).
+//! Home-core SCATTER-GATHER for the whole-keyspace commands (COORDINATOR.md #107).
 //!
+//! Each shard has only a part of the keys (ADR-0002). So for the
 //! [`CommandClass::WholeKeyspace`] commands (KEYS / SCAN / DBSIZE / FLUSHALL / FLUSHDB /
-//! RANDOMKEY) used to run HOME-ONLY, so after the keyspace was PARTITIONED across shards
-//! (ADR-0002) they covered only the home shard's ~1/N of keys. This module fans them out
-//! across ALL shards and MERGES the per-shard partials so they cover the WHOLE keyspace
-//! again (no regression):
+//! RANDOMKEY) this module asks ALL shards and MERGES what each of them says:
 //!
 //! - **DBSIZE**: [`fan_out_all`] -> SUM the per-shard integer counts -> one Integer.
 //! - **KEYS pattern**: [`fan_out_all`] -> CONCATENATE the per-shard key arrays (order is
@@ -89,8 +86,7 @@ pub fn merge_flush(replies: &[(usize, ShardReply)]) -> Value {
 /// the HOME core drew from its Env RNG seam, ADR-0003; NEVER std rand). Returns nil
 /// ([`Value::Null`] degraded per proto by the encoder) if every shard's db was empty.
 ///
-/// The pick is UNIFORM OVER THE SHARDS-THAT-HAVE-A-KEY, NOT over all keys (a
-/// proportional-to-size pick is explicitly not required this pass; documented). The
+/// The pick is UNIFORM OVER THE SHARDS-THAT-HAVE-A-KEY, NOT over all keys. The
 /// error of a shard is surfaced.
 #[must_use]
 pub fn merge_randomkey(replies: Vec<(usize, ShardReply)>, pick: u64) -> Value {

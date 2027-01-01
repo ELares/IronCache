@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The serve-layer ROUTER split out of `serve.rs` (#625): `route_and_dispatch` (the single per-command
+//! The serve-layer ROUTER: `route_and_dispatch` (the single per-command
 //! router that classifies home vs cross-shard-hop vs fan-out and dispatches accordingly), the cluster
 //! MOVED/ASKING/CROSSSLOT redirect gate, the write guardrail + migration-decision helpers, and the
 //! one-shot ASKING consumer.
@@ -42,7 +42,7 @@ pub(crate) struct MigrationCtx<'a> {
 /// MOVED it emits). Clients must be able to DIAL it, so an unspecified bind (`0.0.0.0` / `::`) --
 /// which is not a connectable address -- falls back to loopback (shard-owners is a single-box mode;
 /// its clients/benches dial localhost). A concrete bind IP is advertised as-is. There is no
-/// `cluster-announce-ip` knob today; adding one is a follow-up for the cross-host case.
+/// `cluster-announce-ip` setting.
 pub(crate) fn shard_owner_announce_host(bind: std::net::IpAddr) -> String {
     if bind.is_unspecified() {
         match bind {
@@ -63,7 +63,7 @@ pub(crate) fn shard_owner_home(ctx: &ServerContext, home: ShardId) -> Option<Sha
     (ctx.cluster_mode() == ironcache_config::ClusterMode::ShardOwners).then_some(home)
 }
 
-/// The cluster slot-ownership decision for one command (CLUSTER_CONTRACT.md #70, slice 2):
+/// The cluster slot-ownership decision for one command (CLUSTER_CONTRACT.md #70):
 /// returns `Some(error)` when the command must be REDIRECTED (`-MOVED`) or REJECTED
 /// (`-CROSSSLOT`) because its key(s) are not served by THIS node, else `None` (proceed to the
 /// normal local / internal-shard routing). It is a PURE function of `(map, route, cmd, request)`
@@ -237,7 +237,7 @@ impl MigrationDecision {
 /// Returns `None` (use the local resolver) UNLESS ALL of:
 /// - there is more than one shard (`home.total > 1`); with one shard every key is home-owned, so
 ///   the local read is already exact -- this is the FIRST gate, so the single-shard path never
-///   even looks at the slot or the keys (byte-identical to pre-fix);
+///   even looks at the slot or the keys;
 /// - the command is KEYED (only `KeyedSingle` / `KeyedMulti` carry a slot the migration arm reads);
 /// - the command's keys resolve to ONE slot (a CROSSSLOT multi-key command is rejected before the
 ///   migration arm, so presence is never consulted for it) and THIS node is MIGRATING that slot
@@ -388,7 +388,7 @@ pub(crate) fn moved_if_unowned(
     may_read: impl FnOnce(u16) -> bool,
     home_owner: Option<ShardId>,
 ) -> Option<ironcache_protocol::ErrorReply> {
-    // SHARD-OWNERS (#517 PR4): the projection map has N nodes (one per shard), but every shard shares
+    // SHARD-OWNERS (#517): the projection map has N nodes (one per shard), but every shard shares
     // ONE `ctx.cluster`, so `map.owns(slot)` (which asks the SINGLE self-node) cannot tell shard i
     // from shard j. Instead this shard owns `slot` iff it is in its range of slots -- the SAME
     // predicate the internal hop uses (`ServerContext::layout`), so when a
@@ -425,8 +425,8 @@ pub(crate) fn moved_if_unowned(
 /// about to set, so for the `ASKING` command this returns `false` WITHOUT touching `conn.asking`.
 /// For EVERY other command it reads the flag, CLEARS it, and returns its prior value. Calling this
 /// EXACTLY ONCE at the top of `route_and_dispatch` -- before any early return (a refusal / pubsub /
-/// in_multi / WATCH) -- is what guarantees a set flag can never LEAK into a later command (the adversarial-
-/// review Finding 1 hole). It is a single bool read+write; a non-cluster / non-migrating connection
+/// in_multi / WATCH) -- is what guarantees a set flag can never LEAK into a later command.
+/// It is a single bool read+write; a non-cluster / non-migrating connection
 /// never sets `asking`, so the value is always `false` and the static path is unaffected.
 pub(crate) fn consume_one_shot_asking(cmd_upper: &[u8], conn: &mut ConnState) -> bool {
     if cmd_upper == b"ASKING" {
@@ -439,7 +439,7 @@ pub(crate) fn consume_one_shot_asking(cmd_upper: &[u8], conn: &mut ConnState) ->
 }
 
 /// The reply that sends the client to another node of the cluster, if the command belongs there
-/// (CLUSTER_CONTRACT.md #70, slice 2): `-MOVED` or `-ASK`, or an error such as `-CROSSSLOT`.
+/// (CLUSTER_CONTRACT.md #70): `-MOVED` or `-ASK`, or an error such as `-CROSSSLOT`.
 ///
 /// A command that changes everything on a node, like `FLUSHALL`, belongs to no node in particular. A replica only
 /// refuses it: `-READONLY`.
@@ -723,7 +723,7 @@ fn log_web_request(env: &SystemEnv, conn: &ConnState) {
     }
 }
 
-/// ROUTE + DISPATCH one decoded request (COORDINATOR.md #107, Stage 1), appending its
+/// ROUTE + DISPATCH one decoded request (COORDINATOR.md #107), appending its
 /// encoded reply to `out` and returning whether the connection should close (QUIT). Split
 /// out of the serve loop so the connection loop stays small. What will not run is refused first
 /// ([`refusal`]). Then the routing decision is:
@@ -773,7 +773,7 @@ pub(crate) async fn route_and_dispatch(
         place,
     } = plan;
 
-    // HA-6: every command uses the one-shot ASKING up, also one that is refused below (no login, no
+    // Every command uses the one-shot ASKING up, also one that is refused below (no login, no
     // permission, `-LOADING`) or handled before the cluster redirect (pub/sub, a transaction, WATCH). If a
     // command left the flag behind, the next one would run here on a slot that this node does not own: a
     // SET would write a key that nobody finds again. Only the redirect looks at `asking`.
@@ -806,7 +806,7 @@ pub(crate) async fn route_and_dispatch(
         return close;
     }
 
-    // HA-6 ASKING-IN-MULTI: carry the PRE-MULTI one-shot ASKING into the transaction it opens. The
+    // ASKING-IN-MULTI: carry the PRE-MULTI one-shot ASKING into the transaction it opens. The
     // one-shot is consumed PER COMMAND above (so it cannot LEAK past a command), which would
     // otherwise drop a flag set by `ASKING` BEFORE `MULTI` before the transaction's commands are
     // QUEUED. Redis keeps the single `CLIENT_ASKING` flag live across the MULTI queueing phase (its
@@ -919,7 +919,7 @@ pub(crate) async fn route_and_dispatch(
         return route_in_multi(here, conn, &cmd_upper, class, place, request, out).await;
     }
 
-    // HA-6 ASKING: the one-shot per-connection flag. `ASKING` itself just sets the flag and replies
+    // ASKING: the one-shot per-connection flag. `ASKING` itself just sets the flag and replies
     // +OK (it does NOT consume it -- the NEXT command does). Handled HERE (the router) so the flag
     // is in scope for the migration redirect below; `ASKING` is `AlwaysHome`, so it otherwise falls
     // through to the home dispatch, but intercepting it here keeps the one-shot lifetime tight.
@@ -929,7 +929,7 @@ pub(crate) async fn route_and_dispatch(
         return false;
     }
 
-    // CLUSTER SLOT OWNERSHIP (CLUSTER_CONTRACT.md #70, slice 2), before any internal shard routing.
+    // CLUSTER SLOT OWNERSHIP (CLUSTER_CONTRACT.md #70), before any internal shard routing.
     if let Some(error) = redirect_elsewhere(here, conn, class, &cmd_upper, request, asking).await {
         encode_into(out, &ironcache_server::Value::error(error), conn.proto);
         // The connection stays open: the client goes on using it for the slots that are here.
@@ -942,9 +942,9 @@ pub(crate) async fn route_and_dispatch(
         return false;
     }
 
-    // RAFT-MODE CLUSTER MUTATOR -> PROPOSAL (HA-4c). A `CLUSTER ADDSLOTS / ADDSLOTSRANGE /
+    // RAFT-MODE CLUSTER MUTATOR -> PROPOSAL. A `CLUSTER ADDSLOTS / ADDSLOTSRANGE /
     // SETSLOT / MEET / FORGET / SET-CONFIG-EPOCH` is normally handled SYNCHRONOUSLY by
-    // `cmd_cluster` (the slice-3 direct local mutation). In raft-governance mode the slot map is
+    // `cmd_cluster` (a direct local mutation). In raft-governance mode the slot map is
     // owned by the committed log, so the mutator becomes a PROPOSAL: build a `ConfigCmd`, await
     // its commit through the leader, and reply `+OK` (committed) or `-CLUSTERDOWN` (this node is
     // not the leader). This branch fires ONLY when `cluster_mode == Raft` AND a handle is present
@@ -1016,7 +1016,7 @@ pub(crate) async fn route_and_dispatch(
                     return false;
                 }
             };
-            // Pass the ALREADY-uppercased command (FIX 5): we computed `cmd_upper` above for
+            // Pass the ALREADY-uppercased command: we computed `cmd_upper` above for
             // routing, so the home dispatch reuses it instead of re-uppercasing + re-allocating.
             let close = handle_request(
                 ctx,

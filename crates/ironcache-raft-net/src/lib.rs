@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Production adapter (HA-4a): drive the pure [`ironcache_raft`] engine over real
-//! TCP.
+//! How the nodes of a cluster agree on something for real: this drives the pure
+//! [`ironcache_raft`] engine with the real network, clock and files.
 //!
 //! The Raft engine ([`ironcache_raft::RaftNode`]) is a PURE step function: it owns
 //! no clock, no RNG, no transport, and performs no I/O (ADR-0027). It is verified
-//! deterministically in the `ironcache-sim` DST harness. This crate is the FIRST
-//! sub-slice of the production cutover (HA-4a): it proves that same compiled engine
-//! forms a cluster and commits over a REAL network, by wrapping it in a per-node
-//! control-plane task that supplies the three things the engine asks of its caller
-//! and nothing more:
+//! deterministically in the `ironcache-sim` DST harness. Here one task per node
+//! supplies what the engine asks of its caller, and nothing more:
 //!
 //! - TIME, read through the [`ironcache_env::SystemEnv`] monotonic clock and passed
 //!   into each engine step as `now`. The engine never reads a clock.
@@ -19,6 +16,12 @@
 //!   the other nodes carries messages out (the private module `links`; the loop itself
 //!   never waits for the network), and every timer the engine arms is realized as a
 //!   `Runtime::timer` future.
+//! - STORAGE, which is a file ([`FileStorage`], in [`storage`]): an append-only log of
+//!   records with checksums. Every change is on the disk (`fsync`) before the engine goes
+//!   on, and a start reads it back. So a node that has crashed still knows its term, its
+//!   vote and its log, and can't vote twice in one term.
+//! - THE STATE MACHINE ([`ConfigSm`], in [`config_sm`]), which applies what is committed
+//!   to the `SlotMap` of this node.
 //!
 //! ## What stays pure
 //!
@@ -33,21 +36,8 @@
 //! [`propose`]: ironcache_raft::RaftNode::propose
 //! [`Effects`]: ironcache_raft::Effects
 //!
-//! ## Scope (4a)
-//!
-//! - HA-4b adds a durable, fsync-backed [`RaftStorage`](ironcache_raft::RaftStorage),
-//!   [`FileStorage`] (in [`storage`]): an append-only, CRC-framed record log that is
-//!   `fsync`'d before every mutating method returns and REPLAYED on restart, so a
-//!   crashed node recovers its `currentTerm` / `votedFor` / `log` and cannot
-//!   double-vote in a term it already voted in. The loopback proof still boots fresh
-//!   [`MemStorage`](ironcache_raft::MemStorage); `FileStorage` recovery is unit-tested
-//!   directly in [`storage`].
-//! - NO `serve.rs` / `cmd_cluster` / dispatch changes: this is a new crate plus
-//!   tests, purely additive, so it cannot perturb the live cluster.
-//! - The [`RecordingSm`] test state machine records the applied entry sequence so
-//!   the loopback test can prove all nodes converge to the same committed log; the
-//!   real `SlotMap`-projecting config state machine is wired in a later slice when
-//!   `serve` consumes this adapter.
+//! The tests of this crate also use a storage in memory ([`MemStorage`](ironcache_raft::MemStorage))
+//! and a state machine that writes down what is applied ([`RecordingSm`]).
 
 #![forbid(unsafe_code)]
 
@@ -291,10 +281,9 @@ pub struct Status {
     pub applied_count: u64,
     /// What the rest of this node sees of what the cluster has decided.
     pub view: View,
-    /// The leader this node currently recognizes for its term, if any (HA-9
-    /// leader-forwarding). Mirrors the engine's passive [`RaftNode::leader_id`] record:
-    /// `Some(self)` on a leader, the recognized peer on a follower, `None` on a
-    /// candidate / just-stepped-down node. A follower forwards a proposal to this peer.
+    /// The leader this node currently recognizes for its term, if any. Mirrors the engine's passive
+    /// [`RaftNode::leader_id`] record: `Some(self)` on a leader, the recognized peer on a follower,
+    /// `None` on a candidate / just-stepped-down node. A follower forwards a proposal to this peer.
     pub leader_id: Option<NodeId>,
     /// The number of the cluster that this node belongs to, once it is certain of it
     /// ([`RaftNode::cluster`]).
@@ -351,8 +340,8 @@ impl Status {
     }
 }
 
-/// The live Raft CONFIGURATION (voter set + learner set) this node has adopted from its log
-/// (HA-prod-membership). Published on its own watch channel (NOT folded into the `Copy`
+/// The live Raft CONFIGURATION (voter set + learner set) this node has adopted from its log.
+/// Published on its own watch channel (NOT folded into the `Copy`
 /// [`Status`], which must stay cheap) so an operator-facing reader -- `CLUSTER INFO`, a status
 /// probe, the membership loopback test -- can observe the committed/adopted membership WITHOUT
 /// racing the single-writer run loop. The sets are the engine's [`RaftNode::voters`] /
@@ -382,7 +371,7 @@ pub struct NodeHandle {
     inbox: mpsc::UnboundedSender<Event>,
     status: watch::Receiver<Status>,
     /// The live cluster CONFIGURATION (voter + learner sets) the run loop publishes after every
-    /// step (HA-prod-membership). On its own watch channel so the `Copy` [`Status`] stays cheap;
+    /// step. On its own watch channel so the `Copy` [`Status`] stays cheap;
     /// readers observe membership lock-free without racing the single-writer run loop.
     config: watch::Receiver<ClusterConfig>,
     /// For how long the node may go on without a word from the others.
@@ -417,7 +406,7 @@ impl NodeHandle {
         *self.status.borrow()
     }
 
-    /// Construct a STANDALONE handle with a FIXED status, for TESTS only (PROD-9). It is wired to
+    /// Construct a STANDALONE handle with a FIXED status, for TESTS only. It is wired to
     /// no running control plane: `id` and the published `leader_id` are fixed so a caller can unit-
     /// test the leader-hint resolution + the CLUSTER introspection leader marking WITHOUT spinning up
     /// a multi-node raft cluster. The inbox / config are inert (a `propose` here answers `NotLeader`);
@@ -493,7 +482,7 @@ impl NodeHandle {
         goes_on.await.unwrap_or(false)
     }
 
-    /// The latest published cluster CONFIGURATION snapshot (voter + learner sets, HA-prod-membership):
+    /// The latest published cluster CONFIGURATION snapshot (voter + learner sets):
     /// a cheap clone of the watch channel's current value; never blocks. Used by an operator-facing
     /// reader (`CLUSTER INFO` / the membership loopback test) to observe the adopted membership.
     #[must_use]
@@ -507,10 +496,9 @@ impl NodeHandle {
 /// that feeds it events and performs the I/O its [`Effects`] describe.
 ///
 /// Generic over the [`RaftStorage`] `S` and the [`StateMachine`] `M` exactly as the
-/// engine is, so the same adapter drives the test [`RecordingSm`] today and the real
-/// config state machine in a later slice. Generic over the [`Runtime`] `R` so it
-/// runs on the production tokio backend and, in principle, any future backend behind
-/// the same seam.
+/// engine is, so the same adapter drives the real [`ConfigSm`] and the [`RecordingSm`]
+/// of the tests. Generic over the [`Runtime`] `R`, too. The server uses it with tokio,
+/// whatever its shards run on.
 pub struct RaftClusterBusNode<R, S, M>
 where
     R: Runtime,
@@ -584,11 +572,11 @@ where
     /// The status-snapshot publisher; the run loop sends a fresh [`Status`] after
     /// every step.
     status_tx: watch::Sender<Status>,
-    /// The cluster-configuration publisher (HA-prod-membership): the run loop sends a fresh
+    /// The cluster-configuration publisher: the run loop sends a fresh
     /// [`ClusterConfig`] (voter + learner sets) after every step, on its own channel so [`Status`]
     /// stays `Copy`.
     config_tx: watch::Sender<ClusterConfig>,
-    /// The optional intra-cluster transport SECURITY (PROD-3): the TLS connector + the shared
+    /// The optional intra-cluster transport SECURITY: the TLS connector + the shared
     /// secret applied to every outbound `RAFTMSG` dial. `None` (the default) is the plaintext bus,
     /// byte-unchanged. Cheap to clone into each [`Link`] (the rustls config + secret are behind
     /// `Arc`s).
@@ -599,7 +587,7 @@ impl<R, S, M> RaftClusterBusNode<R, S, M>
 where
     R: Runtime + Clone + 'static,
     R::Buf: From<Vec<u8>> + Into<Vec<u8>>,
-    // The secure dial (PROD-3) TLS-wraps a concrete tokio `TcpStream`; the production `TokioRuntime`
+    // The secure dial TLS-wraps a concrete tokio `TcpStream`; the production `TokioRuntime`
     // satisfies this (its `Stream` IS `TcpStream`, reflexively `Into<TcpStream>`). The plaintext
     // path never invokes the conversion, so a non-tokio runtime that ran the bus would only need
     // this bound to be SATISFIABLE (it is, for `TcpStream`); the bus is only ever driven by tokio.
@@ -626,7 +614,7 @@ where
         Self::new_secure(raft, env, rt, peers, None)
     }
 
-    /// Like [`Self::new`] but with the optional intra-cluster transport SECURITY (PROD-3): every
+    /// Like [`Self::new`] but with the optional intra-cluster transport SECURITY: every
     /// outbound `RAFTMSG` dial is then TLS-wrapped (if a connector is configured) and the shared
     /// secret is presented + verified before any message is sent. `None` is the plaintext bus
     /// (byte-unchanged). The boot wiring builds the [`ironcache_clusterbus::ClusterSecurity`] from
@@ -646,7 +634,7 @@ where
 
         let (status_tx, status_rx) = watch::channel(Status::of(&raft));
 
-        // The initial cluster configuration (HA-prod-membership): the engine's boot voter / learner
+        // The initial cluster configuration: the engine's boot voter / learner
         // sets. Published on its own watch channel so readers observe membership without racing the
         // run loop and without bloating the `Copy` Status.
         let initial_config = ClusterConfig {
@@ -954,8 +942,8 @@ where
         self.status_tx.send_replace(status);
     }
 
-    /// Publish a fresh [`ClusterConfig`] (voter + learner sets) to its watch channel
-    /// (HA-prod-membership). Only sends when the config actually CHANGED (the watch's `send_if_modified`
+    /// Publish a fresh [`ClusterConfig`] (voter + learner sets) to its watch channel.
+    /// Only sends when the config actually CHANGED (the watch's `send_if_modified`
     /// semantics via an equality check) so a quiet cluster does not churn the channel; the sets are
     /// small and cloned only on a real change.
     fn publish_config(&self) {
@@ -1002,7 +990,7 @@ where
     run_listener_secure::<R>(rt, listener, node, None).await;
 }
 
-/// Like [`run_listener`] but applies the optional intra-cluster transport SECURITY (PROD-3): when
+/// Like [`run_listener`] but applies the optional intra-cluster transport SECURITY: when
 /// `security` is `Some`, every accepted connection is TLS-terminated (a rustls SERVER handshake) and
 /// the peer's shared secret is verified BEFORE any `RAFTMSG` is read; a plaintext dialer to a TLS
 /// port or a peer without the secret fails the handshake and is dropped. When `None`, this is
@@ -1052,7 +1040,7 @@ pub async fn run_listener_secure<R>(
         #[cfg(feature = "tls")]
         let (refused, now) = (Rc::clone(&refused), clock.now());
         rt.spawn_on_shard(async move {
-            // SECURITY (PROD-3): wrap the accepted stream. When configured, the rustls SERVER
+            // SECURITY: wrap the accepted stream. When configured, the rustls SERVER
             // handshake + the shared-secret verification run here, BEFORE serve_conn reads a single
             // RAFTMSG byte: a peer that cannot complete the secure handshake never reaches the
             // command path (it cannot forge consensus). The wrap is bounded (handshake timeout); a
@@ -1243,7 +1231,7 @@ fn parse_command_array(buf: &[u8]) -> Result<Option<ParsedCommand>, ()> {
             return Ok(None);
         };
         let len = usize::try_from(len).map_err(|_| ())?;
-        // FRAME BOUND (PROD-3, memory-DoS fix): reject a per-arg length over the cluster frame cap
+        // FRAME BOUND (memory-DoS fix): reject a per-arg length over the cluster frame cap
         // BEFORE waiting for / allocating the body. The length is attacker-controlled (a forged
         // RAFTMSG frame), and without this an over-cap `$<huge>\r\n` header drives `pending` to grow
         // unboundedly as `serve_conn` keeps reading to satisfy the claimed body length, OOMing the
@@ -1299,9 +1287,7 @@ fn read_int_line(buf: &[u8], start: usize) -> Result<Option<(i64, usize)>, ()> {
 /// [`mpsc`] channel, so an OUTSIDE observer (the test) can watch a node's apply
 /// stream WITHOUT reaching into the run loop that owns the engine. (The internal
 /// `Vec` is unreachable once the engine is moved into the run loop; the channel is
-/// how applied entries escape the single-writer task.) The real
-/// `SlotMap`-projecting config state machine belongs to a later slice (when `serve`
-/// consumes the adapter); here we only need a deterministic record of what committed.
+/// how applied entries escape the single-writer task.) The server uses [`ConfigSm`].
 #[derive(Debug, Default)]
 pub struct RecordingSm {
     /// Every applied entry, in apply (ascending index) order (the in-task record).
@@ -1345,7 +1331,7 @@ impl StateMachine for RecordingSm {
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        // HA-3c: the loopback recorder's whole applied state is the COUNT of entries it has
+        // The loopback recorder's whole applied state is the COUNT of entries it has
         // applied (the convergence witness is the apply sequence, which the test collects via
         // the sink). Serialize that count little-endian so a node restored from a snapshot
         // resumes a consistent apply WATERMARK; the per-entry record is a test artifact that
@@ -1355,7 +1341,7 @@ impl StateMachine for RecordingSm {
     }
 
     fn restore(&mut self, _data: &[u8]) {
-        // HA-3c: restore by clearing the recorded sequence (the snapshot subsumes it). The
+        // Restore by clearing the recorded sequence (the snapshot subsumes it). The
         // count is implicit in the cleared-then-replayed tail; the recorder does not need to
         // reconstruct the pre-snapshot entries (it never serialized them), so this is a clear.
         self.applied.clear();
@@ -1453,7 +1439,7 @@ mod tests {
             vote_granted: false,
         });
 
-        // PROD-9 Pre-Vote: PreVote (mirrors RequestVote) + PreVoteResp (both polarities).
+        // Pre-Vote: PreVote (mirrors RequestVote) + PreVoteResp (both polarities).
         assert_round_trips(&RaftMsg::PreVote {
             term: 7,
             candidate: NodeId(2),
@@ -1508,7 +1494,7 @@ mod tests {
             leader_commit: 4,
         });
 
-        // HA-9 ForwardPropose: a follower hands the leader a proposal. Cover each
+        // ForwardPropose: a follower hands the leader a proposal. Cover each
         // payload kind + the zero/large corr edges.
         assert_round_trips(&RaftMsg::ForwardPropose {
             corr: 0,
@@ -1530,7 +1516,7 @@ mod tests {
             }),
         });
 
-        // HA-9 ForwardProposeResult: every outcome + the zero/large edges must
+        // ForwardProposeResult: every outcome + the zero/large edges must
         // round-trip byte-for-byte.
         for (corr, outcome) in [
             (7, ProposeOutcome::Committed(42)),
@@ -1555,9 +1541,9 @@ mod tests {
             leader_commit: 11,
         });
 
-        // HA-3c / PROD-9 InstallSnapshot: empty data, a typical config-snapshot blob
+        // InstallSnapshot: empty data, a typical config-snapshot blob
         // (arbitrary bytes incl. zero / CRLF / 0xFF), and the zero/large index/term edges,
-        // plus the PROD-9 chunk fields (offset, done at both true/false), all round-trip
+        // plus the chunk fields (offset, done at both true/false), all round-trip
         // byte-for-byte (the snapshot data is the field most likely to be mis-framed, so
         // cover the length-prefixed blob edges).
         assert_round_trips(&RaftMsg::InstallSnapshot {
@@ -1581,7 +1567,7 @@ mod tests {
             offset: 256 * 1024,
             data: vec![0, 1, 2, 255, 254, 13, 10, 0, 42],
             done: false,
-            // HA-3d: members (voters + a learner) round-trip too.
+            // Members (voters + a learner) round-trip too.
             members: Members {
                 cluster: 99,
                 voters: [NodeId(1), NodeId(4), NodeId(7)].into_iter().collect(),
@@ -1599,7 +1585,7 @@ mod tests {
             members: Members::of(BTreeSet::from([NodeId(0), NodeId(u64::MAX)])),
         });
 
-        // HA-3c / PROD-9 InstallSnapshotResp: the term, the echoed last_included_index
+        // InstallSnapshotResp: the term, the echoed last_included_index
         // (Figure 13), the `installed` flag, and the `next_offset`, at the zero and large
         // edges and both installed states.
         assert_round_trips(&RaftMsg::InstallSnapshotResp {
@@ -1700,7 +1686,7 @@ mod tests {
         assert_eq!(parse_raftmsg_command(&frame), Err(()));
     }
 
-    /// PROD-3 FRAME BOUND: a RAFTMSG frame whose per-arg length header claims MORE than
+    /// FRAME BOUND: a RAFTMSG frame whose per-arg length header claims MORE than
     /// `MAX_CLUSTER_FRAME_LEN` is REJECTED (`Err`) at parse time, BEFORE the body is awaited /
     /// allocated -- so a forged huge length cannot drive an unbounded buffer growth (memory DoS).
     /// A length AT the cap is still accepted (so the bound never rejects a legitimate frame).
@@ -1741,7 +1727,7 @@ mod tests {
         );
     }
 
-    /// PROD-9: every chunked InstallSnapshot frame is WELL UNDER the cluster-bus max-frame
+    /// Every chunked InstallSnapshot frame is WELL UNDER the cluster-bus max-frame
     /// length. The default chunk size is the snapshot-byte budget per frame; the encoded frame
     /// adds only fixed scalar/blob framing on top, so a worst-case full chunk frame is the chunk
     /// size plus a tiny constant -- many orders of magnitude below the bound. This is the whole

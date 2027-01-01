@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "ironcache-server"
-description = "Per-connection state machine and Tier-0 command dispatch (COMMANDS.md, CONNECTION_LIFECYCLE.md, PROTOCOL.md)."
+description = "Per-connection state machine, and the commands with their dispatch (COMMANDS.md, CONNECTION_LIFECYCLE.md, PROTOCOL.md)."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -18,11 +18,11 @@ ironcache-env = { workspace = true }
 ironcache-protocol = { workspace = true }
 ironcache-observe = { workspace = true }
 ironcache-config = { workspace = true }
-# The static slot-ownership map (CLUSTER_CONTRACT.md #70, slice 2). The CLUSTER projection
+# The slot-ownership map (CLUSTER_CONTRACT.md #70). The CLUSTER projection
 # (cmd_cluster) reads it via ServerContext.cluster to render the real multi-node SLOTS /
 # SHARDS / NODES / INFO. Leaf crate (only ironcache-protocol), so no cycle.
 ironcache-cluster = { workspace = true }
-# The Raft control-plane HANDLE (HA-4c). ServerContext carries an Optional `RaftHandle` so a
+# The Raft control-plane HANDLE. ServerContext carries an Optional `RaftHandle` so a
 # raft-mode CLUSTER mutator proposes a ConfigCmd through the log instead of mutating the local
 # map directly. Only the clonable `Send` handle (the inbox sender + status watch) is named here;
 # this crate does NOT drive the engine. raft-net does not depend on ironcache-server, so the

@@ -3,11 +3,9 @@
 //!
 //! This module is the reusable, store-free half of the Redis/Valkey DUMP format: the CRC-64 footer,
 //! the RDB length + string encodings, and the container element iterators (listpack, ziplist, intset). It
-//! carries NO command wiring and NO knowledge of the value store; `cmd_dump` (the STRING path today,
-//! the aggregate types in the follow-up PRs) builds on these primitives.
+//! has NO command and knows NOTHING of the value store; `cmd_dump` builds on it.
 //!
-//! The primitives were extracted VERBATIM from `cmd_dump.rs` (the string DUMP path, #129) so every
-//! DUMP/RESTORE behavior is unchanged; the two container decoders are new. Both halves share ONE
+//! What it reads comes from a client, so there is ONE
 //! defensive discipline: every declared length is `checked_add` / `checked_mul` validated against the
 //! remaining bytes BEFORE any slice or allocation, pre-allocation is capped at [`DECODE_PREALLOC_CAP`],
 //! and an unknown sub-encoding, a truncated entry, a count mismatch, or trailing garbage is a clean
@@ -23,9 +21,7 @@
 use ironcache_protocol::ErrorReply;
 
 // ---------------------------------------------------------------------------
-// RDB value type bytes (Redis `src/rdb.h`). Only [`RDB_TYPE_STRING`] is wired today; the aggregate
-// type bytes are declared here so the per-type PRs (#612) dispatch on a named constant, not a magic
-// number. Values are the on-disk RDB opcodes, confirmed against `redis/src/rdb.h`.
+// RDB value type bytes. Values are the on-disk RDB opcodes, confirmed against `redis/src/rdb.h`.
 // ---------------------------------------------------------------------------
 
 /// The RDB opcode for a plain string value (`RDB_TYPE_STRING`).
@@ -843,8 +839,8 @@ mod tests {
     // These helpers assemble a listpack byte-for-byte per the spec `listpack_iter` implements (each
     // encoder mirrors the matching branch of Redis `lpEncodeIntegerGetType` / `lpEncodeString`, and
     // `lp_build` appends the reverse-encoded backlen and fixes `total_bytes`). Building the blob from
-    // the same spec is a self-consistency (round-trip) check; TRUE Redis parity is confirmed by the
-    // differential oracle once a command path wires this in a later PR (#612).
+    // the same spec is a self-consistency (round-trip) check; `crates/ironcache/tests/differential.rs`
+    // compares with a real server.
 
     /// Encode one listpack entry's `encoding + payload` bytes (no backlen) for a 7-bit uint.
     fn lp_u7(v: u8) -> Vec<u8> {

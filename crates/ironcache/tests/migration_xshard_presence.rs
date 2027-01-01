@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! HA-6 MULTI-SHARD online-slot-migration presence exactness (COORDINATOR.md #107).
+//! MULTI-SHARD online-slot-migration presence exactness (COORDINATOR.md #107).
 //!
 //! The migration SOURCE's `-ASK` decision must classify each migrating-slot key present/absent
 //! against the shard that OWNS it (`ironcache_server::Layout`), which on a MULTI-shard node may

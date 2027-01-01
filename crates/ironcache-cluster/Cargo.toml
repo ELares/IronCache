@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "ironcache-cluster"
-description = "The static, config-driven 16384-slot ownership map for the multi-node cluster wire contract (CLUSTER_CONTRACT.md #70, slice 2)."
+description = "What a node knows about its cluster: who has which of the 16384 slots, where the nodes are, and whose replicas they are (CLUSTER_CONTRACT.md #70)."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true

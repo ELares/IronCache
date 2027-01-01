@@ -26,8 +26,7 @@
 //! ALWAYS valid and always redis-loadable, regardless of the value's internal encoding on our side. Our
 //! footer stamps the conservative [`DUMP_RDB_VERSION`] and RESTORE compatibility is dump-low/accept-high
 //! (a modern redis is a higher RDB version >= 9), so a real redis accepts our blobs. (Only a hash with
-//! field deadlines carries [`HASH_METADATA_RDB_VERSION`], since no older redis can read it. A future PR could
-//! emit the compact forms as a size optimization; out of scope here.) DUMP of a LIST likewise emits its
+//! field deadlines carries [`HASH_METADATA_RDB_VERSION`], since no older redis can read it.) DUMP of a LIST likewise emits its
 //! PLAIN `RDB_TYPE_LIST` form, and this needs NO listpack writer: redis's RESTORE fully loads the plain
 //! list (reading the length as an element count, pushing each RDB string to the tail, then
 //! auto-converting the encoding), so the plain form is always redis-loadable. (There is no STREAM type.)
@@ -41,7 +40,7 @@
 //! binary-double scores), the legacy `RDB_TYPE_ZSET` (length-prefixed ASCII scores with the
 //! -inf/+inf/NaN sentinels), and `RDB_TYPE_ZSET_LISTPACK` -- so a set, a hash (WITH or without field
 //! TTLs), OR a sorted set DUMPed by a real redis RESTOREs here with identical members/fields/scores
-//! (and, for a hash, identical per-field deadlines) (#612 phase; DUMP of an aggregate stays deferred).
+//! (and, for a hash, identical per-field deadlines).
 //! A NaN score is refused as bad data in every zset encoding (parity with our ZADD guard + Redis's
 //! post-load isnan check); a +inf/-inf score is a legitimate value and is preserved. RESTORE also
 //! accepts the LIST type in the modern `RDB_TYPE_LIST_QUICKLIST_2` encoding (the quicklist of listpack
@@ -56,8 +55,7 @@
 //! Redis 2.4 and older versions had, and these did not have `DUMP` yet.
 //!
 //! The reusable RDB codec substrate (the CRC-64 footer, the RDB length + string encodings, and the
-//! container element iterators the aggregate types build on) lives in [`crate::rdb`]; this slice is
-//! the STRING encode/decode plus the command surface.
+//! container element iterators the aggregate types build on) lives in [`crate::rdb`].
 //!
 //! ## Encoding fidelity
 //!
@@ -265,8 +263,8 @@ fn deserialize_string(blob: &[u8]) -> Result<Vec<u8>, RestoreParseError> {
     let ty = *payload.get(pos).ok_or(RestoreParseError::BadData)?;
     pos += 1;
     if ty != RDB_TYPE_STRING {
-        // Other RDB types (list/set/hash/zset/...) are a tracked follow-up; a valid-but-unsupported
-        // type is BadData here (the value cannot be reconstructed), not a checksum error.
+        // The other types have functions of their own, so one that gets here is unknown. That is
+        // BadData (the value cannot be reconstructed), not a checksum error.
         return Err(RestoreParseError::BadData);
     }
     let value = read_rdb_string(payload, &mut pos)?;
@@ -345,8 +343,7 @@ fn deserialize_set(blob: &[u8]) -> Result<Vec<Vec<u8>>, RestoreParseError> {
             let elems = listpack_iter(&body)?;
             Ok(elems.into_iter().map(LpElem::into_bytes).collect())
         }
-        // A non-set type reaching here is a routing bug; caller dispatches STRING elsewhere and any
-        // other type is a tracked follow-up, refused as BadData (the value cannot be reconstructed).
+        // The caller only comes here with one of the types above.
         _ => Err(RestoreParseError::BadData),
     }
 }

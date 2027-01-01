@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The BINARY-SOURCE seam for `ironcache upgrade`.
 //!
-//! v1 ships ONE [`BinarySource`]: [`LocalFile`] -- the operator supplies the new binary already on
-//! disk (the `--binary <path>` flag). The orchestrator only depends on the trait, so the HTTPS
-//! auto-fetch and the GitHub-latest resolver are clean follow-ups (see the TODOs below); they slot
-//! in WITHOUT a heavy HTTP dependency entering the default mechanism (the musl + cargo-deny posture,
-//! ADR-0017): a fetcher would download to a temp path and return the SAME [`ResolvedBinary`], so the
-//! verify -> swap -> health-gate flow is unchanged.
+//! There is ONE [`BinarySource`]: [`LocalFile`], a program that is already on disk (`--binary <path>`, or what
+//! [`super::fetch`] has downloaded and unpacked).
 
 use std::path::{Path, PathBuf};
 
-/// A typed source failure (no stringly-typed errors). v1 only fails when the local `--binary` path
-/// is missing / not a file.
+/// The program is not there.
 #[derive(Debug, thiserror::Error)]
 pub enum SourceError {
     /// The supplied local binary path does not exist or is not a regular file.

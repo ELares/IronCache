@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The PRODUCTION config state machine (HA-4c): replay committed [`ConfigCmd`]s onto a
+//! The PRODUCTION config state machine: replay committed [`ConfigCmd`]s onto a
 //! `SlotMap` shared with the live serve path.
 //!
-//! HA-3e proved the config state machine in the raft engine's own tests (`tests::ConfigSm`):
-//! a [`StateMachine`] that drives an [`ironcache_cluster::SlotMap`] from the committed log so
-//! every node converges to one identical ownership view. [`ConfigSm`] is that machine made
-//! PRODUCTION-real and SHARED: instead of owning its `SlotMap` privately, it holds an
-//! `Arc<SlotMap>` that is ALSO `ctx.cluster` on every shard. The single Raft control-plane
+//! [`ConfigSm`] is a [`StateMachine`] that makes the committed changes in an
+//! [`ironcache_cluster::SlotMap`], so every node gets to one identical ownership view. It
+//! holds an `Arc<SlotMap>` that is ALSO `ctx.cluster` on every shard. The single Raft control-plane
 //! task is the sole WRITER (via [`StateMachine::apply`] off the committed log); the shards
 //! READ the same map concurrently for routing (`owns` / `moved_target`) and the CLUSTER
 //! projection. `SlotMap` already has the interior mutability (atomics + a cold-path node
@@ -43,7 +41,7 @@
 //! machine writes down for each one whether it had one ([`ConfigSm::outcomes`]), and whoever has proposed it says that to
 //! the client.
 //!
-//! ## Epoch policy (mirrors HA-3e)
+//! ## The epoch
 //!
 //! A MONOTONIC, LOG-DRIVEN epoch is bumped `+1` per applied config entry, so it is a
 //! deterministic function of the applied prefix (two nodes at the same epoch have applied the
@@ -66,7 +64,7 @@ use ironcache_raft::{
 use crate::{Outcome, Outcomes, node_id_from_announce};
 
 /// The production config state machine: drives the SHARED `Arc<SlotMap>` (which is also
-/// `ctx.cluster` on every shard) from the committed log (HA-4c). See the module docs.
+/// `ctx.cluster` on every shard) from the committed log. See the module docs.
 #[derive(Debug)]
 pub struct ConfigSm {
     /// The slot map shared with the live serve path. This machine is the SOLE writer (off the
@@ -302,7 +300,7 @@ impl StateMachine for ConfigSm {
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        // HA-3c (Raft section 7): serialize the applied config state -- the SHARED SlotMap's
+        // Serialize the applied config state (Raft section 7) -- the SHARED SlotMap's
         // committed view (node table, owners, moves, primaries, epoch) plus this
         // machine's log-driven epoch counter -- so a follower restored from it converges to the
         // SAME committed view. The layout is [u64 epoch][SlotMap committed-config bytes]: the
@@ -316,7 +314,7 @@ impl StateMachine for ConfigSm {
     }
 
     fn restore(&mut self, data: &[u8]) {
-        // HA-3c: the inverse of `snapshot`. Restore the log-driven epoch counter (the leading 8
+        // The inverse of `snapshot`. Restore the log-driven epoch counter (the leading 8
         // little-endian bytes), then rebuild the SHARED SlotMap's committed view from the
         // remaining bytes IN PLACE (the serve path holds the same Arc<SlotMap>, so restore must
         // mutate it, not replace it). A short / malformed buffer (never produced by `snapshot`)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "ironcache-storage"
-description = "The narrow-waist storage API (Read/Upsert/Delete/RMW + hooks). THE freeze point between the command layer and the per-shard store (STORAGE_API.md, #34)."
+description = "The narrow-waist storage API (Read/Upsert/Delete/RMW + hooks) between the command layer and the per-shard store (STORAGE_API.md, #34)."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Cross-shard coordinator Stage 2b (spanning SET algebra + STORE, ZSET algebra + STORE +
-//! ZRANGESTORE, BITOP, and HyperLogLog PFCOUNT/PFMERGE) acceptance tests (COORDINATOR.md
-//! #107, Stage 2b-1 + 2b-2 + 2b-3).
+//! Cross-shard coordinator acceptance tests (spanning SET algebra + STORE, ZSET algebra + STORE +
+//! ZRANGESTORE, BITOP, and HyperLogLog PFCOUNT/PFMERGE, COORDINATOR.md #107).
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
 //! thread-per-core topology) and drive it over real sockets, so they exercise
@@ -526,7 +525,7 @@ fn spanning_sintercard_limit_caps_and_zero_is_unlimited() {
 }
 
 // ===========================================================================
-// SORTED-SET algebra (coordinator Stage 2b-2): ZUNION/ZINTER/ZDIFF/ZINTERCARD +
+// SORTED-SET algebra: ZUNION/ZINTER/ZDIFF/ZINTERCARD +
 // ZUNIONSTORE/ZINTERSTORE/ZDIFFSTORE + ZRANGESTORE, cross-shard == single-shard parity.
 // ===========================================================================
 
@@ -1212,7 +1211,7 @@ fn spanning_zintercard_limit_caps_and_zero_is_unlimited() {
 }
 
 // ===========================================================================
-// BITOP + HyperLogLog (PFCOUNT / PFMERGE) cross-shard acceptance (Stage 2b-3).
+// BITOP + HyperLogLog (PFCOUNT / PFMERGE) cross-shard acceptance.
 //
 // The same headline guards as the set/zset sections: cross-shard == single-shard PARITY,
 // the write-form dest write (BITOP clears the dest TTL; PFMERGE PRESERVES it), the BITOP
@@ -1902,7 +1901,7 @@ fn spanning_pfmerge_wrongtype_source_aborts_before_any_write() {
 
 #[test]
 fn spanning_sintercard_limit_rejects_non_canonical_token_like_single_shard() {
-    // Stage 2b parity (review fix): the spanning SINTERCARD LIMIT parse must be STRICT (reject
+    // The spanning SINTERCARD LIMIT parse must be STRICT (reject
     // a leading '+' and surrounding whitespace), matching the single-shard handler's
     // cmd_util::parse_i64. A lenient parse would accept "+2" cross-shard while the single-shard
     // form errors. Assert the multi-shard and single-shard replies are IDENTICAL (both errors).
@@ -1941,10 +1940,10 @@ fn spanning_sintercard_limit_rejects_non_canonical_token_like_single_shard() {
 
 #[test]
 fn spanning_zrangestore_rejects_withscores_like_single_shard() {
-    // Stage 2b parity (review fix): ZRANGESTORE accepts ONLY BYSCORE/BYLEX/REV/LIMIT. WITHSCORES
+    // ZRANGESTORE accepts ONLY BYSCORE/BYLEX/REV/LIMIT. WITHSCORES
     // is a legal ZRANGE option but NOT a legal ZRANGESTORE option, so a spanning
     // `ZRANGESTORE dst src 0 -1 WITHSCORES` must return the same syntax error the single-shard
-    // form does (the spanning path now validates the option grammar on the home core).
+    // form does (the spanning path validates the option grammar on the home core).
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

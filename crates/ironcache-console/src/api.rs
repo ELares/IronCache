@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The console REST API (`/api/*`, issue #358), finishing #355's SLOWLOG/CLIENT
-//! acquisition with a stable JSON surface over the polled topology.
+//! The console REST API (`/api/*`): a stable JSON surface over the polled topology. What
+//! changes the cache is in [`crate::manage`].
 //!
 //! This module is PURE: it takes the inputs a request needs (the latest
 //! [`Topology`], the live/ready flags, the version, and the console uptime) and
@@ -17,13 +17,11 @@
 //! `404` JSON for an unknown node address. The shapes are stable; types derive
 //! `serde::Serialize` and are rendered with `serde_json`.
 //!
-//! ## SECURITY (#360 auth/RBAC, #369 VPN-locked exposure)
+//! ## SECURITY
 //!
 //! The `/api/*` surface exposes node internals: node addresses, the slowlog argv
-//! (which contains KEY NAMES), and client IPs. It is UNAUTHENTICATED today and
-//! relies on the loopback default bind. It MUST move behind the auth/RBAC tier
-//! (#360) and VPN-locked exposure (#369) before the console is exposed; see the
-//! wiring note in [`crate::http`].
+//! (which contains KEY NAMES), and client IPs. Who may see them is decided before a
+//! request gets here ([`crate::auth`]).
 //!
 //! ## Determinism (ADR-0003)
 //!
@@ -211,8 +209,8 @@ struct RaftSummary {
 /// and the count of slots actively migrating in/out of it. This is the cache-specific replication
 /// picture Grafana cannot express; it became real once the engine reported per-replica endpoints/lag
 /// and N replicas (#365) and the console parsed them (#354). It is the POLLED NODE's authoritative
-/// view (a node knows its own replicas, not other nodes' replica sets); cross-node fan-out is a
-/// multi-seed follow-up, not this rollup.
+/// view (a node knows its own replicas, not other nodes' replica sets); the other nodes are
+/// not asked.
 #[derive(Debug, Clone, Serialize)]
 struct ReplicationSummary {
     /// `master` or `replica`.

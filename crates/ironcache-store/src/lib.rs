@@ -9,17 +9,12 @@
 //!
 //! ## Slot partitioning (#570, the bounded-resize tail-latency lever)
 //!
-//! Each logical DB's keyspace is PARTITIONED into [`DEFAULT_SLOTS_PER_DB`] per-slot
-//! tables (`dbs[db]` is a `Vec<HashTable<Entry>>`, one small table per slot), routing
-//! every op by [`slot_index`] (a FIXED-SEED key hash, ADR-0003). This is the intended
-//! per-slot design (HASHTABLE.md "Growth and rehash"): a `hashbrown` all-at-once resize
-//! now rehashes only ONE slot's ~N/S entries, not the DB's whole N, so the worst-case
-//! single-insert resize on the serving core is bounded to a small slot (at 1M keys and
-//! 256 slots, ~4000 entries instead of 1M, a ~250x smaller p99.9 stall). This is an
-//! INTERNAL representation change behind the frozen `Store` waist: no command-layer or
-//! waist signature moves. The store-internal slot is DISTINCT from the cluster wire slot
-//! (ironcache-cluster's CRC16 16384-space, #70): this is a memory/latency partition of
-//! one shard's own tables, not a routing concern.
+//! Each logical DB's keyspace is PARTITIONED into [`DEFAULT_SLOTS_PER_DB`] tables, and
+//! [`slot_index`] says in which one a key is (a FIXED-SEED key hash, ADR-0003). So whatever
+//! has to be done to a table in one go concerns only a small part of the keys: growing it,
+//! and above all copying it, when a key in it changes while a save still reads it. These
+//! slots are DISTINCT from the slots of a cluster (ironcache-cluster's CRC16 16384-space,
+//! #70): this is a partition of one shard's own tables, not a routing concern.
 //!
 //! The slot count is a MEMORY/latency tradeoff, so it is a config knob with a safe
 //! default (the tunability tenet): more slots shrink the resize unit but add a fixed
@@ -102,7 +97,7 @@ use zset::ZSetVal;
 // reserve / Clone / Debug -- see ironcache-dashtable's index module doc, whose parity the oracle
 // suite proves), so the backend choice is THESE IMPORTS plus nothing else.
 //
-// DEFAULT (the #285 stage-4 flip): the Dash extendible-hashing index -- segment-at-a-time
+// DEFAULT (#285): the Dash extendible-hashing index -- segment-at-a-time
 // growth with NO power-of-two doubling trough. The flip was decided on the full measured
 // record (see #285): a UNIFORM memory win (never worse than hashbrown; 3.5-4.8% of total
 // bytes better at hashbrown's trough keycounts), 2.2x faster full-table iteration (the
@@ -212,7 +207,7 @@ fn slot_index(key: &[u8], slots: usize) -> usize {
     (scan_hash(key) as usize) & (slots - 1)
 }
 
-/// A ZERO-COPY value PIN (#515 P4): a raw `(ptr, len)` into a live String value's inline blob PLUS a
+/// A ZERO-COPY value PIN (#515): a raw `(ptr, len)` into a live String value's inline blob PLUS a
 /// clone of the value's slot `Arc` (see [`ShardStore::pin_value_frozen`]). The held `Arc` keeps the
 /// ORIGINAL slot entries (incl. the pinned value's pointee) alive past any concurrent COW, so the
 /// `(ptr, len)` is a stable, immutable region an io_uring send can write straight from with no copy.
@@ -257,11 +252,10 @@ impl ZcPin {
 /// defaults are [`NullEviction`] and [`CountingAccounting`].
 #[derive(Debug)]
 pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = CountingAccounting> {
-    /// Per-database, per-SLOT SwissTables (#570), each storing a single-allocation
-    /// [`Entry`] per key (memory Round 3). `dbs[db]` is the keyspace for `SELECT db`,
-    /// PARTITIONED into [`Self::slots`] per-slot tables so a `hashbrown` all-at-once
-    /// resize rehashes only one slot's ~N/S entries, not the DB's whole N (the bounded-
-    /// resize tail-latency lever). `dbs[db][slot_index(key, slots)]` is the table for a
+    /// Per-database, per-SLOT tables (#570), each storing a single-allocation
+    /// [`Entry`] per key. `dbs[db]` is the keyspace for `SELECT db`,
+    /// PARTITIONED into [`Self::slots`] tables.
+    /// `dbs[db][slot_index(key, slots)]` is the table for a
     /// key. Unlike a `HashMap<Box<[u8]>, _>`, the low-level [`HashTable`] stores ONLY the
     /// entry and derives the key from inside it ([`Entry::key`]), so there is no separate
     /// map key allocation and no key duplication. Lookups hash the probe key with
@@ -337,7 +331,7 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// What was removed and is not freed yet ([`waste`]).
     waste: Waste,
     /// The count of keys reaped by the LAZY expiry-on-read backstop since the last
-    /// drain (PR-3b INFO `expired_keys`, the lazy-path signal). The serve loop drains
+    /// drain (INFO `expired_keys`, the lazy-path signal). The serve loop drains
     /// it with [`Self::take_lazy_expired`] after each command and folds it into the
     /// shard's `expired_keys` counter, so the lazy path contributes to `expired_keys`
     /// alongside [`ActiveExpiry::expire_due`]. Not a waist concept (it is an
@@ -346,7 +340,7 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     lazy_expired: u64,
     /// The lookups that nobody has taken yet ([`Store::lookups`]).
     lookups: Lookups,
-    /// The WATCH per-key version slots (TRANSACTIONS.md per-key dirty-CAS, PR-10b).
+    /// The WATCH per-key version slots (TRANSACTIONS.md per-key dirty-CAS).
     /// Keyed by `(db, key)`; a slot exists ONLY while at least one connection watches
     /// the key (created on WATCH, dropped on the last UNWATCH). The write funnel bumps
     /// the watched key's `version` so a WATCH snapshot taken earlier reads as dirty.
@@ -400,7 +394,7 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     encoding_thresholds: EncodingThresholds,
 }
 
-/// One WATCH per-key version slot (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Held in
+/// One WATCH per-key version slot (TRANSACTIONS.md per-key dirty-CAS). Held in
 /// [`ShardStore::watch_versions`] only while the key is watched.
 #[derive(Debug, Clone, Copy)]
 struct WatchSlot {
@@ -622,7 +616,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     }
 
     /// Remove `key` because its time is up, count it ([`Self::take_lazy_expired`]), and say so to those
-    /// who want to hear of it (PROD-8).
+    /// who want to hear of it.
     #[cold]
     fn remove_expired(&mut self, place: Place, key: &[u8]) {
         if self.remove_object(place, key, Removal::Due) {
@@ -753,7 +747,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         entry
     }
 
-    /// The WATCH write-funnel NOTIFY (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Called
+    /// The WATCH write-funnel NOTIFY (TRANSACTIONS.md per-key dirty-CAS). Called
     /// from the store-internal write funnel ([`Self::put_object`], [`Self::remove_object`])
     /// so EVERY create/overwrite/delete/expiry of a
     /// watched key bumps its version. This is the EXACT attach point the funnel doc
@@ -792,7 +786,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         changes::tell(Changed::Key(key));
     }
 
-    /// The WATCH notify for what happens to whole databases (TRANSACTIONS.md, PR-10b): all watched keys
+    /// The WATCH notify for what happens to whole databases (TRANSACTIONS.md): all watched keys
     /// that `has_changed` is true for have changed. For one that is not there, neither before nor after,
     /// nothing changes, and Redis leaves it out too (`touchAllWatchedKeysInDb`).
     ///
@@ -916,7 +910,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// because this funnel is store-internal and not part of the frozen `Store`
     /// trait, adding it does NOT reopen the storage waist (STORAGE_API.md).
     fn put_object(&mut self, place: Place, key: &[u8], mut obj: Entry, is_new: bool) -> bool {
-        // WATCH notify (PR-10b): a create or overwrite of a watched key bumps its
+        // WATCH notify: a create or overwrite of a watched key bumps its
         // version (gated behind the watched_count fast path inside touch_watch). This
         // fires for a create on a watched-ABSENT key too (a watched-absent key now
         // present is a modification), and for a no-op overwrite that stores the same
@@ -1001,7 +995,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         why: Removal,
     ) -> Option<Entry> {
         let entry = self.take_entry(place, is_it)?;
-        // WATCH notify (PR-10b): a delete or expiry of a watched key bumps its version.
+        // WATCH notify: a delete or expiry of a watched key bumps its version.
         // Because the lazy/active expiry paths reach here (remove_expired / remove_due),
         // a watched key that expires is dirtied too.
         self.touch_watch(place.db as u32, entry.key());
@@ -1113,7 +1107,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     }
 
     /// PIN `key`'s STRING value for a zero-copy send with a SLOT-`Arc`-BACKED lifetime guarantee
-    /// (#515 P4): a raw `(ptr, len)` into the entry's inline value blob, in a [`ZcPin`] that HOLDS a
+    /// (#515): a raw `(ptr, len)` into the entry's inline value blob, in a [`ZcPin`] that HOLDS a
     /// clone of the value's slot `Arc`. Holding the clone bumps the slot's strong count, so any subsequent OR concurrent write to that slot COWs it ([`Self::fork_table`]
     /// deep-clones into a fresh table and re-points the LIVE arc, leaving THIS clone sole-owning the
     /// ORIGINAL entries + their value pointees -- the exact #576 mechanism). So the returned
@@ -1314,7 +1308,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
     }
 
     // The in-place-mutation RMW funnel: observe -> typed mutable handle -> measure delta /
-    // empty-deletes-key, with the PR-10b WATCH notify on the Mutated
+    // empty-deletes-key, with the WATCH notify on the Mutated
     // arm. The post-action match over Keep/Insert/Replace/Delete/Mutated is the intended
     // shape, so the line-count lint is allowed here (the same allowance the read-only `rmw`
     // would carry; the additive WATCH notify nudged this over the 100-line bar).
@@ -1670,7 +1664,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
 
 impl<E: EvictionHook, A: AccountingHook> ironcache_storage::Watch for ShardStore<E, A> {
     /// Register `(db, key)` as watched and snapshot it (TRANSACTIONS.md per-key
-    /// dirty-CAS, PR-10b). Ensures a [`WatchSlot`] exists (created at the CURRENT
+    /// dirty-CAS). Ensures a [`WatchSlot`] exists (created at the CURRENT
     /// `version_clock` if the key was never watched), increments its watcher count and
     /// the `watched_count` fast-path flag, and returns the [`WatchEntry`] carrying the
     /// slot version + whether the key is present-and-live at `now`.
@@ -1714,7 +1708,7 @@ impl<E: EvictionHook, A: AccountingHook> ironcache_storage::Watch for ShardStore
     }
 
     /// Whether `entry`'s key has been modified since the snapshot (the EXEC dirty-CAS
-    /// check, PR-10b). Dirty iff the slot's CURRENT version differs from
+    /// check). Dirty iff the slot's CURRENT version differs from
     /// `entry.version`, OR the current present/absent status differs from
     /// `entry.present_at_watch`.
     ///
@@ -1740,7 +1734,7 @@ impl<E: EvictionHook, A: AccountingHook> ironcache_storage::Watch for ShardStore
         }
     }
 
-    /// Deregister `entries` (PR-10b): per entry decrement the slot's watcher count and
+    /// Deregister `entries`: per entry decrement the slot's watcher count and
     /// the `watched_count` flag, removing the slot when the last watcher leaves so the
     /// store carries no watch state for an unwatched key (and the fast path returns to a
     /// single integer check once every connection has unwatched).
@@ -1762,7 +1756,7 @@ impl<E: EvictionHook, A: AccountingHook> ironcache_storage::Watch for ShardStore
 }
 
 impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
-    /// Whether `key` is PRESENT and LIVE (not expired as of `now`) in `db` (HA-6 online slot
+    /// Whether `key` is PRESENT and LIVE (not expired as of `now`) in `db` (online slot
     /// migration: the source-side ASK decision needs to know if a key has already migrated away /
     /// never existed vs is still here). A pure READ: it never reaps the key or fires any hook (a
     /// lazily-expired key reports `false` but is left for the normal reap path), so it is safe to
@@ -1780,7 +1774,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     }
 
     /// Take (and reset) the count of keys reaped by the LAZY expiry-on-read backstop
-    /// since the last call (PR-3b INFO `expired_keys`, the lazy-path signal). The
+    /// since the last call (INFO `expired_keys`, the lazy-path signal). The
     /// serve loop calls this after each command and folds the result into the shard's
     /// `expired_keys` counter, so both the lazy backstop and
     /// [`ActiveExpiry::expire_due`] contribute to `expired_keys`. Not a waist method; an
@@ -1801,7 +1795,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.watched_count
     }
 
-    /// The current per-shard WATCH version clock (the deterministic u64 COUNTER, PR-10b).
+    /// The current per-shard WATCH version clock (the deterministic u64 COUNTER).
     /// It is bumped ONLY when a watched key is touched by the write funnel; a write while
     /// NOTHING is watched leaves it unchanged (the funnel fast path returns before the
     /// bump). Test/introspection helper: the HOT-PATH test asserts it does not advance
@@ -1971,8 +1965,7 @@ pub fn format_int(n: i64) -> Bytes {
 // jemalloc caches its statistics and only refreshes them when the `epoch` is
 // advanced, so each read advances the epoch first, then reads what is in use
 // (`live_bytes`, the analog of Redis `used_memory`) or `stats.resident` (RSS). The
-// tikv-jemalloc-ctl API used here is SAFE, so this crate keeps
-// `#![forbid(unsafe_code)]`.
+// tikv-jemalloc-ctl API used here is SAFE.
 //
 // A read is done ONCE on the shard serving INFO (the caller must not sum it across
 // shards, which would N-times over-count a process-global figure).
@@ -2073,7 +2066,7 @@ pub fn process_memory() -> (u64, u64) {
 #[cfg(test)]
 mod policy_swap_tests {
     //! The additive [`PolicySwap`](ironcache_storage::PolicySwap) hot-swap on the
-    //! concrete [`ShardStore`] (CONFIG.md `maxmemory-policy` hot-swap, PR-4b). Proves
+    //! concrete [`ShardStore`] (CONFIG.md `maxmemory-policy` hot-swap). Proves
     //! the swap installs the new policy, leaves the keyspace intact, evicts at once, and
     //! is deterministic from a fixed seed.
 
@@ -2515,7 +2508,7 @@ mod slot_tests {
 
 #[cfg(test)]
 mod pin_tests {
-    //! #515 P4: `pin_value_frozen` lends a value to a zero-copy send. Whatever happens to the key meanwhile,
+    //! `pin_value_frozen` lends a value to a zero-copy send. Whatever happens to the key meanwhile,
     //! the bytes stay where and what they are.
 
     use super::*;
@@ -2553,7 +2546,7 @@ mod pin_tests {
         assert!(store.pin_value_frozen(0, b"list", NOW).is_none());
     }
 
-    /// #515 P4: `pin_value_frozen` holds a clone of the value's slot `Arc`, so a subsequent OVERWRITE
+    /// `pin_value_frozen` holds a clone of the value's slot `Arc`, so a subsequent OVERWRITE
     /// or DELETE of the pinned key COWs the live slot (#576) and the pin's frozen clone
     /// keeps the ORIGINAL value bytes valid + unchanged -- the whole-system invariant the zero-copy GET
     /// send rests on (the send owns the pin until its CQE, so no concurrent mutation can free the bytes

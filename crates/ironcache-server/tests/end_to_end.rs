@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! End-to-end RESP smoke test: boot a real listener on an ephemeral port over the
-//! tokio current-thread runtime, connect a client, and verify the Tier-0 wire
-//! behavior (PROTOCOL.md acceptance: connect + PING + HELLO round trips).
+//! tokio current-thread runtime, connect a client, and verify what goes over the
+//! wire (PROTOCOL.md acceptance: connect + PING + HELLO round trips).
 //!
 //! This exercises the actual decode -> dispatch -> encode path against a live
-//! socket, which is the integration coverage the PR-1 gate asks for.
+//! socket, which is the integration coverage the gate asks for.
 
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_eviction::Policy;
@@ -29,7 +29,7 @@ fn ctx(port: u16, pass: Option<&str>) -> ServerContext {
 }
 
 /// Build a server context on `port`, optionally requiring `pass`, with cluster mode set by
-/// `cluster_enabled`. The cluster slice-1 e2e test boots BOTH a disabled node (the default,
+/// `cluster_enabled`. The cluster e2e test boots BOTH a disabled node (the default,
 /// `cluster-enabled no`) and an enabled single-node cluster (`cluster-enabled yes`) to
 /// exercise the gate in `cmd_cluster` over a real socket (CLUSTER_CONTRACT.md #70).
 fn ctx_cfg(port: u16, pass: Option<&str>, cluster_enabled: bool) -> ServerContext {
@@ -103,7 +103,7 @@ async fn serve_one(mut stream: tokio::net::TcpStream, ctx: ServerContext) {
     );
     let limits = Limits::default();
     let mut buf: Vec<u8> = Vec::new();
-    // This connection's last-seen runtime-config generation (PR-4b): dispatch advances
+    // This connection's last-seen runtime-config generation: dispatch advances
     // it on a CONFIG SET maxmemory-policy and swaps this store's policy.
     let mut shard_gen = ctx.runtime.generation();
     loop {
@@ -1251,7 +1251,7 @@ fn transactions_over_real_socket() {
         client.write_all(b"*1\r\n$4\r\nEXEC\r\n").await.unwrap();
         expect_reply(&mut client, b"*0\r\n").await;
 
-        // (d) Control-verb-dirties (fix 1): MULTI; DISCARD x (wrong arity dirties the open
+        // (d) Control-verb-dirties: MULTI; DISCARD x (wrong arity dirties the open
         // txn); EXEC -> EXECABORT. The bad-arity DISCARD replies its arity error first.
         client.write_all(b"*1\r\n$5\r\nMULTI\r\n").await.unwrap();
         expect_reply(&mut client, b"+OK\r\n").await;
@@ -1375,7 +1375,7 @@ fn bitmap_commands_over_real_socket() {
 /// the binary shares its per-shard store across the connections on a shard thread.
 type SharedStore = Rc<RefCell<ShardStore<Policy, CountingAccounting>>>;
 
-/// Serve a single connection against a SHARED store (PR-10b cross-connection WATCH).
+/// Serve a single connection against a SHARED store (cross-connection WATCH).
 /// Like [`serve_one`] but the store is supplied so several connections see the SAME
 /// keyspace + WATCH version slots (single-shard-per-connection). On close it deregisters
 /// this connection's WATCHes from the store, mirroring the serve-loop teardown in serve.rs.
@@ -1444,7 +1444,7 @@ async fn serve_one_shared(
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
         }
     }
-    // Connection-close watch deregistration (PR-10b), mirroring serve.rs teardown.
+    // Connection-close watch deregistration, mirroring serve.rs teardown.
     if !conn.watch.is_empty() {
         store.borrow_mut().unwatch(&conn.watch);
         conn.clear_watch();
@@ -1559,7 +1559,7 @@ fn watch_multi_exec_over_real_socket() {
     });
 }
 
-/// CLUSTER command surface with cluster mode DISABLED (the slice-1 default,
+/// CLUSTER command surface with cluster mode DISABLED (the default,
 /// `cluster-enabled no`, CLUSTER_CONTRACT.md #70) over a real socket. A real Redis rejects
 /// EVERY CLUSTER subcommand with `-ERR This instance has cluster support disabled`; we
 /// assert that for KEYSLOT and INFO, and that the INFO `# Cluster` section reports
@@ -1628,9 +1628,9 @@ fn cluster_disabled_over_real_socket() {
     });
 }
 
-/// CLUSTER command surface with cluster mode ENABLED (a single-node cluster owning all
-/// 16384 slots, CLUSTER_CONTRACT.md #70 slice-1 simplification) over a real socket. The
-/// introspection subcommands now reply: KEYSLOT computes the slot, INFO reports
+/// CLUSTER command surface with cluster mode ENABLED over a real socket, without a map (a
+/// single-node cluster owning all 16384 slots, CLUSTER_CONTRACT.md #70). The
+/// introspection subcommands reply: KEYSLOT computes the slot, INFO reports
 /// `cluster_enabled:1` + `cluster_slots_assigned:16384`, and SLOTS renders one `0-16383`
 /// range owned by self.
 #[test]

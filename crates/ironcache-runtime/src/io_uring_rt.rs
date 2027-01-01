@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The OPTIONAL Linux io_uring backend for [`crate::Runtime`] (PROD-10 / #28,
+//! The OPTIONAL Linux io_uring backend for [`crate::Runtime`] (#28,
 //! docs/design/IOURING_DATAPATH.md).
 //!
 //! This is an ADDITIVE, DEFAULT-OFF, Linux-only production backend behind the SAME

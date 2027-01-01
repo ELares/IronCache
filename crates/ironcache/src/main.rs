@@ -2,7 +2,7 @@
 //! IronCache binary entry point (CLI_BINARY.md, ADR-0020).
 //!
 //! One static binary, six modes. The `server` mode (the default) boots the
-//! shared-nothing thread-per-core runtime and serves Tier-0 RESP. The default
+//! shared-nothing thread-per-core runtime and serves clients. The default
 //! global allocator is jemalloc (ADR-0006). Signal handling for graceful shutdown
 //! lives here in the binary, never in the library crates, so the determinism
 //! boundary (ADR-0003) holds.
@@ -225,7 +225,7 @@ fn load_config(cli: &Cli) -> anyhow::Result<Config> {
     };
 
     // CLI flags overlay (highest of the startup layers).
-    // The `--runtime` flag (PROD-10 / #28): parse the token to a `RuntimeBackend` here so a typo
+    // The `--runtime` flag (#28): parse the token to a `RuntimeBackend` here so a typo
     // is a clean boot error (mirrors the IRONCACHE_RUNTIME env parse), with the CLI as the highest
     // non-runtime-CONFIG layer. `None` (the no-flag default) leaves the lower layers showing through.
     let cli_runtime = match cli.runtime.as_deref() {
@@ -439,8 +439,7 @@ fn cmd_bench() -> anyhow::Result<()> {
 }
 
 fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
-    // Self-check: resolve and validate the effective config, report it. With no
-    // data directory yet (PR-1 is ephemeral), the check is config-only.
+    // Self-check: resolve and validate the effective config, report it. It does not look at the data.
     let mut cfg = load_config(cli)?;
     // Apply the K8s/k3s OOMKill guard so `check` reports the EFFECTIVE maxmemory the server will
     // boot with (an auto-derived cap under a cgroup memory limit), not the pre-derivation `0`.
@@ -449,7 +448,7 @@ fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
     println!("ironcache check: configuration OK");
     println!("  bind        = {}:{}", cfg.bind, cfg.port);
     println!("  shards      = {}", cfg.shards);
-    // The per-shard runtime backend (PROD-10 / #28), reported as the EFFECTIVE runtime this binary
+    // The per-shard runtime backend (#28), reported as the EFFECTIVE runtime this binary
     // + kernel will actually use -- not just the config request. io_uring is honored only on a Linux
     // io_uring-feature build with TLS off AND a kernel that provides io_uring (PROBED here, the same
     // gate the boot selection uses); every other case serves on tokio. Reporting the request alone
@@ -567,16 +566,14 @@ fn check_certificates(cfg: &Config) -> anyhow::Result<()> {
 
 /// Report the live allocator configuration so `check` confirms the ADR-0006
 /// jemalloc tuning (background purge thread on, sub-10s dirty decay) actually
-/// landed. This also exercises the `tikv-jemalloc-ctl` `opt.*` mallctl path that
-/// PR-3's `epoch` + `stats.allocated` accounting will build on.
+/// landed.
 #[cfg(not(target_env = "msvc"))]
 fn print_allocator_check() {
     use tikv_jemalloc_ctl::{opt, raw};
     let bg = opt::background_thread::read()
         .map_or_else(|e| format!("unavailable ({e})"), |v| v.to_string());
     // dirty_decay_ms has no typed key in tikv-jemalloc-ctl; read it via the raw
-    // mallctl path (it is an ssize_t). This is the same mallctl seam PR-3's
-    // epoch + stats.allocated accounting uses.
+    // mallctl path (it is an ssize_t).
     let decay = unsafe { raw::read::<libc::ssize_t>(b"opt.dirty_decay_ms\0") }
         .map_or_else(|e| format!("unavailable ({e})"), |v| format!("{v} ms"));
     println!("  allocator   = jemalloc (background_thread={bg}, dirty_decay_ms={decay})");

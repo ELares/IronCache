@@ -78,7 +78,7 @@ fn rmw_vacant_inserts() {
             expire: ExpireWrite::Unchanged,
             reply: 0,
         },
-        // The read-only `rmw` never yields the in-place-mutation arm (PR-5).
+        // The read-only `rmw` never yields the in-place-mutation arm.
         RmwEntry::OccupiedMut(_) => unreachable!("rmw never yields OccupiedMut"),
     });
     assert_eq!(reply, 1);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! PROD-8: a DIFFERENTIAL wire-compatibility test. It boots the REAL IronCache server (the
+//! A DIFFERENTIAL wire-compatibility test. It boots the REAL IronCache server (the
 //! `run_server_for_test` thread-per-core topology) on one ephemeral port, spawns a
 //! REAL `redis-server` on another, and replays a CURATED, DETERMINISTIC command corpus against
 //! BOTH, comparing the replies, once in RESP2 and once in RESP3. A divergence the corpus does not

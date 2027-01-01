@@ -457,7 +457,7 @@ fn sigterm_graceful_save_on_exit_then_restart_reloads() {
 /// cross-shard hops during a save), but INLINE on the graceful-shutdown window -- a detached spawn
 /// there would be cancelled when the shutdown window returns at its ~120ms idle gap, silently failing
 /// the final save for any per-shard dump over ~120ms and losing writes since the last snapshot. The
-/// pre-fix single-key sigterm test can't see this (a 1-key dump is microseconds). This populates BOTH
+/// test with a single key can't see this (a 1-key dump is microseconds). This populates BOTH
 /// of the (`--shards 2`) shards with a real ~10MB keyspace so shard 1's dump is non-trivial, SIGTERMs,
 /// and asserts the restart reloads the FULL keyspace -- a dropped remote partition shows as DBSIZE < n.
 #[test]

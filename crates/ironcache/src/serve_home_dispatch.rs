@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The HOME-shard command dispatch split out of `serve.rs` (#625): `handle_request` (the sync home
-//! path that runs Tier-0 commands + the #511 GET-by-reference fast path), `get_home_by_ref` (the
+//! The HOME-shard command dispatch: `handle_request` (the sync home
+//! path that runs a command here + the #511 GET-by-reference fast path), `get_home_by_ref` (the
 //! by-ref GET encoder, which also decides whether a value is sent right out of the store, #515), and
 //! the INFO-keyspace gate.
 
@@ -150,7 +150,7 @@ pub(crate) fn dispatch_at_home(
         }
     };
     let mut deltas = CounterDeltas::default();
-    // The shard's last-seen runtime-config generation (PR-4b), copied OUT of state_rc
+    // The shard's last-seen runtime-config generation, copied OUT of state_rc
     // into a plain local so dispatch can take `&mut` it WITHOUT borrowing state_rc
     // (the rollup closure already captured state_rc immutably for INFO; a held mutable
     // borrow of the same cell would conflict). Dispatch updates the local on a
@@ -164,7 +164,7 @@ pub(crate) fn dispatch_at_home(
         // alias the held store borrow. `now` was already read above from a
         // distinct, now-dropped `env.borrow()`.
         let mut env_ref = env.borrow_mut();
-        // Use the cross-shard serve loop's already-computed uppercased command (FIX 5):
+        // Use the cross-shard serve loop's already-computed uppercased command:
         // `dispatch_with_cmd` skips the second `ascii_upper` allocation on this hot path.
         let r = dispatch_with_cmd(
             ctx,

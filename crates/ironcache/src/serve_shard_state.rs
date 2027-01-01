@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Per-shard core-local state split out of `serve.rs` (#625): the `thread_local!` shard-state block
+//! Per-shard core-local state: the `thread_local!` shard-state block
 //! (store / env / pub-sub registry / metrics cells / lifecycle flags) and every `shard_*` accessor + the
 //! loading flag + the lazy background-expiry task + the metrics-cell adoption helpers. Shared-nothing
 //! (ADR-0002): each item is core-local and never crosses threads.
@@ -53,7 +53,7 @@ thread_local! {
     // standalone counter cell, byte-identical to before this feature.
     static METRICS_CELL: RefCell<Option<std::sync::Arc<ironcache_observe::ShardCountersCell>>> =
         const { RefCell::new(None) };
-    // What the memory of the node consists of (PROD-SAFETY #1/#2, ADR-0034): the SHARED node-level
+    // What the memory of the node consists of (ADR-0034): the SHARED node-level
     // `Arc<ProcessMemoryGauge>` from the server context, ADOPTED per shard at boot, BEFORE the store
     // is built, which adds what it counts. Everybody else has the gauge from the context. `None`
     // until adopted (the first connection / drain-loop boot adopts it); a store that is built
@@ -71,12 +71,12 @@ thread_local! {
     // shard is single-threaded (current-thread runtime, !Send tasks), so clock
     // reads go through `.borrow()` and `Env::rng` through `.borrow_mut()` with no
     // cross-core synchronization. A bare `Rc<SystemEnv>` would make `.rng()`
-    // (which needs `&mut self`) structurally uncallable; PR-2/PR-3 need RNG on the
-    // hot path (sampling keys for eviction, RANDOMKEY, SPOP).
+    // (which needs `&mut self`) structurally uncallable, and some commands need it
+    // (RANDOMKEY, SPOP).
     static ENV: RefCell<Option<Rc<RefCell<SystemEnv>>>> = const { RefCell::new(None) };
     static STARTED_AT: RefCell<Option<ironcache_env::Monotonic>> = const { RefCell::new(None) };
     // Whether THIS shard thread has already spawned its background active-expiry timer
-    // task (PR-3c). Spawned exactly ONCE per shard, lazily on the first connection (the
+    // task. Spawned exactly ONCE per shard, lazily on the first connection (the
     // shard's tokio LocalSet must exist, which it does once a connection is being
     // served), so an idle shard that has had at least one connection still reclaims
     // expired memory with no further commands. A plain Cell suffices (single-threaded
@@ -183,7 +183,7 @@ pub(crate) fn ensure_shard_started(ctx: &ServerContext, inbox: &Inbox, shard: us
     );
 }
 
-/// Spawn the task that does what a shard has to do also when no command comes (PR-3c, ADR-0034): it
+/// Spawn the task that does what a shard has to do also when no command comes (ADR-0034): it
 /// removes expired keys, it evicts keys when the node is over `maxmemory`, it tells those who listen
 /// for that, it frees what was removed, and it keeps the figures up to date that others go by. It also
 /// serves the clients that wait for an element and could not get it when it came, because writes were
@@ -239,7 +239,7 @@ pub(crate) fn spawn_expire_task(
                 shrinking.another_cycle(store_rc.borrow().bytes_in_use());
             }
             let looks_again = look_at_memory(&ctx, &env, shard);
-            // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
+            // The keyspace events that are wanted. A shard without commands has not looked.
             ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
             let more_to_remove = make_way_tick(&ctx, &env, &store_rc, &state_rc);
             // Otherwise this would wait for the next command on this shard.
@@ -578,7 +578,7 @@ fn publish_keyspace_keys(keys: u64) {
     });
 }
 
-/// Adopt THIS shard's reference to the SHARED memory gauge of the node (PROD-SAFETY #1/#2), into
+/// Adopt THIS shard's reference to the SHARED memory gauge of the node, into
 /// which its store counts. Idempotent (a no-op once adopted); MUST run before the store is built. Both
 /// the drain-loop boot and the first connection call it with the node-level gauge from the context.
 pub(crate) fn adopt_process_memory_gauge(
@@ -592,7 +592,7 @@ pub(crate) fn adopt_process_memory_gauge(
     });
 }
 
-/// Find out how much memory the node uses, unless another shard has just done that (PROD-SAFETY #1/#2), OFF the
+/// Find out how much memory the node uses, unless another shard has just done that, OFF the
 /// command hot path. So the `maxmemory` gate knows what is used beyond what the shards count. Returns whether to
 /// [`LOOK_AGAIN`].
 fn look_at_memory(ctx: &ServerContext, env: &Rc<RefCell<SystemEnv>>, shard: usize) -> bool {

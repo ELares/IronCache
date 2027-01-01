@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The `CONFIG` command family (CONFIG.md "wire parity", ADMIN_COMMANDS.md, #15/#85,
-//! PR-4b): `CONFIG GET`, `CONFIG SET`, `CONFIG RESETSTAT`, `CONFIG REWRITE`,
+//! The `CONFIG` command family (CONFIG.md "wire parity", ADMIN_COMMANDS.md, #15/#85):
+//! `CONFIG GET`, `CONFIG SET`, `CONFIG RESETSTAT`, `CONFIG REWRITE`,
 //! `CONFIG HELP`.
 //!
 //! `CONFIG GET <pattern...>` globs the parameter registry names (case-insensitive)
@@ -94,10 +94,7 @@ fn config_get(ctx: &ServerContext, patterns: &[Bytes]) -> Value {
 }
 
 /// `CONFIG SET <param value> [param value ...]` -> `+OK` if every pair applies, else
-/// the FIRST failing pair's canonical error. Redis validates arity and applies
-/// atomically-enough: it validates and sets each in turn. For PR-4b we apply each in
-/// order; the first failure short-circuits with the canonical error (a later coordinator
-/// can make multi-set transactional).
+/// the FIRST failing pair's canonical error, and then nothing has changed.
 ///
 /// `words` is the name and the value of each. If there is one without the other, it is a syntax error, as
 /// in Redis.
@@ -119,7 +116,7 @@ fn config_set(ctx: &ServerContext, words: &[Bytes]) -> Value {
         if let Err(error) = config_set_pair(&pair[0], &pair[1], &ctx.runtime) {
             return Value::error(error);
         }
-        // PROD-7: mirror a SLOWLOG knob into the LIVE `ctx.slowlog` so the per-command hook + the
+        // Mirror a SLOWLOG knob into the LIVE `ctx.slowlog` so the per-command hook + the
         // SLOWLOG command see the new threshold / cap immediately (the runtime overlay is the
         // canonical CONFIG source `CONFIG GET` reads; the SlowLog holds the hot-path copy the hook
         // reads with a single relaxed load). The value is already validated + stored in the overlay,
@@ -157,7 +154,7 @@ fn config_set_pair(name: &[u8], value: &[u8], runtime: &RuntimeConfig) -> Result
         SetOutcome::UnknownParam => Err(ErrorReply::config_set_unknown_param(&name)),
         SetOutcome::RestartRequired => Err(ErrorReply::config_set_immutable(&name)),
         // A rejected value (e.g. a malformed `save` directive) AND a recognized-but-unsupported
-        // param (e.g. `appendonly` -- the #58 durability footgun fix: REFUSE rather than silently
+        // param (e.g. `appendonly`, #58: REFUSE rather than silently
         // accept a durability claim this build cannot honor) both surface the canonical
         // Redis-shaped CONFIG SET failed error carrying the specific reason.
         SetOutcome::InvalidValue(reason) | SetOutcome::Unsupported(reason) => {
@@ -167,7 +164,7 @@ fn config_set_pair(name: &[u8], value: &[u8], runtime: &RuntimeConfig) -> Result
 }
 
 /// Mirror a just-applied SLOWLOG `CONFIG SET` (`slowlog-log-slower-than` / `slowlog-max-len`) from
-/// the runtime overlay into the live [`ironcache_observe::SlowLog`] (PROD-7), so the per-command
+/// the runtime overlay into the live [`ironcache_observe::SlowLog`], so the per-command
 /// timing hook + the SLOWLOG command observe the change without a restart. A no-op for any other
 /// param. Lowering `slowlog-max-len` trims the ring immediately (via `set_max_len`).
 fn mirror_slowlog_param(ctx: &ServerContext, name: &str) {
@@ -415,7 +412,7 @@ mod tests {
         );
     }
 
-    /// #58 durability footgun fix: `CONFIG SET save` ACTUALLY updates the runtime save policy and
+    /// #58: `CONFIG SET save` ACTUALLY updates the runtime save policy and
     /// `CONFIG GET save` reports the REAL policy (not a fixed empty stub). A booted-off node reports
     /// empty; a `SET save "900 1"` reports back `900 1`; `SET save ""` disables it again.
     #[test]
@@ -455,9 +452,9 @@ mod tests {
         }
     }
 
-    /// #58 durability footgun fix: `CONFIG SET appendonly yes` is REFUSED with an explicit error
+    /// #58: `CONFIG SET appendonly yes` is REFUSED with an explicit error
     /// (IronCache has no AOF) instead of being silently accepted, and `CONFIG GET appendonly` is
-    /// `no`. This closes the false-durability trap where an operator believed AOF was on.
+    /// `no`.
     #[test]
     fn config_set_appendonly_is_refused_and_get_is_no() {
         let c = ctx_with(Config::default());

@@ -4,15 +4,15 @@
 #![allow(clippy::needless_range_loop)]
 //! #517 shard-owners acceptance.
 //!
-//! PR2: a node booted with `cluster_mode = shard-owners` must boot into a SERVING cluster (all 16384
+//! A node booted with `cluster_mode = shard-owners` must boot into a SERVING cluster (all 16384
 //! slots assigned, `cluster_state:ok`, keys served immediately -- no `CLUSTER ADDSLOTS`). Guards the
 //! "cluster-enabled but zero slots -> CLUSTERDOWN" trap: enabling the perf mode must NOT turn a
 //! working cache into a non-serving node.
 //!
-//! PR3: the mode binds ONE listener PER shard at `base + i`, each homing its connections on shard
+//! The mode binds ONE listener PER shard at `base + i`, each homing its connections on shard
 //! `i` (asserted via per-port liveness).
 //!
-//! PR4 (the hop-elimination milestone): the N shards are projected as N cluster nodes, node `i` at
+//! The N shards are projected as N cluster nodes, node `i` at
 //! `base + i` owning the contiguous slot range that `Layout::ranges` gives it. A cluster-aware client
 //! that dials a key's owner port is served LOCALLY (no MOVED; internally owner == home so no hop); a
 //! mis-routed key gets `-MOVED <slot> host:owner_port`, so clients converge to zero hops.
@@ -98,7 +98,7 @@ async fn shard_owners_mode_owns_all_slots_and_serves_keys() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn shard_owners_binds_one_serving_listener_per_shard() {
-    // PR3: 4 shards -> the node binds 4 listeners (base .. base + 3). The helper reserves a
+    // 4 shards -> the node binds 4 listeners (base .. base + 3). The helper reserves a
     // CONTIGUOUS free block and retries on a bind race, so this is robust under parallel test load.
     const SHARDS: u16 = 4;
     let (_node, base) = run_shard_owners_node_for_test(SHARDS as usize);
@@ -120,7 +120,7 @@ async fn shard_owners_binds_one_serving_listener_per_shard() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn owner_port_serves_locally_and_a_misrouted_key_gets_moved() {
-    // PR4 (the milestone): a cluster-aware client that dials a key's OWNER port is served LOCALLY
+    // A cluster-aware client that dials a key's OWNER port is served LOCALLY
     // (no MOVED, and internally no cross-shard hop -- owner_shard == home shard). A client that dials
     // the WRONG port gets a -MOVED to the owner's port, so it converges to zero hops.
     const N: usize = 4;
@@ -203,7 +203,7 @@ async fn a_sharded_channel_is_at_the_port_with_its_slot() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn cluster_info_reflects_the_n_shard_projection() {
-    // The projection makes the node a healthy N-node cluster (was 1 node owning all slots pre-PR4).
+    // The projection makes the node a healthy N-node cluster.
     let (_node, base) = run_shard_owners_node_for_test(4);
     let mut c = connect_retry(base).await;
     let info =

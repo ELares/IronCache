@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Operator-introspection state for the admin command family (PROD-7): the SLOWLOG ring and
+//! Operator-introspection state for the admin command family: the SLOWLOG ring and
 //! the LATENCY monitor. The clients that are connected are in [`crate::clients`].
 //!
 //! ## Why these live behind ONE small lock each (the shared-nothing carve-out)
@@ -14,8 +14,7 @@
 //!   (`slowlog-log-slower-than` = -1) the caller never even reads the clock and never touches
 //!   the lock (a single atomic compare gates the whole hook). SLOWLOG GET/LEN/RESET are admin
 //!   commands (rare). A shared ring gives one coherent, ordered, monotonically-ID'd log
-//!   without the cross-shard fan-out a per-shard ring would need on GET (justified per the
-//!   PROD-7 brief). The lock is NEVER taken on a fast command.
+//!   without the cross-shard fan-out a per-shard ring would need on GET. The lock is NEVER taken on a fast command.
 //! - [`LatencyMonitor`]: updated on the same slow-path as the SLOWLOG (only when a command
 //!   exceeds a small fixed sampling floor), and queried only by the LATENCY admin command.
 //!
@@ -293,7 +292,7 @@ struct LatencyEvent {
 /// window is plenty for the v1 monitor).
 const LATENCY_HISTORY_LEN: usize = 160;
 
-/// The minimal real LATENCY monitor (PROD-7): the worst spike + a bounded history per named
+/// The minimal real LATENCY monitor: the worst spike + a bounded history per named
 /// event. ONE per node, shared by `Arc`. Updated on the same slow-path the SLOWLOG hook runs on
 /// (only when a sample exceeds a floor), and read only by the LATENCY admin command, so it is
 /// off the per-command hot path. The `command` event is the always-tracked one (every command's

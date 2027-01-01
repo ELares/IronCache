@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! PROD-turnkey acceptance test: a FRESH raft cluster booted from the SHIPPED static
+//! Turnkey acceptance test: a FRESH raft cluster booted from the SHIPPED static
 //! `cluster_topology` (each node declaring its `slots`) reaches `cluster_state:ok` with all 16384
 //! slots assigned and `cluster_known_nodes:3`, over the real serve path, WITHOUT any operator
 //! `CLUSTER MEET` / `CLUSTER ADDSLOTS`.
 //!
-//! This is the coverage gap that hid the non-turnkey behavior: the earlier `raft_cluster.rs`
-//! acceptance flow declares EMPTY `slots` and DRIVES formation by manually issuing MEET + ADDSLOTS
-//! over the wire, so it never exercised a from-the-shipped-topology turnkey boot. Here we declare the
+//! The flow in `raft_cluster.rs` declares EMPTY `slots` and DRIVES formation by manually issuing MEET + ADDSLOTS
+//! over the wire. Here we declare the
 //! real slot split (node0 [0,5460], node1 [5461,10922], node2 [10923,16383], exactly the shipped
 //! `deploy/compose/config/nodeN.toml` layout) and assert the cluster forms + serves with NO manual
 //! bootstrap.
@@ -315,8 +314,8 @@ fn turnkey_fresh_cluster_auto_forms_ok_full_slots_without_manual_meet_or_addslot
 
         // ---- (4) NO-CLOBBER OF A RUNTIME CHANGE. Move a single slot (in ID0's declared block) to
         // node1 via a runtime committed SETSLOT, then confirm it STICKS and nothing reverts it to the
-        // declared owner. The SETSLOT is issued to node0 and forwarded to / committed by the leader
-        // (HA-9), so it succeeds from any node.
+        // declared owner. The SETSLOT is issued to node0 and forwarded to / committed by the leader,
+        // so it succeeds from any node.
         let move_key = key_in_range(0, 0); // slot 0 is in node0's declared block
         let move_slot = key_slot(move_key.as_bytes());
         let start = env.now();

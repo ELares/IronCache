@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Cluster slice-2 acceptance tests (CLUSTER_CONTRACT.md #70): a static two-node topology
+//! Static cluster acceptance tests (CLUSTER_CONTRACT.md #70): a static two-node topology
 //! split across the slot space, booted as TWO real `run_server` nodes on the loopback at
 //! different ports sharing ONE topology. They drive the nodes over real sockets so the whole
 //! cluster path is exercised end to end: classify -> `cluster_redirect` -> MOVED / CROSSSLOT

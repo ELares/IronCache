@@ -155,7 +155,7 @@ fn record_hotkeys(
 }
 
 /// Record a command that took `elapsed_us` microseconds into the SLOWLOG ring if that is as long as
-/// `threshold_micros` or more, and as the LATENCY `command` event if it is a meaningful spike (PROD-7).
+/// `threshold_micros` or more, and as the LATENCY `command` event if it is a meaningful spike.
 ///
 /// Every command that has run gets here unless there is no SLOWLOG (then the caller does not ask). So a quick one costs
 /// two comparisons: the caller has measured the time already, for INFO COMMANDSTATS, and nobody needs the date.
@@ -175,7 +175,7 @@ pub(super) fn record_slow_command(
 ) {
     // `0` logs everything; a positive value logs only commands at/above it.
     let is_slow = elapsed_us >= u64::try_from(threshold_micros).unwrap_or(0);
-    // The fixed floor of the always-tracked event; subsystem events are a follow-up.
+    // The fixed floor of the one event that is tracked, `command`.
     let is_spike = elapsed_us >= ironcache_observe::LATENCY_COMMAND_FLOOR_MICROS;
     if !(is_slow || is_spike) {
         return;

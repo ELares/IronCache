@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The PR-10b WATCH optimistic-lock mechanism, exercised at the STORE level
+//! The WATCH optimistic-lock mechanism, exercised at the STORE level
 //! (TRANSACTIONS.md "WATCH optimistic locking via per-key dirty-CAS"). These drive the
 //! concrete [`ShardStore`] through the additive `Watch` side-trait
 //! (watch_snapshot/watch_is_dirty/unwatch) + the write-funnel notify, asserting:

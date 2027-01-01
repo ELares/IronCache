@@ -53,12 +53,8 @@
 //! all 16384 register values, the encoding name, and a one-way sparse->dense conversion. See
 //! [`cmd_pfdebug`]. `PFSELFTEST` (a heavy fixed self-test) is not implemented.
 //!
-//! ## Deferred (tracked follow-up, #242)
-//!
-//! DUMP/RESTORE byte-interop (needs the DUMP/RESTORE command + the differential oracle #97)
-//! and PFSELFTEST are NOT implemented here. The sparse bytes this module writes ARE valid
-//! Redis sparse objects (golden-vector-pinned), so a future DUMP/RESTORE round-trips them
-//! without rework.
+//! The sparse bytes this module writes ARE valid Redis sparse objects (golden-vector-pinned), so
+//! `DUMP` and `RESTORE` can take them to a Redis and back.
 
 use crate::cmd_util::count_lookups;
 use crate::subcommands::split;
@@ -121,8 +117,8 @@ const HLL_SPARSE_VAL_MAX_VALUE: u8 = 32;
 /// The maximum register run a single VAL opcode encodes (Redis `HLL_SPARSE_VAL_MAX_LEN`).
 const HLL_SPARSE_VAL_MAX_LEN: usize = 4;
 /// Promote a sparse HLL to dense once its opcode stream would exceed this many bytes
-/// (Redis `hll-sparse-max-bytes` default 3000). Exposing this as a live config is a
-/// tracked follow-up (HYPERLOGLOG.md "Deliberately unspecified").
+/// (Redis `hll-sparse-max-bytes` default 3000). Exposing this as a live config is
+/// left open (HYPERLOGLOG.md "Deliberately unspecified").
 const HLL_SPARSE_MAX_BYTES: usize = 3000;
 
 // ---------------------------------------------------------------------------
@@ -256,7 +252,7 @@ fn new_dense() -> Vec<u8> {
 }
 
 /// Mark the cached cardinality INVALID (set the MSB of the last cache byte, byte[15]).
-/// This PR always leaves the cache invalid on a write and recomputes in PFCOUNT.
+/// A write always leaves the cache invalid, and `PFCOUNT` computes the number again.
 fn mark_cache_invalid(buf: &mut [u8]) {
     buf[15] |= 0x80;
 }

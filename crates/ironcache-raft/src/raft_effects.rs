@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Raft effects split out of `lib.rs` (#625): the `TimerOp` arm/cancel taxonomy and the `Effects` set a step returns (outbound messages, timer ops, persistence intents). Behavior-preserving relocation; re-exported from the crate root.
+//! What a step of the engine wants to have done: messages to send, and timers to set or to stop ([`Effects`]).
 
 use core::time::Duration;
 

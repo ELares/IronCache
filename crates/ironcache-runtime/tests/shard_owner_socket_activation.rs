@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! #517 PR3 review regression: shard-owner mode must REJECT systemd socket activation at boot.
+//! Shard-owner mode (#517) must REJECT systemd socket activation at boot.
 //!
 //! Socket activation (`LISTEN_FDS`, #389) hands the process ONE inherited listener fd for ONE port,
 //! but shard-owner mode needs N DISTINCT self-bound ports. Without the guard, `run_shards` would

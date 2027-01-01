@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A standalone Dash-style extendible-hashing table (#285, STAGES 1-2: the algorithm core + the
-//! cache-mode segment-local eviction).
+//! Dash-style extendible-hashing tables (#285, DASHTABLE.md). The store uses [`index::DashIndex`].
 //!
-//! This crate validates the NOVEL part of the Dash design (DASHTABLE.md) in isolation, with zero
-//! blast radius on the store and zero `unsafe` (so `miri` is trivial): the extendible DIRECTORY, the
-//! per-segment LOCAL depth, the SEGMENT SPLIT on overflow, the DIRECTORY DOUBLING when a split would
+//! [`Dashtable`] is the same algorithm in its simplest form, without any `unsafe`, as a reference: the extendible
+//! DIRECTORY, the per-segment LOCAL depth, the SEGMENT SPLIT on overflow, the DIRECTORY DOUBLING when a split would
 //! exceed the global depth, and the 1-byte FINGERPRINT that gates a lookup so it skips non-matching
-//! slots. It is a correctness reference, NOT yet the production index.
+//! slots. A segment is a `Vec` of slots, and the directory a `Vec` of segment numbers, where several entries
+//! may have the same one. Only its own tests use it.
 //!
-//! ## Cache mode (STAGE 2, DASHTABLE.md "Segment-local O(1) eviction")
+//! ## Cache mode (DASHTABLE.md "Segment-local O(1) eviction")
 //!
 //! [`Dashtable::insert_cache`] is the CACHE-mode insert: instead of SPLITTING a full segment (which
 //! grows the table, the datastore behavior), it EVICTS the coldest slot IN THAT SEGMENT and places
@@ -21,21 +20,6 @@
 //! ties by its `scan_hash` as well. [`Dashtable::with_directory_bits`] pre-sizes the segment array for
 //! a known working set (a cache is sized up front; growth is by eviction, not splits).
 //!
-//! ## What is deliberately deferred (later stages of DASHTABLE.md)
-//!
-//! - The dense, cache-line-packed `unsafe` layout (`Box<[NonNull<Segment>]>` directory, raw segment
-//!   slots) that delivers the actual throughput/memory win. Here a [`Segment`] is a safe `Vec` of
-//!   slots and the directory is a `Vec<usize>` of segment indices (multiple directory entries may
-//!   hold the same index = the aliasing of extendible hashing), so the algorithm is provably correct
-//!   before any pointer work.
-//! - The bucketized probing (target + neighbor bucket) and stash buckets that raise load factor and
-//!   cache efficiency. Here a segment is a single flat slot pool; a lookup is an O(`SEGMENT_CAP`)
-//!   fingerprint-gated scan (`SEGMENT_CAP` is a small constant), which is correct but not yet
-//!   cache-optimal.
-//! - Wiring into the store behind a feature flag (stage 3), and the pinned-Linux + DragonflyDB
-//!   head-to-heads that PROVE the memory/throughput win (stage 4). The eviction VICTIM-QUALITY is
-//!   validated here on macOS by the model test; only the perf claim needs the Linux/bench harness.
-//!
 //! Directory mechanics use the TOP `global_depth` bits of the key hash as the directory index and a
 //! disjoint hash byte as the fingerprint, exactly as DASHTABLE.md specifies.
 
@@ -46,8 +30,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 /// The maximum live records a segment holds before an insert forces a SPLIT. A small constant here so
-/// the stage-1 tests exercise many splits + directory doublings with modest key counts; the dense
-/// store-wired layout (later stage) tunes the real geometry (DASHTABLE.md: Dragonfly uses 840).
+/// the tests exercise many splits + directory doublings with modest key counts.
 const SEGMENT_CAP: usize = 16;
 
 /// The split-retry bound: a backstop on loop iterations per insert. The REAL pathological-collision
@@ -533,7 +516,7 @@ mod tests {
         assert_eq!(from_dt, from_oracle);
     }
 
-    // ---- STAGE 2: cache-mode segment-local eviction. ----
+    // ---- Cache-mode segment-local eviction. ----
 
     /// A value that carries its own 2-bit frequency (freq-in-object).
     #[derive(Debug, Clone, PartialEq, Eq)]

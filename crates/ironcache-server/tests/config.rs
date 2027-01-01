@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Integration coverage for the `CONFIG` command surface and the runtime-config cell
-//! (CONFIG.md, PR-4b): the `maxmemory-policy` hot-swap reaching ALL shards through the
+//! (CONFIG.md): the `maxmemory-policy` hot-swap reaching ALL shards through the
 //! shared [`RuntimeConfig`], the `maxmemory` hot-set changing the admission budget,
 //! `requirepass` gating new connections, `CONFIG GET`/`SET` round trips, RESETSTAT, and
 //! INFO reflecting a `CONFIG SET`.

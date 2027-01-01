@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "ironcache-store"
-description = "The concrete per-shard store: per-DB hashbrown SwissTable of kvobj entries, implementing the ironcache-storage narrow waist (HASHTABLE.md #35, OBJECT_LAYOUT.md #111, ADR-0005)."
+description = "The concrete per-shard store: tables of kvobj entries, implementing the ironcache-storage narrow waist (HASHTABLE.md #35, OBJECT_LAYOUT.md #111, ADR-0005)."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -14,39 +14,36 @@ publish = false
 workspace = true
 
 [features]
-# #285 stage-4 FALLBACK arm: build the per-slot INDEX on hashbrown's SwissTable
+# The FALLBACK arm (#285): build the per-slot INDEX on hashbrown's SwissTable
 # instead of the (default) Dash extendible-hashing table. Kept fully CI-gated so the
 # flip is reversible and the two arms stay comparable; hashbrown itself remains a
 # normal dependency under BOTH arms (the value-encoding and WATCH-map roles).
 hashbrown-index = []
 
 [dependencies]
-# The frozen waist this crate implements.
+# The traits this crate implements.
 ironcache-storage = { workspace = true }
-# The collection encoding thresholds (PR-5: list-max-listpack-size byte budget +
-# element cap). The store reads these DEFAULTS to decide the listpack->quicklist
-# transition; config is a leaf crate (serde/toml only), so this edge introduces no
-# cycle. The runtime-settable form is a follow-up; the defaults live in config so
-# CONFIG GET can echo the recognized parameter (registry entry).
+# The defaults of the thresholds at which a collection gets another encoding, and the
+# classes of keyspace events. config is a leaf crate (serde/toml only), so this edge
+# introduces no cycle.
 ironcache-config = { workspace = true }
 # The eviction policies (EVICTION.md #48, ADR-0032). `evict_to_fit` and the
 # policy-query accessors (src/evict.rs) are implemented for a store whose E hook is
 # the concrete `Policy`, as in the binary. The store still implements the waist
-# generically over `E: EvictionHook`, so this edge is not a change to the frozen waist.
+# generically over `E: EvictionHook`.
 ironcache-eviction = { workspace = true }
 # The timing wheel that says which keys have expired (EXPIRATION.md, src/expire.rs).
 ironcache-expiry = { workspace = true }
 # Bytes for value buffers (matches the waist's borrow/write byte type).
 bytes = { workspace = true }
-# The per-shard SwissTable (ADR-0005: stock hashbrown, unsynchronized, owned by
-# one core). Its default hasher is fine for PR-2a; the inline-tag/seeded-hash
-# tuning is a #8 follow-up.
+# A SwissTable (ADR-0005: stock hashbrown, unsynchronized, owned by one core): for the keys
+# that clients WATCH, and for all keys with the feature `hashbrown-index`.
 hashbrown = { workspace = true }
 # hashbrown's default hash function, named here because the store sets its seeds
 # (src/hash.rs).
 foldhash = { workspace = true }
-# The Dash extendible-hashing index backend: THE DEFAULT per-slot index since the
-# #285 stage-4 flip (uniform memory win, 2.2x iteration win, qps parity across five
+# The Dash extendible-hashing index backend: THE DEFAULT per-slot index
+# (#285: uniform memory win, 2.2x iteration win, qps parity across five
 # measured rounds). See the cfg'd import seam in lib.rs.
 ironcache-dashtable = { workspace = true }
 

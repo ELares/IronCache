@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! DashIndex-vs-hashbrown index micro-bench (#285 Stage 3, the DASHTABLE.md gate:
-//! "the standalone-crate microbench gates the throughput risk BEFORE any store wiring").
+//! DashIndex-vs-hashbrown index micro-bench (#285, DASHTABLE.md): the two tables that the store can be built on.
 //!
 //! Head-to-head over the exact API shape the store drives: key-in-object records,
 //! caller-supplied 64-bit hash, `find` probes (hit + miss), `entry`-funnel fill, and full
-//! iteration. `hashbrown::HashTable`'s SIMD group probe is the bar; the SAFE parallel-array
-//! DashIndex is EXPECTED to trail it (DASHTABLE.md names this the headline risk) -- this
-//! harness exists to QUANTIFY the gap and then to gate the dense-layout follow-up, which
-//! must close it before any default flip.
+//! iteration. `hashbrown::HashTable`'s SIMD group probe is the bar.
 //!
 //! Determinism: fixed keys `0..n`, hashes from the fixed SplitMix64 finalizer; no RNG, no
 //! clock (ADR-0003).

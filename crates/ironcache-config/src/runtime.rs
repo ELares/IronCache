@@ -16,9 +16,9 @@
 //! file value back clears the runtime layer explicitly (a later `CONFIG SET` to the
 //! file value, or a runtime-layer reset).
 //!
-//! ## Shared-nothing posture (ADR-0002/0005, the freeze-sensitive part)
+//! ## Shared-nothing posture (ADR-0002/0005)
 //!
-//! [`RuntimeConfig`] is the ONE new piece of cross-shard shared state PR-4b adds. It
+//! All shards share one [`RuntimeConfig`]. It
 //! is cloned (as an `Arc`) into each shard's `ServerContext` at boot, and the
 //! per-command HOT-PATH read is a single ACQUIRE atomic load + compare (the
 //! [`generation`](RuntimeConfig::generation)), which pairs with the writer's Release
@@ -66,14 +66,13 @@ pub struct RuntimeConfig {
     /// value. Behind ONE `Mutex` that lives in this non-hot-path crate and is taken
     /// only on `CONFIG SET`/generation-change (the per-command hot path never locks).
     strings: Mutex<RuntimeStrings>,
-    /// The runtime SAVE POLICY (#58 / durability footgun fix): the periodic-save interval in
+    /// The runtime SAVE POLICY (#58): the periodic-save interval in
     /// SECONDS and the minimum dirty writes a tick requires, BOTH runtime-settable via
     /// `CONFIG SET save "<seconds> <changes> [...]"` (Redis `save` points). `interval_secs == 0`
     /// DISABLES the periodic save (only an explicit SAVE/BGSAVE persists). Seeded from the boot
     /// [`Config`](crate::Config) so a node booted with a configured cadence keeps it, and updated
     /// in place by `CONFIG SET save` so the periodic saver (which reads these atomics each tick)
-    /// honors the new policy LIVE -- closing the false-durability footgun where `CONFIG SET save`
-    /// was a silent no-op. Two relaxed atomics, node-level cold state read once per (rare) tick,
+    /// honors the new policy LIVE. Two relaxed atomics, node-level cold state read once per (rare) tick,
     /// never on the per-command hot path.
     save_interval_secs: AtomicU64,
     /// The minimum dirty writes a periodic-save tick requires before it fires (the `changes` half
@@ -89,19 +88,19 @@ pub struct RuntimeConfig {
     /// independently and a `DEBUG SET-ACTIVE-EXPIRE` on one connection reaches every shard of THAT
     /// node via the shared `Arc`, exactly like `CONFIG SET maxmemory`.
     active_expire: AtomicBool,
-    /// The simultaneous-connection ceiling (Redis `maxclients`, PROD-SAFETY #3). `0` disables the
+    /// The simultaneous-connection ceiling (Redis `maxclients`). `0` disables the
     /// cap. Runtime-settable via `CONFIG SET maxclients`; the accept path reads it (one relaxed
     /// load) when deciding whether to reject a new connection, so a `CONFIG SET maxclients` takes
     /// effect for subsequent connections without a restart. Seeded from the boot config.
     maxclients: AtomicU64,
-    /// The idle client timeout in SECONDS (Redis `timeout`, PROD-SAFETY #4). `0` (the Redis
+    /// The idle client timeout in SECONDS (Redis `timeout`). `0` (the Redis
     /// default) DISABLES idle disconnection (a connection is never closed for being idle).
     /// Runtime-settable via `CONFIG SET timeout`; the serve loop RE-READS it (one relaxed load) at
     /// the top of each connection-loop iteration before the idle wait, so a `CONFIG SET timeout`
     /// takes effect LIVE for already-connected clients (was boot-only -- a change used to require a
     /// restart, dropping every client). Seeded from the boot config.
     timeout_secs: AtomicU64,
-    /// The per-connection output-buffer hard cap in bytes (PROD-SAFETY #5). `0` disables the cap.
+    /// The per-connection output-buffer hard cap in bytes. `0` disables the cap.
     /// Runtime-settable via `CONFIG SET output-buffer-limit`, which counts from the next command on:
     /// the serve loop reads it (one relaxed load) after each one. Seeded from the boot config.
     output_buffer_limit: AtomicU64,
@@ -120,20 +119,20 @@ pub struct RuntimeConfig {
     /// grows the inbound buffer, so a `CONFIG SET` takes effect for subsequent reads. Seeded from
     /// the boot config.
     query_buffer_limit: AtomicU64,
-    /// The SLOWLOG threshold in MICROSECONDS (Redis `slowlog-log-slower-than`, PROD-7). `-1`
+    /// The SLOWLOG threshold in MICROSECONDS (Redis `slowlog-log-slower-than`). `-1`
     /// DISABLES the SLOWLOG (the per-command hook short-circuits on this single load); `0` logs
     /// every command. Signed so `-1` round-trips. Runtime-settable via
     /// `CONFIG SET slowlog-log-slower-than`; the per-command hook + the SLOWLOG command read it.
     /// Seeded from [`crate::DEFAULT_SLOWLOG_LOG_SLOWER_THAN`].
     slowlog_log_slower_than: AtomicI64,
-    /// The SLOWLOG max length (Redis `slowlog-max-len`, PROD-7): the maximum retained entries (the
+    /// The SLOWLOG max length (Redis `slowlog-max-len`): the maximum retained entries (the
     /// ring drops the oldest past it). Runtime-settable via `CONFIG SET slowlog-max-len`. Seeded
     /// from [`crate::DEFAULT_SLOWLOG_MAX_LEN`].
     slowlog_max_len: AtomicU64,
     /// `save-backpressure-percent` (#577), in `1..=100`. It has no effect any more
     /// ([`crate::DEFAULT_SAVE_BACKPRESSURE_PERCENT`]).
     save_backpressure_percent: AtomicU64,
-    /// The `notify-keyspace-events` FLAG BITS (PROD-8 keyspace notifications), stored as the
+    /// The `notify-keyspace-events` FLAG BITS (keyspace notifications), stored as the
     /// compact [`crate::NotifyFlags`] bitset. `0` (the default) DISABLES notifications, and the
     /// per-command hot-path read is a single relaxed load the serve loop snapshots into the
     /// shard-local emit gate -- so the default deployment is byte-identical and pays one atomic
@@ -233,11 +232,11 @@ impl RuntimeConfig {
             // `CONFIG SET save` then overrides these LIVE (the periodic saver reads them each tick).
             save_interval_secs: AtomicU64::new(cfg.save_interval_secs),
             save_min_changes: AtomicU64::new(cfg.save_min_changes),
-            // The connection / output-buffer safety ceilings (PROD-SAFETY #3/#5), seeded from the
+            // The connection / output-buffer safety ceilings, seeded from the
             // boot config so a node started with a configured value keeps it; a later `CONFIG SET`
             // overrides these live (the accept path / serve loop read them with a relaxed load).
             maxclients: AtomicU64::new(cfg.maxclients),
-            // The idle client timeout (PROD-SAFETY #4), seeded from the boot config so a node
+            // The idle client timeout, seeded from the boot config so a node
             // started with a configured timeout keeps it; a later `CONFIG SET timeout` overrides it
             // live (the serve loop re-reads it each connection-loop iteration).
             timeout_secs: AtomicU64::new(cfg.timeout_secs),
@@ -248,13 +247,13 @@ impl RuntimeConfig {
             // `CONFIG SET query-buffer-limit` overrides it live (the serve loop reads it after each
             // recv grows the inbound buffer).
             query_buffer_limit: AtomicU64::new(cfg.query_buffer_limit),
-            // The SLOWLOG knobs (PROD-7), seeded from the boot config so a node started with a
+            // The SLOWLOG knobs, seeded from the boot config so a node started with a
             // configured threshold/length keeps it; a later `CONFIG SET slowlog-*` overrides live.
             active_expire: AtomicBool::new(true),
             slowlog_log_slower_than: AtomicI64::new(cfg.slowlog_log_slower_than),
             slowlog_max_len: AtomicU64::new(cfg.slowlog_max_len),
             save_backpressure_percent: AtomicU64::new(crate::DEFAULT_SAVE_BACKPRESSURE_PERCENT),
-            // The keyspace-notification flags (PROD-8), seeded from the boot config's flag string.
+            // The keyspace-notification flags, seeded from the boot config's flag string.
             // The string was validated in `Config::validate`, so the parse here cannot fail in
             // practice; an EMPTY/invalid string seeds the DISABLED (0) set so the default boot is
             // byte-identical.
@@ -378,8 +377,8 @@ impl RuntimeConfig {
             .requirepass = hashed;
     }
 
-    /// The CURRENT runtime save policy: `(interval_secs, min_changes)` (#58 durability footgun
-    /// fix). `interval_secs == 0` means the periodic save is DISABLED. The periodic saver reads
+    /// The CURRENT runtime save policy: `(interval_secs, min_changes)` (#58).
+    /// `interval_secs == 0` means the periodic save is DISABLED. The periodic saver reads
     /// this each tick (two relaxed atomic loads) so a `CONFIG SET save` takes effect LIVE.
     #[must_use]
     pub fn save_policy(&self) -> (u64, u64) {
@@ -389,7 +388,7 @@ impl RuntimeConfig {
         )
     }
 
-    /// The current effective `maxclients` ceiling (PROD-SAFETY #3); `0` disables the cap. A
+    /// The current effective `maxclients` ceiling; `0` disables the cap. A
     /// single relaxed atomic load: the per-connection ACCEPT path reads it once when deciding
     /// whether to reject a new connection (a cold accept-path read, NOT per command).
     #[must_use]
@@ -399,7 +398,7 @@ impl RuntimeConfig {
 
     /// `CONFIG SET maxclients <n>`: store the new connection ceiling (a relaxed atomic store);
     /// `0` disables the cap. The accept path reads `maxclients()` directly per new connection, so
-    /// the new value applies to subsequent connections without a restart (PROD-SAFETY #3).
+    /// the new value applies to subsequent connections without a restart.
     pub fn set_maxclients(&self, n: u64) {
         self.maxclients.store(n, Ordering::Relaxed);
     }
@@ -418,7 +417,7 @@ impl RuntimeConfig {
         self.active_expire.store(on, Ordering::Relaxed);
     }
 
-    /// The current effective idle client timeout in SECONDS (Redis `timeout`, PROD-SAFETY #4); `0`
+    /// The current effective idle client timeout in SECONDS (Redis `timeout`); `0`
     /// disables idle disconnection. A single relaxed atomic load: the serve loop re-reads it at the
     /// top of each connection-loop iteration (a cold, post-batch read, NOT per command) to compute
     /// the fresh idle deadline.
@@ -435,7 +434,7 @@ impl RuntimeConfig {
         self.timeout_secs.store(secs, Ordering::Relaxed);
     }
 
-    /// The current effective per-connection output-buffer hard cap in bytes (PROD-SAFETY #5);
+    /// The current effective per-connection output-buffer hard cap in bytes;
     /// `0` disables the cap. A single relaxed atomic load: the serve loop reads it after each command
     /// and before it sends something, and a transaction when it begins to run.
     #[must_use]
@@ -444,8 +443,7 @@ impl RuntimeConfig {
     }
 
     /// `CONFIG SET output-buffer-limit <bytes>`: store the new per-connection output-buffer cap
-    /// (a relaxed atomic store); `0` disables it. It counts from the next command on
-    /// (PROD-SAFETY #5).
+    /// (a relaxed atomic store); `0` disables it. It counts from the next command on.
     pub fn set_output_buffer_limit(&self, bytes: u64) {
         self.output_buffer_limit.store(bytes, Ordering::Relaxed);
     }
@@ -494,8 +492,7 @@ impl RuntimeConfig {
         self.query_buffer_limit.store(bytes, Ordering::Relaxed);
     }
 
-    /// `CONFIG SET save "<seconds> <changes> [...]"`: REPLACE the runtime save policy (#58
-    /// durability footgun fix -- previously a silent no-op that lied about durability). Stores the
+    /// `CONFIG SET save "<seconds> <changes> [...]"`: REPLACE the runtime save policy (#58). Stores the
     /// SHORTEST (most aggressive) save point's `seconds`/`changes` as the live interval/min-changes
     /// the periodic saver reads, mirroring how the cache collapses Redis's multiple save points to
     /// one periodic cadence. An EMPTY string DISABLES the periodic save (interval 0), matching
@@ -508,7 +505,7 @@ impl RuntimeConfig {
         self.save_min_changes.store(min_changes, Ordering::Relaxed);
     }
 
-    /// The current `slowlog-log-slower-than` threshold in MICROSECONDS (PROD-7); `-1` disables the
+    /// The current `slowlog-log-slower-than` threshold in MICROSECONDS; `-1` disables the
     /// SLOWLOG, `0` logs everything. A single relaxed load: the per-command timing hook reads it
     /// first and short-circuits when it is `-1`.
     #[must_use]
@@ -523,7 +520,7 @@ impl RuntimeConfig {
             .store(micros, Ordering::Relaxed);
     }
 
-    /// The current `slowlog-max-len` (PROD-7): the maximum retained SLOWLOG entries. A single
+    /// The current `slowlog-max-len`: the maximum retained SLOWLOG entries. A single
     /// relaxed load.
     #[must_use]
     pub fn slowlog_max_len(&self) -> u64 {
@@ -550,7 +547,7 @@ impl RuntimeConfig {
         self.save_backpressure_percent.store(pct, Ordering::Relaxed);
     }
 
-    /// The current `notify-keyspace-events` flag set (PROD-8). A single RELAXED atomic load: the
+    /// The current `notify-keyspace-events` flag set. A single RELAXED atomic load: the
     /// serve loop reads it once per command (snapshotting it into the shard-local emit gate). `0`
     /// (the default) is the DISABLED set, so the emit gate short-circuits and the default
     /// deployment is byte-identical.
@@ -736,7 +733,7 @@ mod tests {
 
     #[test]
     fn set_timeout_secs_round_trips() {
-        // The idle timeout (PROD-SAFETY #4) is runtime-settable: it seeds from the boot config and
+        // The idle timeout is runtime-settable: it seeds from the boot config and
         // a setter overrides it live (the serve loop re-reads it each iteration). `0` disables it.
         let cfg = Config {
             timeout_secs: 45,

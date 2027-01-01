@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Generic keyspace command handlers over the storage waist (KEYSPACE.md).
 //!
-//! - PR-2a: DEL (variadic), EXISTS (variadic), TYPE.
-//! - PR-4a: KEYS, SCAN, DBSIZE, RANDOMKEY, RENAME, RENAMENX, COPY, MOVE, SWAPDB,
+//! - DEL (variadic), EXISTS (variadic), TYPE.
+//! - KEYS, SCAN, DBSIZE, RANDOMKEY, RENAME, RENAMENX, COPY, MOVE, SWAPDB,
 //!   TOUCH, UNLINK, FLUSHDB, FLUSHALL.
 //!
 //! DEL/EXISTS/TOUCH compose the `delete`/`contains` primitives per key; TYPE uses

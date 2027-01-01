@@ -23,7 +23,7 @@ use crate::{
 const ELECTION: Duration = Duration::from_secs(3);
 
 /// A clonable, `Send` handle the serve path holds to propose cluster-config changes through
-/// Raft (HA-4c). Wraps the lower-level [`NodeHandle`]; see the module docs.
+/// Raft. Wraps the lower-level [`NodeHandle`]; see the module docs.
 #[derive(Clone)]
 pub struct RaftHandle {
     inner: NodeHandle,
@@ -47,7 +47,7 @@ impl RaftHandle {
         RaftHandle { inner, outcomes }
     }
 
-    /// Construct a handle with a FIXED node id + recognized leader, for TESTS only (PROD-9): it lets
+    /// Construct a handle with a FIXED node id + recognized leader, for TESTS only: it lets
     /// a caller unit-test the leader-hint resolution and the CLUSTER introspection leader marking
     /// without standing up a real raft cluster. Wraps [`NodeHandle::for_test`].
     #[doc(hidden)]
@@ -292,7 +292,7 @@ impl RaftHandle {
         self.inner.id()
     }
 
-    /// The live cluster CONFIGURATION (voter + learner sets) this node has adopted (HA-prod-membership).
+    /// The live cluster CONFIGURATION (voter + learner sets) this node has adopted.
     /// A cheap, non-blocking read of the published config-watch snapshot. A change counts here as soon as it is
     /// in the log of this node, so see [`ClusterConfig::is_decided`].
     #[must_use]

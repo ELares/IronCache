@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! ORACLE parity for [`ironcache_dashtable::index::DashIndex`] (#285 Stage 3, PR-1):
-//! `hashbrown::HashTable` -- the EXACT type + API the store uses today -- is driven with the
+//! ORACLE parity for [`ironcache_dashtable::index::DashIndex`] (#285):
+//! `hashbrown::HashTable`, which the store can use in its place, is driven with the
 //! IDENTICAL op stream, identical explicit hashes, and identical key-in-object records, and
 //! the two tables must agree on every lookup, every upsert outcome, every removal, `len`,
-//! and the full record multiset. This is the wiring-safety net: the store swap (PR-2) is a
-//! type alias over exactly this API surface, so op-for-op agreement here IS the evidence
-//! the swap preserves behavior.
+//! and the full record multiset.
 //!
 //! ## Determinism (ADR-0003)
 //!

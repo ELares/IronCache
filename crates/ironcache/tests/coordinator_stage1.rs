@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Cross-shard coordinator Stage 1 (PASS 1) acceptance tests (COORDINATOR.md #107).
+//! Cross-shard coordinator acceptance tests (COORDINATOR.md #107): one key per command, and the whole keyspace.
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
 //! thread-per-core topology, NOT a single hand-rolled serve loop) and drive
 //! it over real sockets, so they exercise the whole path: classify -> route ->
 //! enqueue -> cross-thread drain -> remote dispatch -> oneshot reply -> home-core encode.
 //!
-//! The core bug this layer fixes: before routing, each shard held an INDEPENDENT full
-//! store, so `SET k v` on a connection homed on shard 0 was invisible to `GET k` on a
-//! connection homed on shard 1. The cross-connection test below is the direct regression.
+//! What a client of one shard has set, a client of another one has to see. The cross-connection
+//! test below is about that.
 
 use ironcache::test_support::run_server_for_test;
 use ironcache_runtime::test_ports::free_port;
@@ -94,7 +93,7 @@ fn boot(shards: usize) -> (ironcache_runtime::bootstrap::ShardSet, u16) {
 }
 
 // ---------------------------------------------------------------------------
-// Whole-keyspace fan-out helpers (COORDINATOR.md #107, the final Stage 1 piece).
+// Whole-keyspace fan-out helpers (COORDINATOR.md #107).
 //
 // These parse the RESP replies (which may span socket reads), so they buffer until a
 // complete reply is read. A minimal RESP2/RESP3 reader: enough for integer / bulk /
@@ -336,12 +335,11 @@ fn cross_connection_correctness_is_the_bug_fix() {
 
 #[test]
 fn multi_key_single_key_route_is_the_regression_fix() {
-    // THE REGRESSION TEST (COORDINATOR.md #107, Stage 1): the multi-key commands
+    // THE REGRESSION TEST (COORDINATOR.md #107): the multi-key commands
     // (DEL/EXISTS/UNLINK/TOUCH/...) used to run HOME-ONLY even when invoked on a single
     // key, so `SET k v` (routed to owner(k)) then `DEL k` (run on the HOME shard whose
-    // store did NOT hold k) returned 0 and k persisted. Now a single-key invocation of a
-    // variadic command routes to the owning shard, so it is CORRECT. This test FAILS on the
-    // pre-fix code (KeyedMulti kept home) and PASSES after.
+    // store did NOT hold k) returned 0 and k persisted. A single-key invocation of a
+    // variadic command has to go to the owning shard.
     //
     // We hammer 64 keys spanning all 4 shards so some are remote-owned (the broken case).
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -354,7 +352,7 @@ fn multi_key_single_key_route_is_the_regression_fix() {
 
         // (a) Single CONNECTION: SET k v ; EXISTS k -> 1 ; DEL k -> 1 ; EXISTS k -> 0 ;
         // GET k -> nil. The whole cycle on ONE connection (home shard fixed) over keys that
-        // span shards: any remote-owned key would have broken DEL/EXISTS pre-fix.
+        // span shards, so most of them belong to another one than the home shard.
         let mut c = connect_retry(port).await;
         for i in 0..64 {
             let key = format!("rg:{i}");
@@ -438,12 +436,8 @@ fn multi_key_single_key_route_is_the_regression_fix() {
 
 #[test]
 fn shard_spanning_multi_key_del_stays_home_well_formed_no_panic() {
-    // The STAGE 2 GAP (documented): a shard-SPANNING multi-key command (DEL k1 k2 where
-    // owner(k1) != owner(k2)) is NOT fanned out this stage; it runs HOME. It is acceptable
-    // that the home shard's store does not hold the remote-owned key, so the count may be
-    // PARTIALLY WRONG (this is the deferred Stage 2 fan-out). The contract we ASSERT here is
-    // only: it does NOT panic, and it returns a WELL-FORMED RESP integer reply `:N\r\n`.
-    // (A future Stage 2 PR replaces this with a correctness assertion once fan-out lands.)
+    // Here only that a DEL of two keys on different shards has a WELL-FORMED RESP integer reply
+    // `:N\r\n`, and that nothing panics. `coordinator_stage2.rs` looks at what it does.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -628,7 +622,7 @@ fn rapid_cross_shard_commands_do_not_panic_borrow_discipline() {
 }
 
 // ===========================================================================
-// Whole-keyspace SCATTER-GATHER fan-out (COORDINATOR.md #107, the final Stage 1 piece).
+// Whole-keyspace SCATTER-GATHER fan-out (COORDINATOR.md #107).
 // These boot shards >= 3 so the keyspace genuinely partitions, and assert each
 // whole-keyspace command covers the WHOLE keyspace (not just the home shard's ~1/N).
 // ===========================================================================
@@ -636,7 +630,7 @@ fn rapid_cross_shard_commands_do_not_panic_borrow_discipline() {
 #[test]
 fn dbsize_sums_across_all_shards() {
     // SET many keys spanning shards on ONE connection; DBSIZE must equal the TOTAL count
-    // (the fan-out sum), NOT ~1/N (the pre-fix home-only count).
+    // (the fan-out sum), NOT ~1/N (the count of the home shard alone).
     const N: i64 = 300;
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1055,10 +1049,10 @@ fn bare_scan_is_wrong_arity_not_invalid_cursor_at_one_and_many_shards() {
     });
 }
 
-// FIX 3 (DBSIZE / FLUSH must NOT draw the home Env RNG) is asserted DETERMINISTICALLY by
+// That DBSIZE / FLUSH do NOT draw the home Env RNG is asserted DETERMINISTICALLY by
 // the unit test `serve::tests::dbsize_flush_do_not_advance_rng_only_randomkey_does`, which
 // snapshots the per-shard SplitMix64 stream around the route's RNG-draw decision. It cannot
 // be a stable cross-boot e2e assertion here because `SystemEnv` seeds its RNG from the wall
 // clock (each `run_server` boot draws a different seed), so two boots' RANDOMKEY sequences
-// differ regardless of the fix. The unit test holds one seeded stream fixed and is the
+// differ in any case. The unit test holds one seeded stream fixed and is the
 // precise regression guard.

@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Minimal observability scaffold for IronCache (OBSERVABILITY.md, #86/#152).
+//! What a node tells about itself (OBSERVABILITY.md, #86/#152): `INFO`, the metrics for Prometheus, `SLOWLOG`, `LATENCY`,
+//! `HOTKEYS`, and the list of its clients.
 //!
-//! PR-1 ships the SHAPE of `INFO`, not the full field catalog: the standard
-//! sections (`server`, `clients`, `memory`, `stats`) with Redis-recognized field
-//! names so `redis_exporter` and existing parsers do not choke, populated with
-//! real values where trivial (version, uptime via the Env clock, tcp_port,
-//! connected_clients) and zero/placeholder elsewhere. The native `# IronCache`
-//! section and the Prometheus `/metrics` endpoint are later PRs.
+//! The fields of `INFO` have the names that they have in Redis, because `redis_exporter` and other programs look for them.
 //!
-//! Counters are per-shard (shared-nothing, ADR-0002) and rolled up for INFO by
-//! summing snapshots; there is no shared atomic on the hot path.
+//! Each shard counts for itself ([`ShardCounters`], ADR-0002), so counting takes no lock and no other core waits for it.
+//! Whoever asks adds up what the shards have.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use ironcache_env::Clock;
@@ -25,7 +21,7 @@ mod sections;
 
 pub use sections::Sections;
 
-/// Operator-introspection state (PROD-7): the SLOWLOG ring and the LATENCY monitor. Kept in its own
+/// Operator-introspection state: the SLOWLOG ring and the LATENCY monitor. Kept in its own
 /// module since each is a small node-level structure behind one justified lock (off the per-command hot
 /// path); see [`ops`] for the shared-nothing carve-out rationale.
 pub mod ops;
@@ -695,13 +691,13 @@ impl ShardCounters {
         self.cell.clients_cut_off.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record `n` keys evicted to honor the memory ceiling (PR-3a; INFO
+    /// Record `n` keys evicted to honor the memory ceiling (INFO
     /// `evicted_keys`). Called by the dispatch admission path after `evict_to_fit`.
     pub fn on_evicted(&mut self, n: u64) {
         self.cell.evicted_keys.fetch_add(n, Ordering::Relaxed);
     }
 
-    /// Record `n` keys reclaimed due to TTL expiry (PR-3b; INFO `expired_keys`).
+    /// Record `n` keys reclaimed due to TTL expiry (INFO `expired_keys`).
     /// Called by the serve loop after a command, and by the shard's background task.
     pub fn on_expired(&mut self, n: u64) {
         self.cell.expired_keys.fetch_add(n, Ordering::Relaxed);
@@ -722,7 +718,7 @@ impl ShardCounters {
     /// shard's counters. Called once per command after dispatch returns, so the
     /// dynamic counters do not alias the INFO rollup's borrow during dispatch.
     ///
-    /// `d.reset_stats` (PR-4b `CONFIG RESETSTAT`) zeroes the resettable STAT counters
+    /// `d.reset_stats` (`CONFIG RESETSTAT`) zeroes the resettable STAT counters
     /// FIRST (the additive deltas are then applied on top, though a RESETSTAT command
     /// produces no other deltas). It zeroes the same stats Redis `resetServerStats`
     /// does: the eviction / expiry / keyspace hit-miss totals and the command /
@@ -1008,7 +1004,7 @@ impl MetricsRegistry {
     }
 }
 
-/// The raft-mode control-plane gauges the `/metrics` endpoint exposes (HA-4c), read by the
+/// The raft-mode control-plane gauges the `/metrics` endpoint exposes, read by the
 /// binary's metrics task from its `RaftHandle` snapshot. `None` outside raft-governance mode
 /// (the DEFAULT static path), in which case the renderer omits the `ironcache_raft_*` series
 /// entirely (a standalone node has no raft state to report).
@@ -1493,7 +1489,7 @@ pub struct CounterDeltas {
     pub keyspace_hits: u64,
     /// The same for keys that were not there.
     pub keyspace_misses: u64,
-    /// `CONFIG RESETSTAT` (PR-4b): when true, [`ShardCounters::apply`] zeroes the
+    /// `CONFIG RESETSTAT`: when true, [`ShardCounters::apply`] zeroes the
     /// resettable STAT counters on the serving shard FIRST. The dispatch layer sets this
     /// for a `CONFIG RESETSTAT`, and the serve loop also has those of the other shards
     /// zeroed ([`MetricsRegistry::reset_stats`]).
@@ -1523,14 +1519,14 @@ pub struct CounterSnapshot {
     /// `client_output_buffer_limit_disconnections`).
     pub clients_cut_off: u64,
     /// Total keys evicted by this shard to honor the memory ceiling (INFO
-    /// `evicted_keys`, PR-3a).
+    /// `evicted_keys`).
     pub evicted_keys: u64,
     /// Total keys reclaimed by this shard due to TTL expiry (INFO `expired_keys`,
-    /// PR-3b: in the background, and when somebody asked for them).
+    /// in the background, and when somebody asked for them).
     pub expired_keys: u64,
-    /// Total read hits on a live key (INFO `keyspace_hits`, PR-3b).
+    /// Total read hits on a live key (INFO `keyspace_hits`).
     pub keyspace_hits: u64,
-    /// Total read misses (absent/expired key) (INFO `keyspace_misses`, PR-3b).
+    /// Total read misses (absent/expired key) (INFO `keyspace_misses`).
     pub keyspace_misses: u64,
     /// This shard's live KEY COUNT (a GAUGE, not a since-start total). Disjoint across shards
     /// (each shard owns its own keyspace partition), so [`CounterSnapshot::merge`] SUMS it into
@@ -1592,13 +1588,11 @@ pub struct ServerInfo {
     pub pid: u32,
     /// The monotonic instant captured at boot, for uptime.
     pub started_at: ironcache_env::Monotonic,
-    /// The resolved memory ceiling in bytes, reported in the INFO `memory`
-    /// section's `maxmemory` field. `0` means unlimited.
+    /// The memory ceiling in bytes that the server started with. `0` means unlimited. `CONFIG SET` can
+    /// change it, and INFO shows what goes now ([`EffectiveMemoryConfig`]).
     pub maxmemory: u64,
-    /// The configured eviction policy name (one of the eight Redis
-    /// `maxmemory-policy` names), reported in the INFO `memory` section's
-    /// `maxmemory_policy` field. Static after boot in PR-3a (the CONFIG SET runtime
-    /// switch is deferred to 3c).
+    /// The eviction policy that the server started with (one of the eight Redis
+    /// `maxmemory-policy` names). `CONFIG SET` can change this one as well.
     pub maxmemory_policy: &'static str,
     /// The name of the global allocator actually selected at build time
     /// (`jemalloc` or `system`), reported as INFO `mem_allocator`. Derived from
@@ -1622,8 +1616,7 @@ pub struct ServerInfo {
     pub run_id: &'static str,
     /// Whether the server booted in cluster mode (Redis `cluster-enabled`,
     /// CLUSTER_CONTRACT.md #70). Reported by the INFO `# Cluster` section
-    /// (`cluster_enabled:0/1`) and `CLUSTER INFO`. Slice 1 is cluster-disabled, so this is
-    /// `false` in practice; the field is sourced from config so a later slice can flip it. It ALSO
+    /// (`cluster_enabled:0/1`) and `CLUSTER INFO`. It ALSO
     /// drives the INFO `# Server` `redis_mode` field (`cluster` when set, else `standalone`).
     pub cluster_enabled: bool,
     /// The version of the protocol with which a replica copies its primary. Two nodes can only do that if it is the
@@ -1745,7 +1738,7 @@ impl Default for ReplicationInfo {
 }
 
 /// The CURRENT effective `maxmemory`/`maxmemory_policy` INFO reports (CONFIG.md, the
-/// `CONFIG SET` hot-swap, PR-4b). The boot values live in [`ServerInfo`] as static
+/// `CONFIG SET` hot-swap). The boot values live in [`ServerInfo`] as static
 /// facts, but a runtime `CONFIG SET` changes the effective ceiling/policy, so the
 /// caller reads the CURRENT values from the runtime-config cell and passes them here.
 /// INFO then reflects a `CONFIG SET maxmemory`/`maxmemory-policy` immediately.
@@ -1757,11 +1750,11 @@ pub struct EffectiveMemoryConfig<'a> {
     pub maxmemory_policy: &'a str,
 }
 
-/// The extra runtime facts the INFO `# Clients` / `# Stats` / `# CPU` sections render (PROD-7
-/// completeness), read by the caller from the runtime overlay + the connection gate so they
-/// reflect a live `CONFIG SET` and the real connection count. A PLAIN POD so `ironcache-observe`
-/// stays a leaf (the server crate fills it in). All zeros is a valid baseline (the default test
-/// path), so [`Default`] gives the byte-compatible "no extra facts" rendering.
+/// The extra runtime facts the INFO `# Clients` / `# Stats` / `# CPU` sections render, read by the
+/// caller from the runtime overlay + the connection gate so they reflect a live `CONFIG SET` and the
+/// real connection count. A PLAIN POD so `ironcache-observe` stays a leaf (the server crate fills it
+/// in). All zeros is a valid baseline (the default test path), so [`Default`] gives the
+/// byte-compatible "no extra facts" rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RuntimeStats {
     /// `maxclients`: the effective simultaneous-connection ceiling (`0` = unlimited).
@@ -1783,7 +1776,7 @@ pub struct RuntimeStats {
     pub rejected_connections: u64,
 }
 
-/// The facts the INFO `# Persistence` section renders (durability footgun fix #5), mirroring Redis
+/// The facts the INFO `# Persistence` section renders, mirroring Redis
 /// `rdb_*` field names so dashboards / `redis_exporter` parse them. Filled by the caller from the
 /// node-level persistence state (last-save time + dirty counter) and the runtime save policy. A
 /// node with persistence OFF passes `enabled: false`, which still renders a HONEST section (a cache
@@ -1796,7 +1789,7 @@ pub struct PersistenceInfo {
     /// section reports the no-snapshot posture (last-save 0, no changes, empty policy).
     pub enabled: bool,
     /// `rdb_last_save_time`: unix seconds of the last successful save (seeded on boot from the
-    /// loaded snapshot's manifest, durability fix #2). `0` when nothing has been saved/loaded.
+    /// loaded snapshot's manifest). `0` when nothing has been saved/loaded.
     pub rdb_last_save_time: u64,
     /// `rdb_changes_since_last_save`: keyspace writes since the last save (the dirty counter).
     pub rdb_changes_since_last_save: u64,
@@ -1954,7 +1947,7 @@ impl PersistRuntime {
     }
 }
 
-/// A process-GLOBAL live-connection counter + ceiling (PROD-SAFETY #3, the `maxclients`
+/// A process-GLOBAL live-connection counter + ceiling (the `maxclients`
 /// connection-exhaustion DoS fix). ONE per node, shared by `Arc` onto every shard's accept path.
 ///
 /// ## Why it exists
@@ -1971,12 +1964,12 @@ impl PersistRuntime {
 ///
 /// One relaxed atomic `fetch_add` on accept (a COLD path: once per connection, not per command)
 /// and one relaxed `fetch_sub` on close. The ceiling is read from the runtime overlay
-/// (`maxclients`) on accept; `0` disables the cap (unlimited, the pre-fix behavior). The count is
+/// (`maxclients`) on accept; `0` disables the cap. The count is
 /// shared-nothing-friendly: it is a single atomic, never a lock, and never touched per command.
 #[derive(Debug, Default)]
 pub struct ConnectionGate {
     live: AtomicU64,
-    /// Connections REFUSED by the cap since boot (INFO `rejected_connections`, PROD-7). A monotonic
+    /// Connections REFUSED by the cap since boot (INFO `rejected_connections`). A monotonic
     /// counter bumped on each `try_admit` that returns `false`; read off the hot path (INFO render).
     rejected: AtomicU64,
 }
@@ -1988,9 +1981,9 @@ impl ConnectionGate {
         ConnectionGate::default()
     }
 
-    /// Try to ADMIT a new connection against the `maxclients` ceiling (PROD-SAFETY #3). When
-    /// `maxclients == 0` the cap is disabled and this ALWAYS admits (incrementing the live count),
-    /// the pre-fix behavior. Otherwise it admits iff the current live count is BELOW `maxclients`:
+    /// Try to ADMIT a new connection against the `maxclients` ceiling. When
+    /// `maxclients == 0` the cap is disabled and this ALWAYS admits (incrementing the live count).
+    /// Otherwise it admits iff the current live count is BELOW `maxclients`:
     /// on admit it increments and returns `true`; at/over the cap it returns `false` WITHOUT
     /// incrementing (the caller writes `-ERR max number of clients reached` and closes the socket).
     ///
@@ -2023,8 +2016,8 @@ impl ConnectionGate {
         }
     }
 
-    /// The number of connections REFUSED by the cap since boot (INFO `rejected_connections`,
-    /// PROD-7). A single relaxed load, read off the hot path.
+    /// The number of connections REFUSED by the cap since boot (INFO `rejected_connections`).
+    /// A single relaxed load, read off the hot path.
     #[must_use]
     pub fn rejected(&self) -> u64 {
         self.rejected.load(Ordering::Relaxed)
@@ -2415,7 +2408,7 @@ impl Default for PersistenceInfo {
     }
 }
 
-/// One database's line in the INFO `# Keyspace` section (durability/operability fix #5):
+/// One database's line in the INFO `# Keyspace` section:
 /// `dbN:keys=<keys>,expires=<expires>,avg_ttl=<ms>`, the Redis shape dashboards parse. Only DBs with
 /// at least one key are emitted (Redis omits empty DBs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2436,7 +2429,7 @@ pub struct KeyspaceDbLine {
 /// `memory` carries the process-global allocator figures (ADR-0006), read once by
 /// the caller; the `memory` section reports them for `used_memory`/`used_memory_rss`
 /// and derives `used_memory_human` and `mem_fragmentation_ratio` (RSS/used) from
-/// them. `effective` carries the CURRENT `maxmemory`/`maxmemory_policy` (PR-4b): the
+/// them. `effective` carries the CURRENT `maxmemory`/`maxmemory_policy`: the
 /// caller reads them from the runtime-config cell so a `CONFIG SET` is reflected in
 /// INFO, rather than the static boot values held in [`ServerInfo`].
 ///
@@ -2505,9 +2498,9 @@ pub fn build_info<C: Clock>(
         out.push_str("# Clients\r\n");
         let _ = write!(out, "connected_clients:{}\r\n", rolled.connected_clients);
         out.push_str("cluster_connections:0\r\n");
-        // PROD-7: `maxclients` is the effective connection ceiling (read from the runtime overlay so
+        // `maxclients` is the effective connection ceiling (read from the runtime overlay so
         // a `CONFIG SET maxclients` is reflected); `blocked_clients` is the count blocked on a
-        // blocking command (0 -- no blocking commands yet). Dashboards monitor connection
+        // blocking command. Dashboards monitor connection
         // saturation off `connected_clients` / `maxclients`.
         let _ = write!(out, "maxclients:{}\r\n", runtime_stats.maxclients);
         let _ = write!(out, "blocked_clients:{}\r\n", runtime_stats.blocked_clients);
@@ -2517,10 +2510,10 @@ pub fn build_info<C: Clock>(
     }
     if want("memory") {
         out.push_str("# Memory\r\n");
-        // PR-2b: used_memory* are the PROCESS-GLOBAL jemalloc figures (ADR-0006),
+        // used_memory* are the PROCESS-GLOBAL jemalloc figures (ADR-0006),
         // read once by the caller and passed in. maxmemory and mem_allocator are
         // threaded from config. The per-shard logical-byte counter is a separate,
-        // shard-local number (PR-3 eviction budget) and is NOT what used_memory
+        // shard-local number (eviction budget) and is NOT what used_memory
         // reports.
         let _ = write!(out, "used_memory:{}\r\n", memory.used_memory);
         let _ = write!(
@@ -2529,7 +2522,7 @@ pub fn build_info<C: Clock>(
             human_bytes(memory.used_memory)
         );
         let _ = write!(out, "used_memory_rss:{}\r\n", memory.used_memory_rss);
-        // PR-4b: report the CURRENT effective maxmemory/maxmemory_policy (read from the
+        // Report the CURRENT effective maxmemory/maxmemory_policy (read from the
         // runtime-config cell), so a `CONFIG SET maxmemory`/`maxmemory-policy` is
         // reflected here immediately. The boot values in `server` are the static facts;
         // `effective` is the live overlay.
@@ -2575,7 +2568,7 @@ pub fn build_info<C: Clock>(
             "total_net_output_bytes:{}\r\n",
             rolled.total_net_output_bytes
         );
-        // PROD-7: a coarse commands-per-second estimate (the caller's rolling delta off the
+        // A coarse commands-per-second estimate (the caller's rolling delta off the
         // per-shard `commands_processed`) and the count of connections refused by the `maxclients`
         // gate. Both are operability signals dashboards graph.
         let _ = write!(
@@ -2593,11 +2586,11 @@ pub fn build_info<C: Clock>(
             "client_output_buffer_limit_disconnections:{}\r\n",
             rolled.clients_cut_off
         );
-        // PR-3b: expired_keys is the rolled-up TTL-reclamation total (active expiry
-        // + lazy backstop). PR-3a: evicted_keys is the maxmemory-eviction total.
+        // expired_keys is the rolled-up TTL-reclamation total (active expiry
+        // + lazy backstop). evicted_keys is the maxmemory-eviction total.
         let _ = write!(out, "expired_keys:{}\r\n", rolled.expired_keys);
         let _ = write!(out, "evicted_keys:{}\r\n", rolled.evicted_keys);
-        // PR-3b: keyspace hit/miss totals from read commands.
+        // Keyspace hit/miss totals from read commands.
         let _ = write!(out, "keyspace_hits:{}\r\n", rolled.keyspace_hits);
         let _ = write!(out, "keyspace_misses:{}\r\n", rolled.keyspace_misses);
         let _ = write!(out, "total_error_replies:{}\r\n", rolled.error_replies);
@@ -2618,8 +2611,7 @@ pub fn build_info<C: Clock>(
         // The `# Cluster` section (CLUSTER_CONTRACT.md #70). Redis emits this section
         // (after Stats) whether or not cluster mode is on; the single `cluster_enabled`
         // field is `0` when disabled and `1` when enabled, sourced from config and kept
-        // consistent with `CLUSTER INFO`'s `cluster_enabled:` line. Slice 1 is
-        // cluster-disabled, so this reports `0`.
+        // consistent with `CLUSTER INFO`'s `cluster_enabled:` line.
         out.push_str("# Cluster\r\n");
         let _ = write!(
             out,
@@ -2629,11 +2621,10 @@ pub fn build_info<C: Clock>(
         out.push_str("\r\n");
     }
     if want("cpu") {
-        // The `# CPU` section (PROD-7 completeness). Redis reports `used_cpu_sys`/`used_cpu_user`
+        // The `# CPU` section (completeness). Redis reports `used_cpu_sys`/`used_cpu_user`
         // from getrusage; IronCache does not read the OS clock outside the Env seam (ADR-0003) and
         // has no rusage seam yet, so it emits the section with `0.0` placeholders -- the SHAPE
-        // dashboards / `redis_exporter` expect, without a false figure. A real CPU accounting seam
-        // is a documented follow-up.
+        // dashboards / `redis_exporter` expect, without a false figure.
         out.push_str("# CPU\r\n");
         out.push_str("used_cpu_sys:0.000000\r\n");
         out.push_str("used_cpu_user:0.000000\r\n");
@@ -2645,7 +2636,7 @@ pub fn build_info<C: Clock>(
     out
 }
 
-/// Append the INFO `# Persistence` section (durability footgun fix #5) to `out`, mirroring Redis
+/// Append the INFO `# Persistence` section to `out`, mirroring Redis
 /// `rdb_*` field names so dashboards / `redis_exporter` parse "snapshot stale" off
 /// `rdb_last_save_time` and `rdb_changes_since_last_save`. IronCache persists via SNAPSHOTS only (no
 /// AOF), so `aof_enabled` is always `0` and the `rdb_*` fields are the durability signal. The `save`
@@ -2694,7 +2685,7 @@ fn push_persistence_section(out: &mut String, p: &PersistenceInfo) {
     out.push_str("\r\n");
 }
 
-/// Append the INFO `# Keyspace` section (operability fix #5) to `out`: one
+/// Append the INFO `# Keyspace` section to `out`: one
 /// `dbN:keys=<n>,expires=<m>,avg_ttl=<ms>` line per NON-EMPTY database (Redis omits empty DBs), the
 /// shape dashboards parse. `keys` is the live DBSIZE. Redis finds `avg_ttl` out by samples, here it is
 /// exact. The section header is emitted even with no databases so the section is always present for a
@@ -3195,7 +3186,7 @@ mod tests {
         );
     }
 
-    /// Durability footgun fix #5: INFO renders a `# Persistence` section with the Redis `rdb_*`
+    /// INFO renders a `# Persistence` section with the Redis `rdb_*`
     /// field names a dashboard parses, reflecting the live last-save time + dirty counter + save
     /// policy when persistence is ENABLED, and the honest disabled posture otherwise.
     #[test]
@@ -3314,7 +3305,7 @@ mod tests {
         assert_eq!(s.observe(2000, 1200), 1000);
     }
 
-    /// Operability fix #5: INFO renders a `# Keyspace` section with `dbN:keys=...` lines (Redis
+    /// INFO renders a `# Keyspace` section with `dbN:keys=...` lines (Redis
     /// shape) for non-empty databases, and omits empty ones.
     #[test]
     fn info_keyspace_section_reports_db_key_counts() {
@@ -3364,7 +3355,7 @@ mod tests {
         let env = TestEnv::new(1);
         let mut s = server();
         s.mem_allocator = "system";
-        // PR-4b: maxmemory is read from the EFFECTIVE config (the runtime overlay), not
+        // maxmemory is read from the EFFECTIVE config (the runtime overlay), not
         // the static ServerInfo, so INFO reflects a CONFIG SET.
         let effective = EffectiveMemoryConfig {
             maxmemory: 256 * 1024 * 1024,
@@ -3391,7 +3382,7 @@ mod tests {
 
     #[test]
     fn info_reports_configured_policy_and_evicted_keys() {
-        // PR-4b: maxmemory_policy is the CURRENT effective name (read from the runtime
+        // maxmemory_policy is the CURRENT effective name (read from the runtime
         // overlay), and evicted_keys is the rolled-up counter.
         let env = TestEnv::new(1);
         let effective = EffectiveMemoryConfig {
@@ -3541,7 +3532,7 @@ mod tests {
         assert!(!only_server.contains("# Memory\r\n"));
         // The `# Cluster` section is gated by the filter too: a server-only INFO omits it.
         assert!(!only_server.contains("# Cluster\r\n"));
-        // The new `# Persistence` / `# Keyspace` sections are gated by the filter too (fix #5).
+        // The `# Persistence` / `# Keyspace` sections are gated by the filter too.
         assert!(!only_server.contains("# Persistence\r\n"));
         assert!(!only_server.contains("# Keyspace\r\n"));
         // Asking for the cluster section yields it with the disabled flag.
@@ -4025,7 +4016,7 @@ mod tests {
         assert!(body.contains("ironcache_raft_voters 3\n"), "{body}");
     }
 
-    /// PROD-SAFETY #3: the connection gate admits up to `maxclients`, REJECTS the connection over
+    /// The connection gate admits up to `maxclients`, REJECTS the connection over
     /// the cap WITHOUT counting it, and a `release` frees a slot for the next connection.
     #[test]
     fn connection_gate_enforces_maxclients() {
@@ -4048,9 +4039,8 @@ mod tests {
         assert_eq!(gate.live(), 3);
     }
 
-    /// PROD-SAFETY #3: `maxclients == 0` DISABLES the cap (unlimited connections, the pre-fix
-    /// behavior), while still tracking the live count so a later `CONFIG SET maxclients` enforces
-    /// against a true figure.
+    /// `maxclients == 0` DISABLES the cap (unlimited connections), while still tracking the live
+    /// count so a later `CONFIG SET maxclients` enforces against a true figure.
     #[test]
     fn connection_gate_zero_cap_is_unlimited() {
         let gate = ConnectionGate::new();

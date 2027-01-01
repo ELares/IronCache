@@ -6,8 +6,8 @@
 //!   * `GET /livez`   -> `200` once the process is up (a liveness probe), and
 //!   * `GET /readyz`  -> `200` when the console is ready to serve (a readiness probe),
 //!
-//! plus the JSON REST API at `/api/*` (#358, handled in [`crate::api`]). The SPA
-//! (#359) hangs off this same server later. It is hand-rolled (no hyper/axum) for
+//! plus the JSON REST API at `/api/*` ([`crate::api`], [`crate::manage`]) and the
+//! dashboard ([`crate::assets`]). It is hand-rolled (no hyper/axum) for
 //! the same reason the engine's metrics endpoint is: a tiny route surface keeps
 //! the static musl build pure-Rust and adds no new HTTP-server dependency. It
 //! bounds each request (a deadline for reading it, a small header cap, a
@@ -17,9 +17,8 @@
 //! asks a node for an answer has limits of its own ([`MANAGE_DEADLINE`]).
 //!
 //! SECURITY: the `/api/*` surface exposes node internals (node addresses, slowlog
-//! argv = key names, client IPs). It is UNAUTHENTICATED today and relies on the
-//! loopback default bind; it MUST move behind the auth/RBAC tier (#360) and the
-//! VPN-locked exposure (#369) before the console is exposed. See [`crate::api`].
+//! argv = key names, client IPs). Who may see them, and who may change something, is
+//! decided before a request gets there ([`crate::auth`]).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

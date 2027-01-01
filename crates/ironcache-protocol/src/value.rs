@@ -72,8 +72,8 @@ pub enum Value {
     /// [`Value::Map`] this preserves insertion ORDER and allows DUPLICATE first-elements
     /// (it is not keyed), and unlike `Map` its RESP3 shape is a NESTED array, not a `%`
     /// map. This is the shape Redis uses for the WITHVALUES/WITHSCORES replies whose
-    /// RESP3 form nests each (member, value) pair: HRANDFIELD WITHVALUES (PR-6) and, later,
-    /// ZRANDMEMBER WITHSCORES / ZRANGE WITHSCORES (PR-8).
+    /// RESP3 form nests each (member, value) pair: HRANDFIELD WITHVALUES,
+    /// ZRANDMEMBER WITHSCORES, and ZRANGE WITHSCORES.
     Pairs(Vec<(Value, Value)>),
     /// RESP3 set (`~`); degrades to an array under RESP2.
     Set(Vec<Value>),

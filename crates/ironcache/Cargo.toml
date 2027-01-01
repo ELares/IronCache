@@ -44,12 +44,12 @@ ironcache-persist = { workspace = true }
 # names only the Admit/PolicySwap traits.
 ironcache-eviction = { workspace = true }
 ironcache-server = { workspace = true }
-# The static slot-ownership map (CLUSTER_CONTRACT.md #70, slice 2). The binary builds the
+# The slot-ownership map (CLUSTER_CONTRACT.md #70). The binary builds the
 # `SlotMap` once at boot from the resolved topology and threads it (Arc) into every shard's
 # ServerContext; the serve-layer router reads it to decide MOVED / CROSSSLOT redirection. It
 # is a leaf (only ironcache-protocol), so it adds no third-party deps.
 ironcache-cluster = { workspace = true }
-# The Raft control plane (HA-4c). In raft-governance mode (`cluster_mode = raft`, opt-in) the
+# The Raft control plane. In raft-governance mode (`cluster_mode = raft`, opt-in) the
 # binary builds a shared Arc<SlotMap>, a ConfigSm over it, and spawns the RaftClusterBusNode
 # control-plane task on a dedicated thread; the RaftHandle goes into ServerContext so a CLUSTER
 # mutator proposes through the log. `ironcache-raft` supplies the engine + ConfigCmd/RaftConfig
@@ -59,7 +59,7 @@ ironcache-raft-net = { workspace = true }
 # How a node copies another one (`cluster_mode = "raft"`): what their shards say to each other, and how far each
 # copy is. The copying itself is in `src/replication`.
 ironcache-repl = { workspace = true }
-# The inter-node transport (HA-1): the address of another node, and the connections of the control
+# The inter-node transport: the address of another node, and the connections of the control
 # plane and of the replication. The DEFAULT static path never reaches this, so it adds no cost there.
 # A leaf on the Runtime seam (no extra third-party deps).
 ironcache-clusterbus = { workspace = true }
@@ -99,7 +99,7 @@ libc = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-# The OPTIONAL Linux io_uring datapath (PROD-10 / #28, docs/design/IOURING_DATAPATH.md): a
+# The OPTIONAL Linux io_uring datapath (#28, docs/design/IOURING_DATAPATH.md): a
 # default-OFF, ADDITIVE feature that forwards to `ironcache-runtime/io_uring` (which gates the
 # backend `#[cfg(all(target_os = "linux", feature = "io_uring"))]`). With this feature OFF (the
 # default) the binary never pulls tokio-uring/io-uring and the boot always uses the tokio backend;
@@ -113,7 +113,7 @@ io_uring = ["ironcache-runtime/io_uring"]
 # gated + additive; selected at boot only when `runtime = io_uring_raw` AND on Linux AND TLS off
 # (else it falls back to tokio). Coexists with `io_uring` (both may be enabled).
 io_uring_raw = ["ironcache-runtime/io_uring_raw"]
-# #285 stage-4 fallback: build the store's per-slot index on hashbrown instead of
+# The fallback (#285): build the store's per-slot index on hashbrown instead of
 # the default Dash table (see ironcache-store's feature of the same name).
 hashbrown-index = ["ironcache-store/hashbrown-index"]
 
@@ -132,8 +132,8 @@ hugepages = []
 # jemalloc is the default allocator (ADR-0006, jemalloc 5.3.x). Not available on
 # MSVC Windows; gate it so the workspace still builds there (the static release
 # targets are musl/macos, where it is available). The background-purge thread,
-# stats, and profiling features are enabled per ADR-0006; tikv-jemalloc-ctl gives
-# the PR-3 epoch + stats.allocated accounting path a place to compile against.
+# stats, and profiling features are enabled per ADR-0006. tikv-jemalloc-ctl is for asking it
+# how it is configured (`ironcache check`).
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true }

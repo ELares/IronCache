@@ -1,48 +1,19 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The `CLUSTER` command family (CLUSTER_CONTRACT.md #70, slice 1).
+//! The `CLUSTER` command family (CLUSTER_CONTRACT.md #70): what a node says about its cluster, and how the cluster is
+//! changed. The replies are the same as in Redis, byte by byte.
 //!
-//! This is the client-contract FOUNDATION: it gives IronCache the `CLUSTER` command surface
-//! a real Redis presents, byte-for-byte, plus the pure CRC16/XMODEM `CLUSTER KEYSLOT`
-//! projection. It performs NO routing change, NO MOVED/ASK redirection, NO slot map
-//! mutation, and NO gossip/Raft (those are later slices). The Compatible tenet governs:
-//! every reply here matches a real Redis exactly, with one documented divergence (the
-//! single-node auto-slots simplification, below).
+//! - Without cluster mode, EVERY subcommand gets `-ERR This instance has cluster support disabled`, as in Redis (the
+//!   `server.cluster_enabled == 0` gate of `clusterCommand`, src/cluster.c). There is no exception, not even for `KEYSLOT`.
+//! - With it, `SLOTS`, `SHARDS`, `NODES`, `INFO` and `MYID` say what is in the map of the node
+//!   ([`ironcache_cluster::SlotMap`], `ctx.cluster`), which every node in cluster mode has.
+//! - `MEET`, `ADDSLOTS`, `SETSLOT`, `FORGET` and so on change the map of this node only. The nodes do not tell each other,
+//!   so whoever forms a cluster like this sends the commands to each of them.
+//! - If the nodes decide together (`cluster_mode = "raft"`), the router of the server has dealt with such a change before
+//!   it gets here (`crates/ironcache/src/serve_cluster_cmd.rs`): it goes into the log of the cluster. The words are
+//!   read by the functions in this file either way.
 //!
-//! Two modes, gated on `ctx.info.cluster_enabled` exactly like Redis's `clusterCommand`:
-//!
-//! * cluster-DISABLED (`cluster-enabled no`, slice-1 default): a real Redis rejects EVERY
-//!   `CLUSTER` subcommand at the top of `clusterCommand` with
-//!   `-ERR This instance has cluster support disabled` (src/cluster.c, the
-//!   `server.cluster_enabled == 0` gate). There is NO per-subcommand carve-out; even
-//!   KEYSLOT/INFO/SLOTS are rejected. We do the same: a disabled instance returns that
-//!   error for ALL subcommands that there are.
-//!
-//! * cluster-ENABLED (`cluster-enabled yes`): the introspection subcommands (KEYSLOT /
-//!   MYID / INFO / SLOTS / SHARDS / NODES / COUNTKEYSINSLOT / GETKEYSINSLOT / HELP) reply,
-//!   and the topology-mutation subcommands (MEET / ADDSLOTS / SETSLOT / ...) return the
-//!   single-node "not supported" error (runtime topology mutation is a later slice).
-//!
-//! ## Slice 2: map-driven multi-node projection
-//!
-//! When a STATIC topology is configured (`ctx.cluster.is_some()`), the introspection
-//! subcommands project the REAL multi-node map: SLOTS / SHARDS / NODES render every node's
-//! coalesced slot ranges (from `SlotMap::ranges()`), and INFO reports the map's
-//! `cluster_known_nodes` / `cluster_size` / `cluster_slots_assigned`. When NO topology is
-//! configured (`ctx.cluster.is_none()`, even if cluster mode is enabled), the slice-1
-//! single-node-owns-all bodies (the `*_singlenode` helpers) render exactly as before. A
-//! topology is opt-in, so every slice-1 test stays green via the fallback.
-//!
-//! The node id and the cluster-enabled flag come from [`ServerContext::info`] (the
-//! boot-stable [`ironcache_observe::ServerInfo`]).
-//!
-//! ## Slice-1 single-node divergence (documented)
-//!
-//! A cluster-ENABLED IronCache node is treated as a single-node cluster that AUTO-OWNS all
-//! 16384 slots, so CLUSTER INFO reports `cluster_slots_assigned:16384` / `cluster_size:1`
-//! and SLOTS/SHARDS/NODES render one `0-16383` range owned by self. A fresh real-Redis
-//! cluster-enabled node owns NO slots until `CLUSTER ADDSLOTS`; multi-node slot assignment,
-//! `CLUSTER ADDSLOTS`, MOVED/ASK redirection, and CROSSSLOT enforcement arrive in slice 2.
-//! This is the ONE deliberate divergence from Redis; everything else matches.
+//! Tests can leave out the map (`ctx.cluster` is `None`). Then this is a cluster of one node that has all slots (the
+//! `*_singlenode` helpers).
 
 use crate::cmd_util::{ascii_upper, parse_i64};
 use crate::dispatch::ServerContext;
@@ -55,22 +26,11 @@ use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-/// `CLUSTER <subcommand> [args]` (CLUSTER_CONTRACT.md #70, slice 1). Matches on the
+/// `CLUSTER <subcommand> [args]` (CLUSTER_CONTRACT.md #70). Matches on the
 /// UPPERCASED subcommand.
 ///
-/// `CLUSTER` is never key-routed (`AlwaysHome`): it runs on the home shard and reads only
-/// the immutable server facts in `ctx.info` (the node id, the listen addr, the
-/// cluster-enabled flag), so it takes neither the store nor any connection state.
-///
-/// The dispatch order matches Redis's `clusterCommand`:
-///   1. cluster DISABLED -> `-ERR This instance has cluster support disabled` for EVERY
-///      subcommand (the `server.cluster_enabled == 0` gate, NO per-subcommand carve-out);
-///   2. cluster ENABLED -> the introspection subcommands reply with single-node values and
-///      the topology-mutation subcommands return the single-node "not supported" error.
-///
-/// Slice-1 single-node simplification (documented in the module header and
-/// CLUSTER_CONTRACT.md): an enabled node auto-owns all 16384 slots, whereas a fresh real
-/// cluster-enabled Redis owns none until `CLUSTER ADDSLOTS`.
+/// `CLUSTER` is never key-routed (`AlwaysHome`): it runs on the home shard and needs only
+/// the facts and the map in `ctx`, so it takes neither the store nor any connection state.
 #[must_use]
 pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
     // 1. Cluster-disabled gate (Redis parity). A real Redis with `cluster-enabled no`
@@ -83,7 +43,7 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
         return Value::error(ErrorReply::cluster_disabled());
     }
 
-    // 2. Cluster-ENABLED: the introspection subcommands reply with single-node values.
+    // 2. Cluster-ENABLED.
     let (sub, args) = split(req);
     match (sub.as_slice(), args) {
         // -- These only look, so everybody may use them (`crate::subcommands`).
@@ -98,10 +58,7 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
         (b"GETKEYSINSLOT", [slot, count]) => cluster_getkeysinslot(slot, count),
         (b"HELP", []) => cluster_help(),
         // -- These change the cluster, so they are for admins.
-        // Slice-3 topology-mutation subcommands: each drives a `SlotMap` mutator (the real
-        // local self-formation surface). Inter-node SYNC of these is slice 3b; here a node
-        // mutates only its OWN view. Cluster mode is enabled (the gate above), so `ctx.cluster`
-        // is `Some` per the slice-3 boot wiring; the `None` arm is a defensive fallback.
+        // Each drives a `SlotMap` mutator, on this node only.
         (b"ADDSLOTS", slots) => cluster_addslots(ctx, slots),
         (b"DELSLOTS", slots) => cluster_delslots(ctx, slots),
         (b"ADDSLOTSRANGE", ranges) => cluster_addslotsrange(ctx, ranges),
@@ -135,7 +92,7 @@ fn needs_raft(what: &str) -> ErrorReply {
 }
 
 /// The resolved leadership picture for a raft-LEADER-only operation issued on this node
-/// (PROD-9 leader-hint). The serve-layer CLUSTER mutator (a raft propose) renders this into a
+/// (leader-hint). The serve-layer CLUSTER mutator (a raft propose) renders this into a
 /// NOTLEADER error so an operator who hit a FOLLOWER knows WHERE to retry; the CLUSTER
 /// introspection projections use the resolved leader to mark the leader / role.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,7 +113,7 @@ pub enum LeaderHint {
     NoLeader,
 }
 
-/// Resolve which node is the raft LEADER for a leader-only op issued here (PROD-9). Reads the
+/// Resolve which node is the raft LEADER for a leader-only op issued here. Reads the
 /// leader the raft handle recognizes (the watched `leader_id`, a cheap non-blocking status read --
 /// no new cross-shard race, the determinism seam is respected: the pure engine stays pure and this
 /// resolution lives in the adapter layer) and maps it to the leader's ADVERTISED CLIENT endpoint
@@ -203,7 +160,7 @@ pub fn resolve_leader_hint(ctx: &ServerContext) -> LeaderHint {
 }
 
 /// The 40-hex announce id of the node THIS node recognizes as the raft leader, resolved from the
-/// committed slot map (PROD-9), or `None` when there is no raft handle / no leader recognized / the
+/// committed slot map, or `None` when there is no raft handle / no leader recognized / the
 /// leader is not in the committed node table. Used by the CLUSTER introspection projections to mark
 /// which table entry is the raft leader WITHOUT a trial-and-error redirect. Self-as-leader resolves
 /// to self's announce id (the introspection then flags self as the leader).
@@ -219,8 +176,7 @@ fn leader_announce_id(ctx: &ServerContext) -> Option<String> {
 }
 
 /// The `Some(map)` slot map for a mutator subcommand, or the documented not-supported error
-/// when there is no map (a defensive fallback; the slice-3 boot wiring always supplies a map
-/// for a cluster-enabled node).
+/// when there is no map (only in tests: a node in cluster mode always has one).
 fn cluster_map<'a>(
     ctx: &'a ServerContext,
     sub: &str,
@@ -310,9 +266,7 @@ fn cluster_delslotsrange(ctx: &ServerContext, ranges: &[Bytes]) -> Value {
 /// slot's owner (NODE) or note that an operator moves its keys by hand (MIGRATING / IMPORTING /
 /// STABLE) on the LOCAL static slot map. NODE/MIGRATING/IMPORTING take a node id; STABLE
 /// takes none. In RAFT mode these become committed proposals (handled in the serve
-/// router, not here); this static-path arm mutates the node-local view directly (slice 3 semantics),
-/// now extended with the migration verbs since the `SlotMap` carries the (additive, owns()-inert)
-/// migration state.
+/// router, not here); this static-path arm mutates the node-local view directly.
 fn cluster_setslot(ctx: &ServerContext, slot: &[u8], action: &[u8], node: &[Bytes]) -> Value {
     let slot = match parse_slot_strict(slot) {
         Ok(s) => s,
@@ -332,7 +286,7 @@ fn cluster_setslot(ctx: &ServerContext, slot: &[u8], action: &[u8], node: &[Byte
             }
         }
         (b"MIGRATING", [dest]) => {
-            // HA-6 source-side: tag the slot MIGRATING toward the named dest (additive state, never
+            // Source-side: tag the slot MIGRATING toward the named dest (additive state, never
             // touches owns()). The dest must be a known node.
             let dest = String::from_utf8_lossy(dest);
             match map.set_migrating(slot, &dest) {
@@ -341,7 +295,7 @@ fn cluster_setslot(ctx: &ServerContext, slot: &[u8], action: &[u8], node: &[Byte
             }
         }
         (b"IMPORTING", [src]) => {
-            // HA-6 destination-side: tag the slot IMPORTING from the named src. The src must be
+            // Destination-side: tag the slot IMPORTING from the named src. The src must be
             // known.
             let src = String::from_utf8_lossy(src);
             match map.set_importing(slot, &src) {
@@ -350,7 +304,7 @@ fn cluster_setslot(ctx: &ServerContext, slot: &[u8], action: &[u8], node: &[Byte
             }
         }
         (b"STABLE", []) => {
-            // HA-6: clear the slot's migration state (the abort path; always succeeds, idempotent).
+            // Clear the slot's migration state (the abort path; always succeeds, idempotent).
             map.clear_migration(slot);
             Value::ok()
         }
@@ -377,11 +331,9 @@ fn cluster_flushslots(ctx: &ServerContext) -> Value {
     Value::ok()
 }
 
-/// `CLUSTER MEET <ip> <port> [<bus-port>]` -> add the named node to this node's table. Slice 3
-/// records the node locally (no handshake / gossip yet, slice 3b). The optional
-/// cluster-bus port is accepted but unused. The new node's id is unknown until gossip, so a
-/// deterministic placeholder id is synthesized from the endpoint so the entry is addressable by
-/// `SETSLOT` / `FORGET` in this slice (documented divergence).
+/// `CLUSTER MEET <ip> <port> [<bus-port>]` -> add the named node to this node's table. Nobody asks that
+/// node, so this one does not know its id, and makes one up from the address. With it, `SETSLOT` and `FORGET`
+/// can name the node (documented divergence). The optional cluster-bus port is accepted but unused.
 fn cluster_meet(ctx: &ServerContext, host: &[u8], port: &[u8], bus_port: Option<&Bytes>) -> Value {
     let (host, port) = match parse_address(host, port, bus_port) {
         Ok(address) => address,
@@ -562,8 +514,7 @@ pub fn parse_slot_moves(words: &[Bytes]) -> Result<Vec<(Vec<u16>, String)>, Erro
 ///
 /// In cluster-map mode the id comes from the map (`map.me().id`), which equals
 /// `ctx.info.cluster_node_id` after the boot-time node-id reconciliation (the announce id);
-/// without a map it is `ctx.info.cluster_node_id` (the slice-1 random/boot id). Both agree, so
-/// this is belt-and-suspenders.
+/// without a map it is `ctx.info.cluster_node_id`.
 fn cluster_myid(ctx: &ServerContext) -> Value {
     match &ctx.cluster {
         Some(map) => Value::bulk(map.me().id.as_bytes().to_vec()),
@@ -571,32 +522,31 @@ fn cluster_myid(ctx: &ServerContext) -> Value {
     }
 }
 
-// NOTE (slice 3): `CLUSTER MYID` and the SLOTS/SHARDS/NODES projection now read OWNED snapshots
-// (`map.me()` clones the self entry, `map.nodes()` clones the table) because slice 3 made the node
-// table mutable behind a lock; each projection takes ONE `nodes()` snapshot and pairs it with ONE
-// `ranges()` read so the two stay self-consistent.
+// `CLUSTER MYID` and the SLOTS/SHARDS/NODES projection read OWNED snapshots, because the map can change meanwhile
+// (`map.me()` clones the self entry, `map.nodes()` clones the table). Each projection takes ONE `nodes()` snapshot and
+// pairs it with ONE `ranges()` read so the two stay self-consistent.
 
 /// `CLUSTER INFO` -> the cluster status as a RESP3 verbatim string (txt) with the exact
 /// `field:value` lines a real Redis emits (each `\r\n`-terminated).
 ///
 /// Reachable only when cluster mode is ENABLED (the disabled gate in [`cmd_cluster`] runs first).
-/// The counts/epochs/state come from the live map (slice 3: always present when cluster mode is on):
+/// The counts/epochs/state come from the live map:
 /// `cluster_slots_assigned` / `cluster_known_nodes` / `cluster_size` from the map, `cluster_state`
 /// is `ok` iff every slot is owned (a fresh / mid-formation node is `fail`) and, in raft mode, this
 /// node has contact with the majority of the cluster, and the epochs from
-/// `current_epoch()` / `my_epoch()`. Message counters are zero (no gossip yet). Redis replies
+/// `current_epoch()` / `my_epoch()`. Message counters are zero (there is no gossip). Redis replies
 /// CLUSTER INFO via `addReplyVerbatim(..., "txt")`, so this is a `VerbatimString` (it degrades to a
 /// bulk string under RESP2 automatically).
 ///
-/// PROD-9: in RAFT mode an EXTRA `cluster_raft_leader:<announce-id>` line is appended naming the node
+/// In RAFT mode an EXTRA `cluster_raft_leader:<announce-id>` line is appended naming the node
 /// THIS node recognizes as the raft leader (or `cluster_raft_leader:none` while an election is in
 /// progress), so a client can DISCOVER the leader from INFO. After it comes `cluster_raft_id:<number>`,
 /// the number of the cluster that this node belongs to (`none` until it knows). All nodes of a cluster say
 /// the same, and those of two clusters don't, even if they have the same names. The lines are added ONLY
 /// when a raft handle is present; the single-node / static paths keep the byte-identical Redis-parity body.
 fn cluster_info(ctx: &ServerContext) -> Value {
-    // Map-driven counts/epochs/state when a map is present (slice 3: always present when cluster
-    // mode is enabled); else the slice-1 single-node-owns-all picture with `None` epochs.
+    // Map-driven counts/epochs/state (a node in cluster mode always has a map); else the
+    // single-node-owns-all picture with `None` epochs.
     let raft = ctx.raft.as_ref();
     let is_cut_off = raft.is_some_and(ironcache_raft_net::RaftHandle::is_cut_off);
     let info = match &ctx.cluster {
@@ -621,7 +571,7 @@ fn cluster_info(ctx: &ServerContext) -> Value {
         },
     };
     let mut body = cluster_info_body(&info);
-    // PROD-9 raft-leader indicator: only in raft mode (a raft handle is present). The leader's
+    // Raft-leader indicator: only in raft mode (a raft handle is present). The leader's
     // announce id is resolved from the committed slot map; when the leader is recognized by raft but
     // not yet in the table (or no leader is elected) the value degrades to `none`.
     if let Some(raft) = raft {
@@ -650,8 +600,8 @@ struct ClusterInfoFields {
 }
 
 /// Build the `CLUSTER INFO` `field:value` body (each line `\r\n`-terminated) from the resolved
-/// fields, shared by the map-driven and single-node paths. The message counters are zero (no
-/// gossip yet); `cluster_state` is `ok` iff `state_ok`. The lines that only raft mode has
+/// fields, shared by the map-driven and single-node paths. The message counters are zero (there
+/// is no gossip); `cluster_state` is `ok` iff `state_ok`. The lines that only raft mode has
 /// (`cluster_raft_leader`, `cluster_raft_id`) are appended by the caller AFTER this Redis-parity
 /// body, so this function stays byte-exact to Redis.
 fn cluster_info_body(f: &ClusterInfoFields) -> String {
@@ -775,7 +725,7 @@ fn replicas_of<'a>(members: &'a [Member], primary: &'a Member) -> impl Iterator<
         .filter(move |member| member.primary.as_ref() == its_id)
 }
 
-/// The slice-1 single-node `CLUSTER SLOTS`: one `[0, 16383, [bind, port, node_id]]` range.
+/// Without a map, `CLUSTER SLOTS`: one `[0, 16383, [bind, port, node_id]]` range.
 fn cluster_slots_singlenode(ctx: &ServerContext) -> Value {
     let served = served_by_triple_str(
         &ctx.boot.bind.to_string(),
@@ -873,7 +823,7 @@ fn state_of(member: &Member, my_id: &str, info: &ReplicationInfo) -> NodeState {
     NodeState { offset, is_up }
 }
 
-/// The slice-1 single-node `CLUSTER SHARDS`: one shard owning `[0, 16383]` served by self.
+/// Without a map, `CLUSTER SHARDS`: one shard owning `[0, 16383]` served by self.
 fn cluster_shards_singlenode(ctx: &ServerContext) -> Value {
     let node = shard_node_map(
         &ctx.boot.bind.to_string(),
@@ -951,7 +901,7 @@ fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
 /// Redis replies CLUSTER NODES via `addReplyVerbatim(..., "txt")`, so this is a `VerbatimString` (it
 /// degrades to a bulk string under RESP2 automatically).
 ///
-/// PROD-9: in RAFT mode, the node THIS node recognizes as the raft LEADER gets an extra `,leader`
+/// In RAFT mode, the node THIS node recognizes as the raft LEADER gets an extra `,leader`
 /// flag (e.g. `myself,master,leader` / `slave,leader`) so a client can DISCOVER the leader from the
 /// introspection without trial-and-error. The flag is ADDED only when a raft leader is recognized
 /// and resolves to a table node; the single-node / static / no-leader paths are byte-identical.
@@ -982,8 +932,8 @@ fn cluster_nodes(ctx: &ServerContext) -> Value {
     Value::text(text)
 }
 
-/// The slice-1 single-node `CLUSTER NODES` line: self owns the whole `0-16383` space, flagged
-/// `myself,master`, `connected`. Used when no static topology is configured.
+/// Without a map, the `CLUSTER NODES` line: self owns the whole `0-16383` space, flagged
+/// `myself,master`, `connected`.
 fn cluster_nodes_singlenode(ctx: &ServerContext) -> Value {
     let myself = Member {
         node: NodeEntry {
@@ -1220,7 +1170,7 @@ mod tests {
                 replication_protocol: 1,
                 live_upgrade_enabled: false,
             },
-            // No slot map: the single-node-owns-all fallback (slice-1 behavior). The
+            // No slot map: the single-node-owns-all fallback. The
             // projection tests below use `ctx_with_map` to supply a real multi-node map.
             cluster: None,
             // No raft handle: the cmd_cluster unit tests exercise the STATIC path only (the
@@ -1249,7 +1199,7 @@ mod tests {
         cmd_cluster(ctx, &req(parts))
     }
 
-    /// A cluster-DISABLED ctx (the slice-1 default boot).
+    /// A cluster-DISABLED ctx (the default).
     fn disabled() -> ServerContext {
         ctx_with(Config::default())
     }
@@ -1639,7 +1589,7 @@ mod tests {
         }
     }
 
-    // ----- MAP-DRIVEN multi-node projection (slice 2) -----
+    // ----- MAP-DRIVEN multi-node projection -----
 
     #[test]
     fn map_slots_reflects_three_ranges() {
@@ -1697,7 +1647,7 @@ mod tests {
         else {
             panic!("expected a nodes array");
         };
-        assert_eq!(nodes.len(), 1, "no replicas in slice 2");
+        assert_eq!(nodes.len(), 1, "the node has no replicas");
         let Value::Map(node) = &nodes[0] else {
             panic!("expected a node map");
         };
@@ -2024,10 +1974,10 @@ mod tests {
         assert_eq!(bulk_string(&run(&c, &[b"CLUSTER", b"MYID"])), MAP_ID1);
     }
 
-    // ----- SLICE 3: runtime self-formation (empty-self map + mutator dispatch) -----
+    // ----- Runtime self-formation (empty-self map + mutator dispatch) -----
 
-    /// A cluster-ENABLED ctx carrying a fresh EMPTY-SELF map (self owns ZERO slots), the slice-3
-    /// boot state of a cluster-enabled node with no static topology. Returns the ctx AND the
+    /// A cluster-ENABLED ctx carrying a fresh EMPTY-SELF map (self owns ZERO slots), the
+    /// boot state of a cluster-enabled node without a topology. Returns the ctx AND the
     /// shared `Arc<SlotMap>` so a test can build a SECOND ctx clone over the SAME map (the
     /// cross-shard-visibility test).
     fn ctx_empty_self() -> (ServerContext, std::sync::Arc<ironcache_cluster::SlotMap>) {
@@ -2346,7 +2296,7 @@ mod tests {
         }
     }
 
-    /// FINDING 4: CLUSTER MEET port / address error strings (Redis 7.4 exact).
+    /// CLUSTER MEET port / address error strings (Redis 7.4 exact).
     #[test]
     fn meet_port_and_address_errors_are_byte_exact() {
         let (c, _map) = ctx_empty_self();
@@ -2375,7 +2325,7 @@ mod tests {
         );
     }
 
-    /// FINDING 5: SETSLOT bad-action / wrong-argc inner error is the SINGLE Redis message.
+    /// SETSLOT bad-action / wrong-argc inner error is the SINGLE Redis message.
     #[test]
     fn setslot_bad_action_or_wrong_argc_is_one_message() {
         const SETSLOT_ERR: &str =
@@ -2403,7 +2353,7 @@ mod tests {
         );
     }
 
-    /// HA-6: SETSLOT MIGRATING / IMPORTING / STABLE drive the (additive, owns()-inert) migration
+    /// SETSLOT MIGRATING / IMPORTING / STABLE drive the (additive, owns()-inert) migration
     /// state on the static slot map. MIGRATING/IMPORTING to a KNOWN node succeed; an UNKNOWN node is
     /// the standard cluster mutation error; STABLE always succeeds. The node MIGRATING/IMPORTING is
     /// named here as TEST_NODE_ID (self -- always a known node), proving the verb wires through.
@@ -2516,13 +2466,13 @@ mod tests {
         );
     }
 
-    /// SLICE-3 3a-GAP NEGATIVE test: a node mutates only its OWN local view; with no inter-node
-    /// sync (slice 3b), node1 does NOT learn node2's slot assignments. We model two INDEPENDENT
+    /// A node mutates only its OWN local view: without Raft, the nodes do not tell each other, so
+    /// node1 does NOT learn node2's slot assignments. We model two INDEPENDENT
     /// empty-self nodes (separate Arcs), drive each to claim a half, and assert each node's local
     /// view is correct AND that node1 does NOT see node2's range.
     #[test]
     fn three_a_gap_node_does_not_see_a_peers_local_assignments() {
-        // Two independent nodes (their own maps), NOT sharing an Arc (the 3a reality: no sync).
+        // Two independent nodes (their own maps), NOT sharing an Arc.
         let map1 = std::sync::Arc::new(ironcache_cluster::SlotMap::empty_self(
             MAP_ID0, "10.0.0.1", 7001,
         ));
@@ -2554,7 +2504,7 @@ mod tests {
         assert!(map1.owns(0) && !map1.owns(8192), "node1 owns only its half");
         assert!(map2.owns(8192) && !map2.owns(0), "node2 owns only its half");
 
-        // 3a GAP: node1 does NOT see node2's range. Its INFO shows only its own 8192 slots
+        // node1 does NOT see node2's range. Its INFO shows only its own 8192 slots
         // (NOT 16384) and state:fail, and its SLOTS has exactly one range (its own).
         let info1 = text_body(&run(&c1, &[b"CLUSTER", b"INFO"]));
         assert!(
@@ -2571,12 +2521,11 @@ mod tests {
         assert_eq!(
             ranges1.len(),
             1,
-            "node1 sees ONLY its own range, not node2's (no sync in slice 3a)"
+            "node1 sees ONLY its own range, not node2's (nothing passes it on)"
         );
-        // SLICE 3b will flip this to a positive assertion (both ranges visible on each node).
     }
 
-    // ----- PROD-9: leader-hint resolution + CLUSTER introspection leader marking -----
+    // ----- Leader-hint resolution + CLUSTER introspection leader marking -----
 
     use ironcache_raft_net::{NodeId, RaftHandle};
 
@@ -2685,8 +2634,7 @@ mod tests {
 
     #[test]
     fn nodes_is_byte_identical_without_a_raft_handle() {
-        // No raft handle: the `,leader` flag is NEVER added (byte-identical to the pre-PROD-9 map
-        // projection); no line carries `leader`.
+        // No raft handle: the `,leader` flag is NEVER added; no line carries `leader`.
         let ctx = ctx_with_map();
         let body = text_body(&run(&ctx, &[b"CLUSTER", b"NODES"]));
         assert!(

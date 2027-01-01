@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Set-type command handlers over the storage waist (COMMANDS.md set semantics,
 //! COLLECTIONS.md / OBJECT_ENCODING_MAPPING.md #40, the in-place-mutation RMW
-//! extension, PR-7).
+//! extension).
 //!
 //! Every MUTATING set command routes through [`Store::rmw_mut`] (the collection
 //! in-place-mutation arm): the closure edits the stored set through the typed

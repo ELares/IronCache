@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Raft-governance boot wiring (HA-4c): stand up the per-node Raft control plane that
+//! Raft-governance boot wiring: stand up the per-node Raft control plane that
 //! GOVERNS the shared `Arc<SlotMap>` when `cluster_mode == Raft`.
 //!
 //! This module is reached ONLY from the raft-mode branch of [`crate::serve::run_server`]; the
 //! DEFAULT (`cluster_mode == Static`) path never calls it, so a static node pays ZERO new cost
-//! and is byte-unchanged. It performs the four steps the HA-4c design calls for:
+//! and is byte-unchanged. It performs the four steps the design calls for:
 //!
 //! 1. Derive the voters to begin with + peer cluster-bus addresses from `cluster_topology`: each
 //!    topology node's string id maps to a stable `NodeId(u64)` (the top 64 bits of the
@@ -12,7 +12,7 @@
 //!    (the same `+10000` offset `CLUSTER NODES` already reports as the gossip `@cport`).
 //! 2. Take the [`ConfigSm`] of the caller, over ONE shared `Arc<SlotMap>` seeded
 //!    `empty_self(self_id, bind, port)` (a fresh cluster-enabled node owning zero slots, exactly
-//!    like the slice-3 no-topology boot). This Arc is BOTH `ctx.cluster` (so routing + the CLUSTER
+//!    like one without a topology). This Arc is BOTH `ctx.cluster` (so routing + the CLUSTER
 //!    projection read committed state with NO change to those readers) AND the [`ConfigSm`]'s map
 //!    (which applies committed entries into it, as soon as this node may act on them:
 //!    [`ConfigSm::held_back`]). The control-plane task is the sole writer; the shards read
@@ -21,7 +21,7 @@
 //!    [`ConfigSm`] over the shared map, the voters to begin with, and the peer bus-address map.
 //! 4. Spawn a DEDICATED OS thread with its own current-thread tokio runtime + `LocalSet`
 //!    running [`RaftClusterBusNode::run`] + [`run_listener_secure`] (mirroring the per-shard
-//!    bootstrap and the HA-4a loopback proof), and hand a [`RaftHandle`] back to the caller to
+//!    bootstrap and the loopback proof), and hand a [`RaftHandle`] back to the caller to
 //!    place in `ServerContext`.
 //!
 //! The control-plane thread is `!Send` (the engine + `PeerConn`s are shard-local), exactly the
@@ -224,8 +224,8 @@ impl std::error::Error for BootError {}
 /// (boot proceeded) or why the node can't start.
 type BootResult = Result<NodeHandle, BootError>;
 
-/// Derive a stable `NodeId(u64)` DETERMINISTICALLY from a node's 40-hex announce id
-/// (HA-prod-membership). The engine's `NodeId` is a `u64`; the cluster's node identity is the
+/// Derive a stable `NodeId(u64)` DETERMINISTICALLY from a node's 40-hex announce id.
+/// The engine's `NodeId` is a `u64`; the cluster's node identity is the
 /// 40-hex string. This maps the latter to the former by parsing the FIRST 16 hex digits (the high
 /// 64 bits) of the id as a `u64`. Announce ids are 160 bits of entropy, so the top 64 bits collide
 /// with negligible probability for any real cluster; the mapping is a PURE function of the id
@@ -243,15 +243,11 @@ pub fn node_id_from_announce(id: &str) -> NodeId {
     ironcache_raft_net::node_id_from_announce(id)
 }
 
-/// Map the topology's string ids to stable `NodeId(u64)`s via [`node_id_from_announce`] (HA-4c +
-/// HA-prod-membership). DERIVING each `NodeId` from the announce id ALONE (not from the node's
+/// Map the topology's string ids to stable `NodeId(u64)`s via [`node_id_from_announce`].
+/// DERIVING each `NodeId` from the announce id ALONE (not from the node's
 /// position in the topology) is what makes a RUNTIME join consistent: a node added later via
 /// `CLUSTER MEET` -- which is NOT in this topology -- still gets the same `NodeId` on every node,
-/// because the leader and the joining node both derive it from the same announce id. The pre-3d
-/// boot is unaffected in BEHAVIOR (every topology node still maps to one stable `NodeId`, the
-/// voter set is still the same SET); only the specific integer changes from a sorted-position
-/// index to an id-derived value, which no consumer depends on (the serve layer + the acceptance
-/// tests address nodes by their 40-hex string id over the wire, never by the raw `NodeId`).
+/// because the leader and the joining node both derive it from the same announce id.
 fn node_id_map(topo: &ClusterTopology) -> BTreeMap<String, NodeId> {
     topo.nodes
         .iter()
@@ -259,15 +255,15 @@ fn node_id_map(topo: &ClusterTopology) -> BTreeMap<String, NodeId> {
         .collect()
 }
 
-/// Build the optional intra-cluster transport SECURITY (PROD-3) from the resolved config: the TLS
+/// Build the optional intra-cluster transport SECURITY from the resolved config: the TLS
 /// connector (dial side, verifying the peer against the optional cluster CA) + the TLS acceptor
 /// (listener side, presenting the cluster cert/key) + the shared secret bytes. The SAME handle is
 /// cloned onto the control-plane node (the dial) and the RAFTMSG listener (the accept), and reused
 /// by the replication transport.
 ///
 /// Returns:
-/// * `Ok(None)` when neither TLS nor a secret is configured (the default plaintext bus, byte-
-///   unchanged): the bus + repl take the pre-PROD-3 path with no handshake.
+/// * `Ok(None)` when neither TLS nor a secret is configured (the default): the bus and the replication
+///   are in plain text, and nobody has to prove anything.
 /// * `Ok(Some(_))` when TLS and/or a secret is configured (validated readable + consistent by
 ///   `Config::validate`, so the PEM loads here should succeed).
 ///
@@ -400,15 +396,12 @@ pub fn spawn_control_plane(
     // K8S DNS / RESOLUTION POLICY: a peer endpoint is held as HOST + PORT, NOT a pre-resolved
     // `SocketAddr`, and is RESOLVED LAZILY at DIAL TIME (in `send_to_peer`). This is deliberate:
     //   * a peer whose DNS is not yet resolvable at boot (a sibling k8s pod still coming up) must
-    //     NOT abort THIS node's boot -- the adapter retries the dial every heartbeat, so the peer
+    //     NOT abort THIS node's boot -- the adapter dials again and again, so the peer
     //     joins as soon as its name resolves;
     //   * a restarted pod that keeps its stable per-pod DNS name but gets a NEW IP is re-resolved
     //     on the next dial, so we never freeze a dead first IP (the whole point of StatefulSet DNS);
     //   * a resolution failure at dial time is LOGGED loudly (never a silent peer drop), so a
     //     genuinely-misconfigured host is diagnosable instead of silently breaking quorum.
-    // The OLD code `format!(...).parse::<SocketAddr>()` only accepted an IP literal and SILENTLY
-    // `continue`d past a DNS hostname, quietly omitting that voter -- a hostname-addressed cluster
-    // never formed and gave no error. Holding the endpoint defers (and never drops) resolution.
     let mut peers: BTreeMap<NodeId, PeerEndpoint> = topo
         .nodes
         .iter()
@@ -441,9 +434,9 @@ pub fn spawn_control_plane(
 
     // The PRODUCTION RaftConfig: the engine's own default `snapshot_threshold` is 0 (compaction
     // OFF, so the determinism sweep + direct-`RaftConfig` tests stay byte-identical), but a real
-    // raft-mode deployment must compact (HA-3c), so override it with the configured
-    // `raft_snapshot_threshold` (default 1024, non-zero). PROD-9: the chunked-InstallSnapshot
-    // chunk size comes from `raft_snapshot_chunk_bytes` (default 64 KiB, well under the bus
+    // raft-mode deployment must compact, so override it with the configured
+    // `raft_snapshot_threshold` (default 1024, non-zero). The chunk size of an InstallSnapshot
+    // comes from `raft_snapshot_chunk_bytes` (default 64 KiB, well under the bus
     // frame bound).
     //
     // The engine's default TIMING is for simulations, where nobody ever waits for a processor or a
@@ -460,7 +453,7 @@ pub fn spawn_control_plane(
         ..RaftConfig::default()
     };
 
-    // INTRA-CLUSTER TRANSPORT SECURITY (PROD-3): build the optional TLS + shared-secret handle from
+    // INTRA-CLUSTER TRANSPORT SECURITY: build the optional TLS + shared-secret handle from
     // config. `None` (the default) is the plaintext bus, byte-unchanged. Built on the boot thread
     // (it reads the cert/key/CA PEMs); the rustls configs are Send + Sync so the handle travels to
     // the control-plane thread. A bad PEM fails boot loudly (BootError), like the client-listener TLS.
@@ -469,7 +462,7 @@ pub fn spawn_control_plane(
     // Build the engine + adapter + handle on the spawned control-plane thread (the engine and its
     // FileStorage / PeerConns are !Send, so they must be constructed where they live). Hand a
     // BootResult (the Send NodeHandle, or a BootError) back over a std mpsc, mirroring the
-    // HA-4a loopback proof's spawn pattern.
+    // loopback proof's spawn pattern.
     let (handle_tx, handle_rx) = std::sync::mpsc::channel::<BootResult>();
     let outcomes = state.outcomes();
     let name = self_id.to_owned();
@@ -505,8 +498,7 @@ pub fn spawn_control_plane(
 }
 
 /// The inputs the control-plane thread needs to STAND UP THE ENGINE: this node's id, the nodes of
-/// the topology, and the production [`RaftConfig`] (default timing + the configured HA-3c compaction
-/// threshold). Bundled into one struct so [`run_control_plane_thread`] stays under the argument
+/// the topology, and the [`RaftConfig`]. Bundled into one struct so [`run_control_plane_thread`] stays under the argument
 /// cap and the engine-identity inputs are named together.
 struct ControlPlaneParams {
     self_node_id: NodeId,
@@ -519,7 +511,7 @@ struct ControlPlaneParams {
     /// All nodes of the topology, also this one.
     topology_node_ids: BTreeSet<NodeId>,
     raft_config: RaftConfig,
-    /// The optional intra-cluster transport SECURITY (PROD-3): the TLS connector + acceptor + shared
+    /// The optional intra-cluster transport SECURITY: the TLS connector + acceptor + shared
     /// secret, cloned onto the control-plane node (dial) and the RAFTMSG listener (accept). `None` is
     /// the plaintext bus (byte-unchanged).
     security: Option<ClusterSecurity>,
@@ -560,7 +552,7 @@ fn voters_to_begin_with(
 /// An error means that the node can't start. A node that can't keep its log must not vote.
 ///
 /// Mirrors the per-shard bootstrap (a current-thread runtime + LocalSet per OS thread) and the
-/// HA-4a loopback proof exactly. The `LocalSet` keeps the engine + connections shard-local
+/// loopback proof exactly. The `LocalSet` keeps the engine + connections shard-local
 /// (`!Send`), matching the shared-nothing model (ADR-0002).
 fn run_control_plane_thread(
     params: ControlPlaneParams,
@@ -589,9 +581,8 @@ fn run_control_plane_thread(
         // It has everything that this node has told the others before.
         let storage = open_log(data_dir.as_deref(), bus_port(own.1), self_node_id)?;
 
-        // The engine: this node's id, the voters to begin with, durable storage, the PRODUCTION
-        // RaftConfig (default timing + the configured non-zero compaction threshold, HA-3c), and
-        // the PRODUCTION ConfigSm over the SHARED Arc<SlotMap> (also ctx.cluster). Constructing it
+        // The engine: this node's id, the voters to begin with, durable storage, the
+        // RaftConfig, and the PRODUCTION ConfigSm over the SHARED Arc<SlotMap> (also ctx.cluster). Constructing it
         // RECOVERS the committed membership from the persisted baseline + the surviving log
         // (`recompute_config_from_log`), so `voters()`/`learners()` below are those of the log.
         let joins = if_new == IfNew::Wait;
@@ -601,7 +592,7 @@ fn run_control_plane_thread(
         claim_log(&mut raft, &topology_node_ids)?;
 
         let runtime = TokioRuntime::new();
-        // SECURITY (PROD-3): the SAME handle drives the dial (new_secure) and the listener
+        // SECURITY: the SAME handle drives the dial (new_secure) and the listener
         // (run_listener_secure). `None` is the plaintext bus, byte-unchanged.
         let (mut node, handle) = RaftClusterBusNode::new_secure(
             raft,
