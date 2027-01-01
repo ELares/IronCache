@@ -25,8 +25,8 @@ use std::{fmt, iter, mem};
 /// many bytes that were.
 pub(crate) type Pieces = Box<dyn Iterator<Item = usize>>;
 
-/// A collection with no more elements than this is freed at once, and so are no more keys than this. That takes 10 to 100
-/// microseconds.
+/// A collection with no more elements than this is freed at once. So are all keys of a database, if neither they nor the
+/// elements of all its collections are more than this. That takes 10 to 100 microseconds.
 const FEW: usize = 1_000;
 
 /// So many elements, or keys, are one piece.
@@ -209,26 +209,21 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     #[cold]
     fn throw_away_large(&mut self, entry: &mut Entry, instead: usize) {
         let now = self.used as usize + entry.accounted_bytes();
-        self.add_large(entry, now.saturating_sub(instead));
+        if let Some((pieces, bytes)) = take_apart(entry, FEW) {
+            self.add_waste(pieces, bytes, now.saturating_sub(instead));
+        }
     }
 
     /// The same for these tables with everything in them. They have cost `bytes`.
     pub(crate) fn throw_away_tables(&mut self, tables: Vec<HashTable<Entry>>, bytes: usize) {
-        let before = self.used as usize + bytes;
         let keys = tables.iter().map(HashTable::len).sum::<usize>();
-        if keys > FEW {
+        let elements = || {
+            let entries = tables.iter().flat_map(HashTable::iter);
+            entries.filter_map(Entry::collection_len).sum::<usize>()
+        };
+        if keys > FEW || elements() > FEW {
+            let before = self.used as usize + bytes;
             self.add_waste(counted(tables_in_pieces(tables), bytes), bytes, before);
-            return;
-        }
-        for mut group in tables.into_iter().flat_map(into_groups) {
-            group.for_each_mut(|entry| self.add_large(entry, before));
-        }
-    }
-
-    /// Keep what is in `entry` for later if it is a large collection.
-    fn add_large(&mut self, entry: &mut Entry, before: usize) {
-        if let Some((pieces, bytes)) = take_apart(entry, FEW) {
-            self.add_waste(pieces, bytes, before);
         }
     }
 
