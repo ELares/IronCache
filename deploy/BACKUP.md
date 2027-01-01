@@ -193,8 +193,8 @@ NOT shipped by the chart):
 
 Notes and gotchas:
 
-- **Consistency:** trigger `SAVE` (blocking; returns `+OK` when the manifest is
-  committed) or `BGSAVE` + poll before copying. Always include `dump.manifest` AND
+- **Consistency:** trigger `SAVE` (returns `+OK` when the manifest is
+  committed; other clients go on meanwhile) or `BGSAVE` + poll before copying. Always include `dump.manifest` AND
   every file it references; include the `ironcache-raft-*.log*` files for a cluster
   node.
 - **Hard links** need a file system that has them, and a sidecar that runs as the

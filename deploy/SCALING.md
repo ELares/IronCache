@@ -202,13 +202,13 @@ third of the slots are served from then on.
 
 ---
 
-## 4. Horizontal scale-IN (remove nodes) -- manual, its slots first
+## 4. Horizontal scale-IN (remove nodes) -- manual, their slots first
 
-> **`kubectl scale --replicas N-1` on a live cluster causes data loss.**
+> **Fewer `replicas` on a live cluster cost data, unless the nodes that go have given away their slots before.**
 
-A StatefulSet scale-down deletes the **highest-ordinal pod first, immediately,
-with no slot-drain hook.** The chart's `preStop` is only a lame-duck sleep (it
-deprograms the Service endpoint); it does **not** hand off slots. That pod still
+A StatefulSet that gets smaller stops the pods with the **highest numbers, at once, with no
+slot-drain hook.** The chart's `preStop` is only a lame-duck sleep (it
+deprograms the Service endpoint); it does **not** hand off slots. Such a pod still
 owns a slot range and is a Raft voter, so a bare scale-down orphans its slots
 (`cluster_state: fail` for that keyspace) and yanks a voter from the quorum in one
 step. (With replicas, the highest numbers belong to replicas at first, but that changes with
@@ -220,35 +220,95 @@ for decommission. `CLUSTER MIGRATESLOTS` does: it says which slots go where.
 
 ### Safe decommission sequence
 
-Do this **before** reducing the replica count. To drain the highest-ordinal node
-`-N` to zero slots:
+The nodes with the highest numbers go. Here a cluster of five nodes without replicas becomes one of three
+(`$CHART` is the chart, and `ic` the name of the release):
 
-1. **Move every slot off the target.** `CLUSTER NODES` shows which slots `-N` owns. Then one
-   command on any node gives them to the others:
-   `CLUSTER MIGRATESLOTS SLOTSRANGE <first> <last> NODE <survivor-id> SLOTSRANGE <first> <last>
-   NODE <other-survivor-id>`, with as many ranges after each `SLOTSRANGE` as are needed. It answers at
-   once. Each survivor copies its slots, and
-   the target gives them away as soon as it has everything. Wait until
-   `CLUSTER SLOTS` shows the target owns **zero** slots.
-2. **Have the survivors save.** The keys that have moved are only in their memory so far, and
-   the target removes its own. Send `BGSAVE` to each of them, and wait until `LASTSAVE` gives
-   another number than before.
-3. **Leave the quorum cleanly.** `CLUSTER FORGET <target-id>` once, on any node:
-   the others hear of it through the Raft log. FORGET is **refused while the node
-   still owns any slot** (`Can't forget node ... while it still serves slots`), which
-   enforces step 1 (`docs/design/NODE_LIFECYCLE.md`: "a node is never removed from the
+1. **Move every slot off the nodes that go.** `CLUSTER NODES` shows who has which slots. One command
+   on any node gives them to the others, also those of several nodes at once. If each of the five has as
+   many as the others, these are the slots of the nodes 3 and 4:
+
+   ```sh
+   node() { pod=ic-ironcache-$1; shift; kubectl exec $pod -c ironcache -- ironcache cli "$@"; }
+   node 0 CLUSTER NODES
+   node 0 CLUSTER MIGRATESLOTS SLOTSRANGE 9830 12014 NODE $(node 0 CLUSTER MYID) \
+     SLOTSRANGE 12015 14198 NODE $(node 1 CLUSTER MYID) \
+     SLOTSRANGE 14199 16383 NODE $(node 2 CLUSTER MYID)
+   ```
+
+   It answers at once. Each of the others copies the slots that it gets, and the old node gives them away as
+   soon as the new one has everything. Clients go on meanwhile. Wait until `CLUSTER NODES` shows **no** slots
+   for the nodes that go.
+2. **Have the others save.** What they have got is only in their memory so far, and the nodes that go remove
+   their own. `SAVE` answers when everything is saved, and clients go on meanwhile here, too:
+
+   ```sh
+   for i in 0 1 2; do node $i SAVE; done
+   ```
+
+3. **Leave the quorum cleanly.** One command for each node that goes, on any other one. They hear of it through
+   the Raft log:
+
+   ```sh
+   for i in 3 4; do node 0 CLUSTER FORGET $(node $i CLUSTER MYID); done
+   ```
+
+   FORGET is **refused while the node still owns any slot** (`Can't forget node ... while it still serves slots`),
+   which enforces step 1 (`docs/design/NODE_LIFECYCLE.md`: "a node is never removed from the
    map while it still owns a slot"). Otherwise it also takes the vote away from the
-   node. If the target is the leader, the others elect another one.
-4. **Only now** reduce the count: `kubectl scale statefulset/<name>
-   --replicas N-1` (or `helm upgrade`), and shrink the topology ConfigMap to
-   match.
-5. **The PVC is retained by design** (the chart's
-   `persistentVolumeClaimRetentionPolicy`). If the decommission is permanent,
-   delete the leftover PVC manually: `kubectl delete pvc data-<name>-<N>`.
+   node. If the node is the leader, the others elect another one.
+4. **Only now** reduce the count, and keep the new number in your values:
+
+   ```sh
+   helm upgrade ic $CHART -f values.yaml --set replicas=3
+   ```
+
+   That stops the pods of the nodes that are gone. It also restarts the others, one after the other, because their
+   topology names fewer nodes now. For clients this is an update like any other
+   ([what they notice](KUBERNETES.md#what-clients-notice)).
+5. **Delete the volumes that are left.** The chart keeps them by design
+   (`persistentVolumeClaimRetentionPolicy`), in case something went wrong. But by now there are only old copies on them:
+
+   ```sh
+   kubectl delete pvc data-ic-ironcache-3 data-ic-ironcache-4
+   ```
+
+   If you need more nodes again one day, section 3 works with new volumes and with the old ones. But with an old one, a
+   node still has the keys of slots that are somewhere else now, and they take up room there
+   ([Keys that nobody can reach](../docs/RUNBOOK.md#keys-that-nobody-can-reach)).
+
+`kubectl scale` instead of step 4 would stop the pods as well, and not restart the others. But from then on Helm 4 changes
+the number no more, because `kubectl` has set it: `conflict with "kubectl" with subresource "scale"`. If that has happened,
+give `helm upgrade` the option `--force-conflicts` once.
 
 Keep the resulting voter count **odd**. Removing one node from a 3-node cluster
 leaves 2 voters (no clean majority for one failure) -- prefer removing down to 1
 (standalone) or returning to the next odd size.
+
+### With replicas
+
+Of the nodes that stay, each primary needs a replica of its own, and the nodes with the highest numbers go. So six nodes, of
+which 3, 4 and 5 copy 0, 1 and 2, become four like this:
+
+```sh
+# The slots of node 2 go to 0 and 1. Wait until CLUSTER NODES shows none for it any more.
+node 0 CLUSTER MIGRATESLOTS SLOTSRANGE 10922 13652 NODE $(node 0 CLUSTER MYID) \
+  SLOTSRANGE 13653 16383 NODE $(node 1 CLUSTER MYID)
+for i in 0 1; do node $i SAVE; done
+# So nobody needs its replica any more, and it can copy node 1 itself, instead of node 4.
+node 0 CLUSTER FORGET $(node 5 CLUSTER MYID)
+node 2 CLUSTER REPLICATE $(node 1 CLUSTER MYID)
+node 2 INFO replication                                # wait for master_link_status:up
+node 0 CLUSTER FORGET $(node 4 CLUSTER MYID)
+helm upgrade ic $CHART -f values.yaml --set replicas=4,cluster.replicasPerPrimary=1
+```
+
+When the two pods are gone, their volumes can go as well, as in step 5.
+
+After an update, or a failure, one of the nodes that go may be a primary, and its replica one that stays. Then send
+`CLUSTER FAILOVER` to this replica first, and the two change places.
+
+Both ways were tried like this, and back again, while clients wrote all the time
+([what they noticed](KUBERNETES.md#what-clients-notice)).
 
 ---
 
@@ -328,12 +388,11 @@ that pipeline and spread across nodes, not reactive replica autoscaling.
 | Bigger disk | expandable StorageClass: patch the PVCs, then replace the StatefulSet (section 2) | `persistence.size` alone, PVC shrink |
 | Add a node | `helm upgrade` (replicas) -> MEET -> REBALANCE APPLY -> reconcile | `kubectl scale`, HPA |
 | Add replicas | `helm upgrade` (replicas, cluster.replicasPerPrimary) -> MEET -> REPLICATE | `kubectl scale`, HPA |
-| Remove a node | MIGRATESLOTS for all of its slots -> FORGET -> `kubectl scale N-1` -> reconcile | `kubectl scale` first |
+| Remove a node | MIGRATESLOTS for all of its slots -> SAVE on the others -> FORGET -> `helm upgrade` (replicas) | `kubectl scale`, HPA |
 | Autoscaling | none (size correctly; vertical headroom) | HPA (any), VPA Auto/Recreate |
 
 Online scale-out and scale-in are **manual, operator-supervised** procedures
-today: the Raft primitives (MEET / REBALANCE APPLY / MIGRATESLOTS / FORGET) work, and are
-tested one after the other, but nobody but you sends them, and nobody has tried yet to make a
-cluster smaller on Kubernetes. When in doubt, prefer standing up a correctly-sized new cluster
-and migrating clients. [KUBERNETES.md](KUBERNETES.md) says what the chart does by itself and what
-it can't do.
+today: the Raft primitives (MEET / REBALANCE APPLY / MIGRATESLOTS / FORGET) work, and the steps
+above were tried on Kubernetes, but nobody but you sends them. When in doubt, prefer standing up a
+correctly-sized new cluster and migrating clients. [KUBERNETES.md](KUBERNETES.md) says what the
+chart does by itself and what it can't do.

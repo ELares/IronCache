@@ -311,7 +311,8 @@ owning shard -- use with care), `DEBUG SET-ACTIVE-EXPIRE <0|1>`,
 (no-ops).
 
 ### Persistence + lifecycle
-`SAVE` (blocking snapshot), `BGSAVE` (background snapshot), `LASTSAVE` (unix time of the
+`SAVE` (a snapshot; it answers when everything is on the disk, and the other clients go on
+meanwhile), `BGSAVE` (the same, but it answers at once), `LASTSAVE` (unix time of the
 last successful save -- an upgrade watches this advance), `DBSIZE`, `SHUTDOWN [SAVE|NOSAVE]`.
 `SAVE` and `BGSAVE` are an error without a `data_dir` and while another save runs.
 `SHUTDOWN` with no modifier saves iff a `data_dir` is configured (see

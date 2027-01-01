@@ -102,8 +102,8 @@ kubectl exec ic-ironcache-0 -c ironcache -- ironcache cli CLUSTER NODES
 
 Twelve clients wrote all the time, each a greater value than the last one, and with each write they asked for the value that
 was there before. So a write that is lost shows. There was little data, all machines were containers on one computer (kind),
-and the volumes were its disk. The image was built from the source code of December 2026: in 0.1.0 a node that stops does
-not give its place away.
+and the volumes were its disk. The image was built from the source code of December 2026 and January 2027: in 0.1.0 a node that
+stops does not give its place away.
 
 | What happened | Each of three primaries had a replica | Three nodes without replicas |
 | --- | --- | --- |
@@ -111,6 +111,7 @@ not give its place away.
 | A machine was emptied (`kubectl drain`) | Nobody waited for longer than 0.05 s. Of a million writes none was lost | Not tried. The slots are away until the pod is back |
 | A server crashed (SIGKILL) | Its slots were away for 0.8 s. 4 of its 2,000 keys lacked their last write | Its slots were away for 1.1 s, and all 2,000 keys had the value that was saved last |
 | A machine was gone | Its slots were away for 5.4 and 6.0 s, and 1 and 4 of its 2,000 keys lacked their last write | Not tried. The slots are away until the pod is back with its volume |
+| The cluster got another size, with the steps in [SCALING.md](SCALING.md) | Three nodes got a replica each, then there were eight nodes. And six became four, and then six again. Nobody waited for longer than 0.1 s. Of 6 million writes none was lost | Five nodes became three, and then five again. That restarts the nodes like an update. Who wrote to one that was away waited for 2.1 to 4.3 s. Of 4 million writes none was lost |
 | An update that came too early (see **Updates**) | All pods stopped, and nobody had an answer for 2.9 and 4.9 s. Of a million writes none was lost | Not tried |
 
 - After a crash a replica may lack the writes of the last moment, as in Redis. `cluster.minReplicasToWrite` and `WAIT` are
