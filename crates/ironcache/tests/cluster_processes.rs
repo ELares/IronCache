@@ -846,6 +846,9 @@ fn a_new_cluster_waits_for_all_of_its_nodes() {
         for node in [0, 1] {
             assert_eq!(known_number_of(&cluster, node).await, None);
             until_it_counts(&cluster, node, 0).await;
+            // Otherwise it would take the slots for given out already.
+            let mut client = cluster.nodes[node].client().await;
+            assert_eq!(client.ask("CLUSTER BUMPEPOCH").await, "+STILL 0");
         }
         cluster.nodes[2].start();
         cluster
@@ -853,6 +856,13 @@ fn a_new_cluster_waits_for_all_of_its_nodes() {
             .await;
         let number = number_of(&cluster, 0).await;
         assert_eq!(number_of(&cluster, 2).await, number);
+        for node in &cluster.nodes {
+            let mut client = node.client().await;
+            let decided = epoch(&mut client).await;
+            let still = format!("+STILL {decided}");
+            assert_eq!(client.ask("CLUSTER BUMPEPOCH").await, still);
+            assert_eq!(epoch(&mut client).await, decided);
+        }
     });
 }
 

@@ -49,7 +49,7 @@ use crate::dispatch::ServerContext;
 use crate::replication::replication_info;
 use crate::subcommands::{help, no_such, split, syntax_error};
 use bytes::Bytes;
-use ironcache_cluster::{Member, NodeEntry, OwnMove, SlotMutError};
+use ironcache_cluster::{BumpEpoch, Member, NodeEntry, OwnMove, SlotMutError};
 use ironcache_observe::ReplicationInfo;
 use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
 use std::collections::BTreeSet;
@@ -440,15 +440,23 @@ fn cluster_forget(ctx: &ServerContext, node_id: &[u8]) -> Value {
 /// `CLUSTER BUMPEPOCH` -> conditionally advance the config epoch (Redis's
 /// `clusterBumpConfigEpochWithoutConsensus`): `+BUMPED <epoch>` on a real bump, `+STILL <epoch>`
 /// when the epoch was already the cluster max.
+///
+/// If the nodes decide together, the epoch is the number of their last decision, so nobody can raise it. If one node counted
+/// further than the others, it would take the next decision for one that it knows already.
 fn cluster_bumpepoch(ctx: &ServerContext) -> Value {
     let map = match cluster_map(ctx, "BUMPEPOCH") {
         Ok(m) => m,
         Err(v) => return v,
     };
+    let outcome = if ctx.raft.is_some() {
+        BumpEpoch::Still(map.current_epoch())
+    } else {
+        map.bump_epoch()
+    };
     // Redis replies the status `+BUMPED <epoch>` on a real bump and `+STILL <epoch>` otherwise.
-    match map.bump_epoch() {
-        ironcache_cluster::BumpEpoch::Bumped(epoch) => Value::simple(&format!("BUMPED {epoch}")),
-        ironcache_cluster::BumpEpoch::Still(epoch) => Value::simple(&format!("STILL {epoch}")),
+    match outcome {
+        BumpEpoch::Bumped(epoch) => Value::simple(&format!("BUMPED {epoch}")),
+        BumpEpoch::Still(epoch) => Value::simple(&format!("STILL {epoch}")),
     }
 }
 
@@ -809,10 +817,10 @@ fn served_by_triple_str(host: &str, port: u16, id: &str) -> Value {
     ]))
 }
 
-/// `CLUSTER SHARDS` -> for each node that owns slots a map
+/// `CLUSTER SHARDS` -> for each node that is no replica a map
 /// `{slots => [start, end, ...], nodes => [<node-map>, ...]}` with the fields that Redis populates in
-/// `clusterReplyShards`: the owner as `master`, then its replicas. Without a topology this node owns all
-/// slots.
+/// `clusterReplyShards`: the node as `master`, then its replicas. As in Redis, it may have no slots. Without a
+/// topology this node owns all slots.
 fn cluster_shards(ctx: &ServerContext) -> Value {
     match &ctx.cluster {
         Some(map) => {
@@ -822,12 +830,15 @@ fn cluster_shards(ctx: &ServerContext) -> Value {
             let entry = |member: &Member, role| {
                 shard_node_entry(&member.node, role, state_of(member, &my_id, &info))
             };
-            let owners = members.iter().filter(|member| !member.slots.is_empty());
-            let shards = owners.map(|owner| {
-                let ends = owner.slots.iter().flat_map(|&(first, last)| [first, last]);
+            let primaries = members.iter().filter(|member| member.primary.is_none());
+            let shards = primaries.map(|primary| {
+                let ends = primary
+                    .slots
+                    .iter()
+                    .flat_map(|&(first, last)| [first, last]);
                 let slots = ends.map(|slot| Value::Integer(i64::from(slot))).collect();
-                let mut nodes = vec![entry(owner, "master")];
-                nodes.extend(replicas_of(&members, owner).map(|r| entry(r, "replica")));
+                let mut nodes = vec![entry(primary, "master")];
+                nodes.extend(replicas_of(&members, primary).map(|r| entry(r, "replica")));
                 Value::Map(vec![
                     (Value::bulk_str("slots"), Value::Array(Some(slots))),
                     (Value::bulk_str("nodes"), Value::Array(Some(nodes))),
@@ -1840,6 +1851,34 @@ mod tests {
     }
 
     #[test]
+    fn shards_also_names_a_primary_without_slots() {
+        let c = ctx_with_map();
+        let map = c.cluster.as_ref().unwrap();
+        let slots: Vec<u16> = (0..CLUSTER_SLOTS).collect();
+        map.give_slots(&slots, MAP_ID2).unwrap();
+        map.set_primary(MAP_ID0, MAP_ID1).unwrap();
+        let Value::Array(Some(shards)) = run(&c, &[b"CLUSTER", b"SHARDS"]) else {
+            panic!("a list of shards");
+        };
+        let slots = shards.iter().map(|shard| node_field(shard, "slots"));
+        let none = Some(Value::Array(Some(vec![])));
+        let all = Some(Value::Array(Some(vec![
+            Value::Integer(0),
+            Value::Integer(16383),
+        ])));
+        assert_eq!(slots.collect::<Vec<_>>(), [none, all]);
+        // The replica of the one without slots is there, too.
+        assert_eq!(
+            nodes_in_shards(&c),
+            [
+                "1 master 0 online",
+                "0 replica 0 loading",
+                "2 master 0 online"
+            ]
+        );
+    }
+
+    #[test]
     fn shards_shows_how_far_the_replicas_of_this_node_are() {
         let mut c = ctx_with_map();
         let map = c.cluster.as_ref().unwrap();
@@ -2591,6 +2630,21 @@ mod tests {
         let mut ctx = ctx_with_map();
         ctx.raft = Some(RaftHandle::for_test(NODE_ID1, leader));
         ctx
+    }
+
+    /// Otherwise this node would not notice the next thing that the others agree on.
+    #[test]
+    fn bumpepoch_changes_nothing_if_the_nodes_decide_together() {
+        let ctx = ctx_map_with_raft(Some(NODE_ID1));
+        let map = ctx.cluster.as_ref().unwrap();
+        for decided in [0, 7] {
+            map.set_committed_epoch(decided);
+            assert_eq!(
+                run(&ctx, &[b"CLUSTER", b"BUMPEPOCH"]),
+                Value::simple(&format!("STILL {decided}"))
+            );
+            assert_eq!((map.current_epoch(), map.my_epoch()), (decided, 0));
+        }
     }
 
     #[test]

@@ -103,7 +103,8 @@ What is different from Redis:
 
 - `CLUSTER FLUSHSLOTS` also works if there are still keys. In Redis that is an error.
 - `CLUSTER RESET` does not exist (`-ERR CLUSTER RESET is not supported`).
-- With Raft there is no `ASK` (above), and `CLUSTER SHARDS` leaves out nodes without slots.
+- With Raft there is no `ASK` (above), and `CLUSTER BUMPEPOCH` always replies `+STILL <epoch>` and changes nothing: the
+  epoch is the number of the last change that the nodes have agreed on.
 - Without Raft, a `PUBLISH` only reaches those who listen at the same node, because the nodes have no connections
   to each other. In Redis it reaches the clients of all nodes, and so it does here with Raft.
 - A replica sends whoever asks for a sharded channel to its primary. In Redis one can listen there, too.
