@@ -108,7 +108,9 @@ use zset::ZSetVal;
 #[cfg(feature = "hashbrown-index")]
 use hashbrown::{HashTable, hash_table::Entry as TableEntry};
 #[cfg(not(feature = "hashbrown-index"))]
-use ironcache_dashtable::index::{Bucket, DashIndex as HashTable, Entry as TableEntry};
+use ironcache_dashtable::index::{
+    Allocations, Bucket, DashIndex as HashTable, Entry as TableEntry,
+};
 use ironcache_storage::changes::{self, Changed};
 use ironcache_storage::{
     AccountingHook, ActiveExpiry, CountingAccounting, DataType, EncodingThresholds, EvictionHook,
@@ -408,22 +410,34 @@ impl ShardStore<NullEviction, CountingAccounting> {
     }
 }
 
-/// The size of each allocation that `table` itself has made. Its entries have their own.
+/// What `table` itself has allocated. Its entries have their own.
 #[cfg(not(feature = "hashbrown-index"))]
 #[inline]
-fn table_allocations(table: &HashTable<Entry>) -> [usize; 2] {
-    table.allocation_sizes()
+fn table_allocations(table: &HashTable<Entry>) -> Allocations {
+    table.allocations()
+}
+
+/// A table of this kind has only one allocation.
+#[cfg(feature = "hashbrown-index")]
+#[inline]
+fn table_allocations(table: &HashTable<Entry>) -> usize {
+    table.allocation_size()
+}
+
+/// What these cost the allocator.
+#[cfg(not(feature = "hashbrown-index"))]
+fn cost_of(allocations: Allocations) -> usize {
+    HashTable::<Entry>::cost(allocations, allocated_size)
 }
 
 #[cfg(feature = "hashbrown-index")]
-#[inline]
-fn table_allocations(table: &HashTable<Entry>) -> [usize; 1] {
-    [table.allocation_size()]
+fn cost_of(allocation: usize) -> usize {
+    allocated_size(allocation)
 }
 
 /// What `table` itself costs the allocator.
 fn table_bytes(table: &HashTable<Entry>) -> usize {
-    table_allocations(table).map(allocated_size).iter().sum()
+    cost_of(table_allocations(table))
 }
 
 /// What `table` and everything in it costs the allocator.
@@ -682,10 +696,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let after = table_allocations(table);
         // Few edits make the table grow or shrink.
         if after != before {
-            self.account_change(
-                before.map(allocated_size).iter().sum(),
-                after.map(allocated_size).iter().sum(),
-            );
+            self.account_change(cost_of(before), cost_of(after));
         }
         result
     }

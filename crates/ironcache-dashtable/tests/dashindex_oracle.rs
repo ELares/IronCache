@@ -164,8 +164,9 @@ fn dash_index_matches_hashbrown_over_deterministic_op_streams() {
 #[test]
 fn dash_index_matches_hashbrown_under_growth_heavy_load() {
     // A larger key space so the run is insert-dominated: the dash index ends with many
-    // segments + a deep directory, and the multiset must still match exactly.
-    let ops = if cfg!(miri) { 2 * 1024 } else { 32 * 1024 };
+    // segments + a deep directory, and the multiset must still match exactly. They are more segments
+    // than there are in one array.
+    let ops = if cfg!(miri) { 2 * 1024 } else { 48 * 1024 };
     run_oracle(0xA5A5_A5A5_5A5A_5A5A, ops, 1 << 20, false);
 }
 
@@ -179,6 +180,27 @@ fn dash_index_matches_hashbrown_while_it_fills_and_empties() {
     for &seed in seeds {
         run_oracle(seed, ops, 4096, true);
     }
+}
+
+/// Each time, the segments that are in one array may all have to move.
+#[test]
+fn a_table_seldom_gets_another_size() {
+    let keys = if cfg!(miri) { 1_000 } else { 30_000 };
+    let mut table: DashIndex<Rec> = DashIndex::new();
+    let (mut changes, mut size) = (0, table.allocations());
+    let mut look = |table: &DashIndex<Rec>| {
+        let before = std::mem::replace(&mut size, table.allocations());
+        changes += u32::from(size != before);
+    };
+    for key in 0..keys {
+        dash_upsert(&mut table, key, 0);
+        look(&table);
+    }
+    for key in 0..keys {
+        dash_remove(&mut table, key);
+        look(&table);
+    }
+    assert!(changes < 200, "{changes} times");
 }
 
 #[test]

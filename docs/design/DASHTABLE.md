@@ -15,8 +15,12 @@ The key tables of the server are a simpler form of what is designed below: `Dash
   compares all 64 fingerprints at once, and looks only at the records whose fingerprint fits.
 - The first bits of a hash choose the segment by way of the directory. A full segment is split in two, and only the
   part of the directory that belongs to it changes. Two halves that have become small are merged again.
-- The segments are in one array that grows by an eighth at a time, so there is never a moment in which everything is
-  moved.
+- The first 512 segments, which is enough for about 23,000 records, are in one array. It grows by an eighth at a
+  time, and then it may have to move as a whole. But it is never larger than 320 KB.
+- The others are in parts of 64 segments, and never move (`crates/ironcache-dashtable/src/parts.rs`). A large
+  collection has only one of these tables, however many members there are (COLLECTIONS.md). With all segments in one
+  array, a single step took 5 ms with a million members, and 19 ms with four million (on Linux, as the next figure).
+- The directory doubles in one go. With eight million records in one table, that took 1.4 ms.
 - Nothing is evicted here (EVICTION.md). Each database of a shard has 256 of these tables, because a write during a
   save copies the table that it changes (PERSISTENCE.md).
 
@@ -184,8 +188,8 @@ side state, versus today's O(N/CAP)-amortized full-table scan.
 
 ### Accounting, determinism, and the gates it must hold
 
-- **Accounting (ADR-0034).** The table can say how large its allocations are
-  (`allocation_sizes`: the segments and the directory). The shard counts them, at
+- **Accounting (ADR-0034).** The table can say what its allocations are (`allocations`:
+  the segments and the directory) and what they cost (`cost`). The shard counts them, at
   the allocator's block sizes, together with the entries.
 - **Determinism (ADR-0003).** Two shards with the same seed and identical histories
   give their keys in the same order and evict the same ones. The seed is another one

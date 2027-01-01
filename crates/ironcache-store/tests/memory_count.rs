@@ -323,6 +323,35 @@ impl Bench {
         "ZUNIONSTORE"
     }
 
+    /// Let `edit` change the collection at `key`.
+    fn edit(
+        &mut self,
+        key: &[u8],
+        edit: impl FnOnce(&mut OccupiedEntryMut<'_>, &EncodingThresholds),
+    ) {
+        self.store.rmw_mut(0, key, self.now, |entry| {
+            let RmwEntry::OccupiedMut(mut entry) = entry else {
+                unreachable!("there is a collection")
+            };
+            let th = entry.thresholds();
+            edit(&mut entry, &th);
+            RmwStep {
+                action: RmwAction::Mutated,
+                expire: ExpireWrite::Unchanged,
+                reply: (),
+            }
+        });
+    }
+
+    /// Put `value` there, where nothing is yet.
+    fn insert(&mut self, key: &[u8], value: NewValueOwned) {
+        self.store.rmw_mut(0, key, self.now, |_| RmwStep {
+            action: RmwAction::Insert(value),
+            expire: ExpireWrite::Clear,
+            reply: (),
+        });
+    }
+
     /// Begin a save, or end the one that is on.
     fn toggle_save(&mut self) {
         if self.save.is_empty() {
@@ -599,24 +628,8 @@ fn measure(
     edit: impl FnOnce(&mut OccupiedEntryMut<'_>, &EncodingThresholds),
 ) -> (u64, u64) {
     let mut bench = Bench::new("noeviction", 5);
-    let (key, now) = (b"collection", bench.now);
-    bench.store.rmw_mut(0, key, now, |_| RmwStep {
-        action: RmwAction::Insert(new()),
-        expire: ExpireWrite::Clear,
-        reply: (),
-    });
-    bench.store.rmw_mut(0, key, now, |entry| {
-        let RmwEntry::OccupiedMut(mut entry) = entry else {
-            unreachable!("it was just inserted")
-        };
-        let th = entry.thresholds();
-        edit(&mut entry, &th);
-        RmwStep {
-            action: RmwAction::Mutated,
-            expire: ExpireWrite::Unchanged,
-            reply: (),
-        }
-    });
+    bench.insert(b"collection", new());
+    bench.edit(b"collection", edit);
     bench.check("an edit");
     (live() - bench.empty, bench.store.used_memory())
 }
@@ -691,9 +704,43 @@ fn a_large_collection_is_counted_exactly() {
 }
 
 #[test]
+fn a_set_with_very_many_members_is_counted_exactly_at_any_time() {
+    const HALF: usize = 150;
+    let mut bench = Bench::new("noeviction", 7);
+    bench.insert(b"set", NewValueOwned::set(vec![b"first".to_vec()]));
+    for step in 0..2 * HALF {
+        // It grows by 1,000 members at a time, and then they go.
+        let (is_new, some) = (step < HALF, step % HALF * 1_000);
+        // Shortly before it is complete, and when a part of it is gone, a step changes a copy.
+        let is_saved = [HALF - 2, HALF + 20].contains(&step);
+        if is_saved {
+            bench.toggle_save();
+        }
+        bench.edit(b"set", |entry, th| {
+            let set = entry.as_set_mut().unwrap();
+            for member in some..some + 1_000 {
+                let member = format!("member-{member}");
+                if is_new {
+                    assert!(set.add(member.as_bytes(), th));
+                } else {
+                    assert!(set.remove(member.as_bytes()));
+                }
+            }
+        });
+        if is_saved {
+            bench.toggle_save();
+        }
+        let real = live() - bench.empty;
+        assert_eq!(bench.store.used_memory(), real, "after step {step}");
+    }
+    bench.check("the last step");
+}
+
+#[test]
 fn many_keys_are_counted_exactly_as_the_tables_grow_and_shrink() {
     let mut bench = Bench::new("noeviction", 6);
-    let (n, now) = (60_000u64, bench.now);
+    // In the end, no table has all of its segments in one array.
+    let (n, now) = (120_000u64, bench.now);
     let check = |bench: &Bench, what: &str| {
         assert_eq!(bench.store.used_memory(), live() - bench.empty, "{what}");
     };

@@ -40,6 +40,7 @@
 //! disjoint hash byte as the fingerprint, exactly as DASHTABLE.md specifies.
 
 pub mod index;
+mod parts;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
