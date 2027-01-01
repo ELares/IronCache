@@ -227,7 +227,7 @@ command does not use it yet. So it leaves a server alone that is prepared for on
 - No code path updates a live server implicitly; upgrade is operator-initiated
   via the `upgrade` verb (#82, ADR-0020).
 - Everything that was confirmed before the restart is there after it, if `maxmemory` has room for it. (Releases
-  before 2026.1224 counted less than the data takes, so with them that has to be looked at first: `docs/UPGRADE.md`.)
+  up to 2026.0921.1 counted less than the data takes, so with them that has to be looked at first: `docs/UPGRADE.md`.)
 
 ## References
 

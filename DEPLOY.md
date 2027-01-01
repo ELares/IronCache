@@ -737,8 +737,8 @@ the encode runs off the datapath cores. It is Linux-only (a no-op elsewhere) and
 to `off` (no pin, unchanged behavior).
 
 **Under systemd** the unit has to allow it: `SystemCallFilter=sched_setaffinity`. The packaged
-one does since 2026.1224. With an older copy of it, or without that line in a filter of your
-own, systemd kills the server at its first save.
+one does, but not the one that came with versions up to 2026.0921.1. With a copy of that, or without
+the line in a filter of your own, systemd kills the server at its first save.
 
 The recommended deployment gives the server ONE extra core: pin the datapath (shards) to
 `0..N-1` with `taskset` and set `persist_cpu` to core `N`. `sched_setaffinity` is bounded
@@ -895,7 +895,7 @@ slots = [[10923, 16383]]
 
 The settings of the server have to stand above the first node. TOML makes whatever comes after
 `[[cluster_topology.nodes]]` a part of that node, also at the end of the file. The server does not start
-then, and says which setting it is. (Versions before 2026.1224 ignored it without a word, also a password.)
+then, and says which setting it is. (Versions up to 2026.0921.1 ignored it without a word, also a password.)
 
 `host` and `port` are what the other nodes connect to, and what every node tells its clients
 (`CLUSTER SLOTS`, `-MOVED`). So clients have to reach the nodes there, too. `bind` only says where
@@ -954,7 +954,7 @@ go on when enough nodes are back (ADR-0039).
 
 Like the slots, `replica_of` only counts when a new cluster begins. From then on the Raft log
 says who copies whom, also when a replica has taken the place of its primary, so the two do not
-change back when they are started again. (Versions before 2026.1224 ignore it without a word.) In
+change back when they are started again. (Versions up to 2026.0921.1 ignore it without a word.) In
 a cluster that is there already, tell each new replica once whose it is, after it has been let in
 (`CLUSTER MEET`, "Scale-out" below):
 

@@ -862,7 +862,7 @@ keyspace, or refuses to boot.
 1. Look for the ERROR `THE SNAPSHOT CANNOT BE LOADED AS A WHOLE` with the problem `a newer version of
    IronCache has written it ...`.
 2. The node started EMPTY, and keeps the newer snapshot in `<data_dir>/snapshot-set-aside-<id>/`, so
-   no save overwrites it. A version before 2026.1224 does not do that: its next save overwrites the
+   no save overwrites it. A version up to 2026.0921.1 does not do that: its next save overwrites the
    snapshot, also the one when it is stopped. Then copy the files in the `data_dir` before anything else.
 3. Roll FORWARD to the version that wrote it, with the files from the folder back in the data dir
    ([Damaged snapshot](#damaged-snapshot), step 4). Or delete the folder if you accept the loss.

@@ -211,7 +211,7 @@ bus. That keeps out who does not know the secret, but somebody on the way betwee
 can still read the data and change it, so TLS + secret is the recommended pairing. Setting
 neither in a clustered mode triggers the unauthenticated-bus warning.
 
-Releases before 2026.1224 sent the secret itself in this handshake. They and this version do
+Releases up to 2026.0921.1 sent the secret itself in this handshake. They and this version do
 not talk to each other, so a cluster with a secret is upgraded as a whole, and gets a new
 secret on that occasion ([`docs/UPGRADE.md`](UPGRADE.md), "From an older release: all nodes at
 once").
