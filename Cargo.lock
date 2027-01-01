@@ -685,6 +685,7 @@ dependencies = [
  "ironcache-expiry",
  "ironcache-storage",
  "tikv-jemalloc-ctl",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
 ]
 

@@ -51,12 +51,14 @@ scratch.
 - **This is about whole values.** What a command takes out of a collection that stays, it
   frees itself: an `LTRIM` that removes 200,000 elements takes about 3 milliseconds.
 
-What is left are pauses of the allocator. It joins the free blocks and gives them back to
-the system, partly in the shard's own thread, and partly in a thread of its own that
-holds a lock which the shard needs as well. With 500 MB in one shard (Linux), other
-clients still waited up to 13 ms for that while a single large value went, and up to 50
-ms once in the five seconds after a `FLUSHALL`. Before, when a command freed everything
-itself, they waited 14 to 50 ms for a large value, and 190 for five million keys.
+The allocator has to do something with all of that as well. It joins the free blocks and
+gives them back to the system, partly in the shard's own thread, and partly in a thread
+of its own that holds a lock which the shard needs. If that is very much at once, the
+shard waits for it. So a shard that has come down by 32 MB within a short time asks for
+it after each further 4 MB, and another thread does it (ADR-0006). With 500 MB in one
+shard (Linux), other clients now wait 3 ms at most, while it is freed and afterwards, as
+long as the machine has a core to spare. They waited up to 58 ms when each command freed
+everything itself, and 190 for five million keys.
 
 Redis has a thread of its own for this. It uses it for `UNLINK`, `FLUSHALL` and
 `FLUSHDB`, and for everything else only with the `lazyfree-lazy-*` settings. Here each

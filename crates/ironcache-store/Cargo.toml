@@ -51,13 +51,14 @@ foldhash = { workspace = true }
 ironcache-dashtable = { workspace = true }
 
 # jemalloc mallctl introspection for the PROCESS-GLOBAL used_memory figure
-# (ADR-0006/0034: epoch + stats.allocated/stats.resident). The `stats` API is SAFE (no
-# unsafe needed, so this crate keeps `#![forbid(unsafe_code)]`). Gated to the
+# (ADR-0006/0034: epoch + stats.allocated/stats.resident), and to ask for free memory to be
+# given back (src/give_back.rs). Gated to the
 # targets where jemalloc is the global allocator (every target except MSVC, which
 # falls back to the system allocator per the binary's `#[global_allocator]` cfg);
 # on MSVC the process_*_bytes readers return 0 (no jemalloc to query).
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemalloc-ctl = { workspace = true }
+tikv-jemalloc-sys = { workspace = true }
 
 # The accounting smoke test installs jemalloc as ITS OWN `#[global_allocator]` (the
 # library and the workspace test harness do not set one), so the process-global

@@ -191,8 +191,9 @@ Load-bearing fields per section:
   `maxmemory_policy`, `mem_fragmentation_ratio` (RSS/used), `mem_allocator`.
   `maxmemory` limits `used_memory`, which is what the process has allocated. The RSS
   is larger: with 64 MB in use we have seen 68 to 95 MB. A save needs more on top.
-  After a `FLUSHALL`, or when something very large was deleted, it falls bit by bit: the
-  shards free it between their commands ([KEYSPACE.md](design/KEYSPACE.md)).
+  After a `FLUSHALL`, or when something very large was deleted, both fall bit by bit: the
+  shards free it between their commands ([KEYSPACE.md](design/KEYSPACE.md)). When less
+  than 32 MB become free in a shard, the RSS follows some seconds later.
 - `# Persistence`: `loading:0` (always 0: nobody gets an answer before all data is
   loaded, whoever connects has to wait for that), `rdb_changes_since_last_save`,
   `rdb_bgsave_in_progress` (`1` while any save runs), `rdb_last_save_time`, `aof_enabled:0`

@@ -1104,9 +1104,11 @@ fn what_is_lent_and_what_waits_to_be_freed_are_told_together() {
     let is_held = bench.told.held.get();
     assert!(is_held > 0);
     let own = bench.store.used_memory();
+    assert_eq!(bench.store.bytes_in_use() as u64, is_held + own);
     bench.store.flush_all();
     (0..DATABASES).for_each(|db| bench.make_tables(db));
     assert_eq!(bench.told.held.get(), is_held + own);
+    assert_eq!(bench.store.bytes_in_use() as u64, is_held + own);
     bench.free_all();
     // Only what the save has is left: all that was there when it began.
     assert_eq!(bench.told.held.get(), used);

@@ -225,6 +225,7 @@ pub(crate) fn spawn_expire_task(
         let mut wait = EXPIRE_CYCLE_INTERVAL;
         let mut waited = Duration::ZERO;
         let mut slots_lost = SlotsLost::default();
+        let mut shrinking = Shrinking::default();
         loop {
             // Await the cycle interval through the Runtime timer seam (NOT tokio::time
             // directly). No RefCell borrow is held across this await.
@@ -235,6 +236,7 @@ pub(crate) fn spawn_expire_task(
                 housekeeping_tick(&store_rc);
                 tracking_tick(&ctx);
                 slots_tick(&ctx, &inbox, shard, &mut slots_lost);
+                shrinking.another_cycle(store_rc.borrow().bytes_in_use());
             }
             let looks_again = look_at_memory(&ctx, &env, shard);
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
@@ -248,7 +250,11 @@ pub(crate) fn spawn_expire_task(
                 waited += SHORT_PAUSE;
             }
             let more_to_free = free_tick(&env, &store_rc);
-            let next = if more_to_remove || more_to_free {
+            let there_is_more = more_to_remove || more_to_free;
+            if shrinking.is_time_to_give_back(store_rc.borrow().bytes_in_use(), there_is_more) {
+                ironcache_store::give_back();
+            }
+            let next = if there_is_more {
                 SHORT_PAUSE
             } else if looks_again {
                 LOOK_AGAIN
@@ -367,6 +373,54 @@ pub(crate) fn free_for_a_turn(store: &mut ShardStoreImpl, clock: impl Fn() -> Mo
         }
     }
     false
+}
+
+/// Notices when a shard needs much less memory than a moment ago: after something very large was deleted, or very many keys
+/// have expired.
+///
+/// The allocator gives back what is free, but when that is very much at once, the shard has to wait for it. So it asks for
+/// that itself ([`ironcache_store::give_back`]), each time that it has removed another [`PORTION`], and at the end. It only
+/// begins with that when it has come down by [`MUCH`]. Less than that does not take long, and may soon be needed again.
+///
+/// The end matters most. The allocator has the values in blocks with room for many of them, and the values go in any order.
+/// So most of the blocks are not free before nearly all values are gone.
+#[derive(Debug, Default)]
+pub(crate) struct Shrinking {
+    /// The most that it had since it began to shrink.
+    most: usize,
+    /// The most that it had since it last asked.
+    last: usize,
+    /// The most that it had in this cycle.
+    in_cycle: usize,
+}
+
+/// See [`Shrinking`].
+pub(crate) const MUCH: usize = 32 << 20;
+pub(crate) const PORTION: usize = 4 << 20;
+
+impl Shrinking {
+    /// Another [`EXPIRE_CYCLE_INTERVAL`] is over, and the shard has so many bytes.
+    pub(crate) fn another_cycle(&mut self, bytes: usize) {
+        if bytes + PORTION > self.in_cycle {
+            // It does not shrink any more, or so slowly that the allocator keeps up with it.
+            (self.most, self.last) = (bytes, bytes);
+        }
+        self.in_cycle = bytes;
+    }
+
+    /// Now it has so many bytes, and is about to remove more, or has nothing more to remove. Returns whether what is free
+    /// should go back to the system.
+    pub(crate) fn is_time_to_give_back(&mut self, bytes: usize, there_is_more: bool) -> bool {
+        for most in [&mut self.most, &mut self.last, &mut self.in_cycle] {
+            *most = bytes.max(*most);
+        }
+        let least = if there_is_more { PORTION } else { 1 };
+        let is_time = bytes + MUCH <= self.most && bytes + least <= self.last;
+        if is_time {
+            self.last = bytes;
+        }
+        is_time
+    }
 }
 
 /// Evict this shard's part when the node is over `maxmemory`. The write gate does the same before

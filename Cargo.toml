@@ -102,6 +102,9 @@ anyhow = "1.0"
 # server asks for them itself where they exist (`malloc_conf` in crates/ironcache/src/main.rs).
 tikv-jemallocator = { version = "0.6", features = ["stats", "profiling"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+# What the two above are made of. It is named here for the one function that they do not pass on
+# (crates/ironcache-store/src/give_back.rs).
+tikv-jemalloc-sys = "0.6"
 # Options of sockets that the standard library does not have, like keepalive and the length of the queue.
 socket2 = { version = "0.6", features = ["all"] }
 # Embedded transport TLS (#105, docs/design/TLS.md). PURE-RUST: tokio-rustls drives the
