@@ -1191,7 +1191,7 @@ fn dump_restore_interop(iron: &mut Client, rds: &mut Client, div: &mut Vec<Diver
     // ---- HyperLogLog (#242 part 2): a HLL is a string type, so DUMP/RESTORE moves its bytes; the
     // restored HLL must PFCOUNT identically to the source's. Both servers use the same MurmurHash64A
     // + estimator, so for a fixed element set the counts are exactly equal. We cover BOTH internal
-    // encodings: a SPARSE HLL (7 elements, well under the ~3000-byte sparse cap) and a DENSE HLL (a
+    // encodings: a SPARSE HLL (5 elements, well under the ~3000-byte sparse cap) and a DENSE HLL (a
     // large element set that forces promotion), because the dense 6-bit-packed register layout is a
     // different code path than sparse and must ALSO be byte-compatible with redis. ----
     // The dense element set (one PFADD, many distinct elements) exceeds hll-sparse-max-bytes so both
@@ -1200,16 +1200,7 @@ fn dump_restore_interop(iron: &mut Client, rds: &mut Client, div: &mut Vec<Diver
         .map(|i| format!("elem-{i}").into_bytes())
         .collect();
     for (enc, elems) in [
-        (
-            "sparse",
-            vec![
-                b"a".to_vec(),
-                b"b".to_vec(),
-                b"c".to_vec(),
-                b"d".to_vec(),
-                b"e".to_vec(),
-            ],
-        ),
+        ("sparse", (b'a'..=b'e').map(|byte| vec![byte]).collect()),
         ("dense", dense_elems),
     ] {
         for dir in ["r2i", "i2r"] {
@@ -1254,6 +1245,7 @@ fn dump_restore_interop(iron: &mut Client, rds: &mut Client, div: &mut Vec<Diver
     compared += set_dump_restore_interop(iron, rds, div);
     compared += hash_dump_restore_interop(iron, rds, div);
     compared += hash_field_ttl_dump_restore_interop(iron, rds, div);
+    compared += our_field_ttls_in_redis(iron, rds, div);
     compared += zset_dump_restore_interop(iron, rds, div);
     compared += list_dump_restore_interop(iron, rds, div);
 
@@ -1484,9 +1476,8 @@ fn hash_dump_restore_interop(
 }
 
 /// Does the connected redis support hash-field TTLs (`HEXPIRE`, Redis >= 7.4)? Probe once so the
-/// field-TTL DUMP/RESTORE section runs ONLY against an oracle new enough to produce the `listpack_ex` /
-/// `metadata` encodings. On an older redis (e.g. the pinned 7.2 CI oracle, which lacks `HEXPIRE`) the
-/// section is a NO-OP, so the gate stays green there while a 7.4+ oracle exercises the field-TTL wire.
+/// field-TTL DUMP/RESTORE sections run ONLY against an oracle new enough for the `listpack_ex` /
+/// `metadata` encodings, like the one in CI. With an older redis they are a NO-OP.
 fn redis_supports_field_ttl(rds: &mut Client) -> bool {
     rds.cmd(&[b"DEL", b"dr:hx:probe"]);
     rds.cmd(&[b"HSET", b"dr:hx:probe", b"f", b"v"]);
@@ -1503,10 +1494,9 @@ fn redis_supports_field_ttl(rds: &mut Client) -> bool {
 /// The HASH FIELD-TTL half of the DUMP/RESTORE parity check (#612 final): a hash carrying per-field
 /// TTLs, which Redis 7.4+ DUMPs as `RDB_TYPE_HASH_LISTPACK_EX` (25, the compact default) or
 /// `RDB_TYPE_HASH_METADATA` (24, the hashtable form, forced by dropping `hash-max-listpack-entries` to
-/// 0). r2i ONLY (real-Redis DUMP -> IronCache RESTORE): IronCache's own DUMP emits the plain
-/// `RDB_TYPE_HASH` with no field TTLs, so an i2r direction would not exercise the field-TTL wire form.
-/// For each encoding we `HSET` six fields, `HEXPIRE` a SUBSET with a far-future TTL (leaving the rest
-/// with none), DUMP on redis, RESTORE on IronCache, and assert: (a) the leading DUMP type byte IS the
+/// 0). This is the direction r2i (real-Redis DUMP -> IronCache RESTORE); [`our_field_ttls_in_redis`] is
+/// the other one. For each encoding we `HSET` six fields, `HEXPIRE` a SUBSET with a far-future TTL (leaving
+/// the rest with none), DUMP on redis, RESTORE on IronCache, and assert: (a) the leading DUMP type byte IS the
 /// expected encoding (proving both branches run), (b) `HGETALL` + `HLEN` match, and (c) `HPEXPIRETIME`
 /// matches for EVERY field -- the ABSOLUTE ms deadline for the TTL'd fields and the -1 "no expiry"
 /// sentinel for the rest. `HTTL` is deliberately NOT asserted: it is remaining-seconds and racy across
@@ -1608,7 +1598,63 @@ fn hash_field_ttl_dump_restore_interop(
         }
     }
     // Restore the redis default so this section's config change does not leak into later steps.
-    rds.cmd(&[b"CONFIG", b"SET", b"hash-max-listpack-entries", b"128"]);
+    rds.cmd(&[b"CONFIG", b"SET", b"hash-max-listpack-entries", b"512"]);
+    compared
+}
+
+/// The other direction, i2r: some fields of a hash get deadlines here, and Redis reads them from our DUMP. With short values
+/// it keeps such a hash as a `listpackex`, and with long ones as a `hashtable`. It has to have the same fields, values and
+/// deadlines each time. Returns the number of comparisons.
+fn our_field_ttls_in_redis(
+    iron: &mut Client,
+    rds: &mut Client,
+    div: &mut Vec<Divergence>,
+) -> usize {
+    if !redis_supports_field_ttl(rds) {
+        return 0;
+    }
+    let mut compared = 0;
+    let fields: [&[u8]; 4] = [b"none", b"soon", b"none either", b"later"];
+    for (length, encoding) in [(5, "listpackex"), (100, "hashtable")] {
+        let (here, there) = (b"dr:hx:here".as_slice(), b"dr:hx:there".as_slice());
+        iron.cmd(&[b"DEL", here]);
+        for field in fields {
+            iron.cmd(&[b"HSET", here, field, &vec![b'x'; length]]);
+        }
+        iron.cmd(&[b"HEXPIRE", here, b"100000", b"FIELDS", b"1", b"soon"]);
+        iron.cmd(&[b"HEXPIRE", here, b"200000", b"FIELDS", b"1", b"later"]);
+
+        let payload = bulk_bytes(&iron.cmd(&[b"DUMP", here])).unwrap_or_default();
+        let restored = rds.cmd(&[b"RESTORE", there, b"0", &payload, b"REPLACE"]);
+        let mut same = |what: &str, iron: Resp, redis: Resp, is_same: bool| {
+            compared += 1;
+            if !is_same {
+                div.push(Divergence {
+                    cmd: format!("{what} of a hash with field TTLs, {encoding}"),
+                    iron,
+                    redis,
+                    note: format!("DUMP(iron)->RESTORE(redis); RESTORE said {restored:?}"),
+                });
+            }
+        };
+        let (ours, theirs) = (iron.cmd(&[b"HGETALL", here]), rds.cmd(&[b"HGETALL", there]));
+        let pairs = sorted_pairs(&ours);
+        let is_same = pairs.is_some() && pairs == sorted_pairs(&theirs);
+        same("HGETALL", ours, theirs, is_same);
+
+        let ends = |key: &'static [u8]| {
+            let question: [&[u8]; 4] = [b"HPEXPIRETIME", key, b"FIELDS", b"4"];
+            [question, fields].concat()
+        };
+        let (ours, theirs) = (iron.cmd(&ends(here)), rds.cmd(&ends(there)));
+        let is_same = ours == theirs;
+        same("HPEXPIRETIME", ours, theirs, is_same);
+
+        let expected = Resp::Bulk(Some(encoding.into()));
+        let kept_as = rds.cmd(&[b"OBJECT", b"ENCODING", there]);
+        let is_same = expected == kept_as;
+        same("OBJECT ENCODING", expected, kept_as, is_same);
+    }
     compared
 }
 
