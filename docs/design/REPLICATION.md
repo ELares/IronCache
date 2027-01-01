@@ -87,10 +87,9 @@ is at a key is looked up when it is sent.
   again cannot name the keys that it has left out when it loaded its data. So with every unit it
   also says up to which deadline it has no key any more, and the replica removes those that it
   still has. The clock of the replica does not matter for that.
+- That also goes for the fields of hashes, and for these the primary says nothing else. The
+  replica has their deadlines, and leaves out what is over until then.
 - Only the primary evicts keys, so a replica needs as much memory as its primary.
-- The primary does not say so for every field of a small hash whose time is up, because the
-  replica would get the whole hash each time. It gets that when the number of fields falls below
-  a power of two. Until then it leaves out what is over, which is at most half of its fields.
 
 A key is sent in the format that it has in a snapshot, with its encoding and its deadline.
 

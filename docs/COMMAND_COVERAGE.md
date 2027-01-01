@@ -119,8 +119,7 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   accepted and shown, but have no effect.
 - **Client-side caching** (`CLIENT TRACKING`) has all modes and options of Redis 7.4, wherever the
   client and the keys are. Clients also hear of `SWAPDB`, and those with `NOLOOP` of keys that have
-  expired, which Redis does not tell. A `FLUSHALL` can be told more than once. Fields of a hash whose
-  time is up are told when the hash is written to the next time
+  expired, which Redis does not tell. A `FLUSHALL` can be told more than once
   ([CLIENT_TRACKING.md](design/CLIENT_TRACKING.md)).
 - **Cluster routing.** In cluster mode, keyed commands hash to one of 16384 CRC16 slots and route
   with `-MOVED` like Redis Cluster; a multi-key command that spans slots is
@@ -161,9 +160,9 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
   type it looks at is a hit. Here it does not count, because nobody has asked for these keys.
 - **Hash fields with a TTL.** A field whose time is up is gone for every command from that moment on.
   (Redis 7.4 still counts it in `HLEN`, `HDEL` and `HSET` until its background task has removed it.) A
-  replica hides it until the primary has removed it. There is no background task for fields here yet: the
-  field is removed when the hash is used the next time, and until then it takes up memory, and a hash with
-  nothing but such fields still shows up in `EXISTS`, `DBSIZE` and `SCAN`.
+  replica hides it until the primary has removed it. As with keys, that is about a tenth of a second later,
+  also if nobody uses the hash. The hash goes with its last field. Until then it still shows up in `EXISTS`,
+  `DBSIZE` and `SCAN`, as in Redis.
 - **DUMP emits STRING + SET + HASH + ZSET + LIST; RESTORE accepts all of them.** `DUMP` (encode) emits
   the **STRING type** (a HyperLogLog counts, since an HLL is stored as a string) and the **SET, HASH,
   ZSET, and LIST types in their plain RDB forms** (`RDB_TYPE_SET`, `RDB_TYPE_HASH`, `RDB_TYPE_ZSET_2`

@@ -249,9 +249,9 @@ impl HashValue for Observed<'_, HashVal> {
         had_one
     }
 
-    fn reap_expired_fields(&mut self, now: UnixMillis) -> Vec<Vec<u8>> {
-        let expired = self.value.reap_expired_fields(now);
-        self.touch_all(expired, |field| field)
+    fn reap_expired_fields(&mut self, now: UnixMillis) -> usize {
+        // That is no news for anybody ([`ironcache_storage::RmwAction::Tidied`]).
+        self.value.reap_expired_fields(now)
     }
 
     passes_on! {

@@ -127,6 +127,33 @@ impl HashVal {
         deadlines.map_or(0, |deadlines| deadlines.of.len())
     }
 
+    /// The first of these deadlines.
+    #[inline]
+    pub(crate) fn first_deadline(&self) -> Option<UnixMillis> {
+        self.deadlines.as_ref().map(|deadlines| deadlines.first)
+    }
+
+    /// Take out fields with a deadline before this `end`, at most so many, and those with the first
+    /// deadlines first. Returns how many that were.
+    pub(crate) fn remove_due(&mut self, end: UnixMillis, most: usize) -> usize {
+        let last = end.0.checked_sub(1).map(UnixMillis);
+        let count = last.map_or(0, |last| self.count_expired(last));
+        self.take_out_first(count.min(most))
+    }
+
+    /// Take out so many fields, those with the first deadlines.
+    fn take_out_first(&mut self, count: usize) -> usize {
+        let Some(deadlines) = self.deadlines.as_mut().filter(|_| count > 0) else {
+            return 0;
+        };
+        let first = deadlines.of.pop_min(count);
+        self.note_first();
+        for (field, _) in &first {
+            self.take_out(field);
+        }
+        first.len()
+    }
+
     /// Call `f` with every field that has a deadline, until it fails. The first deadline comes first, and
     /// fields with the same one are in the order of their names.
     pub fn try_each_deadline<E>(
@@ -297,18 +324,8 @@ impl HashValue for HashVal {
         self.deadlines.is_some()
     }
 
-    fn reap_expired_fields(&mut self, now: UnixMillis) -> Vec<Vec<u8>> {
-        let count = self.count_expired(now);
-        let Some(deadlines) = self.deadlines.as_mut().filter(|_| count > 0) else {
-            return Vec::new();
-        };
-        let expired = deadlines.of.pop_min(count).into_iter();
-        let expired: Vec<_> = expired.map(|(field, _)| field).collect();
-        self.note_first();
-        for field in &expired {
-            self.take_out(field);
-        }
-        expired
+    fn reap_expired_fields(&mut self, now: UnixMillis) -> usize {
+        self.take_out_first(self.count_expired(now))
     }
 }
 
@@ -375,14 +392,15 @@ mod tests {
             all
         }
 
-        /// Take out the fields whose deadline is over.
-        fn expire(&mut self, now: UnixMillis) -> Vec<Vec<u8>> {
-            let is_over = |deadline: Option<UnixMillis>| deadline.is_some_and(|d| d <= now);
-            let over = self.fields.iter().filter(|field| is_over(field.2));
-            let mut over: Vec<_> = over.map(|(field, ..)| field.clone()).collect();
+        /// Take out the fields whose deadline is over, but only so many. Returns how many that were.
+        fn expire(&mut self, now: UnixMillis, most: usize) -> usize {
+            let deadlines = self.deadlines().into_iter();
+            let over = deadlines.take_while(|(deadline, _)| *deadline <= now);
+            let mut over: Vec<_> = over.take(most).map(|(_, field)| field).collect();
             over.sort_unstable();
-            self.fields.retain(|field| !is_over(field.2));
-            over
+            let is_over = |field: &Vec<u8>| over.binary_search(field).is_ok();
+            self.fields.retain(|(field, ..)| !is_over(field));
+            over.len()
         }
     }
 
@@ -444,12 +462,17 @@ mod tests {
         }
         if below(3) == 0 {
             let now = UnixMillis(step as u64);
-            let count = hash.count_expired(now);
-            let mut expired = hash.reap_expired_fields(now);
-            assert_eq!(expired.len(), count);
-            expired.sort_unstable();
-            assert_eq!(expired, simple.expire(now));
-            assert!(!hash.may_have_expired(now) && hash.count_expired(now) == 0);
+            let (count, most) = (hash.count_expired(now), below(3));
+            if most < count {
+                // The first ones of them.
+                assert_eq!(hash.remove_due(UnixMillis(now.0 + 1), most), most);
+                assert_eq!(simple.expire(now, most), most);
+                assert_eq!(hash.count_expired(now), count - most);
+            } else {
+                assert_eq!(hash.reap_expired_fields(now), count);
+                assert_eq!(simple.expire(now, count + 1), count);
+                assert!(!hash.may_have_expired(now) && hash.count_expired(now) == 0);
+            }
         }
     }
 
@@ -635,8 +658,8 @@ mod tests {
         assert_eq!((hash.field_ttl(b"a"), hash.has_field_ttls()), (None, true));
 
         // With its moment it goes, and the last deadline with it.
-        assert!(hash.reap_expired_fields(UnixMillis(49)).is_empty());
-        assert_eq!(hash.reap_expired_fields(UnixMillis(50)), [b"b"]);
+        assert_eq!(hash.reap_expired_fields(UnixMillis(49)), 0);
+        assert_eq!(hash.reap_expired_fields(UnixMillis(50)), 1);
         assert_eq!(
             (shown(&hash), hash.has_field_ttls()),
             ("a=1 c=3".to_owned(), false)
@@ -660,6 +683,29 @@ mod tests {
         assert_eq!(hash.field_ttl(b"c"), Some(LATEST_FIELD_DEADLINE));
     }
 
+    #[test]
+    fn the_fields_with_the_first_deadlines_go_first() {
+        let mut hash = hash_of(&[("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", "5")]);
+        for (field, deadline) in [("a", 30), ("b", 10), ("c", 20), ("d", 20)] {
+            hash.set_field_ttl(field.as_bytes(), UnixMillis(deadline));
+        }
+        let steps = [
+            (0, 9, 0, "a=1 b=2 c=3 d=4 e=5", Some(10)),
+            // That is not before its deadline.
+            (10, 9, 0, "a=1 b=2 c=3 d=4 e=5", Some(10)),
+            (11, 9, 1, "a=1 c=3 d=4 e=5", Some(20)),
+            (40, 0, 0, "a=1 c=3 d=4 e=5", Some(20)),
+            (40, 1, 1, "a=1 d=4 e=5", Some(20)),
+            (40, 2, 2, "e=5", None),
+            (u64::MAX, 9, 0, "e=5", None),
+        ];
+        for (end, most, count, left, first) in steps {
+            assert_eq!(hash.remove_due(UnixMillis(end), most), count, "{end}");
+            let is = (shown(&hash), hash.first_deadline());
+            assert_eq!(is, (left.to_owned(), first.map(UnixMillis)), "{end}");
+        }
+    }
+
     /// If each deadline that is over meant a look at all others, this would take many minutes.
     #[test]
     fn a_field_whose_time_is_up_is_found_without_a_look_at_the_others() {
@@ -672,7 +718,7 @@ mod tests {
             hash.set_field_ttl(field.as_bytes(), UnixMillis(number * 7_919 % FIELDS));
         }
         for now in 0..FIELDS / 5 {
-            assert_eq!(hash.reap_expired_fields(UnixMillis(now)).len(), 1);
+            assert_eq!(hash.reap_expired_fields(UnixMillis(now)), 1);
         }
         assert_eq!(hash.len() as u64, FIELDS / 5 * 4);
         // The memory for them goes, too.

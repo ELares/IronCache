@@ -111,7 +111,7 @@ fn alive(mut object: KvObj, now: UnixMillis) -> Option<KvObj> {
     let ValueRepr::Hash(hash) = &mut object.value else {
         return Some(object);
     };
-    if hash.reap_expired_fields(now).is_empty() {
+    if hash.reap_expired_fields(now) == 0 {
         return Some(object);
     }
     // Without them, it may have another form.

@@ -7,10 +7,10 @@ Related: #34 (storage hooks), #111 (TTL bits), #48 (volatile-* eviction), #60
 
 ## Goal and scope
 
-The TTL subsystem must bound the memory held by expired-but-not-reclaimed keys,
-expire deterministically (so a seeded replay and a replica agree), and never hold
-up commands for long, however many keys expire at once. This specifies a per-shard
-hierarchical timing wheel with a lazy-on-access backstop.
+The TTL subsystem must bound the memory held by expired-but-not-reclaimed keys and
+fields of hashes, expire deterministically (so a seeded replay and a replica agree),
+and never hold up commands for long, however many of them expire at once. This
+specifies a per-shard hierarchical timing wheel with a lazy-on-access backstop.
 
 ## Why not Redis's model
 
@@ -53,6 +53,22 @@ expiries exactly per shard instead.
 - The wheel is shard-local (no cross-core sharing, ADR-0005); there is no global
   expiry structure and no lock.
 
+### Fields of a hash
+
+- A field of a hash can have a deadline, too (`HEXPIRE`; the same idea as `EXPIREMEMBER`
+  in KeyDB [keydb-subkey-expire]). The hash has these in order (COLLECTIONS.md), so it
+  only needs one timer, for whatever is over first: the key, or one of its fields.
+- When the timer comes out, the store removes the fields whose time is up, and starts
+  the timer again for the next one. With its last field, the hash goes, too.
+- After every edit of a hash where it is, the store looks at its first deadline. If that
+  comes earlier than before, the hash gets another timer. So no command has to think of
+  this either.
+- One step may remove as many fields as keys. If that is not enough for a hash, it waits in
+  a queue until the others had their turn. So a hash with a million such fields goes in
+  ten thousand steps, and keys do not wait for it. And if there are many hashes with a few
+  fields each, they go one after the other, and not a field of each at a time: that is
+  less work, and makes fewer events.
+
 ### Old timers
 
 - The object does not know where in the wheel its timer is, so a timer stays when its
@@ -65,9 +81,9 @@ expiries exactly per shard instead.
   about a fifth less processor time than with a new timer each time.
 - Only an earlier deadline needs another timer, and then the old one takes memory for
   nothing, as do those of deleted keys. When there are more than one and a half times
-  as many timers as keys with a deadline, and 64 more, the shard goes through the wheel
-  and drops the old ones: four looks for each timer that it starts, and up to 2,000
-  every 100 ms.
+  as many timers as there are keys with a deadline and hashes that have a field with one,
+  and 64 more, the shard goes through the wheel and drops the old ones: four looks for
+  each timer that it starts, and up to 2,000 every 100 ms.
 - Every timer has a number, one byte, and the object keeps the number of its own
   (OBJECT_LAYOUT #111). So the shard can tell which timer is the current one also when
   a key is written again all day and always ends at midnight.
@@ -88,7 +104,9 @@ expiries exactly per shard instead.
 ### Who removes keys, and who does not
 
 - With `notify-keyspace-events`, each removal makes an `expired` event, whether a
-  command found the key or nobody asked for it.
+  command found the key or nobody asked for it. For the fields of a hash that go in one
+  step there is one `hexpired`, and a `del` if the hash goes with them. As in Redis, such
+  a hash does not count in `expired_keys`.
 - On a replica, expiry follows the propagated effect rather than firing independently
   (the master is authoritative for the expiry `DEL`, #60), so a replica never
   removes a key the master still holds, avoiding the master/replica logical-memory
@@ -100,6 +118,9 @@ expiries exactly per shard instead.
   still here. This is not counted in `expired_keys`, and makes no event. After the clock
   of the master was set back, a key can get a deadline that the wheel has passed
   already. Until such keys are gone, the master says nothing.
+- The same goes for the fields of hashes, and for these the master says nothing else. So
+  it costs a replica nothing when one field goes after the other. Clients of the replica
+  do not see a field any more whose time is up.
 - A shard that is being handed over to a new process removes nothing either: its data
   must not change any more.
 - After `DEBUG SET-ACTIVE-EXPIRE 0`, for tests, only the lazy backstop works.
@@ -110,9 +131,9 @@ expiries exactly per shard instead.
   `lazyfree-lazy-expire`, and other commands wait for that. The idea is a bounded queue
   for each shard that the owning core works off between commands, never `fork()`
   (invariant 4, ADR-0014).
-- The wheel has no timers for the fields of a hash (`HEXPIRE`; the same idea as
-  `EXPIREMEMBER` in KeyDB [keydb-subkey-expire]). A field that has expired is removed
-  when the hash is used the next time.
+- A command removes all fields of its hash whose time is up before it does anything else.
+  If there are very many and the shard has not come to them yet, other commands wait for
+  that.
 
 ## Open questions
 
@@ -126,9 +147,9 @@ expiries exactly per shard instead.
 - An expired key is never observed by a client (lazy backstop), and resident
   memory for expired keys stays bounded under a heavy-expiry workload (a memory
   test), unlike Redis's sampled cycle [redis-active-expire-slow-cpu].
-- After any sequence of commands, each key with a deadline has a timer, and all of
-  them go when nobody asks for them (a random test on the store and one on the
-  commands).
+- After any sequence of commands, each key with a deadline has a timer, and so has each
+  hash with such fields. All of them go when nobody asks for them (random tests on the
+  store and on the commands).
 - A seeded replay fires identical expiries (DST #160); a replica never expires a
   key the master still holds (#60).
 

@@ -92,8 +92,8 @@ are the three types. `rows.rs` is a list or a table of members, for sets and has
   score. A hash without deadlines has no such set. A name of up to 22 bytes with its
   deadline takes 32 bytes in there, and about 56 if there are very many.
 - So the hash always knows its first deadline, and until then no command has to look at
-  any of them. After it, the next command removes the fields whose time is up. It finds
-  them without a look at the others.
+  any of them. After it, the shard removes the fields whose time is up (EXPIRATION.md),
+  or a command that comes first. They find them without a look at the others.
 - On a replica they stay until the primary has removed them. A command there leaves them
   out, and knows how many they are without counting them.
 - A field has no deadline after the year 10889, as in Redis, so a score has each of them

@@ -15,8 +15,8 @@ use std::cell::Cell;
 pub enum Changed<'a> {
     /// This key, in some database, because of a command.
     Key(&'a [u8]),
-    /// This key, in some database. The store has removed it of its own accord: its time was up, or its
-    /// memory was needed.
+    /// This key, in some database. The store has removed it of its own accord, or something of it: its time
+    /// was up, or its memory was needed.
     Dropped(&'a [u8]),
     /// Every key.
     Everything,

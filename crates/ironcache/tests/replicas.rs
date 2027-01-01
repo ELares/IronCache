@@ -833,7 +833,8 @@ fn nobody_takes_a_part_of_the_keys_for_all_of_them() {
 }
 
 /// Clients only read a hash, and its fields go one after the other. A replica always says the same as its primary, although
-/// that one does not send the hash each time. And it goes on with it when it has the place of the primary.
+/// that one does not send anything because of that. Both remove the fields, and it goes on with the hash when it has the place
+/// of the primary.
 #[test]
 fn the_fields_of_a_hash_go_at_a_replica_as_well() {
     run(async {
@@ -856,6 +857,10 @@ fn the_fields_of_a_hash_go_at_a_replica_as_well() {
                 .await;
             assert_eq!(expires, "[:1]");
         }
+        // Nobody asks for this one.
+        assert_eq!(primary.ask("HSET other a 1 b 2").await, ":2");
+        let expires = primary.ask("HPEXPIRE other 1500 FIELDS 2 a b").await;
+        assert_eq!(expires, "[:1 :1]");
         assert_eq!(primary.ask("WAIT 1 15000").await, ":1");
         let changes = primary.figure("replication", "master_repl_offset").await;
         let number = |reply: String| reply[1..].parse::<usize>().unwrap();
@@ -871,12 +876,14 @@ fn the_fields_of_a_hash_go_at_a_replica_as_well() {
                 break;
             }
         }
-        // It got the hash when it had 255 fields, 127, and so on.
-        let changes = primary.figure("replication", "master_repl_offset").await - changes;
-        assert!((1..=8).contains(&changes), "{changes}");
+        let changes_then = primary.figure("replication", "master_repl_offset").await;
+        assert_eq!(changes_then, changes);
         for node in [&mut *primary, &mut *replica] {
+            until(node, "DBSIZE", ":1").await;
             assert_eq!(node.ask("HGETALL h").await, "[$stays $1]");
         }
+        // It does not only hide them: not a single field with a deadline is left.
+        until(replica, "OBJECT ENCODING h", "$listpack").await;
         take_over(replica).await;
         assert_eq!(replica.ask("HINCRBY h f1 1").await, ":1");
         assert_eq!(replica.ask("HLEN h").await, ":2");

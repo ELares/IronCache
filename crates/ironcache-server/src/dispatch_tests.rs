@@ -7,9 +7,11 @@ use bytes::Bytes;
 use ironcache_env::{Clock, Monotonic, TestEnv};
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_protocol::{ErrorCode, encode_to_vec};
-use ironcache_storage::{CountingAccounting, Lookups};
+use ironcache_storage::{CountingAccounting, HashValue, Lookups};
 use ironcache_store::ShardStore;
+use ironcache_store::kvobj::CollVal;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -2849,6 +2851,114 @@ fn a_key_expires_whatever_has_happened_to_it() {
         expired += waiting;
     }
     assert!(expired > 300, "{expired}");
+}
+
+/// The keys of all databases, and the fields of those that are hashes.
+type KeysAndFields = BTreeMap<(u32, Vec<u8>), Vec<Vec<u8>>>;
+
+/// What will still be there when all deadlines are over, and how many fields have a deadline.
+fn what_stays(store: &TestStore) -> (KeysAndFields, usize) {
+    let (mut stays, mut with_deadline) = (BTreeMap::new(), 0);
+    for (db, entry) in store.entries() {
+        let mut fields = Vec::new();
+        if let Some(CollVal::Hash(hash)) = entry.as_coll_val() {
+            fields = hash.fields();
+            fields.retain(|field| hash.field_ttl(field).is_none());
+            with_deadline += hash.len() - fields.len();
+            if fields.is_empty() {
+                continue;
+            }
+        }
+        if entry.expire_at().is_none() {
+            stays.insert((db, entry.key().to_vec()), fields);
+        }
+    }
+    (stays, with_deadline)
+}
+
+#[test]
+fn a_field_goes_whatever_has_happened_to_its_hash() {
+    let mut rng = TestEnv::new(10);
+    let mut below = |n: u64| (rng.rng().next_u64() >> 16) % n;
+    let mut shard = TtlShard::new();
+    let (mut db, mut expired) = (0, 0);
+    for round in 0..40 {
+        // As above, but most of these are about a field.
+        let start = shard.now;
+        for _ in 0..500 {
+            shard.now += below(20);
+            let key = format!("k{}", below(6)).into_bytes();
+            let other = format!("k{}", below(6)).into_bytes();
+            let [one, two] = [(); 2].map(|()| format!("f{}", below(8)).into_bytes());
+            let number = below(50).to_string().into_bytes();
+            let at = (start + 20_000 + 7_000 * below(4)).to_string().into_bytes();
+            let (key, other, one, two): (&[u8], &[u8], &[u8], &[u8]) = (&key, &other, &one, &two);
+            let _ = match below(30) {
+                0..=3 => shard.run(&[b"HSET", key, one, &number, two, &number]),
+                4..=9 => shard.run(&[b"HPEXPIREAT", key, &at, b"FIELDS", b"2", one, two]),
+                10 => shard.run(&[b"HPEXPIRE", key, b"900", b"LT", b"FIELDS", b"1", one]),
+                11 => shard.run(&[b"HPERSIST", key, b"FIELDS", b"1", one]),
+                12 => shard.run(&[b"HGETEX", key, b"PXAT", &at, b"FIELDS", b"1", one]),
+                13 => shard.run(&[b"HGETEX", key, b"PERSIST", b"FIELDS", b"1", one]),
+                14 => shard.run(&[b"HGETDEL", key, b"FIELDS", b"1", one]),
+                15 => shard.run(&[b"HDEL", key, one, two]),
+                16 => shard.run(&[b"HINCRBY", key, one, &number]),
+                17 => shard.run(&[b"HGETALL", key]),
+                18 | 19 => shard.run(&[b"PEXPIREAT", key, &at]),
+                20 => shard.run(&[b"PERSIST", key]),
+                21 => shard.run(&[if below(3) == 0 { b"DEL" } else { b"TTL" }, key]),
+                22 => shard.run(&[b"RENAME", key, other]),
+                23 => shard.run(&[b"COPY", key, other, b"REPLACE"]),
+                24 => shard.run(&[b"MOVE", key, if db == 0 { b"1" } else { b"0" }]),
+                25 => shard.run(&[b"SWAPDB", b"0", if below(2) == 0 { b"1" } else { b"2" }]),
+                26 if below(20) == 0 => shard.run(&[b"FLUSHDB"]),
+                27 => match shard.run(&[b"DUMP", other]) {
+                    Value::BulkString(Some(dump)) => {
+                        shard.run(&[b"RESTORE", key, b"0", &dump, b"REPLACE"])
+                    }
+                    none => none,
+                },
+                _ => {
+                    db = below(3);
+                    shard.run(&[b"SELECT", db.to_string().as_bytes()])
+                }
+            };
+            assert!(shard.st.all_deadlines_have_timers(), "round {round}");
+        }
+        // Now nobody asks for them any more.
+        let (stays, with_deadline) = what_stays(&shard.st);
+        shard.pass(shard.now + 60_000);
+        assert_eq!(what_stays(&shard.st), (stays, 0), "round {round}");
+        assert_eq!((shard.keys_with_deadline(), shard.st.timers()), (0, 0));
+        expired += with_deadline;
+    }
+    assert!(expired > 300, "{expired}");
+}
+
+/// A hash in which there is always a field whose time will be up soon. It has one timer, whatever happens to the others.
+#[test]
+fn a_hash_with_many_deadlines_has_few_timers() {
+    let mut shard = TtlShard::new();
+    for n in 0..1_000_u32 {
+        let field = format!("f{}", n % 100).into_bytes();
+        let life = (1_000 + n % 7 * 500).to_string().into_bytes();
+        shard.run(&[b"HSET", b"h", &field, b"value"]);
+        shard.run(&[b"HPEXPIRE", b"h", &life, b"FIELDS", b"1", &field]);
+        // That is later than the first field in any case.
+        let of_the_key = if n % 2 == 0 { b"100" } else { b"200" };
+        shard.run(&[b"EXPIRE", b"h", of_the_key]);
+        shard.pass(shard.now + 10);
+        assert!(shard.st.timers() <= 3, "{}", shard.st.timers());
+        assert!(shard.st.all_deadlines_have_timers());
+    }
+    shard.pass(shard.now + 10_000);
+    assert_eq!((shard.st.len(), shard.st.timers()), (0, 0));
+    // Without a hash that has any there is nothing to keep.
+    shard.run(&[b"HSET", b"h", b"f", b"value"]);
+    shard.run(&[b"HEXPIRE", b"h", b"100", b"FIELDS", b"1", b"f"]);
+    assert_eq!(shard.st.timers(), 1);
+    shard.run(&[b"FLUSHALL"]);
+    assert_eq!((shard.st.timers(), shard.st.used_memory()), (0, 0));
 }
 
 /// What a session is: a key that ends when nobody has asked for it for a while.

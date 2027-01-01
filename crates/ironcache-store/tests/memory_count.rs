@@ -429,7 +429,9 @@ fn edit(
                         hash.set_field_ttl(&field, later);
                     }
                     7 => drop(hash.persist_field(&field)),
-                    _ => drop(hash.reap_expired_fields(now)),
+                    _ => {
+                        hash.reap_expired_fields(now);
+                    }
                 }
             }
             Some(hash.is_empty())
