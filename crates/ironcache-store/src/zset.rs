@@ -315,6 +315,11 @@ impl ZSetVal {
         }
     }
 
+    /// How many members have a rank from `start` to `stop`.
+    pub(crate) fn count_by_rank(&self, start: i64, stop: i64) -> usize {
+        self.ranks(start, stop, false).len()
+    }
+
     /// The members with these ranks and their scores, in order, or beginning with the last one.
     fn pairs(&self, ranks: Range<usize>, rev: bool) -> Vec<(Vec<u8>, f64)> {
         let copy = |(name, score): (&Name, f64)| (name.to_vec(), score);

@@ -97,7 +97,8 @@ is returned as a whole, whatever `COUNT` and the cursor say, as in Redis.
 
 All large collections of a shard have the same hash function. So the cursor stays the
 right one if another collection takes the place of the first one, as in
-`SUNIONSTORE s s t`. A replica does that with every change of a large collection.
+`SUNIONSTORE s s t`. A replica does that whenever it gets a large collection as a whole
+(REPLICATION.md).
 
 | Bits | |
 |---|---|

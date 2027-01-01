@@ -374,6 +374,10 @@ these three:
   keeps the memory of a value from 7 to 28 MB for some seconds, so that the next one can have it.
 - `RENAME` and `MOVE` take the value along instead of copying it (between two shards it is still
   copied).
+- For every change of one element, a replica got the whole hash, set or sorted set. Now it only gets the
+  elements that have changed, if the collection takes more than 1 KB. For 100 changes per second in a hash
+  with 1,000 fields, that was 5.6 MB per second, and now it is 0.07. A list is still sent as a whole, but
+  only once for everything that happens to it within a short time.
 - The checksum of `DUMP` and `RESTORE` goes eight bytes at a time and no longer bit by bit: for 10 MB
   it took 80 ms, and now takes 6.5. The slot of a key, which every command with a key needs, took
   120 ns for 16 bytes, and now takes 5.

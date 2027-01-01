@@ -11,12 +11,13 @@ use bytes::Bytes;
 use ironcache_config::Config;
 use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
-use ironcache_repl::encode_kvobj;
+use ironcache_repl::{decode_kvobj, encode_kvobj};
 use ironcache_runtime::Shutdown;
 use ironcache_runtime::bootstrap::ShardId;
 use ironcache_runtime::tls::ClientStream;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_storage::{Keyspace as _, UnixMillis};
+use ironcache_storage::{HashValue as _, Keyspace as _, UnixMillis};
+use ironcache_store::kvobj::ValueRepr;
 use ironcache_store::{Entry, KvObj};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -90,24 +91,45 @@ pub(crate) async fn is_writing(key: &'static str) -> locks::Held {
 pub(crate) type Contents = BTreeMap<(u32, Vec<u8>), (Option<UnixMillis>, Vec<u8>)>;
 
 pub(crate) fn contents(store: &ShardStoreImpl) -> Contents {
+    contents_at(store, UnixMillis(0))
+}
+
+/// The same, but without the keys and the fields whose time is up at this moment.
+pub(crate) fn contents_at(store: &ShardStoreImpl, now: UnixMillis) -> Contents {
     let of_entry = |(db, entry): (u32, &Entry)| {
-        let object = entry.to_kvobj();
-        ((db, object.key.to_vec()), item(&object))
+        let object = alive(entry.to_kvobj(), now)?;
+        Some(((db, object.key.to_vec()), item(&object)))
     };
-    store.entries().map(of_entry).collect()
+    store.entries().filter_map(of_entry).collect()
+}
+
+/// What is left of this object at this moment.
+fn alive(mut object: KvObj, now: UnixMillis) -> Option<KvObj> {
+    if object.expire_at.is_some_and(|deadline| deadline < now) {
+        return None;
+    }
+    let ValueRepr::Hash(hash) = &mut object.value else {
+        return Some(object);
+    };
+    if hash.reap_expired_fields(now).is_empty() {
+        return Some(object);
+    }
+    // Without them, it may have another form.
+    let hash = (!hash.is_empty()).then(|| (**hash).clone())?;
+    Some(KvObj::from_hash(&object.key, hash, object.expire_at))
 }
 
 /// What [`Contents`] have for this object.
-pub(crate) fn item(object: &KvObj) -> (Option<UnixMillis>, Vec<u8>) {
+fn item(object: &KvObj) -> (Option<UnixMillis>, Vec<u8>) {
     (object.expire_at, encode_kvobj(object))
 }
 
-/// The keys that are not the same in both. It does not matter whether one that has expired is still there.
+/// The keys that are not the same in both. It does not matter whether one that has expired is still there, or a field.
 pub(crate) fn differences(a: &Contents, b: &Contents) -> BTreeSet<String> {
     let now = UnixMillis(SystemEnv::new().now_unix_millis());
     let get = |contents: &Contents, key: &(u32, Vec<u8>)| {
-        let found = contents.get(key).cloned();
-        found.filter(|(deadline, _)| deadline.is_none_or(|deadline| deadline >= now))
+        let (_, record) = contents.get(key)?;
+        alive(decode_kvobj(record).unwrap(), now).map(|object| item(&object))
     };
     a.keys()
         .chain(b.keys())
@@ -321,7 +343,7 @@ impl Client {
 }
 
 /// What clients do. For each `#` they take one of a few numbers, so it is about the same keys all the time.
-pub(crate) const COMMANDS: [&str; 24] = [
+pub(crate) const COMMANDS: [&str; 38] = [
     "SET string:# #",
     "SET string:# # EX 1000",
     "SET string:# # PX 1",
@@ -344,6 +366,21 @@ pub(crate) const COMMANDS: [&str; 24] = [
     "ZREM zset:# member-#",
     "EXPIRE zset:# 1000",
     "DEL string:# list:# set:# hash:# zset:#",
+    // These collections get so large that only what has changed of them is passed on.
+    "HSET large-hash #-#-of-the-fields some-#-text #-#-of-the-fields some-#-text #-#-of-the-fields some-#-text",
+    "HSET large-hash #-#-of-the-fields some-#-text",
+    "HDEL large-hash #-#-of-the-fields #-#-of-the-fields",
+    "HPEXPIRE large-hash 1#0000 FIELDS 1 #-#-of-the-fields",
+    "HPEXPIRE large-hash 1 FIELDS 1 #-#-of-the-fields",
+    "HPERSIST large-hash FIELDS 1 #-#-of-the-fields",
+    "EXPIRE large-hash 1#00",
+    "COPY large-hash large-hash:# REPLACE",
+    "SADD large-set #-#-of-the-members #-#-of-the-members #-#-of-the-members",
+    "SREM large-set #-#-of-the-members",
+    "SPOP large-set 1",
+    "ZADD large-zset #.# #-#-of-the-members #.5 #-#-of-the-members #.5 #-#-of-the-members",
+    "ZREMRANGEBYSCORE large-zset #.1 #.1",
+    "ZPOPMIN large-zset",
     "FLUSHDB",
     "SWAPDB",
 ];

@@ -10,6 +10,9 @@
 //! A copy does not have to begin from scratch if this shard was a replica of the same node as the other one before
 //! ([`super::history`]).
 //!
+//! Of a large collection, often only a few elements come ([`ironcache_repl::part`]). If it turns out that the others are not
+//! the same here as there, this shard connects again, and asks for all of it.
+//!
 //! What a node has to copy can change at any moment, for example if it is a primary now. So whatever changes the data
 //! of the shard first looks at the slot map. That happens under a lock on the whole shard, which no client gets past.
 
@@ -749,8 +752,9 @@ impl Copying<'_> {
         let shard = &self.stream.shard;
         let (store, now) = (shard.store(), unix_now());
         let (mut began, count) = (self.now(), unit.len() as u64);
+        let mut is_same = true;
         for (i, change) in unit.into_iter().enumerate() {
-            self.apply_one(&mut store.borrow_mut(), change, now);
+            is_same &= self.apply_one(&mut store.borrow_mut(), change, now);
             let is_over = || self.now().saturating_duration_since(began) >= TURN;
             if i % 16 == 15 && is_over() && !self.share.goes_on(0) {
                 self.share.rest().await;
@@ -761,14 +765,25 @@ impl Copying<'_> {
         if let Some(persist) = &shard.persist {
             persist.note_writes(count);
         }
+        if !is_same {
+            // There are rare reasons for that, such as a key that one of the two has left out because its time was up. In a new
+            // session, the other shard sends all of it: its name is noted.
+            if let Some(link) = &self.link {
+                link.is_getting_mixed();
+            }
+            self.stream.session = None;
+            let why = "something here was not the same as there, and this shard gets it again";
+            return Err(io::Error::other(why).into());
+        }
         Ok(())
     }
 
-    fn apply_one(&self, store: &mut ShardStoreImpl, change: Change, now: UnixMillis) {
+    /// `false`: see [`History::apply`].
+    fn apply_one(&self, store: &mut ShardStoreImpl, change: Change, now: UnixMillis) -> bool {
         let (its, is_alone) = (|key: &[u8]| self.has(key), self.is_alone());
         match self.stream.what {
             What::Everything { .. } => {
-                history::with(|history| history.apply(store, change, now, its, is_alone));
+                history::with(|history| history.apply(store, change, now, its, is_alone))
             }
             // Nobody goes on with these later, so there is nothing to note.
             What::Slots { .. } => History::default().apply(store, change, now, its, is_alone),
@@ -835,8 +850,8 @@ impl Copying<'_> {
 #[cfg(test)]
 mod tests {
     use super::super::made_up::{
-        RUN, Source, complete, complete_after, complete_without, emptied, gone, held, ping, put,
-        put_until, session, with_a_primary, write,
+        RUN, Source, complete, complete_after, complete_without, emptied, gone, hash, held, part,
+        ping, put, put_until, session, with_a_primary, write,
     };
     use super::super::{has_loaded, is_current, is_incomplete, may_read};
     use super::*;
@@ -846,7 +861,8 @@ mod tests {
     use ironcache_protocol::ErrorReply;
     use ironcache_raft::NodeId;
     use ironcache_repl::status::{NodeCopy, Point};
-    use ironcache_storage::ActiveExpiry as _;
+    use ironcache_storage::{ActiveExpiry as _, HashValue as _};
+    use ironcache_store::kvobj::CollVal;
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use tokio::task::{JoinHandle, spawn_local};
@@ -1118,6 +1134,67 @@ mod tests {
             let source = primary.accept().await;
             assert_eq!(source.hello.past, Some(past(session.run, 3)));
             assert_eq!(source.hello.session, Some(session));
+        });
+    }
+
+    /// All fields of the hash at `key`.
+    fn fields(shard: &Shard, key: &str) -> Vec<String> {
+        let store = shard.store();
+        let store = store.borrow();
+        let hash = store
+            .peek(0, key.as_bytes())
+            .unwrap()
+            .as_coll_val()
+            .unwrap();
+        let CollVal::Hash(hash) = hash else {
+            panic!("{hash:?}");
+        };
+        let text = |(name, value): (Vec<u8>, Vec<u8>)| {
+            let [name, value] = [name, value].map(|text| String::from_utf8(text).unwrap());
+            format!("{name}={value}")
+        };
+        let mut fields: Vec<String> = hash.pairs().into_iter().map(text).collect();
+        fields.sort_unstable();
+        fields
+    }
+
+    /// One of the two may have left out a key because its time was up, although the other one still has it.
+    #[test]
+    fn a_collection_that_is_not_the_same_comes_again_as_a_whole() {
+        with_a_primary(|shard, primary| async move {
+            let (_stop, _copying) = begin(&shard);
+            let mut source = primary.accept().await;
+            source.welcome(1, 7, false).await;
+            let all = hash("a", &[("f", "1"), ("g", "1"), ("h", "1")]);
+            source.send(&[all, put("b", "1"), complete(5)]).await;
+            source.arrives(5).await;
+            let now = [("f", "2"), ("h", "1")];
+            let changed = part("a", &now, &["f", "g"]);
+            source.send(&[changed, complete(6)]).await;
+            source.arrives(6).await;
+            assert_eq!(fields(&shard, "a"), ["f=2", "h=1"]);
+
+            // Here it lacks a field, and there everything.
+            let now = [("f", "3"), ("h", "1"), ("i", "1")];
+            for (key, at) in [("a", 10), ("c", 20)] {
+                let had = own(&shard).position();
+                let unit = [part(key, &now, &["f"]), put("b", "2"), complete(at)];
+                source.send(&unit).await;
+                source.until_closed().await;
+                assert_eq!(own(&shard).position(), had);
+                assert!(!may_read(&shard.ctx, 15495), "it has a part of the unit");
+                source = primary.accept().await;
+                assert_eq!(source.hello.session, None);
+                assert_eq!(source.hello.past, Some(past(RUN, had)));
+                let names = source.has_had(1, past(RUN, at), session(at)).await;
+                let names = names.unwrap();
+                assert!(names.contains(&format!("0 {key}")), "{names:?}");
+                let unit = [hash(key, &now), put("b", "2"), complete(at)];
+                source.send(&unit).await;
+                source.arrives(at).await;
+                assert_eq!(fields(&shard, key), ["f=3", "h=1", "i=1"]);
+                assert!(may_read(&shard.ctx, 15495));
+            }
         });
     }
 

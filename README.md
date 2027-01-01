@@ -123,7 +123,8 @@ approaches, and adversarially verify every load-bearing claim before trusting it
   Redis Cluster.
 - **Replication**: asynchronous, without a fork. A replica has a copy of everything that
   its primary has. Each shard gets its data straight from the shards of the primary that
-  have it, and after a broken connection only what has changed meanwhile. A replica serves
+  have it, and after a broken connection only what has changed meanwhile. Of a large hash,
+  set or sorted set, it only gets the elements that have changed. A replica serves
   **reads** to clients that have sent `READONLY`, as long as its copy is recent; otherwise
   it sends them to the primary (`-MOVED`).
 - **Automatic failover**: when a primary says nothing any more, a replica with a complete

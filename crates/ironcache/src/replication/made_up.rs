@@ -16,7 +16,7 @@ use ironcache_server::dispatch::ServerContext;
 use ironcache_storage::{
     EncodingThresholds, ExpireWrite, NewValue, NewValueOwned, Store as _, UnixMillis,
 };
-use ironcache_store::{KvObj, ShardStore};
+use ironcache_store::{Entry, KvObj, ShardStore};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -282,14 +282,50 @@ pub(super) fn put(key: &str, value: &str) -> Vec<u8> {
 
 /// This is at a key now, up to this time.
 pub(super) fn put_until(key: &str, value: &str, deadline: Option<UnixMillis>) -> Vec<u8> {
-    let limits = EncodingThresholds::defaults();
     let value = NewValueOwned::Bytes(value.to_owned().into());
+    about(key, value, deadline, |out, entry| wire::put(out, 0, entry))
+}
+
+/// This hash is at a key now.
+pub(super) fn hash(key: &str, fields: &[(&str, &str)]) -> Vec<u8> {
+    about(key, hash_of(fields), None, |out, entry| {
+        wire::put(out, 0, entry)
+    })
+}
+
+/// The same, but for somebody who has all of its fields already, except for the ones with these `names`.
+pub(super) fn part(key: &str, fields: &[(&str, &str)], names: &[&str]) -> Vec<u8> {
+    about(key, hash_of(fields), None, |out, entry| {
+        wire::part(
+            out,
+            0,
+            entry,
+            names.iter().map(|name| name.as_bytes()),
+            Some(UnixMillis(0)),
+        )
+    })
+}
+
+fn hash_of(fields: &[(&str, &str)]) -> NewValueOwned {
+    let fields = fields
+        .iter()
+        .map(|(name, value)| ((*name).into(), (*value).into()));
+    NewValueOwned::hash(fields.collect())
+}
+
+/// What `says` adds when this is at a key.
+fn about(
+    key: &str,
+    value: NewValueOwned,
+    deadline: Option<UnixMillis>,
+    says: impl FnOnce(&mut Vec<u8>, &Entry) -> io::Result<()>,
+) -> Vec<u8> {
+    let limits = EncodingThresholds::defaults();
     let object = KvObj::from_new_owned(key.as_bytes(), value, deadline, &limits);
     let mut store = ShardStore::new(1);
     store.insert_object(0, object);
     let mut out = Vec::new();
-    let entry = store.peek(0, key.as_bytes()).unwrap();
-    wire::put(&mut out, 0, entry).unwrap();
+    says(&mut out, store.peek(0, key.as_bytes()).unwrap()).unwrap();
     out
 }
 

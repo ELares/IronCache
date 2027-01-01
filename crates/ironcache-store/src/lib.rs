@@ -62,14 +62,16 @@ pub mod ready;
 mod rows;
 mod scan;
 mod set;
+mod touched;
 mod zset;
 
 /// A key with its value as it is in a table, and the same on its own ([`ShardStore::insert_object`]).
 pub use kvobj::{Entry, KvObj};
 
-pub use follow::{BeginsWith, ChangedKeys, FollowerId, News, Wanted};
+pub use follow::{BeginsWith, ChangedKey, ChangedKeys, FollowerId, News, Wanted};
 pub use freeze::FrozenSlot;
 pub use hash::seed_hashes;
+pub use key_set::Elements;
 
 use bytes::Bytes;
 use freeze::may_count;
@@ -79,6 +81,7 @@ use hashbrown::hash_map::Entry as WatchMapEntry;
 use ironcache_config::{EventClass, notify};
 use kvobj::{CollVal, StoredString};
 use set::SetVal;
+use touched::{Observed, Touched};
 use zset::ZSetVal;
 
 // THE INDEX BACKEND SEAM (#285). The per-slot INDEX table is the ONLY thing that these
@@ -111,6 +114,7 @@ use ironcache_storage::{
     ValueRef, WatchEntry, ZSetValue, allocated_size,
 };
 use std::hash::BuildHasher;
+use std::mem::take;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -355,6 +359,10 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// Those who keep a copy of this shard somewhere else, and what each of them does not know yet
     /// ([`follow`]).
     followers: Vec<follow::Follower>,
+    /// Whether any of them wants to know which elements of a large collection have changed.
+    elements_are_wanted: bool,
+    /// Those that a command has touched. Between two of them, this is only the room for the next ones.
+    touched: Touched,
     /// The number of changes that the followers were told of, or would have been ([`Self::changes`]).
     changes: Arc<AtomicU64>,
     /// Whether this is the copy of another node's data. Then keys go only when they are gone there, as in Redis.
@@ -457,6 +465,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // Filled in step with `dbs`, on each DB's first write.
             may_expire: vec![Vec::new(); n],
             followers: Vec::new(),
+            elements_are_wanted: false,
+            touched: Touched::default(),
             changes: Arc::default(),
             passive: false,
             gone_there: None,
@@ -1033,7 +1043,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         if new != old {
             self.set_entry_expire(place, key, new);
             // The deadline changes in place, without `put_object`.
-            self.tell_followers(place, key);
+            self.tell_followers_of_deadline(place, key);
         }
     }
 
@@ -1293,9 +1303,15 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
         let thresholds = self.encoding_thresholds;
         let mut old_deadline = None;
         let mut emptied = false;
+        // Whether somebody wants to know which elements of the collection this touches ([`touched`]), and then what kind of
+        // collection it is, and how many elements it has afterwards.
+        let (mut is_observed, mut edited) = (false, None);
         let step = if let Some(at) = live {
             // The handler may be about to edit the value, so this use of the key is counted first.
             self.use_entry(place, at);
+            let mut names = self
+                .elements_are_wanted
+                .then(|| (take(&mut self.touched), follow::most_names(self.used)));
             // If this makes a copy of the table, the entry is at the same place in it.
             let obj = self
                 .slot_table_mut(place.db, place.table)
@@ -1322,31 +1338,38 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             // The repr is matched ONCE (not via sequential `as_*_mut` borrows, which would
             // each take and drop a fresh `&mut` and obscure the dispatch) so each
             // collection type maps to exactly one arm.
-            let mut string;
-            let entry = match obj.as_coll_val_mut() {
-                Some(CollVal::List(l)) => RmwEntry::OccupiedMut(
-                    OccupiedEntryMut::list(encoding, expire_at, l).with_thresholds(thresholds),
-                ),
-                Some(CollVal::Hash(h)) => RmwEntry::OccupiedMut(
-                    OccupiedEntryMut::hash(encoding, expire_at, h).with_thresholds(thresholds),
-                ),
-                Some(CollVal::Set(s)) => RmwEntry::OccupiedMut(
-                    OccupiedEntryMut::set(encoding, expire_at, s).with_thresholds(thresholds),
-                ),
-                Some(CollVal::ZSet(z)) => RmwEntry::OccupiedMut(
-                    OccupiedEntryMut::zset(encoding, expire_at, z).with_thresholds(thresholds),
-                ),
-                // No conversion applies to a string, so no thresholds.
-                None => {
+            //
+            // If somebody wants to know which elements the handler touches, it gets an `Observed` collection.
+            let touched = names.as_mut().and_then(|(names, most)| {
+                let (_, len) = follow::passed_on_in_parts(obj)?;
+                names.begin(len, *most);
+                Some(names)
+            });
+            is_observed = touched.is_some();
+            let (mut string, mut hash, mut set, mut zset);
+            let view = match (obj.as_coll_val_mut(), touched) {
+                (Some(CollVal::List(l)), _) => OccupiedEntryMut::list(encoding, expire_at, l),
+                (Some(CollVal::Hash(h)), None) => OccupiedEntryMut::hash(encoding, expire_at, h),
+                (Some(CollVal::Set(s)), None) => OccupiedEntryMut::set(encoding, expire_at, s),
+                (Some(CollVal::ZSet(z)), None) => OccupiedEntryMut::zset(encoding, expire_at, z),
+                (Some(CollVal::Hash(value)), Some(touched)) => {
+                    hash = Observed { value, touched };
+                    OccupiedEntryMut::hash(encoding, expire_at, &mut hash)
+                }
+                (Some(CollVal::Set(value)), Some(touched)) => {
+                    set = Observed { value, touched };
+                    OccupiedEntryMut::set(encoding, expire_at, &mut set)
+                }
+                (Some(CollVal::ZSet(value)), Some(touched)) => {
+                    zset = Observed { value, touched };
+                    OccupiedEntryMut::zset(encoding, expire_at, &mut zset)
+                }
+                (None, _) => {
                     string = StoredString(&mut *obj);
-                    RmwEntry::OccupiedMut(OccupiedEntryMut::string(
-                        encoding,
-                        expire_at,
-                        &mut string,
-                    ))
+                    OccupiedEntryMut::string(encoding, expire_at, &mut string)
                 }
             };
-            let step = f(entry);
+            let step = f(RmwEntry::OccupiedMut(view.with_thresholds(thresholds)));
             // This does not depend on the action asked for. LPOP, for one, takes the last element
             // out of the list and then says `Delete`, and what is deleted is an empty list.
             let is = obj.accounted_bytes();
@@ -1356,7 +1379,13 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                 "an edit reported as Keep would not reach a replica"
             );
             old_deadline = expire_at;
+            if is_observed {
+                edited = follow::passed_on_in_parts(obj);
+            }
             self.account_change(was, is);
+            if let Some((names, _)) = names {
+                self.touched = names;
+            }
             step
         } else {
             f(RmwEntry::Vacant)
@@ -1402,7 +1431,10 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                             self.set_entry_expire(place, key, new_deadline);
                         }
                         // An edit in place does not come through `put_object`.
-                        if is_new || matches!(action, RmwAction::Mutated) {
+                        let is_news = is_new || matches!(action, RmwAction::Mutated);
+                        if is_observed {
+                            self.tell_followers_of_edit(place, key, edited, is_news);
+                        } else if is_news {
                             self.tell_followers(place, key);
                         }
                     }
@@ -1787,6 +1819,38 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // funnel boundary.
         let entry = Entry::from_kvobj(obj);
         self.put_object(place, &key, entry);
+    }
+
+    /// Do to the collection at `key` what was done to it at another node, of which this is a copy: `change` it, and give it
+    /// this deadline. It does not matter whether its time is up. `change` says whether the collection is now what it is there.
+    /// So does this: `false` if there is no collection, or if nothing is left of it.
+    pub fn change_object(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        deadline: Option<UnixMillis>,
+        change: impl FnOnce(&mut CollVal) -> bool,
+    ) -> bool {
+        let place = self.place_of(db, key);
+        let table = self.slot_table_mut(place.db, place.table);
+        let Some(entry) = table.find_mut(place.hash, |entry| entry.key() == key) else {
+            return false;
+        };
+        let was = entry.accounted_bytes();
+        let Some(value) = entry.as_coll_val_mut() else {
+            return false;
+        };
+        let is_same = change(value);
+        let (is, is_empty) = (entry.accounted_bytes(), entry.is_empty_collection());
+        self.account_change(was, is);
+        if is_empty {
+            self.remove_object(place, key, Removal::Asked);
+            return false;
+        }
+        self.has_changed(place, key);
+        self.set_entry_expire(place, key, deadline);
+        self.tell_followers(place, key);
+        is_same
     }
 
     /// One step of a walk through `db`, in which all keys go that `goes` is true for: this node has no right to have them, for
