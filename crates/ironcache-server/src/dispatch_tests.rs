@@ -2725,30 +2725,30 @@ fn a_command_of_a_transaction_counts_with_the_reply_that_it_had() {
 
 #[test]
 fn keys_whose_ttl_is_renewed_all_the_time_do_not_fill_the_memory() {
-    // Each renewal starts a new timer, and the old one runs on for an hour.
     const KEYS: usize = 500;
-    for active_expiry in [true, false] {
+    for (active_expiry, shorter) in [(true, 0), (false, 0), (true, 20), (false, 20)] {
         let mut shard = TtlShard::new();
         shard.c.runtime.set_active_expire(active_expiry);
-        for round in 0..40usize {
+        for round in 0..40 {
+            // Each deadline is later than the one before, or earlier. Then the key needs another timer, and the
+            // old one runs on for an hour.
+            let ttl = (3_600 - round * shorter).to_string().into_bytes();
             for i in 0..KEYS {
                 shard.now += 1;
                 let key = format!("session:{i}").into_bytes();
                 match (round + i) % 4 {
-                    0 => shard.run(&[b"SET", &key, b"value", b"EX", b"3600"]),
-                    1 => shard.run(&[b"EXPIRE", &key, b"3600"]),
-                    2 => shard.run(&[b"GETEX", &key, b"PX", b"3600000"]),
-                    _ => shard.run(&[b"SETEX", &key, b"3600", b"value"]),
+                    0 => shard.run(&[b"SET", &key, b"value", b"EX", &ttl]),
+                    1 => shard.run(&[b"EXPIRE", &key, &ttl]),
+                    2 => shard.run(&[b"GETEX", &key, b"EX", &ttl]),
+                    _ => shard.run(&[b"SETEX", &key, &ttl, b"value"]),
                 };
             }
         }
-        let keys = shard.keys_with_deadline();
-        assert!(keys > KEYS / 2);
-        assert!(
-            shard.st.timers() <= keys * 2,
-            "{} timers for {keys} keys, active expiry {active_expiry}",
-            shard.st.timers()
-        );
+        assert_eq!(shard.keys_with_deadline(), KEYS);
+        let most = if shorter == 0 { KEYS } else { KEYS * 2 };
+        let timers = shard.st.timers();
+        assert!((KEYS..=most).contains(&timers), "{timers}, {shorter} s");
+        assert!(shard.st.all_deadlines_have_timers());
         // Without a key that has a deadline there is nothing to keep.
         shard.run(&[b"FLUSHALL"]);
         assert_eq!((shard.st.timers(), shard.st.used_memory()), (0, 0));
@@ -2849,6 +2849,35 @@ fn a_key_expires_whatever_has_happened_to_it() {
         expired += waiting;
     }
     assert!(expired > 300, "{expired}");
+}
+
+/// What a session is: a key that ends when nobody has asked for it for a while.
+#[test]
+fn a_key_whose_deadline_moves_on_ends_at_the_last_one() {
+    let mut shard = TtlShard::new();
+    for (key, ttl) in [(b"a", b"1000"), (b"b", b"2000"), (b"c", b"3000")] {
+        shard.run(&[b"SET", key, b"value", b"PX", ttl]);
+    }
+    for _ in 0..50 {
+        // The timers of the first two come out in between.
+        shard.pass(shard.now + 900);
+        for (key, ttl) in [(b"a", b"1000"), (b"b", b"2000"), (b"c", b"3000")] {
+            assert_eq!(shard.run(&[b"PEXPIRE", key, ttl]), iv(1));
+        }
+        assert_eq!((shard.st.len(), shard.st.timers()), (3, 3));
+    }
+    let now = shard.now;
+    for (ms, left) in [
+        (800, 3),
+        (1_200, 2),
+        (1_800, 2),
+        (2_200, 1),
+        (2_800, 1),
+        (3_200, 0),
+    ] {
+        shard.pass(now + ms);
+        assert_eq!((shard.st.len(), shard.st.timers()), (left, left), "{ms}");
+    }
 }
 
 #[test]

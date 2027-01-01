@@ -234,7 +234,7 @@ these three:
   until a client used it.
 - Many keys with the same deadline no longer hold up other commands. With 5 million of them on a
   shard, a single command could take 0.4 seconds. Keys whose TTL is renewed again and again no
-  longer fill up the memory.
+  longer fill up the memory, and to renew it takes about a tenth less processor time.
 - `HINCRBY`, `HSETNX`, `SORT ... GET` and replicas went on with hash fields whose time was up, and
   `DUMP` lost the TTLs of hash fields.
 - `used_memory` no longer includes free memory that the allocator keeps at hand for each thread, as

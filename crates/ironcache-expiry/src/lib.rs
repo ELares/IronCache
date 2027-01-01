@@ -10,10 +10,12 @@
 //!
 //! A timer stays in the wheel when its key is deleted or gets another deadline, since neither the
 //! key nor the wheel knows where the timer is. That does no harm, because the store looks at the
-//! key before it removes anything, but it takes memory: a key that is written every second with a
-//! TTL of an hour would have 3,600 timers. So the store compares [`TimingWheel::len`] with the
-//! number of its keys that have a deadline, and when there are many more timers than that it calls
-//! [`TimingWheel::sweep`], which looks at a few of them at a time and drops the old ones.
+//! key before it removes anything. If the deadline has moved on, the timer even does for the new one:
+//! it comes out, and the store registers it again. But those of deleted keys take memory: a key that
+//! is written and deleted every second with a TTL of an hour would have 3,600 timers. So the store
+//! compares [`TimingWheel::len`] with the number of its keys that have a deadline, and when there are
+//! many more timers than that it calls [`TimingWheel::sweep`], which looks at a few of them at a time
+//! and drops the old ones.
 //!
 //! ## Structure
 //!
@@ -200,7 +202,8 @@ impl TimingWheel {
     /// to come, and another call goes on from there.
     ///
     /// A timer can come out too early, if its deadline was years away when it went in, or if the
-    /// clock is set back later. Then its owner has to register it again.
+    /// clock is set back later. Then its owner has to register it again, as for a deadline that has
+    /// moved on.
     pub fn advance(&mut self, now: UnixMillis, max: usize) -> Vec<Timer> {
         let mut now_tick = self.tick_of(now);
         // In a few years there would be no numbers left.
@@ -238,7 +241,8 @@ impl TimingWheel {
     }
 
     /// Look at up to `looks` timers and drop the old ones. `deadline_of` says which deadline the key
-    /// of a timer has now, or `None` if the key is gone or has another timer.
+    /// of a timer has now, or `None` if the key is gone or has another timer. A timer that comes out
+    /// before that deadline stays.
     ///
     /// Each call goes on where the last one stopped, so every timer gets its turn. When `k` keys are
     /// rewritten all the time and there may be one and a half timers for each of them, one to two
@@ -299,11 +303,15 @@ impl TimingWheel {
         self.unseen = 0;
     }
 
-    /// All timers, in no particular order. For tests.
+    /// All timers, in no particular order, and the time of each: it comes out at the end of this tick.
+    /// For tests.
     #[doc(hidden)]
-    pub fn iter(&self) -> impl Iterator<Item = Timer> {
+    pub fn iter(&self) -> impl Iterator<Item = (Timer, UnixMillis)> {
+        let time = |tick| UnixMillis((self.origin + u64::from(tick)) * TICK_MS);
         let queues = self.slots.iter().chain(&self.falling);
-        queues.flat_map(Queue::iter).map(|entry| entry.timer())
+        queues
+            .flat_map(Queue::iter)
+            .map(move |entry| (entry.timer(), time(entry.tick)))
     }
 
     fn is_current(
@@ -312,7 +320,7 @@ impl TimingWheel {
         deadline_of: &mut impl FnMut(Timer) -> Option<UnixMillis>,
     ) -> bool {
         entry.tick == AT_ONCE
-            || deadline_of(entry.timer()).is_some_and(|at| self.tick_of(at) == entry.tick)
+            || deadline_of(entry.timer()).is_some_and(|at| self.tick_of(at) >= entry.tick)
     }
 
     #[inline]
@@ -766,11 +774,13 @@ mod tests {
                 w.sweep(3, |t| {
                     let i = t.hash;
                     assert!(looked_at.insert(i), "{i} had two turns in one round");
-                    match i % 3 {
-                        // The key is gone or has another timer, or it has another deadline.
+                    match i % 4 {
+                        // The key is gone or has another timer, or this one would be too late for it.
                         0 => None,
-                        1 => Some(ms(deadline(i).0 + TICK_MS)),
-                        _ => Some(deadline(i)),
+                        1 => Some(ms(deadline(i).0 - TICK_MS)),
+                        // It has the same deadline as before, or a later one.
+                        2 => Some(deadline(i)),
+                        _ => Some(ms(deadline(i).0 + TICK_MS)),
                     }
                 });
                 check(&w);
@@ -778,7 +788,7 @@ mod tests {
             assert_eq!(looked_at.len(), 300, "one round is one look at each");
             let mut left = all_due(&mut w, deadline(300).0 + 200, 1_000);
             left.sort_unstable();
-            assert!(left.into_iter().eq((0..300).filter(|i| i % 3 == 2)));
+            assert!(left.into_iter().eq((0..300).filter(|i| i % 4 >= 2)));
         }
     }
 
