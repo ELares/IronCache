@@ -32,8 +32,7 @@ identical text for the shared cases:
 - `NOPERM` ACL permission denied [acl-default-user].
 - `EXECABORT` transaction discarded due to previous errors (with the no-rollback
   semantics of ADR-0010 [multi-exec-no-rollback]).
-- `BUSYKEY`, `OUTOFRANGE`, `NOTBUSY` and the other shared tokens as their
-  conditions are implemented.
+- `BUSYKEY` and the other shared tokens as their conditions are implemented.
 
 ### Fidelity rule
 

@@ -32,7 +32,7 @@ use crate::keyspace_events::{self, Feed};
 use crate::locks::{self, Held, LockSet};
 use crate::replication::messages::{ForListeners, Outbox};
 use crate::serve::{
-    PORTION, ShardState, ShardStoreImpl, Turn, shard_env, shard_pubsub, shard_state, shard_store,
+    PORTION, ShardStoreImpl, Turn, shard_env, shard_pubsub, shard_state, shard_store,
 };
 use crate::session::Refusal;
 use crate::shards::{apply_counts, take_counts};
@@ -2218,13 +2218,6 @@ fn encode_into(out: &mut Vec<u8>, value: &Value, proto: ProtoVersion) {
     // Vec<u8> is a bytes::BufMut sink: encode writes straight into `out` (no temp BytesMut + copy).
     ironcache_protocol::encode(out, value, proto);
 }
-
-// A tiny compile-time anchor that the per-shard handle types stay reachable from this
-// module (the coordinator owns the concrete ShardStoreImpl + ShardState references via
-// the serve accessors). Kept as a type alias use so a future refactor that moves the
-// thread-locals breaks here loudly rather than silently.
-#[allow(dead_code)]
-type _ShardHandles = (Rc<RefCell<ShardStoreImpl>>, Rc<RefCell<ShardState>>);
 
 #[cfg(test)]
 mod tests {

@@ -11,16 +11,13 @@
 //! - If the nodes decide together (`cluster_mode = "raft"`), the router of the server has dealt with such a change before
 //!   it gets here (`crates/ironcache/src/serve_cluster_cmd.rs`): it goes into the log of the cluster. The words are
 //!   read by the functions in this file either way.
-//!
-//! Tests can leave out the map (`ctx.cluster` is `None`). Then this is a cluster of one node that has all slots (the
-//! `*_singlenode` helpers).
 
 use crate::cmd_util::{ascii_upper, parse_i64};
 use crate::dispatch::ServerContext;
 use crate::replication::replication_info;
 use crate::subcommands::{help, no_such, split, syntax_error};
 use bytes::Bytes;
-use ironcache_cluster::{BumpEpoch, Member, NodeEntry, OwnMove, SlotMutError};
+use ironcache_cluster::{BumpEpoch, Member, NodeEntry, OwnMove, SlotMap, SlotMutError};
 use ironcache_observe::ReplicationInfo;
 use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
 use std::collections::BTreeSet;
@@ -39,9 +36,9 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
     // `server.cluster_enabled == 0` gate). There is NO introspection carve-out, so KEYSLOT,
     // INFO, SLOTS, MYID, etc. are all rejected too. This must run BEFORE the subcommand
     // match.
-    if !ctx.info.cluster_enabled {
+    let Some(map) = ctx.cluster.as_ref() else {
         return Value::error(ErrorReply::cluster_disabled());
-    }
+    };
 
     // 2. Cluster-ENABLED.
     let (sub, args) = split(req);
@@ -49,30 +46,30 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
         // -- These only look, so everybody may use them (`crate::subcommands`).
         // A pure projection, CLUSTER_CONTRACT.md #70.
         (b"KEYSLOT", [key]) => Value::Integer(i64::from(key_slot(key))),
-        (b"MYID", []) => cluster_myid(ctx),
-        (b"INFO", []) => cluster_info(ctx),
-        (b"SLOTS", []) => cluster_slots(ctx),
-        (b"SHARDS", []) => cluster_shards(ctx),
-        (b"NODES", []) => cluster_nodes(ctx),
+        (b"MYID", []) => Value::bulk(map.me().id.as_bytes().to_vec()),
+        (b"INFO", []) => cluster_info(ctx, map),
+        (b"SLOTS", []) => cluster_slots(map),
+        (b"SHARDS", []) => cluster_shards(ctx, map),
+        (b"NODES", []) => cluster_nodes(ctx, map),
         (b"COUNTKEYSINSLOT", [slot]) => cluster_countkeysinslot(slot),
         (b"GETKEYSINSLOT", [slot, count]) => cluster_getkeysinslot(slot, count),
         (b"HELP", []) => cluster_help(),
         // -- These change the cluster, so they are for admins.
         // Each drives a `SlotMap` mutator, on this node only.
-        (b"ADDSLOTS", slots) => cluster_addslots(ctx, slots),
-        (b"DELSLOTS", slots) => cluster_delslots(ctx, slots),
-        (b"ADDSLOTSRANGE", ranges) => cluster_addslotsrange(ctx, ranges),
-        (b"DELSLOTSRANGE", ranges) => cluster_delslotsrange(ctx, ranges),
-        (b"SETSLOT", [slot, action, node @ ..]) => cluster_setslot(ctx, slot, action, node),
-        (b"FLUSHSLOTS", []) => cluster_flushslots(ctx),
-        (b"MEET", [host, port]) => cluster_meet(ctx, host, port, None),
-        (b"MEET", [host, port, bus_port]) => cluster_meet(ctx, host, port, Some(bus_port)),
-        (b"FORGET", [node_id]) => cluster_forget(ctx, node_id),
-        (b"BUMPEPOCH", []) => cluster_bumpepoch(ctx),
-        (b"SET-CONFIG-EPOCH", [epoch]) => cluster_set_config_epoch(ctx, epoch),
+        (b"ADDSLOTS", slots) => cluster_addslots(map, slots),
+        (b"DELSLOTS", slots) => cluster_delslots(map, slots),
+        (b"ADDSLOTSRANGE", ranges) => cluster_addslotsrange(map, ranges),
+        (b"DELSLOTSRANGE", ranges) => cluster_delslotsrange(map, ranges),
+        (b"SETSLOT", [slot, action, node @ ..]) => cluster_setslot(map, slot, action, node),
+        (b"FLUSHSLOTS", []) => cluster_flushslots(map),
+        (b"MEET", [host, port]) => cluster_meet(map, host, port, None),
+        (b"MEET", [host, port, bus_port]) => cluster_meet(map, host, port, Some(bus_port)),
+        (b"FORGET", [node_id]) => cluster_forget(map, node_id),
+        (b"BUMPEPOCH", []) => cluster_bumpepoch(ctx, map),
+        (b"SET-CONFIG-EPOCH", [epoch]) => cluster_set_config_epoch(map, epoch),
         // This only shows the plan. With Raft, `REBALANCE APPLY` has been dealt with before this.
-        (b"REBALANCE", []) => cluster_rebalance(ctx, None),
-        (b"REBALANCE", [mode]) => cluster_rebalance(ctx, Some(mode)),
+        (b"REBALANCE", []) => cluster_rebalance(map, None),
+        (b"REBALANCE", [mode]) => cluster_rebalance(map, Some(mode)),
         // With Raft, these have been dealt with before this, too.
         (
             b"REPLICATE" | b"FAILOVER" | b"RECOVER" | b"MIGRATESLOTS" | b"CANCELSLOTMIGRATIONS",
@@ -97,8 +94,8 @@ fn needs_raft(what: &str) -> ErrorReply {
 /// introspection projections use the resolved leader to mark the leader / role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeaderHint {
-    /// THIS node is the recognized leader, so a leader-only op proceeds here (no redirect). The
-    /// single-node / no-raft case also resolves here: there is exactly one node, its own leader.
+    /// THIS node is the recognized leader, so a leader-only op proceeds here (no redirect). Without
+    /// Raft this is so, too: there every node is its own leader.
     SelfIsLeader,
     /// A PEER is the leader and its advertised CLIENT `host:port` resolved from the committed slot
     /// map (the SAME advertised endpoint `CLUSTER SHARDS` / `CLUSTER SLOTS` report). The operator
@@ -120,8 +117,8 @@ pub enum LeaderHint {
 /// via the committed slot map (`ctx.cluster`), the SAME announce-id -> client host:port mapping
 /// `CLUSTER SHARDS` projects.
 ///
-/// * NO raft handle (single-node / non-raft mode) -> [`LeaderHint::SelfIsLeader`]: there is exactly
-///   one node, its own leader, so a leader-only op just succeeds (byte-identical default).
+/// * NO raft handle (`cluster_mode` is not raft) -> [`LeaderHint::SelfIsLeader`]: every node is its
+///   own leader, so a leader-only op just succeeds.
 /// * the handle recognizes SELF as leader -> [`LeaderHint::SelfIsLeader`].
 /// * a PEER is leader and its announce id is in the committed node table -> [`LeaderHint::Client`]
 ///   with that node's advertised `host:port`.
@@ -130,7 +127,7 @@ pub enum LeaderHint {
 /// * no leader recognized -> [`LeaderHint::NoLeader`].
 #[must_use]
 pub fn resolve_leader_hint(ctx: &ServerContext) -> LeaderHint {
-    // No raft control plane (single-node / static mode): this node is its own leader.
+    // No raft control plane: this node is its own leader.
     let Some(raft) = ctx.raft.as_ref() else {
         return LeaderHint::SelfIsLeader;
     };
@@ -165,27 +162,13 @@ pub fn resolve_leader_hint(ctx: &ServerContext) -> LeaderHint {
 /// which table entry is the raft leader WITHOUT a trial-and-error redirect. Self-as-leader resolves
 /// to self's announce id (the introspection then flags self as the leader).
 #[must_use]
-fn leader_announce_id(ctx: &ServerContext) -> Option<String> {
+fn leader_announce_id(ctx: &ServerContext, map: &SlotMap) -> Option<String> {
     let raft = ctx.raft.as_ref()?;
     let leader = raft.leader_id()?;
-    let map = ctx.cluster.as_deref()?;
     map.nodes()
         .into_iter()
         .find(|n| ironcache_raft_net::node_id_from_announce(&n.id) == leader)
         .map(|n| n.id.to_string())
-}
-
-/// The `Some(map)` slot map for a mutator subcommand, or the documented not-supported error
-/// when there is no map (only in tests: a node in cluster mode always has one).
-fn cluster_map<'a>(
-    ctx: &'a ServerContext,
-    sub: &str,
-) -> Result<&'a std::sync::Arc<ironcache_cluster::SlotMap>, Value> {
-    ctx.cluster.as_ref().ok_or_else(|| {
-        Value::error(ErrorReply::err(format!(
-            "{sub} is not supported on a single-node cluster"
-        )))
-    })
 }
 
 /// Wrap a [`SlotMutError`] into the `-ERR <message>` reply.
@@ -197,14 +180,10 @@ fn mut_err(e: &SlotMutError) -> Value {
 }
 
 /// `CLUSTER ADDSLOTS <slot> [<slot> ...]` -> claim each slot for self.
-fn cluster_addslots(ctx: &ServerContext, slots: &[Bytes]) -> Value {
+fn cluster_addslots(map: &SlotMap, slots: &[Bytes]) -> Value {
     let slots = match parse_slot_list(slots) {
         Ok(s) => s,
         Err(e) => return Value::error(e),
-    };
-    let map = match cluster_map(ctx, "ADDSLOTS") {
-        Ok(m) => m,
-        Err(v) => return v,
     };
     match map.add_slots(&slots) {
         Ok(()) => Value::ok(),
@@ -213,14 +192,10 @@ fn cluster_addslots(ctx: &ServerContext, slots: &[Bytes]) -> Value {
 }
 
 /// `CLUSTER DELSLOTS <slot> [<slot> ...]` -> release each slot.
-fn cluster_delslots(ctx: &ServerContext, slots: &[Bytes]) -> Value {
+fn cluster_delslots(map: &SlotMap, slots: &[Bytes]) -> Value {
     let slots = match parse_slot_list(slots) {
         Ok(s) => s,
         Err(e) => return Value::error(e),
-    };
-    let map = match cluster_map(ctx, "DELSLOTS") {
-        Ok(m) => m,
-        Err(v) => return v,
     };
     match map.del_slots(&slots) {
         Ok(()) => Value::ok(),
@@ -231,14 +206,10 @@ fn cluster_delslots(ctx: &ServerContext, slots: &[Bytes]) -> Value {
 /// `CLUSTER ADDSLOTSRANGE <start> <end> [<start> <end> ...]` -> claim each inclusive range for
 /// self. The args after the subcommand must come in pairs. Each `start`/`end`
 /// is a valid slot and `start <= end`; the full expanded slot set is added all-or-nothing.
-fn cluster_addslotsrange(ctx: &ServerContext, ranges: &[Bytes]) -> Value {
+fn cluster_addslotsrange(map: &SlotMap, ranges: &[Bytes]) -> Value {
     let slots = match parse_slot_ranges(ranges, "cluster|addslotsrange") {
         Ok(s) => s,
         Err(e) => return Value::error(e),
-    };
-    let map = match cluster_map(ctx, "ADDSLOTSRANGE") {
-        Ok(m) => m,
-        Err(v) => return v,
     };
     match map.add_slots(&slots) {
         Ok(()) => Value::ok(),
@@ -247,14 +218,10 @@ fn cluster_addslotsrange(ctx: &ServerContext, ranges: &[Bytes]) -> Value {
 }
 
 /// `CLUSTER DELSLOTSRANGE <start> <end> [<start> <end> ...]` -> release each inclusive range.
-fn cluster_delslotsrange(ctx: &ServerContext, ranges: &[Bytes]) -> Value {
+fn cluster_delslotsrange(map: &SlotMap, ranges: &[Bytes]) -> Value {
     let slots = match parse_slot_ranges(ranges, "cluster|delslotsrange") {
         Ok(s) => s,
         Err(e) => return Value::error(e),
-    };
-    let map = match cluster_map(ctx, "DELSLOTSRANGE") {
-        Ok(m) => m,
-        Err(v) => return v,
     };
     match map.del_slots(&slots) {
         Ok(()) => Value::ok(),
@@ -267,14 +234,10 @@ fn cluster_delslotsrange(ctx: &ServerContext, ranges: &[Bytes]) -> Value {
 /// STABLE) on the LOCAL static slot map. NODE/MIGRATING/IMPORTING take a node id; STABLE
 /// takes none. In RAFT mode these become committed proposals (handled in the serve
 /// router, not here); this static-path arm mutates the node-local view directly.
-fn cluster_setslot(ctx: &ServerContext, slot: &[u8], action: &[u8], node: &[Bytes]) -> Value {
+fn cluster_setslot(map: &SlotMap, slot: &[u8], action: &[u8], node: &[Bytes]) -> Value {
     let slot = match parse_slot_strict(slot) {
         Ok(s) => s,
         Err(e) => return Value::error(e),
-    };
-    let map = match cluster_map(ctx, "SETSLOT") {
-        Ok(m) => m,
-        Err(v) => return v,
     };
     match (ascii_upper(action).as_slice(), node) {
         (b"NODE", [node_id]) => {
@@ -322,11 +285,7 @@ pub fn setslot_error() -> ErrorReply {
 /// `CLUSTER FLUSHSLOTS`, without Raft: this node gives up all slots that it has.
 ///
 /// In Redis, the node must be empty. Here it may have keys: they stay there, but clients can't reach them any more.
-fn cluster_flushslots(ctx: &ServerContext) -> Value {
-    let map = match cluster_map(ctx, "FLUSHSLOTS") {
-        Ok(m) => m,
-        Err(v) => return v,
-    };
+fn cluster_flushslots(map: &SlotMap) -> Value {
     map.flush_slots();
     Value::ok()
 }
@@ -334,14 +293,10 @@ fn cluster_flushslots(ctx: &ServerContext) -> Value {
 /// `CLUSTER MEET <ip> <port> [<bus-port>]` -> add the named node to this node's table. Nobody asks that
 /// node, so this one does not know its id, and makes one up from the address. With it, `SETSLOT` and `FORGET`
 /// can name the node (documented divergence). The optional cluster-bus port is accepted but unused.
-fn cluster_meet(ctx: &ServerContext, host: &[u8], port: &[u8], bus_port: Option<&Bytes>) -> Value {
+fn cluster_meet(map: &SlotMap, host: &[u8], port: &[u8], bus_port: Option<&Bytes>) -> Value {
     let (host, port) = match parse_address(host, port, bus_port) {
         Ok(address) => address,
         Err(e) => return Value::error(e),
-    };
-    let map = match cluster_map(ctx, "MEET") {
-        Ok(m) => m,
-        Err(v) => return v,
     };
     let id = ironcache_cluster::made_up_id(&host, port);
     map.meet(NodeEntry {
@@ -377,12 +332,8 @@ pub fn parse_address(
 }
 
 /// `CLUSTER FORGET <node-id>` -> remove the node from this node's table (reindexing ownership).
-fn cluster_forget(ctx: &ServerContext, node_id: &[u8]) -> Value {
+fn cluster_forget(map: &SlotMap, node_id: &[u8]) -> Value {
     let node_id = String::from_utf8_lossy(node_id);
-    let map = match cluster_map(ctx, "FORGET") {
-        Ok(m) => m,
-        Err(v) => return v,
-    };
     match map.forget(&node_id) {
         Ok(()) => Value::ok(),
         Err(e) => mut_err(&e),
@@ -395,11 +346,7 @@ fn cluster_forget(ctx: &ServerContext, node_id: &[u8]) -> Value {
 ///
 /// If the nodes decide together, the epoch is the number of their last decision, so nobody can raise it. If one node counted
 /// further than the others, it would take the next decision for one that it knows already.
-fn cluster_bumpepoch(ctx: &ServerContext) -> Value {
-    let map = match cluster_map(ctx, "BUMPEPOCH") {
-        Ok(m) => m,
-        Err(v) => return v,
-    };
+fn cluster_bumpepoch(ctx: &ServerContext, map: &SlotMap) -> Value {
     let outcome = if ctx.raft.is_some() {
         BumpEpoch::Still(map.current_epoch())
     } else {
@@ -414,14 +361,10 @@ fn cluster_bumpepoch(ctx: &ServerContext) -> Value {
 
 /// `CLUSTER SET-CONFIG-EPOCH <epoch>` -> set this node's config epoch (only when fresh and
 /// alone). A negative epoch is the Redis `Invalid config epoch specified:` error.
-fn cluster_set_config_epoch(ctx: &ServerContext, epoch: &[u8]) -> Value {
+fn cluster_set_config_epoch(map: &SlotMap, epoch: &[u8]) -> Value {
     let epoch = match parse_config_epoch(epoch) {
         Ok(epoch) => epoch,
         Err(e) => return Value::error(e),
-    };
-    let map = match cluster_map(ctx, "SET-CONFIG-EPOCH") {
-        Ok(m) => m,
-        Err(v) => return v,
     };
     match map.set_config_epoch(epoch) {
         Ok(()) => Value::ok(),
@@ -518,18 +461,6 @@ pub fn parse_slot_moves(words: &[Bytes]) -> Result<Vec<(Vec<u16>, String)>, Erro
     Ok(moves)
 }
 
-/// `CLUSTER MYID` -> the 40-hex node id (a bulk string).
-///
-/// In cluster-map mode the id comes from the map (`map.me().id`), which equals
-/// `ctx.info.cluster_node_id` after the boot-time node-id reconciliation (the announce id);
-/// without a map it is `ctx.info.cluster_node_id`.
-fn cluster_myid(ctx: &ServerContext) -> Value {
-    match &ctx.cluster {
-        Some(map) => Value::bulk(map.me().id.as_bytes().to_vec()),
-        None => Value::bulk_str(ctx.info.cluster_node_id),
-    }
-}
-
 // `CLUSTER MYID` and the SLOTS/SHARDS/NODES projection read OWNED snapshots, because the map can change meanwhile
 // (`map.me()` clones the self entry, `map.nodes()` clones the table). Each projection takes ONE `nodes()` snapshot and
 // pairs it with ONE `ranges()` read so the two stay self-consistent.
@@ -551,40 +482,21 @@ fn cluster_myid(ctx: &ServerContext) -> Value {
 /// progress), so a client can DISCOVER the leader from INFO. After it comes `cluster_raft_id:<number>`,
 /// the number of the cluster that this node belongs to (`none` until it knows). All nodes of a cluster say
 /// the same, and those of two clusters don't, even if they have the same names. The lines are added ONLY
-/// when a raft handle is present; the single-node / static paths keep the byte-identical Redis-parity body.
-fn cluster_info(ctx: &ServerContext) -> Value {
-    // Map-driven counts/epochs/state (a node in cluster mode always has a map); else the
-    // single-node-owns-all picture with `None` epochs.
+/// when a raft handle is present; without Raft the body is as in Redis.
+fn cluster_info(ctx: &ServerContext, map: &SlotMap) -> Value {
     let raft = ctx.raft.as_ref();
     let is_cut_off = raft.is_some_and(ironcache_raft_net::RaftHandle::is_cut_off);
-    let info = match &ctx.cluster {
-        Some(map) => ClusterInfoFields {
-            slots_assigned: map.slots_assigned(),
-            known_nodes: map.known_nodes(),
-            cluster_size: map.cluster_size(),
-            // A node with every slot owned is `ok`; a fresh / mid-formation node is `fail`
-            // (matches real Redis, which is `fail` until all 16384 slots are assigned, and also
-            // on the side of a partition that has no majority).
-            state_ok: map.is_fully_assigned() && !is_cut_off,
-            current_epoch: map.current_epoch(),
-            my_epoch: map.my_epoch(),
-        },
-        None => ClusterInfoFields {
-            slots_assigned: u32::from(CLUSTER_SLOTS),
-            known_nodes: 1,
-            cluster_size: 1,
-            state_ok: true,
-            current_epoch: 0,
-            my_epoch: 0,
-        },
-    };
-    let mut body = cluster_info_body(&info);
+    // A node with every slot owned is `ok`; a fresh / mid-formation node is `fail`
+    // (matches real Redis, which is `fail` until all 16384 slots are assigned, and also
+    // on the side of a partition that has no majority).
+    let is_ok = map.is_fully_assigned() && !is_cut_off;
+    let mut body = cluster_info_body(map, is_ok);
     // Raft-leader indicator: only in raft mode (a raft handle is present). The leader's
     // announce id is resolved from the committed slot map; when the leader is recognized by raft but
     // not yet in the table (or no leader is elected) the value degrades to `none`.
     if let Some(raft) = raft {
         use std::fmt::Write as _;
-        let leader = leader_announce_id(ctx);
+        let leader = leader_announce_id(ctx, map);
         let leader_field = leader.as_deref().unwrap_or("none");
         // `write!` to a String is infallible; ignore the Result (clippy: avoid the extra alloc a
         // `push_str(&format!(..))` makes).
@@ -597,28 +509,16 @@ fn cluster_info(ctx: &ServerContext) -> Value {
     Value::text(body)
 }
 
-/// The `CLUSTER INFO` fields that vary between the map-driven and single-node paths.
-struct ClusterInfoFields {
-    slots_assigned: u32,
-    known_nodes: usize,
-    cluster_size: usize,
-    state_ok: bool,
-    current_epoch: u64,
-    my_epoch: u64,
-}
-
-/// Build the `CLUSTER INFO` `field:value` body (each line `\r\n`-terminated) from the resolved
-/// fields, shared by the map-driven and single-node paths. The message counters are zero (there
-/// is no gossip); `cluster_state` is `ok` iff `state_ok`. The lines that only raft mode has
-/// (`cluster_raft_leader`, `cluster_raft_id`) are appended by the caller AFTER this Redis-parity
-/// body, so this function stays byte-exact to Redis.
-fn cluster_info_body(f: &ClusterInfoFields) -> String {
-    let state = if f.state_ok { "ok" } else { "fail" };
-    let slots_assigned = f.slots_assigned;
-    let known_nodes = f.known_nodes;
-    let cluster_size = f.cluster_size;
-    let current_epoch = f.current_epoch;
-    let my_epoch = f.my_epoch;
+/// The lines of `CLUSTER INFO` that Redis has too, each `\r\n`-terminated. The message counters are zero (there
+/// is no gossip). The lines that only raft mode has (`cluster_raft_leader`, `cluster_raft_id`) come after this,
+/// so this stays byte-exact to Redis.
+fn cluster_info_body(map: &SlotMap, is_ok: bool) -> String {
+    let state = if is_ok { "ok" } else { "fail" };
+    let slots_assigned = map.slots_assigned();
+    let known_nodes = map.known_nodes();
+    let cluster_size = map.cluster_size();
+    let current_epoch = map.current_epoch();
+    let my_epoch = map.my_epoch();
     format!(
         "cluster_enabled:1\r\n\
          cluster_state:{state}\r\n\
@@ -641,10 +541,7 @@ fn cluster_info_body(f: &ClusterInfoFields) -> String {
 /// away. This changes nothing. Slots only move with Raft, and there `APPLY` does not come here.
 ///
 /// Output is an array of one map per node: `{node, current_slots, target_slots, slots_to_move}`.
-/// A single-node cluster (cluster enabled, the cluster-disabled gate runs upstream, but no
-/// multi-node `SlotMap` installed) auto-owns the whole space and is trivially balanced (one entry,
-/// zero moves), matching the other single-node CLUSTER projections.
-fn cluster_rebalance(ctx: &ServerContext, mode: Option<&Bytes>) -> Value {
+fn cluster_rebalance(map: &SlotMap, mode: Option<&Bytes>) -> Value {
     match mode.map(|mode| ascii_upper(mode)) {
         None => {}
         Some(mode) if mode.as_slice() == b"DRYRUN" => {}
@@ -655,23 +552,12 @@ fn cluster_rebalance(ctx: &ServerContext, mode: Option<&Bytes>) -> Value {
             return Value::error(ErrorReply::syntax_error());
         }
     }
-    if let Some(map) = &ctx.cluster {
-        let plan = map
-            .rebalance_plan()
-            .into_iter()
-            .map(|t| rebalance_target_map(&t.node_id, t.current_slots, t.target_slots))
-            .collect();
-        Value::Array(Some(plan))
-    } else {
-        // Single-node cluster: auto-owns every slot and has nowhere to move them (trivially
-        // balanced). Reachable only with cluster ENABLED (the disabled gate ran upstream).
-        let me = rebalance_target_map(
-            ctx.info.cluster_node_id,
-            u32::from(CLUSTER_SLOTS),
-            u32::from(CLUSTER_SLOTS),
-        );
-        Value::Array(Some(vec![me]))
-    }
+    let plan = map
+        .rebalance_plan()
+        .into_iter()
+        .map(|t| rebalance_target_map(&t.node_id, t.current_slots, t.target_slots))
+        .collect();
+    Value::Array(Some(plan))
 }
 
 /// One `CLUSTER REBALANCE` per-node entry: `{node, current_slots, target_slots, slots_to_move}`,
@@ -697,32 +583,24 @@ fn rebalance_target_map(node_id: &str, current: u32, target: u32) -> Value {
 }
 
 /// `CLUSTER SLOTS` -> for each run of slots `[start, end, [host, port, node_id], ...]` as in Redis: the
-/// node that owns them comes first, then its replicas. Without a topology this node owns all slots.
-fn cluster_slots(ctx: &ServerContext) -> Value {
-    match &ctx.cluster {
-        Some(map) => {
-            let members = map.members();
-            let mut runs: Vec<((u16, u16), &Member)> = members
-                .iter()
-                .flat_map(|member| member.slots.iter().map(move |&run| (run, member)))
-                .collect();
-            runs.sort_unstable_by_key(|&(run, _)| run);
-            let served = |member: &Member| {
-                served_by_triple(&member.node.host, member.node.port, &member.node.id)
-            };
-            let ranges = runs.into_iter().map(|((first, last), primary)| {
-                let mut range = vec![
-                    Value::Integer(i64::from(first)),
-                    Value::Integer(i64::from(last)),
-                    served(primary),
-                ];
-                range.extend(replicas_of(&members, primary).map(served));
-                Value::Array(Some(range))
-            });
-            Value::Array(Some(ranges.collect()))
-        }
-        None => cluster_slots_singlenode(ctx),
-    }
+/// node that owns them comes first, then its replicas.
+fn cluster_slots(map: &SlotMap) -> Value {
+    let members = map.members();
+    let mut runs: Vec<((u16, u16), &Member)> = members
+        .iter()
+        .flat_map(|member| member.slots.iter().map(move |&run| (run, member)))
+        .collect();
+    runs.sort_unstable_by_key(|&(run, _)| run);
+    let ranges = runs.into_iter().map(|((first, last), primary)| {
+        let mut range = vec![
+            Value::Integer(i64::from(first)),
+            Value::Integer(i64::from(last)),
+            served_by(primary),
+        ];
+        range.extend(replicas_of(&members, primary).map(served_by));
+        Value::Array(Some(range))
+    });
+    Value::Array(Some(ranges.collect()))
 }
 
 /// The replicas of `primary`.
@@ -733,71 +611,41 @@ fn replicas_of<'a>(members: &'a [Member], primary: &'a Member) -> impl Iterator<
         .filter(move |member| member.primary.as_ref() == its_id)
 }
 
-/// Without a map, `CLUSTER SLOTS`: one `[0, 16383, [bind, port, node_id]]` range.
-fn cluster_slots_singlenode(ctx: &ServerContext) -> Value {
-    let served = served_by_triple_str(
-        &ctx.boot.bind.to_string(),
-        ctx.info.tcp_port,
-        ctx.info.cluster_node_id,
-    );
-    let range = Value::Array(Some(vec![
-        Value::Integer(0),
-        Value::Integer(i64::from(CLUSTER_SLOTS) - 1),
-        served,
-    ]));
-    Value::Array(Some(vec![range]))
-}
-
-/// A `CLUSTER SLOTS` served-by triple `[host, port, id]` from owned-byte node fields.
-fn served_by_triple(host: &str, port: u16, id: &str) -> Value {
+/// How `CLUSTER SLOTS` names a node: `[host, port, id]`.
+fn served_by(member: &Member) -> Value {
+    let NodeEntry { id, host, port } = &member.node;
     Value::Array(Some(vec![
         Value::bulk(host.as_bytes().to_vec()),
-        Value::Integer(i64::from(port)),
+        Value::Integer(i64::from(*port)),
         Value::bulk(id.as_bytes().to_vec()),
-    ]))
-}
-
-/// A `CLUSTER SLOTS` served-by triple `[host, port, id]` from `&str` fields (the single-node
-/// path, whose id is a `'static str`).
-fn served_by_triple_str(host: &str, port: u16, id: &str) -> Value {
-    Value::Array(Some(vec![
-        Value::bulk_str(host),
-        Value::Integer(i64::from(port)),
-        Value::bulk_str(id),
     ]))
 }
 
 /// `CLUSTER SHARDS` -> for each node that is no replica a map
 /// `{slots => [start, end, ...], nodes => [<node-map>, ...]}` with the fields that Redis populates in
-/// `clusterReplyShards`: the node as `master`, then its replicas. As in Redis, it may have no slots. Without a
-/// topology this node owns all slots.
-fn cluster_shards(ctx: &ServerContext) -> Value {
-    match &ctx.cluster {
-        Some(map) => {
-            let members = map.members();
-            let info = replication_info(ctx.cluster.as_deref(), ctx.replication.as_deref());
-            let my_id = map.me().id;
-            let entry = |member: &Member, role| {
-                shard_node_entry(&member.node, role, state_of(member, &my_id, &info))
-            };
-            let primaries = members.iter().filter(|member| member.primary.is_none());
-            let shards = primaries.map(|primary| {
-                let ends = primary
-                    .slots
-                    .iter()
-                    .flat_map(|&(first, last)| [first, last]);
-                let slots = ends.map(|slot| Value::Integer(i64::from(slot))).collect();
-                let mut nodes = vec![entry(primary, "master")];
-                nodes.extend(replicas_of(&members, primary).map(|r| entry(r, "replica")));
-                Value::Map(vec![
-                    (Value::bulk_str("slots"), Value::Array(Some(slots))),
-                    (Value::bulk_str("nodes"), Value::Array(Some(nodes))),
-                ])
-            });
-            Value::Array(Some(shards.collect()))
-        }
-        None => cluster_shards_singlenode(ctx),
-    }
+/// `clusterReplyShards`: the node as `master`, then its replicas. As in Redis, it may have no slots.
+fn cluster_shards(ctx: &ServerContext, map: &SlotMap) -> Value {
+    let members = map.members();
+    let info = replication_info(Some(map), ctx.replication.as_deref());
+    let my_id = map.me().id;
+    let entry = |member: &Member, role| {
+        shard_node_entry(&member.node, role, state_of(member, &my_id, &info))
+    };
+    let primaries = members.iter().filter(|member| member.primary.is_none());
+    let shards = primaries.map(|primary| {
+        let ends = primary
+            .slots
+            .iter()
+            .flat_map(|&(first, last)| [first, last]);
+        let slots = ends.map(|slot| Value::Integer(i64::from(slot))).collect();
+        let mut nodes = vec![entry(primary, "master")];
+        nodes.extend(replicas_of(&members, primary).map(|r| entry(r, "replica")));
+        Value::Map(vec![
+            (Value::bulk_str("slots"), Value::Array(Some(slots))),
+            (Value::bulk_str("nodes"), Value::Array(Some(nodes))),
+        ])
+    });
+    Value::Array(Some(shards.collect()))
 }
 
 /// What `CLUSTER SHARDS` says about how a node is.
@@ -834,26 +682,6 @@ fn state_of(member: &Member, my_id: &str, info: &ReplicationInfo) -> NodeState {
     NodeState { offset, is_up }
 }
 
-/// Without a map, `CLUSTER SHARDS`: one shard owning `[0, 16383]` served by self.
-fn cluster_shards_singlenode(ctx: &ServerContext) -> Value {
-    let node = shard_node_map(
-        &ctx.boot.bind.to_string(),
-        ctx.info.tcp_port,
-        ctx.info.cluster_node_id,
-    );
-    let shard = Value::Map(vec![
-        (
-            Value::bulk_str("slots"),
-            Value::Array(Some(vec![
-                Value::Integer(0),
-                Value::Integer(i64::from(CLUSTER_SLOTS) - 1),
-            ])),
-        ),
-        (Value::bulk_str("nodes"), Value::Array(Some(vec![node]))),
-    ]);
-    Value::Array(Some(vec![shard]))
-}
-
 /// What `CLUSTER SHARDS` shows of a node, with the fields of Redis (`addNodeDetailsToShardReply`) in their order. There is
 /// no other port for TLS, and the node is reached under the host that it announces.
 fn shard_node_entry(node: &NodeEntry, role: &str, state: NodeState) -> Value {
@@ -887,20 +715,6 @@ fn shard_node_entry(node: &NodeEntry, role: &str, state: NodeState) -> Value {
     ])
 }
 
-/// The same for a server without a topology, which has no replicas.
-fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
-    let node = NodeEntry {
-        id: id.into(),
-        host: host.into(),
-        port,
-    };
-    let state = NodeState {
-        offset: 0,
-        is_up: true,
-    };
-    shard_node_entry(&node, "master", state)
-}
-
 /// `CLUSTER NODES` -> a RESP3 verbatim string (txt) with one line for each node, in the Redis gossip text
 /// format, such as
 /// `<id> <ip>:<port>@<cport> myself,master - 0 0 0 connected 0-5460 6000\n` or
@@ -915,13 +729,10 @@ fn shard_node_map(host: &str, port: u16, id: &str) -> Value {
 /// In RAFT mode, the node THIS node recognizes as the raft LEADER gets an extra `,leader`
 /// flag (e.g. `myself,master,leader` / `slave,leader`) so a client can DISCOVER the leader from the
 /// introspection without trial-and-error. The flag is ADDED only when a raft leader is recognized
-/// and resolves to a table node; the single-node / static / no-leader paths are byte-identical.
-fn cluster_nodes(ctx: &ServerContext) -> Value {
-    let Some(map) = &ctx.cluster else {
-        return cluster_nodes_singlenode(ctx);
-    };
+/// and resolves to a table node, so without Raft the lines are as in Redis.
+fn cluster_nodes(ctx: &ServerContext, map: &SlotMap) -> Value {
     let my_id = map.me().id;
-    let leader_id = leader_announce_id(ctx);
+    let leader_id = leader_announce_id(ctx, map);
     let mut text = String::new();
     for member in map.members() {
         let mut flags = Vec::new();
@@ -941,21 +752,6 @@ fn cluster_nodes(ctx: &ServerContext) -> Value {
         text.push_str(&node_line(&member, &flags.join(","), &moves));
     }
     Value::text(text)
-}
-
-/// Without a map, the `CLUSTER NODES` line: self owns the whole `0-16383` space, flagged
-/// `myself,master`, `connected`.
-fn cluster_nodes_singlenode(ctx: &ServerContext) -> Value {
-    let myself = Member {
-        node: NodeEntry {
-            id: ctx.info.cluster_node_id.into(),
-            host: ctx.boot.bind.to_string().into(),
-            port: ctx.info.tcp_port,
-        },
-        primary: None,
-        slots: vec![(0, CLUSTER_SLOTS - 1)],
-    };
-    Value::text(node_line(&myself, "myself,master", &[]))
 }
 
 /// One line of `CLUSTER NODES`, as in Redis:
@@ -1181,8 +977,7 @@ mod tests {
                 replication_protocol: 1,
                 live_upgrade_enabled: false,
             },
-            // No slot map: the single-node-owns-all fallback. The
-            // projection tests below use `ctx_with_map` to supply a real multi-node map.
+            // The functions below give the node of a cluster its map.
             cluster: None,
             // No raft handle: the cmd_cluster unit tests exercise the STATIC path only (the
             // raft-mode proposal interception lives in serve.rs, tested over real sockets).
@@ -1215,13 +1010,21 @@ mod tests {
         ctx_with(Config::default())
     }
 
-    /// A cluster-ENABLED ctx on a given port (single-node cluster owning all slots).
+    /// A cluster of one node, which has all slots.
     fn enabled(port: u16) -> ServerContext {
-        ctx_with(Config {
+        let me = NodeEntry {
+            id: TEST_NODE_ID.into(),
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let map = SlotMap::build(vec![(me, vec![[0, CLUSTER_SLOTS - 1]])], TEST_NODE_ID).unwrap();
+        let mut ctx = ctx_with(Config {
             port,
             cluster_enabled: true,
             ..Config::default()
-        })
+        });
+        ctx.cluster = Some(std::sync::Arc::new(map));
+        ctx
     }
 
     const MAP_ID0: &str = "0000000000000000000000000000000000000000";
@@ -1315,7 +1118,7 @@ mod tests {
         }
     }
 
-    // ----- ENABLED mode (single-node cluster owning all 16384 slots) -----
+    // ----- ENABLED mode (a cluster of one node, which has all 16384 slots) -----
 
     #[test]
     fn enabled_keyslot_matches_crc16_and_co_locates_hash_tags() {
@@ -1731,8 +1534,8 @@ mod tests {
         check(run(&c, &[b"CLUSTER", b"REBALANCE", b"DRYRUN"]));
     }
 
-    /// #371: a single-node / non-cluster node owns every slot and has nowhere to move them, so its
-    /// plan is one trivially balanced entry with zero moves.
+    /// #371: a node that is alone has every slot and nowhere to move them, so its plan is one trivially
+    /// balanced entry with zero moves.
     #[test]
     fn rebalance_on_a_single_node_is_trivially_balanced() {
         let c = enabled(7000);
@@ -2510,7 +2313,7 @@ mod tests {
     /// empty-self nodes (separate Arcs), drive each to claim a half, and assert each node's local
     /// view is correct AND that node1 does NOT see node2's range.
     #[test]
-    fn three_a_gap_node_does_not_see_a_peers_local_assignments() {
+    fn without_raft_a_node_does_not_see_what_a_peer_claims() {
         // Two independent nodes (their own maps), NOT sharing an Arc.
         let map1 = std::sync::Arc::new(ironcache_cluster::SlotMap::empty_self(
             MAP_ID0, "10.0.0.1", 7001,
@@ -2593,6 +2396,9 @@ mod tests {
                 Value::simple(&format!("STILL {decided}"))
             );
             assert_eq!((map.current_epoch(), map.my_epoch()), (decided, 0));
+            let info = text_body(&run(&ctx, &[b"CLUSTER", b"INFO"]));
+            let epochs = format!("cluster_current_epoch:{decided}\r\ncluster_my_epoch:0\r\n");
+            assert!(info.contains(&epochs), "{info}");
         }
     }
 
@@ -2637,9 +2443,8 @@ mod tests {
     }
 
     #[test]
-    fn leader_hint_single_node_no_raft_is_self_leader() {
-        // No raft handle (single-node / static mode): this node is its own leader, so a leader-only
-        // op just succeeds (no hint). Byte-identical default path.
+    fn without_raft_a_node_is_its_own_leader() {
+        // No raft handle: this node is its own leader, so a leader-only op just succeeds (no hint).
         let ctx = enabled(7000);
         assert_eq!(resolve_leader_hint(&ctx), LeaderHint::SelfIsLeader);
     }

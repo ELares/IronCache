@@ -19,7 +19,6 @@ workspace = true
 ironcache-protocol = { workspace = true }
 ironcache-store = { workspace = true }
 ironcache-storage = { workspace = true }
-ironcache-eviction = { workspace = true }
 # The determinism seam (ADR-0003, invariant 2). The load generator MUST route the
 # monotonic clock (latency stamps, the open-loop schedule base) and the workload
 # RNG (seeded zipf + op-mix draws) through this crate; the invariant lint forbids a

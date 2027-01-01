@@ -468,7 +468,6 @@ dependencies = [
  "hdrhistogram",
  "ironcache-dashtable",
  "ironcache-env",
- "ironcache-eviction",
  "ironcache-protocol",
  "ironcache-storage",
  "ironcache-store",

@@ -57,16 +57,6 @@ error_codes! {
     Oom = "OOM",
     /// Key already exists (e.g. `RESTORE` without `REPLACE`).
     BusyKey = "BUSYKEY",
-    /// Reserved/unused: there is NO canonical `-OUTOFRANGE` leading token in
-    /// Redis. Index/offset out-of-range and `SELECT` use the plain `ERR` token
-    /// (`ERR value is not an integer or out of range`, `ERR index out of range`,
-    /// `ERR DB index is out of range`), so this variant has no live constructor.
-    /// Do not introduce a constructor that emits `-OUTOFRANGE`.
-    OutOfRange = "OUTOFRANGE",
-    /// `SCRIPT KILL` / `FUNCTION KILL` with nothing currently running
-    /// (`-NOTBUSY No scripts in execution right now.`). NOT `UNWATCH`/`DISCARD`:
-    /// those reply with the plain `ERR` token, not `NOTBUSY`.
-    NotBusy = "NOTBUSY",
     /// `-MOVED <slot> <ip:port>` cluster redirection: the slot is permanently owned by
     /// another node (CLUSTER_CONTRACT.md #70). The client updates its cached slot
     /// map and retries at the advertised address.

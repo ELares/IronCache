@@ -24,8 +24,7 @@ The key tables of the server are a simpler form of what is designed below: `Dash
 - Nothing is evicted here (EVICTION.md). Each database of a shard has 256 of these tables, because a write during a
   save copies the table that it changes (PERSISTENCE.md).
 
-What follows is the design that led there. The table with buckets and a stash exists as well (`Dashtable`), but
-only in this crate, where the two are compared.
+What follows is the design that led there. Its buckets, its stash and its eviction within a segment were not built.
 
 ## Goal and scope
 
@@ -158,17 +157,16 @@ the serve layer, encodings, and command handlers are untouched.
 - **Delete.** Clear the slot + its fingerprint. In the store's index (`DashIndex`),
   two buddy segments that together are at most five eighths full are merged, a
   directory that no segment needs any more in its full length is halved, and an
-  empty table takes no memory. The standalone `Dashtable` does not shrink.
+  empty table takes no memory.
 
 ### Segment-local O(1) eviction (the freq-in-object integration)
 
-> STATUS: not in the store, only in the standalone crate
-> (`Dashtable::insert_cache`). The pooled evictor and the counter decay described
-> here are gone too. The store now evicts by a hand that goes round the tables
-> (ADR-0032, EVICTION.md), on both index types and at a cost that does not depend
-> on the number of keys. Which keys share a segment depends on a hash that is
-> seeded differently in every process, so evicting within one would also not be
-> the same on every run (ADR-0003).
+> STATUS: not built. The pooled evictor and the counter decay described here are
+> gone too. The store now evicts by a hand that goes round the tables (ADR-0032,
+> EVICTION.md), on both index types and at a cost that does not depend on the
+> number of keys. Which keys share a segment depends on a hash that is seeded
+> differently in every process, so evicting within one would also not be the same
+> on every run (ADR-0003).
 
 Cache mode replaces split-on-full with EVICT-on-full, O(1), in the segment the
 insert already touches, integrating the existing freq-in-object 2-bit frequency
