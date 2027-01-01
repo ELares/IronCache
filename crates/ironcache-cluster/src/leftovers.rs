@@ -216,6 +216,13 @@ mod tests {
         zero.note_removed(6, 9);
         zero.note_removed(7, 6);
         assert_eq!(left(&cluster), NONE);
+
+        // And not if another node goes, or comes.
+        cluster.change(10, |map| {
+            let _ = map.forget(ID3);
+        });
+        cluster.change(11, |map| map.meet(node(ID3, "h3", 7003)));
+        assert_eq!(left(&cluster), NONE);
     }
 
     #[test]
