@@ -481,10 +481,14 @@ pub enum ProposeOutcome {
     /// There is no leader, or nothing has been heard of it in time, or it has lost its place before the entry was
     /// committed. The next leader may commit it nevertheless.
     NotLeader,
-    /// Nothing was proposed, but it can be after this time, if there is still a reason for it then. Either a replica wants to
-    /// take the place of its primary on its own ([`ConfigCmd::FailOver`]), but the leader has heard from the primary not long
-    /// ago, or does not lead for long enough to know. Or somebody wants to change the members ([`MembershipChange`]), and it
-    /// is not decided yet whether the last change of them counts.
+    /// Nothing was proposed, but it can be after this time, if there is still a reason for it then. One of these is the case:
+    ///
+    /// - The leader is just changing. The node that was taken for it does not lead any more, or the new one has not heard yet
+    ///   who is there.
+    /// - Somebody wants to change the members ([`MembershipChange`]), and it is not decided yet whether the last change of
+    ///   them counts.
+    /// - A replica wants to take the place of its primary on its own ([`ConfigCmd::FailOver`]), but the leader has heard from
+    ///   the primary not long ago, or does not lead for long enough to know.
     TooEarly(Duration),
     /// Nothing was proposed. After this change of the members, too few of the voters would be there to decide anything.
     TooFew,

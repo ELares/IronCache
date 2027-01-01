@@ -52,3 +52,7 @@ tokio = { workspace = true, features = [
     "macros",
     "sync",
 ] }
+
+[dev-dependencies]
+# With `test-util`, tests of time limits do not have to wait for the time to go by (`start_paused`).
+tokio = { workspace = true, features = ["test-util"] }

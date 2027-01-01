@@ -166,7 +166,7 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
                 let mut pause = NEXT_ATTEMPT;
                 if let ProposeOutcome::TooEarly(left) = raft.propose(take_over).await {
                     // The node that leads the cluster has heard from the primary a little later than this one, or it
-                    // does not lead for long enough to tell, or it waits for another replica.
+                    // does not lead for long enough to tell, or it waits for another replica. Or the leader is just changing.
                     pause = pause.min(left);
                 }
                 next_attempt = replication.now().saturating_add(pause);
