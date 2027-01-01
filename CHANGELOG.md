@@ -351,8 +351,9 @@ these three:
 - Under RESP3, `ZPOPMIN` without a count, `SPOP` with one, `INFO` and others have the types of
   Redis. Errors for unknown subcommands, wrong numbers of words, wrong options and wrong types have
   the texts of Redis, and if several things are wrong with a command, the same one is named.
-- `RESTORE` made keys without elements from a damaged payload. Those are refused now. `LINDEX` with an
-  index that is no number returns nil if there is no such list, as in Redis.
+- `RESTORE` made keys without elements from a damaged payload. Those are refused now. The commands for a
+  HyperLogLog say so if it is damaged (`INVALIDOBJ`), and `LINDEX` with an index that is no number
+  returns nil if there is no such list, both as in Redis.
 - `INFO` has the figures of all shards. `errorstats` had those of one, `expires`, `avg_ttl` and the
   processor time (`used_cpu_sys`, `used_cpu_user`) were always 0, and only the first of several
   sections was shown. `MEMORY USAGE` and `DEBUG OBJECT` only found the keys of one shard,
