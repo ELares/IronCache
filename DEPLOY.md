@@ -48,15 +48,22 @@ values without rewriting the file.
 | `26379` | replication data plane, and what clients `PUBLISH` for those at other nodes | `port + 20000` (raft mode only) |
 | `127.0.0.1:9091` (default) | HTTP `/metrics` + `/livez` + `/readyz` | `--metrics-addr <ip:port>` |
 
-The cluster-bus and replication ports are DERIVED from the client port in code
-(`BUS_PORT_OFFSET = 10000`, `REPL_PORT_OFFSET = 20000`); you do not configure them
-separately. They are only used in raft-governance mode. The health/metrics HTTP
-endpoint is ON by DEFAULT since #555, bound to `127.0.0.1:9091` so a scrape and the
-k8s probes work out of the box without exposing the port publicly (there is no env
-var or TOML key for it, only the `--metrics-addr` flag). To make it reachable from
-outside the pod/host, override the bind (all deployment artifacts here pass
-`--metrics-addr 0.0.0.0:9121`, behind a NetworkPolicy); to turn it off entirely,
-pass `--metrics-addr off`.
+The cluster-bus and replication ports are always 10000 and 20000 above the client port;
+you do not configure them separately. (If a client port is too high for that, they are
+that much below it.) They are only used in raft-governance mode.
+
+If you choose another client port for a node in raft mode, take one below 12768. Linux
+gives the ports from 32768 on to outgoing connections (`sysctl net.ipv4.ip_local_port_range`).
+If one of the node's three ports is among those, any program can have it at the moment when
+the node starts. The node ends then, and says `cannot listen on <address>: Address already
+in use`.
+
+The health/metrics HTTP endpoint is ON by DEFAULT since #555, bound to `127.0.0.1:9091`,
+so a scrape and the k8s probes work out of the box without exposing the port publicly
+(there is no env var or TOML key for it, only the `--metrics-addr` flag). To make it
+reachable from outside the pod/host, override the bind (all deployment artifacts here pass
+`--metrics-addr 0.0.0.0:9121`, behind a NetworkPolicy); to turn it off entirely, pass
+`--metrics-addr off`.
 
 ### The config keys you will actually set (REAL names)
 
@@ -77,7 +84,7 @@ pass `--metrics-addr off`.
 | `notify_keyspace_events` | `IRONCACHE_NOTIFY_KEYSPACE_EVENTS` | keyspace-notification flags, e.g. `"KEA"` (default `""` = off) |
 | `databases` | (TOML only) | logical database count (default 16) |
 | `slots_per_db` | (TOML only) | per-DB store partitions (default 256; NOT the 16384 cluster slots) |
-| `runtime` | `IRONCACHE_RUNTIME` | async backend: `tokio` (default) or `io_uring` (Linux, build-feature-gated; see below) |
+| `runtime` | `IRONCACHE_RUNTIME` | async backend: `tokio` (default), or on Linux also `io_uring_raw` or `io_uring` ([see below](#io_uring-runtime-linux-opt-in)) |
 | `data_dir` | `IRONCACHE_DATA_DIR` | durable snapshot + Raft log dir (enables persistence) |
 | `save_interval_secs` | `IRONCACHE_SAVE_INTERVAL_SECS` | periodic save cadence (0 = off) |
 | `save_min_changes` | `IRONCACHE_SAVE_MIN_CHANGES` | min writes before a periodic save fires |
@@ -359,29 +366,27 @@ Notes:
   replication listeners always self-bind, so this is aimed at the single-node
   upgrade path.
 
-### io_uring runtime (Linux, opt-in, from-source only)
+### io_uring runtime (Linux, opt-in)
 
-The per-shard async backend is tokio by default. An io_uring datapath exists as a
-TWO-STEP opt-in -- both steps are required:
-
-1. **Build** with the cargo feature: `cargo build --release -p ironcache
-   --features io_uring`. The PUBLISHED release/rolling tarballs and the container
-   image are built with DEFAULT features and EXCLUDE it, so io_uring is
-   from-source only today.
-2. **Select** it at run time: `--runtime io_uring`, `IRONCACHE_RUNTIME=io_uring`,
-   or TOML `runtime = "io_uring"`.
+The server uses tokio (epoll) for its clients' connections. On Linux it can use io_uring
+instead, if you choose that when it starts: `--runtime io_uring_raw`,
+`IRONCACHE_RUNTIME=io_uring_raw`, or TOML `runtime = "io_uring_raw"`. Programs and images
+have it if they were published after 2026-07-23 (0.1.0 is older). A build from source needs
+the cargo feature: `cargo build --release -p ironcache --features io_uring_raw`. (There is an
+older variant, `io_uring`, with a feature of that name. It is in no published program.)
 
 Selecting it can never fail a boot: the server FALLS BACK to tokio with a one-line
 log when the feature is absent from the build, the host is not Linux, the kernel
-lacks io_uring, or client TLS is ON (`tls = "on"` forces tokio; rustls does not
-compose with the io_uring path yet). It is also REJECTED at config validation with
-`cluster_mode = "shard-owners"`. `ironcache check` reports the effective backend.
+lacks io_uring or the container forbids it, or client TLS is ON (`tls = "on"` forces
+tokio; rustls does not compose with the io_uring path yet). It is REJECTED at config
+validation with `cluster_mode = "shard-owners"`. `ironcache check` reports the effective
+backend.
 
-Honest performance guidance: opt in for PIPELINED workloads. On a 16-core arm64
-bench host the io_uring path measured +189% throughput at pipeline depth 32, but
-~6% SLOWER than tokio on a NON-pipelined (one request in flight per connection)
-workload (`docs/bench/OPTIMIZATION_LOG.md`). If your clients do not pipeline, stay
-on tokio; either way, A/B on your own hardware before flipping a fleet.
+Honest performance guidance: it is for clients with very long PIPELINES. On a 16-core arm64
+bench host it measured +34% throughput at pipeline depth 32, but 8 to 12% less than tokio
+at depths of 1 to 16 ([COALESCING_REBENCH.md](docs/bench/COALESCING_REBENCH.md)). If your
+clients do not send that much at once, stay on tokio; either way, A/B on your own hardware
+before flipping a fleet.
 
 ### Transparent hugepages (Linux)
 
