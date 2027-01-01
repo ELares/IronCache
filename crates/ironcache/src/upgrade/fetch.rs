@@ -248,9 +248,20 @@ fn fetch_release_with_key(
     fetch_url(sums_url, &sums, bounds)?;
     if pinned_pubkey.is_some() {
         let signature = dir.path().join("SHA256SUMS.minisig");
-        fetch_url(&format!("{sums_url}.minisig"), &signature, bounds)?;
+        let url = format!("{sums_url}.minisig");
+        let fetched = fetch_url(&url, &signature, bounds);
+        fetched.map_err(|why| no_signature(url, why))?;
     }
     unpack(dir, &tarball, &sums, bounds, pinned_pubkey)
+}
+
+/// The signature at `path` can't be had.
+fn no_signature(path: String, why: FetchError) -> FetchError {
+    let detail = match why {
+        FetchError::Subprocess { detail, .. } | FetchError::Io { detail, .. } => detail,
+        other => other.to_string(),
+    };
+    VerifyError::ReadSignature { path, detail }.into()
 }
 
 /// Whether `path` is named like a release archive, and not a bare binary.
@@ -294,7 +305,9 @@ fn unpack_release_with_key(
     let archive = copy(tarball, tarball.file_name().unwrap_or_default())?;
     let sums = copy(sha256sums, "SHA256SUMS".as_ref())?;
     if pinned_pubkey.is_some() {
-        copy(&minisig_path(sha256sums), "SHA256SUMS.minisig".as_ref())?;
+        let signature = minisig_path(sha256sums);
+        let copied = copy(&signature, "SHA256SUMS.minisig".as_ref());
+        copied.map_err(|why| no_signature(signature.display().to_string(), why))?;
     }
     unpack(dir, &archive, &sums, bounds, pinned_pubkey)
 }
@@ -1191,8 +1204,8 @@ mod tests {
         // The signature has to be next to the manifest.
         let signature = dir.path().join("SHA256SUMS.minisig");
         let missing = unpack().expect_err("no signature").to_string();
-        let named = signature.display().to_string();
-        assert!(missing.contains(&named), "{missing}");
+        let says = format!("no signature can be read at {} (", signature.display());
+        assert!(missing.contains(&says), "{missing}");
         std::fs::write(&signature, PIN_MINISIG).unwrap();
         let unpacked = unpack().expect("a signed release");
         assert!(unpacked.binary.exists());
@@ -1225,7 +1238,13 @@ mod tests {
             Some(PIN_PUBKEY),
         )
         .expect_err("with a pinned key, a release without a signature must be rejected");
-        assert!(matches!(err, FetchError::Subprocess { .. }), "{err:?}");
+        assert!(
+            matches!(err, FetchError::Verify(VerifyError::ReadSignature { .. })),
+            "{err:?}"
+        );
+        let says =
+            format!("no signature can be read at http://{base}/SHA256SUMS.minisig (exit 22: ");
+        assert!(err.to_string().contains(&says), "{err}");
         handle.join().unwrap();
     }
 
