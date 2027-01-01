@@ -57,10 +57,17 @@ expiries exactly per shard instead.
 
 - The object does not know where in the wheel its timer is, so a timer stays when its
   key is deleted or gets another deadline. It can do no harm, because the store looks
-  at the key before it removes it, but it takes memory. When there are more than one
-  and a half times as many timers as keys with a deadline, and 64 more, the shard goes
-  through the wheel and drops the old ones: four looks for each timer that it starts,
-  and up to 2,000 every 100 ms.
+  at the key before it removes it.
+- If the new deadline is later than the old one, the key keeps its timer. That comes
+  out too early, and the store starts it again for the deadline that the key has by
+  then. So a session that lasts an hour longer with each request has one timer, and
+  the shard looks at it about once an hour. With a million sessions, to renew one takes
+  about a fifth less processor time than with a new timer each time.
+- Only an earlier deadline needs another timer, and then the old one takes memory for
+  nothing, as do those of deleted keys. When there are more than one and a half times
+  as many timers as keys with a deadline, and 64 more, the shard goes through the wheel
+  and drops the old ones: four looks for each timer that it starts, and up to 2,000
+  every 100 ms.
 - Every timer has a number, one byte, and the object keeps the number of its own
   (OBJECT_LAYOUT #111). So the shard can tell which timer is the current one also when
   a key is written again all day and always ends at midnight.

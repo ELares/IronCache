@@ -11,8 +11,12 @@
 //! however long the key is. The wheel cannot look a timer up, so it stays when its key is deleted or
 //! gets another deadline. An object therefore knows the number of its timer, one byte
 //! ([`Entry::timer`]), and a timer with another number is an old one. Two timers of a key can have
-//! the same number by chance. If they are for the same deadline as well, the older one stays until
-//! then, which does no harm.
+//! the same number by chance. Then the older one may stay until the deadline, which does no harm.
+//!
+//! When the deadline of a key moves on, as that of a session does with each request, the key keeps
+//! its timer ([`comes_in_time`]). That comes out too early, and is started again for the deadline that
+//! the key has by then. So there is one timer for such a key, however often its deadline moves, and it
+//! is looked at once in the time that the key has to live.
 
 use crate::hash::TableHash;
 use crate::kvobj::Entry;
@@ -163,6 +167,13 @@ impl Keyspaces {
     }
 }
 
+/// Whether the timer of a key does for its `new` deadline, when that was `old` before: it may come out
+/// too early, but not too late.
+#[inline]
+pub(crate) fn comes_in_time(old: Option<UnixMillis>, new: Option<UnixMillis>) -> bool {
+    old.is_some() && old <= new
+}
+
 /// Where the key is that `timer` is for.
 fn place(timer: Timer, keyspaces: &Keyspaces, slots: usize) -> Place {
     let table = (timer.tag >> NUMBER_BITS) as usize;
@@ -250,7 +261,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             // Nothing to do for an old timer.
             let Some(deadline) = deadline else { continue };
             if now <= deadline {
-                // It has come out too early, as the wheel may let it.
+                // It has come out too early: the deadline has moved on, or the wheel did not know better.
                 self.timers.wheel.register(deadline, timer);
                 continue;
             }
@@ -281,15 +292,17 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
-    /// Whether each key with a deadline has a timer for it. For tests: it must always have one.
+    /// Whether each key with a deadline has a timer that comes out in time. For tests: it must always
+    /// have one.
     #[doc(hidden)]
     #[must_use]
     pub fn all_deadlines_have_timers(&self) -> bool {
         let mut found: Vec<*const u8> = Vec::new();
-        for timer in self.timers.wheel.iter() {
+        for (timer, at) in self.timers.wheel.iter() {
             let place = place(timer, &self.timers.keyspaces, self.slots);
             let table = self.dbs.get(place.db).and_then(|db| db.get(place.table));
-            let is_it = |entry: &Entry| is_for(timer, entry, &self.hasher);
+            let is_it =
+                |entry: &Entry| is_for(timer, entry, &self.hasher) && entry.expire_at() >= Some(at);
             found.extend(
                 table
                     .and_then(|t| t.find(timer.hash, is_it))

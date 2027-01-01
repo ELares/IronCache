@@ -895,7 +895,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let new_bytes = obj.accounted_bytes();
         let data_type = obj.data_type();
         let deadline = obj.expire_at();
-        // The number of the timer for it.
+        // The number of the timer for it, if it needs a new one.
         let mut number = None;
         if deadline.is_some() {
             let new = self.timers.next_number();
@@ -913,8 +913,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 TableEntry::Occupied(mut e) => {
                     // The usage counter belongs to the key, so the new value takes it over.
                     obj.set_freq(e.get().freq());
-                    if deadline.is_some() && deadline == e.get().expire_at() {
-                        // There is a timer for this key and this deadline already.
+                    if expire::comes_in_time(e.get().expire_at(), deadline) {
                         obj.set_timer(e.get().timer());
                         number = None;
                     }
@@ -1067,6 +1066,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 return;
             }
             let was = obj.accounted_bytes();
+            let keeps_timer = expire::comes_in_time(old, deadline);
+            let number = if keeps_timer { obj.timer() } else { number };
             obj.set_expire_at(deadline);
             if deadline.is_some() {
                 obj.set_timer(number);
@@ -1076,7 +1077,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             self.deadlines.change(place.db, old, deadline);
             if let Some(deadline) = deadline {
                 self.may_expire[place.db][place.table] = true;
-                self.start_timer(place, number, deadline);
+                if !keeps_timer {
+                    self.start_timer(place, number, deadline);
+                }
             }
         }
     }
