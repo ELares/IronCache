@@ -313,19 +313,25 @@ impl SlotMap {
     /// The node at `to` has taken the place of the one at `from`, and has all of its slots now. So it is the one that
     /// they leave if they were about to move, and the one that gets those that were about to come. The copies begin again:
     /// they were made of the old one, or by it. For whoever holds the lock.
+    ///
+    /// If one made-up id stands for two nodes at its address, it has taken the place of both. What was about to move from one
+    /// to the other is there then.
     pub(crate) fn move_on(&self, table: &mut NodeTable, from: usize, to: usize) {
         let since = self.current_epoch.load(Ordering::Acquire);
         let mut moves = std::mem::take(&mut table.moves);
         let old_names = table.names_of(from);
-        for (&slot, its) in &mut moves {
+        moves.retain(|&slot, its| {
             let owner = self.owner[slot as usize].load(Ordering::Acquire);
-            if old_names.contains(&&*its.to) {
+            let leaves_it = table.is_same(owner as usize, to);
+            let comes_to_it = old_names.contains(&&*its.to);
+            if comes_to_it {
                 its.to = table.nodes[to].id.clone();
-                its.since = since;
-            } else if table.is_same(owner as usize, to) {
+            }
+            if leaves_it || comes_to_it {
                 its.since = since;
             }
-        }
+            !(leaves_it && comes_to_it)
+        });
         table.moves = moves;
         self.note_moves(table, 0..CLUSTER_SLOTS);
     }
@@ -350,7 +356,8 @@ impl SlotMap {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::tests::{ID0, ID1, ID2, ID3, four_nodes};
+    use crate::made_up_id;
+    use crate::tests::{ID0, ID1, ID2, ID3, four_nodes, node};
     use std::cell::Cell;
 
     /// The moves of a node, such as `5 to 1` and `7 from 0`.
@@ -640,6 +647,27 @@ pub(crate) mod tests {
             assert_eq!(owners(map), expected);
             assert!(map.own_moves().is_empty());
         }
+    }
+
+    /// Nobody can tell two nodes at one address from each other if there is a made-up id for it, too. So whoever takes the
+    /// place of that id has the slots of both.
+    #[test]
+    fn a_move_from_one_to_the_other_is_over_if_somebody_gets_both_places() {
+        let made_up = &*made_up_id("h0", 7000);
+        let cluster = Cluster::new();
+        cluster.change(1, |map| map.set_address(ID1, "h0", 7000).unwrap());
+        cluster.change(2, |map| map.meet(node(made_up, "h0", 7000)));
+        let moves: &[SlotsTo<'_>] = &[(&[5, 6], None, ID1), (&[7], None, ID2)];
+        cluster.change(3, |map| map.move_slots(moves).unwrap());
+        cluster.change(4, |map| map.set_primary(ID3, made_up).unwrap());
+        cluster.change(5, |map| map.fail_over(made_up, ID3, None).unwrap());
+        for map in &cluster.0 {
+            for (slot, to) in [(5, None), (6, None), (7, Some(ID2))] {
+                assert_eq!(map.owner_id(slot).as_deref(), Some(ID3));
+                assert_eq!(map.destination_of(slot).as_deref(), to);
+            }
+        }
+        assert_eq!(cluster.0[3].arriving_since(5), None);
     }
 
     #[test]
