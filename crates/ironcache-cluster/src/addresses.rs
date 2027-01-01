@@ -11,7 +11,7 @@
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 
-use crate::{CLUSTER_SLOTS, NodeEntry, NodeTable, SlotMap, SlotMutError, UNASSIGNED};
+use crate::{CLUSTER_SLOTS, NodeEntry, NodeTable, SlotMap, SlotMutError};
 
 impl NodeEntry {
     /// Whether nobody can find a server there: this only says that it listens on all addresses of its machine.
@@ -34,10 +34,16 @@ impl SlotMap {
     /// From now on this is the address of the node `node_id` for all others. For itself, a node goes on naming the one in its
     /// own configuration.
     ///
+    /// If the cluster knows an id that was made up for this address ([`made_up_id`](crate::made_up_id)), that is this node from
+    /// now on, whoever it was before. So the node gets the slots of this id, and stays what it is. But it must not become a
+    /// replica of another one by this, because it may have data that nobody else has, or the primary of somebody who has a copy
+    /// of something else.
+    ///
     /// # Errors
     ///
-    /// Then nothing has changed: [`SlotMutError::UnknownNode`] if the others do not know the node, or
-    /// [`SlotMutError::HasTwoIds`] if it has a second entry, which is only good for the address of today.
+    /// Then nothing has changed: [`SlotMutError::UnknownNode`] if the others do not know the node,
+    /// [`SlotMutError::HasTwoIds`] if it has a second entry, which is only good for the address of today, or
+    /// [`SlotMutError::SomebodyIsThere`] if an id for the new address is something else than this node.
     pub fn set_address(&self, node_id: &str, host: &str, port: u16) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let node = table.find(node_id)?;
@@ -53,24 +59,73 @@ impl SlotMap {
             host: host.into(),
             port,
         };
+        let second = self.second_at(&table, node, &entry)?;
         let me = self.self_idx.load(Ordering::Acquire) as usize;
         if node == me {
             table.agreed = Some(entry);
         } else {
             table.nodes[node] = entry;
         }
-        // If an id was made up for this address, its slots belong to this node from now on. So what it has of them counts.
-        let is_its = |slot: &u16| {
-            let owner = self.owner[*slot as usize].load(Ordering::Acquire);
-            owner != UNASSIGNED && table.is_same(owner.into(), node)
-        };
-        let slots: Vec<u16> = (0..CLUSTER_SLOTS).filter(is_its).collect();
-        table.forget_leftovers(node, &slots);
+        if let Some(second) = second {
+            table.note_second_id(node, second);
+        }
         self.note_addresses(&mut table);
+        if second.is_some() {
+            self.take_slots_of_second_id(&mut table, node);
+        }
         if table.is_same(node, me) {
             self.note_leftovers(&table);
         }
         Ok(())
+    }
+
+    /// With which other entry `node` is one server as soon as it is `then`, which has the new address, if there is one. For
+    /// whoever holds the lock.
+    ///
+    /// # Errors
+    ///
+    /// [`SlotMutError::SomebodyIsThere`] if that entry is something that this server is not.
+    fn second_at(
+        &self,
+        table: &NodeTable,
+        node: usize,
+        then: &NodeEntry,
+    ) -> Result<Option<usize>, SlotMutError> {
+        let is_it = |&other: &usize| {
+            other != node && table.is_known(other) && table.as_agreed(other).is_same(then)
+        };
+        let mut there: Vec<usize> = (0..table.nodes.len()).filter(is_it).collect();
+        // All nodes name the same one.
+        there.sort_by_key(|&other| &table.nodes[other].id);
+        let Some(&other) = there.first() else {
+            return Ok(None);
+        };
+        let copies = |node: usize| table.primary_of(node).is_some();
+        let is_somebody_else = there.len() > 1
+            || table.other_entry(other).is_some()
+            || copies(other)
+            || table.is_copied(other)
+            || (copies(node) && self.has_or_gets_slots(table, other));
+        if is_somebody_else {
+            let (id, other) = (then.id.to_string(), table.nodes[other].id.to_string());
+            return Err(SlotMutError::SomebodyIsThere(id, other));
+        }
+        Ok(Some(other))
+    }
+
+    /// The server of the entry `node` has a second one from now on, and the slots of that one are its own. So what it has of
+    /// them counts, and none of them has to move from one of the two to the other. For whoever holds the lock.
+    fn take_slots_of_second_id(&self, table: &mut NodeTable, node: usize) {
+        let is_its = |&slot: &u16| self.is_at(table, slot, node);
+        let slots: Vec<u16> = (0..CLUSTER_SLOTS).filter(is_its).collect();
+        let names = table.names_of(node);
+        let stays = |slot: &u16| {
+            let its = table.moves.get(slot);
+            its.is_some_and(|its| names.contains(&&*its.to))
+        };
+        let stay: Vec<u16> = slots.iter().copied().filter(stays).collect();
+        table.forget_leftovers(node, &slots);
+        self.end_moves(table, &stay);
     }
 
     /// Where the others find the node `node_id`, if they know it. For THIS node that may be another address than the one
@@ -483,39 +538,149 @@ mod tests {
         }
     }
 
-    /// First one node was there, then another one. All nodes have the same idea of the id that was made up for this address.
+    /// Somebody else may have been there when an older version made up the id. From now on it stands for this node, so this one
+    /// has the slots, and is still what it was.
     #[test]
-    fn two_nodes_at_the_address_of_a_made_up_id() {
-        let made_up = &*made_up_id("h2", 7002);
+    fn a_node_that_comes_to_the_address_of_a_made_up_id_gets_its_slots() {
+        let made_up = &*made_up_id("h7", 7009);
         let cluster = two_with_slots();
-        cluster.change(2, |map| map.meet(node(made_up, "h2", 7002)));
-        cluster.change(3, |map| map.set_primary(ID2, ID0).unwrap());
-        cluster.change(4, |map| map.set_primary(ID3, ID1).unwrap());
-        cluster.change(5, |map| map.set_address(ID3, "h2", 7002).unwrap());
+        let three = &cluster.0[3];
+        cluster.change(2, |map| map.meet(node(made_up, "h7", 7009)));
+        cluster.change(3, |map| map.give_slots(&[5, 6], made_up).unwrap());
+        cluster.change(4, |map| map.give_slots(&[7, 8], ID3).unwrap());
+        cluster.change(5, |map| map.set_primary(ID2, ID3).unwrap());
+        cluster.change(6, |map| map.serves(ID3, 2, 4000).unwrap());
+        // Some slots are about to move between the two, and one from there to somebody else.
+        let moves: [(&[u16], _, _); 3] =
+            [(&[5], None, ID3), (&[6], None, ID0), (&[7], None, made_up)];
+        cluster.change(7, |map| map.move_slots(&moves).unwrap());
+        cluster.change(8, |map| map.serves(made_up, 9, 9000).unwrap());
+        assert_eq!(three.arriving_since(5), Some(7));
+
+        cluster.change(9, |map| map.set_address(ID3, "h7", 7009).unwrap());
         for map in &cluster.0 {
-            assert_eq!(map.primary_of(made_up).as_deref(), Some(ID0));
+            let to = [5, 6, 7, 8].map(|slot| map.destination_of(slot));
+            let to = to.each_ref().map(Option::as_deref);
+            assert_eq!(to, [None, Some(ID0), None, None]);
+            for id in [ID3, made_up] {
+                assert_eq!(map.run_of(id), Some(2));
+                assert_eq!(map.patience_of(id), Duration::from_secs(4));
+                assert_eq!(replicas_of(map, id), [ID2]);
+            }
+        }
+        let started_again = SlotMap::empty_self(ID3, "h7", 7009);
+        started_again.restore_committed(&cluster.0[0].serialize_committed());
+        for three in [three, &started_again] {
+            assert!((5..9).all(|slot| three.owns(slot) && three.arriving_since(slot).is_none()));
+            assert!(three.my_primary().is_none() && !three.is_unknown_as(2));
         }
     }
 
-    /// Somebody else was there when an older version made up the id. From now on it stands for this node.
+    /// It would become the replica of another one, or of itself, or the primary of somebody who copies something else. Or the id
+    /// would stand for two nodes.
     #[test]
-    fn a_node_that_comes_to_the_address_of_a_made_up_id() {
+    fn a_node_does_not_come_to_an_address_where_it_would_be_somebody_else() {
+        type Changes<'a> = &'a [&'a dyn Fn(&SlotMap)];
         let made_up = &*made_up_id("h7", 7009);
-        let cluster = Cluster::new();
-        cluster.change(1, |map| map.meet(node(made_up, "h7", 7009)));
-        cluster.change(2, |map| map.set_primary(made_up, ID0).unwrap());
-        cluster.change(3, |map| map.set_primary(ID3, ID1).unwrap());
-        // Each node has the others in an order of its own. In one that has got them as a whole, the made-up id comes first.
-        assert!(made_up < ID3);
-        let two = &cluster.0[2];
-        two.restore_committed(&two.serialize_committed());
-        cluster.change(4, |map| map.set_address(ID3, "h7", 7009).unwrap());
-        for map in &cluster.0 {
-            for id in [ID3, made_up] {
-                assert_eq!(map.primary_of(id).as_deref(), Some(ID1));
+        let copies = |node, primary| move |map: &SlotMap| map.set_primary(node, primary).unwrap();
+        let comes = |id| move |map: &SlotMap| map.set_address(id, "h7", 7009).unwrap();
+        let has_slot = |map: &SlotMap| map.give_slots(&[5], made_up).unwrap();
+        let gets_slot = |map: &SlotMap| map.move_slots(&[(&[5], None, made_up)]).unwrap();
+        // Somebody may have given the id to a server.
+        let goes = |map: &SlotMap| map.set_address(made_up, "h8", 7009).unwrap();
+        // What has happened before, who comes to the address then, and whom it finds there.
+        let cases: [(Changes, &str, Option<&str>); 11] = [
+            (&[&copies(made_up, ID0)], ID3, Some(made_up)),
+            (&[&copies(made_up, ID3)], ID3, Some(made_up)),
+            (&[&copies(ID3, made_up)], ID3, Some(made_up)),
+            (&[&copies(ID3, ID0)], ID3, None),
+            (&[&copies(ID3, ID0), &has_slot], ID3, Some(made_up)),
+            (&[&copies(ID3, ID0), &gets_slot], ID3, Some(made_up)),
+            (&[&has_slot, &copies(ID2, made_up)], ID3, Some(made_up)),
+            (&[&comes(ID2)], ID3, Some(made_up)),
+            (&[&copies(made_up, ID0)], made_up, None),
+            (&[&goes, &comes(ID3)], made_up, None),
+            (&[&goes, &comes(ID3), &comes(ID2)], made_up, Some(ID2)),
+        ];
+        for (number, (before, id, there)) in cases.into_iter().enumerate() {
+            let cluster = two_with_slots();
+            cluster.change(2, |map| map.meet(node(made_up, "h7", 7009)));
+            for (epoch, change) in (3..).zip(before) {
+                cluster.change(epoch, |map| change(map));
             }
+            let was = address(&cluster.0[0], id);
+            cluster.change(9, |map| {
+                let refused = |there: &str| SlotMutError::SomebodyIsThere(id.into(), there.into());
+                let expected = there.map_or(Ok(()), |there| Err(refused(there)));
+                assert_eq!(map.set_address(id, "h7", 7009), expected, "{number}");
+                let is = address(map, id);
+                if there.is_some() {
+                    assert_eq!(is, was, "{number}");
+                } else {
+                    assert_eq!(is.as_deref(), Some("h7:7009"), "{number}");
+                    assert_eq!(map.primary_of(id), map.primary_of(made_up), "{number}");
+                }
+            });
         }
-        assert!(cluster.0[3].copies(5461) && !cluster.0[3].copies(5));
+    }
+
+    /// A node was forgotten, and by its own configuration it still is where another one is now. It can't be that one. So what that
+    /// one has to remove is not noted under the id that could be both.
+    #[test]
+    fn what_a_node_has_to_remove_stays_with_its_own_id() {
+        let made_up = &*made_up_id("h3", 7003);
+        let cluster = two_with_slots();
+        cluster.change(2, |map| forget(map, ID3));
+        cluster.change(3, |map| map.meet(node(made_up, "h3", 7003)));
+        cluster.change(4, |map| map.set_address(ID2, "h3", 7003).unwrap());
+        cluster.change(5, |map| map.move_slots(&[(&[5], None, ID2)]).unwrap());
+        cluster.change(6, |map| map.keep_slots(&[5]));
+        cluster.change(7, |map| map.give_slots(&[6], made_up).unwrap());
+        let started_again = |id: &str| {
+            let map = SlotMap::empty_self(id, "h3", 7003);
+            map.restore_committed(&cluster.0[0].serialize_committed());
+            map.leftovers(0..CLUSTER_SLOTS)
+        };
+        assert_eq!(started_again(ID2), [(5, 7)]);
+        assert_eq!(started_again(ID3), []);
+    }
+
+    /// A new node has the address of one that was known by two ids. Nobody knows which of the two the made-up one is, but each of
+    /// them only is what was said about itself.
+    #[test]
+    fn a_new_node_at_the_address_of_one_with_two_ids() {
+        let made_up = &*made_up_id("h2", 7002);
+        let begin = || {
+            let cluster = two_with_slots();
+            cluster.change(2, |map| map.meet(node(made_up, "h2", 7002)));
+            cluster.change(3, |map| forget(map, ID3));
+            cluster.change(4, |map| map.meet(node(ID3, "h2", 7002)));
+            cluster
+        };
+        let primaries = |map: &SlotMap| [ID2, ID3].map(|id| map.primary_of(id));
+        let cluster = begin();
+        cluster.change(5, |map| map.give_slots(&[5], ID2).unwrap());
+        cluster.change(6, |map| map.set_primary(ID3, ID0).unwrap());
+        for map in &cluster.0 {
+            assert_eq!(primaries(map), [None, Some(ID0.into())]);
+        }
+        assert!(cluster.0[2].owns(5) && cluster.0[2].my_primary().is_none());
+
+        // If one of them goes, the other one has the slot that was about to move there.
+        let cluster = begin();
+        cluster.change(5, |map| map.give_slots(&[5], ID3).unwrap());
+        cluster.change(6, |map| map.move_slots(&[(&[5], None, ID2)]).unwrap());
+        cluster.change(7, |map| forget(map, ID2));
+        for map in &cluster.0 {
+            assert_eq!(map.destination_of(5), None);
+        }
+        // If the made-up one goes, everything goes on with the first one.
+        let cluster = begin();
+        cluster.change(5, |map| map.move_slots(&[(&[5], None, made_up)]).unwrap());
+        cluster.change(6, |map| forget(map, made_up));
+        for map in &cluster.0 {
+            assert_eq!(map.destination_of(5).as_deref(), Some(ID2));
+        }
     }
 
     /// An older version has made up an id for a node that it could not ask. It stands for whoever is at that address.
