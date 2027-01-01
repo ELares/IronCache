@@ -301,7 +301,7 @@ pub(super) fn part(key: &str, fields: &[(&str, &str)], names: &[&str]) -> Vec<u8
             0,
             entry,
             names.iter().map(|name| name.as_bytes()),
-            Some(UnixMillis(0)),
+            UnixMillis(0),
         )
     })
 }

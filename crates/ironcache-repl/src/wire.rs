@@ -751,8 +751,8 @@ pub fn put(out: &mut impl Write, db: u32, entry: &Entry) -> io::Result<()> {
     write_entry(out, entry)
 }
 
-/// Add to `out` what the elements with these `names` are now in the collection `entry` of the database `db`, for a target that
-/// has all the others already. If there is a time `now`, it has them as they are now, and with this it has the same collection.
+/// Add to `out` what the elements with these `names` are `now` in the collection `entry` of the database `db`, for a target that
+/// has all the others as they are now.
 ///
 /// # Errors
 ///
@@ -762,7 +762,7 @@ pub fn part<'n>(
     db: u32,
     entry: &Entry,
     names: impl Iterator<Item = &'n [u8]>,
-    now: Option<UnixMillis>,
+    now: UnixMillis,
 ) -> io::Result<()> {
     begin(out, PART, db);
     let at = out.len();
@@ -1303,7 +1303,7 @@ mod tests {
         // The last one of them is a set.
         let (set, mut bytes) = (store.peek(0, b"key 4").unwrap(), Vec::new());
         let names = || [&b"two"[..], b"three"].into_iter();
-        let now = Some(UnixMillis(5));
+        let now = UnixMillis(5);
         part(&mut out, 6, set, names(), now).unwrap();
         part::write(&mut bytes, set, names(), now).unwrap();
         expected.push(format!("part 6 {:?}", Part::read(&bytes).unwrap()));

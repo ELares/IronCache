@@ -112,12 +112,12 @@ the elements that have changed, and only what those are now is sent
   of elements, and only if that is not enough, those of keys.
 - Below 1 KB, the primary has nothing to gain from it (measured, ADR-0037).
 
-The replica checks what it gets. Unless other elements may have changed meanwhile, it also hears how
-many the collection has. Fields whose time is up do not count, since maybe only one of the two nodes
-has removed them so far. If the replica has another number, or no such collection at all, it connects
-again, says that this key is different here, and gets all of it. Until then, clients can't read
-from it. This should only happen if the clocks of two nodes differ, or if one of them is set back: a
-key whose time is up is left out by one of them, and goes on living at the other one.
+The replica checks what it gets, because it also hears how many elements the collection has. Fields
+whose time is up do not count, since maybe only one of the two nodes has removed them so far. If the
+replica has another number, or no such collection at all, it connects again, says that this key is
+different here, and gets all of it. Until then, clients can't read from it. This should only happen if
+the clocks of two nodes differ, or if one of them is set back: a key whose time is up is left out by
+one of them, and goes on living at the other one.
 
 Strings, lists, and all keys of slots that move to another node are always sent as a whole.
 
@@ -138,8 +138,9 @@ what is missing.
 A lot may have changed since the last unit. Then only a part of the keys is looked up in one
 go: 256 KB at first, and four times as much each time that this was not enough, up to 16 MB.
 The rest is sent while clients go on writing, and after that the keys that have changed in the
-meantime, which are mostly fewer. The largest value does not count for this, since the clients
-have to wait for it in any case.
+meantime, which are mostly fewer. If a key changes before its turn has come, it is only sent after
+that. So everything that is sent is as it was at the moment when its name was taken from the list.
+The largest value does not count for this, since the clients have to wait for it in any case.
 
 While the rest is sent, the clients have their turn after every 256 KB. But if a hundred of
 them have something to do all the time, such a turn can take 20 ms, and more may change in it

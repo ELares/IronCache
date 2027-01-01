@@ -8,8 +8,8 @@
 //!
 //! **Units.** Whatever is sent belongs to a unit, and at the end of a unit the other shard has what this one had at
 //! one moment ([`ironcache_repl::wire`]). For that, the last keys are looked up in one go, while no transaction is
-//! halfway. If there are too many for that, all of them are sent without holding anybody up, and then those that
-//! have changed in the meantime, which are mostly fewer.
+//! halfway. If there are too many for that, they are sent without holding anybody up, and then those that have changed
+//! in the meantime, which are mostly fewer.
 //!
 //! **Large collections.** Of a large hash, set or sorted set only those elements are sent that have changed
 //! ([`ironcache_repl::part`]), as long as the other shard has all the others as they were here: it has got the key
@@ -961,8 +961,8 @@ impl Service {
                 }
                 at_once *= 4;
             }
-            // These do not have to be from the same moment: if one of them changes now, it is among the next news.
-            self.add_all(&mut piece, &mut keys, &mut out, Values::Latest)
+            // Nobody has to wait for these, because there is more to come anyway.
+            self.add_all(&mut piece, &mut keys, &mut out, Values::Unchanged)
                 .await?;
             out.send(piece).await?;
         }
@@ -1043,23 +1043,26 @@ impl Service {
         is_enough: impl Fn(usize) -> bool,
     ) -> io::Result<bool> {
         let (began, now) = (self.now(), unix_now());
-        let store = self.session.store.borrow();
+        let mut store = self.session.store.borrow_mut();
         let mut largest = 0;
         let is_all = loop {
             let is_enough = is_enough(piece.len() - largest);
-            let Some(ChangedKey { db, key, elements }) = keys.next_if(|_| !is_enough) else {
+            let Some(changed) = keys.next_if(|_| !is_enough) else {
                 break keys.peek().is_none();
             };
+            let ChangedKey { db, key, elements } = changed;
             let entry = match values {
+                _ if !self.is_to_be_told(key) => continue,
                 Values::Frozen(tables) => FrozenSlot::find(tables, db, key),
-                Values::Same | Values::Latest => store.peek(db, key),
+                Values::Unchanged if store.is_new_again(self.session.follower, &changed) => {
+                    continue;
+                }
+                Values::Same | Values::Unchanged => store.peek(db, key),
             };
             let before = piece.len();
             match (entry, elements) {
-                _ if !self.is_to_be_told(key) => continue,
                 // Also if its time is up: the other shard has it, and hears of it when it is gone here.
                 (Some(entry), Some(elements)) if entry.data_type() == elements.kind() => {
-                    let now = (!matches!(values, Values::Latest)).then_some(now);
                     wire::part(piece, db, entry, elements.names(), now)?;
                 }
                 (Some(entry), _) if !entry.is_expired(now) => wire::put(piece, db, entry)?,
@@ -1112,8 +1115,8 @@ enum Values<'a> {
     Same,
     /// The same, but a while later. These tables still have it.
     Frozen(&'a [FrozenSlot]),
-    /// What is there now, although more may have happened since.
-    Latest,
+    /// What is there now, unless more has happened since. Then it goes with the next news.
+    Unchanged,
 }
 
 /// Takes the pieces of a unit to the connection. Whole tables are for a thread of their own, so that the clients of
@@ -1281,8 +1284,8 @@ pub(super) mod tests {
     use ironcache_repl::wire::Has;
     use ironcache_server::RaftHandle;
     use ironcache_storage::{
-        ActiveExpiry as _, ExpireWrite, HashValue as _, Keyspace as _, NewValue, Store as _,
-        UnixMillis,
+        ActiveExpiry as _, ExpireWrite, HashValue as _, Keyspace as _, NewValue, SetValue as _,
+        Store as _, UnixMillis,
     };
     use ironcache_store::kvobj::CollVal;
     use std::sync::atomic::AtomicUsize;
@@ -2096,15 +2099,22 @@ pub(super) mod tests {
             assert_eq!(target.changes().await, ["0 a in part"]);
             assert_eq!(target.differences(), [""; 0]);
 
+            // Its time is up, but it is there until the other shard hears that it is gone.
+            send(&ctx, "PEXPIRE a 5");
+            std::thread::sleep(Duration::from_millis(10));
+            assert_eq!(target.changes().await, ["0 a in part"]);
+            send(&ctx, "DEL a");
+            assert_eq!(target.changes().await, ["0 a is gone"]);
+
             // The other shard can see that it has lost something.
             let lost = target
                 .store
-                .change_object(0, b"a", None, |value| match value {
-                    CollVal::Hash(hash) => hash.del(b"field-11"),
+                .change_object(0, b"b", None, |value| match value {
+                    CollVal::Set(set) => set.remove(b"member-11"),
                     _ => false,
                 });
             assert!(lost);
-            send(&ctx, "HSET a field-12 other-text");
+            send(&ctx, "SADD b another");
             let part = loop {
                 if let Some(Message::Change(Change::Part(_, part))) = target.message().await {
                     break part;
@@ -2169,8 +2179,10 @@ pub(super) mod tests {
         const KEYS: usize = 40;
         const SIZE: usize = MOST_AT_ONCE / 32;
         /// So many keys change with each step.
-        const CHANGES: u64 = KEYS as u64 + 3;
+        const CHANGES: u64 = KEYS as u64 + 2;
         const FIELDS: usize = 2_000;
+        /// So many more the hash gets, which is less than a quarter of them.
+        const NEW: u64 = 400;
 
         on_a_shard(one_of_two(PRIMARY), |ctx| async move {
             let fields: Vec<_> = (0..FIELDS).map(|n| format!("{n} 0")).collect();
@@ -2180,10 +2192,8 @@ pub(super) mod tests {
             target.unit().await;
             let changes = this_shards_store(&ctx).borrow().changes();
             let before = changes.load(Ordering::Relaxed);
-            let (its, is_text) = (ctx.clone(), Rc::new(Cell::new(false)));
-            let to_be_text = Rc::clone(&is_text);
+            let its = ctx.clone();
             let writing = spawn_local(async move {
-                let mut was_text = true;
                 for step in 1_u64.. {
                     // After each step all of them end with its number, and the last key is there after every second one.
                     for key in 0..KEYS {
@@ -2195,30 +2205,15 @@ pub(super) mod tests {
                         "DEL last"
                     };
                     send(&its, last);
-                    // Both get one more field each time, but the other one is a string for a while.
-                    send(&its, &format!("HSET hash of-step-{step} 1"));
-                    match (was_text, to_be_text.get()) {
-                        (_, true) => send(&its, "SET other text"),
-                        (true, false) => send(&its, "COPY hash other REPLACE"),
-                        (false, false) => send(&its, &format!("HSET other of-step-{step} 1")),
-                    }
-                    was_text = to_be_text.get();
+                    send(&its, &format!("HSET hash new-{} {step}", step % NEW));
                     yield_now().await;
                 }
             });
             for _ in 0..2 {
-                let (mut has_spoken, parts) = (false, target.parts);
-                let begun = target.time;
+                let (mut has_spoken, begun) = (false, target.time);
                 while !target.take_next().await {
                     let rounds = target.news.iter().filter(|news| *news == "0 0").count();
                     assert!(rounds <= 4, "there is no end");
-                    if target.news.last().is_some_and(|news| news == "0 0") {
-                        // Another round has just begun, and `other` is the last key in it. If a few more fields were all that
-                        // was new, it is a string when its turn comes.
-                        let mut news = target.news.iter().rev();
-                        let other = news.find(|news| news.starts_with("0 other"));
-                        is_text.set(other.is_some_and(|news| news.ends_with("in part")));
-                    }
                     if rounds == 4 && !has_spoken {
                         // It says once in a while how far it is. That comes too late for this unit.
                         has_spoken = true;
@@ -2237,9 +2232,16 @@ pub(super) mod tests {
                 let changes = target.position - before;
                 let step = changes / CHANGES;
                 assert_eq!(changes % CHANGES, 0);
-                assert!(target.parts >= parts + 4, "{}", target.parts - parts);
-                let hash = target.store.peek(0, b"hash").unwrap();
-                assert_eq!(hash.collection_len(), Some(FIELDS + step as usize));
+                // Its turn came four times. But until the last time, it had changed again by then.
+                let of_hash = target.news.iter().filter(|news| news.contains("hash"));
+                assert_eq!(of_hash.collect::<Vec<_>>(), ["0 hash in part"]);
+                let hash = target.store.peek(0, b"hash").unwrap().as_coll_val();
+                let Some(CollVal::Hash(hash)) = hash else {
+                    panic!("{hash:?}");
+                };
+                let (number, last) = (step.to_string(), format!("new-{}", step % NEW));
+                assert_eq!(hash.get(last.as_bytes()), Some(number.as_bytes()));
+                assert_eq!(hash.len(), FIELDS + step.min(NEW) as usize);
                 let contents = target.contents();
                 for key in 0..KEYS {
                     let (_, value) = &contents[&(0, key.to_string().into_bytes())];

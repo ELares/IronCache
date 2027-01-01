@@ -5,8 +5,8 @@
 //! ## The layout
 //!
 //! A part begins like the record of the key ([`crate::kvcodec`]), up to the value. After that comes the number of elements that
-//! the whole collection has, as a u32 (or [`NOT_SAID`]), and a time as a u64. The fields of a hash whose time was up by then do
-//! not count: maybe only one side has removed them so far. The rest is one element after the other, up to the end:
+//! the whole collection has, and a time, both as a u64. The fields of a hash whose time was up by then do not count: maybe only
+//! one side has removed them so far. The rest is one element after the other, up to the end:
 //!
 //! | element | what it says |
 //! |---|---|
@@ -34,16 +34,13 @@ use ironcache_store::{Entry, ShardStore};
 
 use crate::kvcodec::{RecordHead, RecordSource, put_bytes, take_score, write_head};
 
-/// This part does not say how many elements there are, because the copy may still lack some that have changed meanwhile.
-const NOT_SAID: u32 = u32::MAX;
-
 // What an element is now.
 const GONE: u8 = 0;
 const THERE: u8 = 1;
 const WITH_DEADLINE: u8 = 2;
 
-/// Add to `out` what the elements with these `names` are now in the collection `entry`. If there is a time `now`, whoever gets
-/// this has all other elements as they are now, too, so it can see whether it has as many of them.
+/// Add to `out` what the elements with these `names` are `now` in the collection `entry`. Whoever gets this has to have all
+/// others as they are now.
 ///
 /// # Errors
 ///
@@ -52,74 +49,45 @@ pub(crate) fn write<'n>(
     out: &mut Vec<u8>,
     entry: &Entry,
     names: impl Iterator<Item = &'n [u8]>,
-    now: Option<UnixMillis>,
+    now: UnixMillis,
 ) -> io::Result<()> {
     let value = entry.as_coll_val().ok_or_else(no_parts)?;
     write_head(out, entry)?;
-    let count = now.and_then(|now| u32::try_from(count(value, now)).ok());
-    out.extend_from_slice(&count.unwrap_or(NOT_SAID).to_le_bytes());
-    out.extend_from_slice(&now.map_or(0, |UnixMillis(now)| now).to_le_bytes());
-    let (mut are_some_gone, mut are_some_there) = (false, false);
+    out.extend_from_slice(&(count(value, now) as u64).to_le_bytes());
+    out.extend_from_slice(&now.0.to_le_bytes());
     for name in names {
-        let is_there = write_element(out, value, name)?;
-        are_some_gone |= !is_there;
-        are_some_there |= is_there;
-    }
-    if are_some_gone && !are_some_there {
-        // Maybe these are all that the copy has, and what is here now comes a moment later. A collection without elements does
-        // not stay, so it gets one that it can keep.
-        let one = match value {
-            CollVal::Hash(hash) => hash.field_at(0).map(|(name, _)| name.into()),
-            CollVal::Set(set) => set.member_at(0),
-            CollVal::ZSet(zset) => zset.member_at(0).map(|(name, _)| name.into()),
-            CollVal::List(_) => None,
-        };
-        if let Some(name) = one {
-            write_element(out, value, &name)?;
-        }
+        write_element(out, value, name)?;
     }
     Ok(())
 }
 
-/// Add what this one is now. Returns whether it is there.
-fn write_element(out: &mut Vec<u8>, value: &CollVal, name: &[u8]) -> io::Result<bool> {
+/// Add what this one is now.
+fn write_element(out: &mut Vec<u8>, value: &CollVal, name: &[u8]) -> io::Result<()> {
     put_bytes(out, name)?;
-    let is_there = match value {
+    match value {
         CollVal::Hash(hash) => match (hash.get(name), hash.field_ttl(name)) {
-            (None, _) => false,
+            (None, _) => out.push(GONE),
             (Some(value), None) => {
                 out.push(THERE);
                 put_bytes(out, value)?;
-                true
             }
             (Some(value), Some(UnixMillis(deadline))) => {
                 out.push(WITH_DEADLINE);
                 put_bytes(out, value)?;
                 out.extend_from_slice(&deadline.to_le_bytes());
-                true
             }
         },
-        CollVal::Set(set) => {
-            let is_there = set.contains(name);
-            if is_there {
-                out.push(THERE);
-            }
-            is_there
-        }
-        CollVal::ZSet(zset) => {
-            let score = zset.score(name);
-            if let Some(score) = score {
+        CollVal::Set(set) => out.push(if set.contains(name) { THERE } else { GONE }),
+        CollVal::ZSet(zset) => match zset.score(name) {
+            Some(score) => {
                 out.push(THERE);
                 out.extend_from_slice(&score.to_le_bytes());
             }
-            score.is_some()
-        }
+            None => out.push(GONE),
+        },
         CollVal::List(_) => return Err(no_parts()),
-    };
-    if !is_there {
-        out.push(GONE);
     }
-    Ok(is_there)
+    Ok(())
 }
 
 /// How many elements it has, without the fields whose time is up.
@@ -140,8 +108,8 @@ fn no_parts() -> io::Error {
 pub struct Part {
     head: RecordHead,
     kind: DataType,
-    /// How many elements the collection has at this time ([`count`]), if this says so.
-    count: Option<(u32, UnixMillis)>,
+    /// How many elements the collection has at this time ([`count`]).
+    count: (u64, UnixMillis),
     /// One after the other. All of them can be read.
     elements: Box<[u8]>,
 }
@@ -159,7 +127,7 @@ impl Part {
     pub(crate) fn read(mut bytes: &[u8]) -> Option<Self> {
         let head = RecordHead::read(&mut bytes)?;
         let kind = head.data_type()?;
-        let (count, now) = (bytes.take_u32()?, UnixMillis(bytes.take_u64()?));
+        let count = (bytes.take_u64()?, UnixMillis(bytes.take_u64()?));
         let mut rest = bytes;
         while !rest.is_empty() {
             take_element(&mut rest, kind)?;
@@ -167,7 +135,7 @@ impl Part {
         Some(Part {
             head,
             kind,
-            count: (count != NOT_SAID).then_some((count, now)),
+            count,
             elements: bytes.into(),
         })
     }
@@ -188,8 +156,8 @@ impl Part {
         store.change_object(db, self.key(), self.head.expire_at, |value| {
             value.data_type() == self.kind && {
                 self.change(value);
-                let has = |(all, now)| count(value, now) == all as usize;
-                self.count.is_none_or(has)
+                let (all, now) = self.count;
+                count(value, now) as u64 == all
             }
         })
     }
@@ -299,7 +267,7 @@ mod tests {
         NewValueOwned::zset(names(0..members).map(|name| (name, 1.0)).collect())
     }
 
-    fn part_of(store: &ShardStore, elements: &[&str], now: Option<UnixMillis>) -> Vec<u8> {
+    fn part_of(store: &ShardStore, elements: &[&str], now: UnixMillis) -> Vec<u8> {
         let (mut bytes, entry) = (Vec::new(), store.peek(0, KEY).unwrap());
         let elements = elements.iter().map(|name| name.as_bytes());
         write(&mut bytes, entry, elements, now).unwrap();
@@ -320,7 +288,7 @@ mod tests {
         });
         assert_ne!(shown(&store), shown(&copy));
 
-        let bytes = part_of(&store, elements, Some(NOW));
+        let bytes = part_of(&store, elements, NOW);
         // If something is missing at the end, those are whole elements, or this is no part.
         let lengths = (0..=bytes.len()).filter(|&len| Part::read(&bytes[..len]).is_some());
         assert_eq!(lengths.count(), elements.len() + 1);
@@ -445,13 +413,10 @@ mod tests {
         for value in [hash_of(50), set_of(50), zset_of(50)] {
             let store = store_with(value.clone());
             let changed = &["name 1", "no such name"][..];
-            let [exact, inexact] = [Some(NOW), None].map(|now| {
-                let bytes = part_of(&store, changed, now);
-                Part::read(&bytes).unwrap()
-            });
+            let part = Part::read(&part_of(&store, changed, NOW)).unwrap();
             // Nothing is there, or something else.
-            assert!(!exact.apply(&mut ShardStore::new(1), 0));
-            assert!(!exact.apply(&mut store_with(value.clone()), 1));
+            assert!(!part.apply(&mut ShardStore::new(1), 0));
+            assert!(!part.apply(&mut store_with(value.clone()), 1));
             let kinds = [
                 NewValueOwned::bytes("a string"),
                 NewValueOwned::list(vec![b"name 1".to_vec()]),
@@ -462,12 +427,22 @@ mod tests {
             let fits = kinds.map(|other| {
                 let mut copy = store_with(other);
                 let before = shown(&copy);
-                let fits = exact.apply(&mut copy, 0);
+                let fits = part.apply(&mut copy, 0);
                 assert_eq!(fits, shown(&copy) == shown(&store));
                 assert_eq!(before, shown(&copy));
                 fits
             });
             assert_eq!(fits.iter().filter(|fits| **fits).count(), 1);
+            // The copy has nothing else than what goes.
+            let only = |name: &str| match value.clone() {
+                NewValueOwned::Hash(_) => NewValueOwned::hash(vec![(name.into(), Vec::new())]),
+                NewValueOwned::Set(_) => NewValueOwned::set(vec![name.into()]),
+                _ => NewValueOwned::zset(vec![(name.into(), 1.0)]),
+            };
+            let mut copy = store_with(only("no such name"));
+            let gone = Part::read(&part_of(&store, &changed[1..], NOW)).unwrap();
+            assert!(!gone.apply(&mut copy, 0));
+            assert!(copy.peek(0, KEY).is_none());
             // The copy has one more, or one less.
             for (name, is_there) in [("one more", true), ("name 9", false)] {
                 let mut copy = store_with(value.clone());
@@ -483,8 +458,7 @@ mod tests {
                         CollVal::List(_) => unreachable!(),
                     }
                 });
-                assert!(!exact.apply(&mut copy, 0), "{name}");
-                assert!(inexact.apply(&mut copy, 0), "{name}");
+                assert!(!part.apply(&mut copy, 0), "{name}");
             }
         }
     }
@@ -506,7 +480,7 @@ mod tests {
         });
         for (from, to) in [(&full, &reaped), (&reaped, &full)] {
             for (now, fits) in [(99, false), (100, true)] {
-                let part = part_of(from, &["name 2"], Some(UnixMillis(now)));
+                let part = part_of(from, &["name 2"], UnixMillis(now));
                 let mut copy = ShardStore::new(1);
                 copy.insert_object(0, to.peek(0, KEY).unwrap().to_kvobj());
                 let is_same = Part::read(&part).unwrap().apply(&mut copy, 0);
@@ -515,36 +489,51 @@ mod tests {
         }
     }
 
+    /// There, somebody has set other limits than here.
     #[test]
-    fn something_is_left_of_it_until_the_rest_is_there() {
-        for [before, now] in [
-            [hash_of(2), hash_of(3)],
-            [set_of(2), set_of(3)],
-            [zset_of(2), zset_of(3)],
-        ] {
-            let (mut store, mut copy) = (store_with(now), store_with(before));
-            for name in ["name 0", "name 1"] {
-                store.change_object(0, KEY, None, |value| match value {
-                    CollVal::Hash(hash) => hash.del(name.as_bytes()),
-                    CollVal::Set(set) => set.remove(name.as_bytes()),
-                    CollVal::ZSet(zset) => zset.remove(name.as_bytes()),
+    fn the_copy_has_the_form_that_it_has_there() {
+        let limits = &EncodingThresholds::unlimited();
+        let long = "x".repeat(1_000);
+        for value in [hash_of(5), set_of(5), zset_of(5)] {
+            check(value, None, &[&long], |value| {
+                assert!(match &mut *value {
+                    CollVal::Hash(hash) => hash.set(long.as_bytes(), b"", limits),
+                    CollVal::Set(set) => set.add(long.as_bytes(), limits),
+                    CollVal::ZSet(zset) => zset.put(long.as_bytes(), 1.0, limits),
                     CollVal::List(_) => unreachable!(),
                 });
-            }
-            let gone = part_of(&store, &["name 0", "name 1"], None);
-            assert!(Part::read(&gone).unwrap().apply(&mut copy, 0));
-            let len = |store: &ShardStore| store.peek(0, KEY).unwrap().collection_len();
-            assert_eq!((len(&store), len(&copy)), (Some(1), Some(1)));
-            let new = part_of(&store, &["name 2"], Some(NOW));
-            assert!(Part::read(&new).unwrap().apply(&mut copy, 0));
-            assert_eq!(shown(&store), shown(&copy));
+                assert_eq!(value.encoding(), Encoding::ListPack);
+            });
+        }
+    }
+
+    #[test]
+    fn all_elements_can_be_others_afterwards() {
+        let limits = &EncodingThresholds::defaults();
+        for value in [hash_of(2), set_of(2), zset_of(2)] {
+            check(value, None, &["name 0", "name 1", "new"], |value| {
+                for name in [&b"name 0"[..], b"name 1"] {
+                    assert!(match &mut *value {
+                        CollVal::Hash(hash) => hash.del(name),
+                        CollVal::Set(set) => set.remove(name),
+                        CollVal::ZSet(zset) => zset.remove(name),
+                        CollVal::List(_) => unreachable!(),
+                    });
+                }
+                assert!(match value {
+                    CollVal::Hash(hash) => hash.set(b"new", b"value", limits),
+                    CollVal::Set(set) => set.add(b"new", limits),
+                    CollVal::ZSet(zset) => zset.put(b"new", 1.0, limits),
+                    CollVal::List(_) => unreachable!(),
+                });
+            });
         }
     }
 
     #[test]
     fn what_nobody_knows_is_no_part() {
         let part = |value, end: &[u8]| {
-            let mut bytes = part_of(&store_with(value), &[], None);
+            let mut bytes = part_of(&store_with(value), &[], NOW);
             bytes.extend_from_slice(end);
             Part::read(&bytes)
         };
@@ -572,11 +561,10 @@ mod tests {
             let store = store_with(value);
             let (entry, mut bytes) = (store.peek(0, KEY).unwrap(), Vec::new());
             let names = || [&b"one"[..]].into_iter();
-            assert!(write(&mut bytes, entry, names(), None).is_err());
+            assert!(write(&mut bytes, entry, names(), NOW).is_err());
             bytes.clear();
             write_head(&mut bytes, entry).unwrap();
-            bytes.extend_from_slice(&NOT_SAID.to_le_bytes());
-            bytes.extend_from_slice(&[0; 8]);
+            bytes.extend_from_slice(&[0; 16]);
             bytes.extend_from_slice(gone);
             assert!(
                 Part::read(&bytes).is_none_or(|part| !part.apply(&mut store_with(set_of(1)), 0))

@@ -66,18 +66,36 @@ fn split(at: u32) -> (usize, usize) {
     ((at >> PLACE_BITS) as usize, at as usize % CHUNK)
 }
 
+/// Whether the name that these two make up, with this `hash`, is at a place in `chunks`.
+fn is_at<'a>(
+    chunks: &'a [Vec<u8>],
+    hash: u32,
+    [first, second]: [&'a [u8]; 2],
+) -> impl Fn(&Place) -> bool + 'a {
+    let length = first.len() + second.len();
+    move |place| {
+        place.hash == hash
+            && find(chunks, place.at).is_some_and(|(_, name)| {
+                name.len() == length && name.starts_with(first) && name.ends_with(second)
+            })
+    }
+}
+
 impl Names {
+    /// Whether the name that these two make up is there.
+    fn has(&self, hash: u32, parts: [&[u8]; 2]) -> bool {
+        let found = self
+            .places
+            .find(spread(hash), is_at(&self.chunks, hash, parts));
+        found.is_some()
+    }
+
     /// Add the name that these two make up, if it is not there yet, with this `number`. Returns where it
     /// is, and whether it is new.
-    fn add(&mut self, hash: u32, [first, second]: [&[u8]; 2], number: u32) -> (u32, bool) {
+    fn add(&mut self, hash: u32, parts: [&[u8]; 2], number: u32) -> (u32, bool) {
+        let [first, second] = parts;
         let length = first.len() + second.len();
-        let chunks = &self.chunks;
-        let is_it = |place: &Place| {
-            place.hash == hash
-                && find(chunks, place.at).is_some_and(|(_, name)| {
-                    name.len() == length && name.starts_with(first) && name.ends_with(second)
-                })
-        };
+        let is_it = is_at(&self.chunks, hash, parts);
         let entry = self
             .places
             .entry(spread(hash), is_it, |place| spread(place.hash));
@@ -174,6 +192,12 @@ impl KeySet {
     fn add(&mut self, key: &[u8], number: u32) -> (u32, bool) {
         let hash = self.hasher.hash_one(key) as u32;
         self.keys.add(hash, [&[], key], number)
+    }
+
+    /// Whether `key` is there.
+    pub(crate) fn has(&self, key: &[u8]) -> bool {
+        // Mostly there are none.
+        !self.is_empty() && self.keys.has(self.hasher.hash_one(key) as u32, [&[], key])
     }
 
     /// Add `key`, if it is not there yet. It is a collection of this `kind`, and only these elements of it
@@ -303,8 +327,10 @@ mod tests {
         assert!(set.is_empty());
         assert_eq!(set.bytes(), 0);
         for (i, key) in names.iter().enumerate() {
+            assert!(!set.has(key));
             set.insert(key);
             set.insert(&names[i / 2]);
+            assert!(set.has(key) && set.has(&names[i / 2]));
             assert_eq!(set.len(), i + 1);
         }
         assert!(keys(&set).eq(names.iter().map(Vec::as_slice)));
@@ -349,6 +375,25 @@ mod tests {
         // There should be about 19 such pairs.
         assert!(!expected.is_empty());
         assert_eq!(set.len(), expected.len());
+    }
+
+    #[test]
+    fn an_element_of_one_key_is_not_one_of_another_with_the_same_hash() {
+        seed_hashes(1);
+        let (mut set, mut known, mut same) = (KeySet::default(), HashSet::new(), 0);
+        for i in 0..400_000_u32 {
+            let mut hasher = set.hasher.build_hasher();
+            hasher.write_u32(i);
+            hasher.write(b"a");
+            same += usize::from(!known.insert(hasher.finish() as u32));
+            set.insert_elements(&i.to_le_bytes(), DataType::Set, [&b"a"[..]].into_iter(), 1);
+        }
+        // There should be about 19 of them.
+        assert!(same > 0);
+        let has_it = |(_, elements): (_, Option<Elements<'_>>)| {
+            elements.is_some_and(|elements| elements.names().eq([b"a"]))
+        };
+        assert!(set.iter().all(has_it));
     }
 
     /// `key: element element`, or only the key if everything about it counts.
