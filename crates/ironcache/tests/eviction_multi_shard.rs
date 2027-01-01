@@ -19,12 +19,12 @@ use tokio::net::TcpStream;
 const SHARDS: usize = 4;
 
 /// Room for some 4,850 of the keys below, spread over the shards. The rest goes to the tables they
-/// are in. With the default index that is a third, because each starts with room for four times 64
-/// keys.
+/// are in. With the default index that is more, because each of them has room for 64 keys from the
+/// start.
 const MAXMEMORY: &str = if cfg!(feature = "hashbrown-index") {
     "4930kb"
 } else {
-    "7410kb"
+    "5410kb"
 };
 
 struct Client(BufReader<TcpStream>);

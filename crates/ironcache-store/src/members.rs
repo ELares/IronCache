@@ -31,7 +31,7 @@
 
 use crate::hash::TableHash;
 use crate::name::Name;
-use ironcache_dashtable::index::{DashIndex, Entry};
+use ironcache_dashtable::index::{Allocations, DashIndex, Entry};
 use ironcache_storage::{ScanCursor, allocated_size};
 use std::hash::BuildHasher;
 use std::mem;
@@ -121,35 +121,32 @@ impl<T: Clone> Clone for Members<T> {
             bytes: 0,
         };
         // It only has as much room as it needs.
-        copy.count_bytes([0; 5]);
+        copy.count_bytes(Sizes::default());
         copy
     }
 }
 
+/// The sizes of all allocations: how many parts the array has, for how many there is room in the list of
+/// them, for how many members in the last one, and the table.
+type Sizes = ([usize; 3], Allocations);
+
 impl<T> Members<T> {
-    /// The sizes of all allocations. Most of the time they are the same after an edit.
-    fn sizes(&self) -> [usize; 5] {
+    /// Most of the time they are the same after an edit.
+    fn sizes(&self) -> Sizes {
         let last = self.parts.last().map_or(0, Vec::capacity);
-        let [directory, segments] = self.places.allocation_sizes();
-        [
-            self.parts.len(),
-            self.parts.capacity(),
-            last,
-            directory,
-            segments,
-        ]
+        let array = [self.parts.len(), self.parts.capacity(), last];
+        (array, self.places.allocations())
     }
 
     /// Put `bytes` right after an edit before which the sizes were these.
-    fn count_bytes(&mut self, before: [usize; 5]) {
+    fn count_bytes(&mut self, before: Sizes) {
         let sizes = self.sizes();
         if sizes != before {
-            let [parts, room, last, directory, segments] = sizes;
+            let ([parts, room, last], table) = sizes;
             self.bytes = array_bytes::<Vec<T>>(room)
                 + parts.saturating_sub(1) * array_bytes::<T>(PART)
                 + array_bytes::<T>(last)
-                + allocated_size(directory)
-                + allocated_size(segments);
+                + DashIndex::<u32>::cost(table, allocated_size);
         }
     }
 }
@@ -391,12 +388,11 @@ mod tests {
         let costs = parts
             .iter()
             .map(|part| array_bytes::<Member>(part.capacity()));
-        let table = members.places.allocation_sizes().map(allocated_size);
         assert_eq!(
             members.bytes(),
             array_bytes::<Vec<Member>>(parts.capacity())
                 + costs.sum::<usize>()
-                + table.iter().sum::<usize>()
+                + DashIndex::<u32>::cost(members.places.allocations(), allocated_size)
         );
     }
 

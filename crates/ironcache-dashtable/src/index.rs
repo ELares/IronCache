@@ -37,12 +37,16 @@
 //! A segment is ONE inline block: a packed fingerprint array `[u8; SEGMENT_CAP]`, then the
 //! record slots `[MaybeUninit<T>; SEGMENT_CAP]`, with `len` marking the initialized prefix
 //! of both. Records are PACKED (`0..len`; removal back-swaps), so no occupancy bitmap is
-//! needed. Segments live by value in one `Vec<Segment<T>>`, so the whole table is the
+//! needed. Segments live by value in one array, so the whole table is the
 //! directory + ONE segment array allocation: a probe is directory load -> segment load ->
 //! a fingerprint scan over contiguous bytes -> the matching slot, with no per-segment heap
 //! indirection (the safe PR-1 layout paid two `Vec` indirections per probe, which the
 //! microbench showed as a ~10x hit-probe gap vs hashbrown's SIMD group scan). The
 //! fingerprint prescan is a plain byte loop over `[u8; 64]`, which LLVM vectorizes.
+//!
+//! That is how it is for a table with up to 512 segments, which is enough for about 23,000 records. An
+//! array has to move when it grows, and that takes longer and longer. So a larger table has its other
+//! segments in parts that stay where they are (`parts.rs`).
 //!
 //! The pathological FORCE-PLACE path (see the guards in [`DashIndex::entry`]) spills past
 //! the inline capacity into `overflow: Option<Box<Vec<(u8, T)>>>` -- one pointer-width in
@@ -55,7 +59,7 @@
 //! it downstream of ONE invariant: `items[0..len]` are initialized and everything at
 //! `len..` is logically uninitialized (moved-out or never written). Every `unsafe` block
 //! states which side of that invariant it relies on. Structural moves of whole segments
-//! (the `Vec<Segment>` growing on a split) are plain bitwise moves: a segment holds no
+//! (their array growing on a split) are plain bitwise moves: a segment holds no
 //! self-referential pointers. Drop/Clone are manual: `Drop` drops exactly the initialized
 //! prefix; `Clone` clones it behind a panic guard (a mid-clone panic drops the cloned
 //! prefix rather than leaking). The gate for all of this is `miri` over the crate's test
@@ -79,6 +83,8 @@
 
 use core::mem::MaybeUninit;
 
+pub use crate::parts::Allocations;
+use crate::parts::Parts;
 use crate::{MAX_GLOBAL_DEPTH, bit_from_top, fingerprint};
 
 /// The inline record capacity of a segment; an insert into a full segment forces a SPLIT.
@@ -452,8 +458,8 @@ pub struct DashIndex<T> {
     /// empty state), each an index into [`Self::segments`]. `u32`: the directory is the one
     /// structure aliasing multiplies, so halving its entry width vs `usize` matters at high
     /// depths, and 4 billion segments is far beyond any per-slot table's reach.
-    directory: Vec<u32>,
-    segments: Vec<Segment<T>>,
+    directory: Box<[u32]>,
+    segments: Parts<Segment<T>>,
     len: usize,
 }
 
@@ -491,8 +497,8 @@ impl<T> DashIndex<T> {
         DashIndex {
             global_depth: 0,
             deepest: 0,
-            directory: Vec::new(),
-            segments: Vec::new(),
+            directory: Box::default(),
+            segments: Parts::new(),
             len: 0,
         }
     }
@@ -523,15 +529,19 @@ impl<T> DashIndex<T> {
         self.segments.len()
     }
 
-    /// The sizes in bytes of the two allocations the table lives in, the directory and the segment
-    /// array, 0 for one that does not exist. The overflow spills of colliding records are not
-    /// included.
+    /// What the table has allocated: the directory and the segments. The overflow spills of colliding
+    /// records are not included.
     #[must_use]
-    pub fn allocation_sizes(&self) -> [usize; 2] {
-        [
-            self.directory.capacity() * size_of::<u32>(),
-            self.segments.capacity() * size_of::<Segment<T>>(),
-        ]
+    #[inline]
+    pub fn allocations(&self) -> Allocations {
+        self.segments.allocations(self.directory.len())
+    }
+
+    /// What these `allocations` of such a table cost, if one of `n` bytes costs `cost(n)`.
+    #[must_use]
+    pub fn cost(allocations: Allocations, cost: impl Fn(usize) -> usize) -> usize {
+        let directory = cost(allocations.directory * size_of::<u32>());
+        directory + Parts::<Segment<T>>::cost(allocations, cost)
     }
 
     /// The directory index for a hash: the top `global_depth` bits (0 at depth 0, where a
@@ -559,7 +569,7 @@ impl<T> DashIndex<T> {
     /// of [`crate::Dashtable::new`]'s eager one-segment start).
     fn ensure_init(&mut self) {
         if self.directory.is_empty() {
-            self.directory.push(0);
+            self.directory = Box::new([0]);
             self.segments.push(Segment::new(0, 0));
             self.deepest = 1;
         }
@@ -776,9 +786,10 @@ impl<T> DashIndex<T> {
             let segments = 0..target_segments as u32;
             self.deepest = segments.end;
             self.directory = segments.clone().collect();
-            self.segments = segments
-                .map(|prefix| Segment::new(target_depth, prefix))
-                .collect();
+            self.segments.reserve(target_segments);
+            for prefix in segments {
+                self.segments.push(Segment::new(target_depth, prefix));
+            }
             return;
         }
         while self.global_depth < target_depth {
@@ -831,7 +842,7 @@ impl<T> DashIndex<T> {
         for i in 0..old_len * 2 {
             next.push(self.directory[i >> 1]);
         }
-        self.directory = next;
+        self.directory = next.into_boxed_slice();
         self.global_depth += 1;
         self.deepest = 0;
     }
@@ -866,19 +877,6 @@ impl<T> DashIndex<T> {
         }
         let new_local = local + 1;
         let buddy_idx = self.segments.len();
-        // BOUNDED-SLACK growth for the segments Vec: segments are BY-VALUE (the dense
-        // layout's probe locality), so Vec's default doubling would strand ~600 dead
-        // bytes per unused capacity slot -- a segment-array-level trough, the exact
-        // pathology this table exists to remove. But exact growth (reserve_exact(1) per
-        // split) is QUADRATIC in segment count over an organic fill (measured 28x slower
-        // per-insert than hashbrown at 4M keys/table). The compromise: grow by ~1/8 of
-        // the current length -- amortized O(1) memcpy per split, transient slack capped
-        // at 12.5% of segment bytes (~1.6 B/key worst case, far under the 2x doubling
-        // trough being avoided).
-        if self.segments.len() == self.segments.capacity() {
-            let grow = (self.segments.len() / 8).max(1);
-            self.segments.reserve_exact(grow);
-        }
         let segment = &mut self.segments[seg_idx];
         segment.local_depth = new_local;
         segment.prefix *= 2;
@@ -959,12 +957,6 @@ impl<T> DashIndex<T> {
             {
                 self.deepest = self.segments.iter().filter(at_full_depth).count() as u32;
             }
-        }
-        // Growth leaves up to an eighth of the array unused (see `split`). Do not shrink before
-        // it is twice that.
-        let len = self.segments.len();
-        if self.segments.capacity() > len + len / 4 + 1 {
-            self.segments.shrink_to(len + len / 8);
         }
     }
 }
@@ -1287,7 +1279,8 @@ mod tests {
                 check(&t);
             }
         }
-        let (full, depth) = (t.allocation_sizes(), t.global_depth());
+        let size = |t: &DashIndex<Rec>| DashIndex::<Rec>::cost(t.allocations(), |size| size);
+        let (full, depth) = (size(&t), t.global_depth());
         // `hash_of` scatters the keys, so going through them in order empties the segments evenly.
         for k in 0..n {
             assert_eq!(remove(&mut t, k), Some(k));
@@ -1309,12 +1302,10 @@ mod tests {
             );
             if t.len() == n as usize / 8 {
                 assert!(t.global_depth() < depth, "the directory has halved");
-                for (now, before) in t.allocation_sizes().into_iter().zip(full) {
-                    assert!(now * 2 <= before, "{now} bytes, {before} when full");
-                }
+                assert!(size(&t) * 3 <= full, "{} bytes of {full}", size(&t));
             }
         }
-        assert_eq!(t.allocation_sizes(), [0, 0], "an empty table has nothing");
+        assert_eq!(size(&t), 0, "an empty table has nothing");
         // And it goes on as a new one.
         assert_eq!(insert(&mut t, 1, 10), None);
         assert_eq!(get(&t, 1), Some(10));
@@ -1371,7 +1362,7 @@ mod tests {
                 check_with(&t, itself);
             }
         }
-        assert_eq!(t.allocation_sizes(), [0, 0]);
+        assert_eq!(DashIndex::<Rec>::cost(t.allocations(), |size| size), 0);
     }
 
     #[test]
