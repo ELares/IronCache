@@ -106,7 +106,7 @@ pub enum LeaderHint {
     Client(String),
     /// A peer is the leader but its advertised client endpoint is NOT resolvable from the slot map
     /// (a leader known to raft but not yet present in this node's committed node table). Degrade to
-    /// naming the leader's 40-hex announce node-id so the operator can still identify it.
+    /// the first 16 digits of the leader's id, which is all that raft has of it. No other node begins with them.
     NodeId(String),
     /// NO leader is currently recognized (a forming cluster / an in-progress election). The operator
     /// retries after one is elected.
@@ -126,7 +126,7 @@ pub enum LeaderHint {
 /// * a PEER is leader and its announce id is in the committed node table -> [`LeaderHint::Client`]
 ///   with that node's advertised `host:port`.
 /// * a peer is leader but NOT in the committed table -> [`LeaderHint::NodeId`] (degrade to the
-///   leader's announce id).
+///   beginning of the leader's announce id).
 /// * no leader recognized -> [`LeaderHint::NoLeader`].
 #[must_use]
 pub fn resolve_leader_hint(ctx: &ServerContext) -> LeaderHint {
@@ -155,8 +155,8 @@ pub fn resolve_leader_hint(ctx: &ServerContext) -> LeaderHint {
         }
     }
     // The leader is known to raft but its client endpoint is not resolvable (it is not yet in this
-    // node's committed table): degrade to naming the leader's announce node-id.
-    LeaderHint::NodeId(format!("{}", leader.0))
+    // node's committed table): degrade to naming the beginning of the leader's announce node-id.
+    LeaderHint::NodeId(format!("{:016x}", leader.0))
 }
 
 /// The 40-hex announce id of the node THIS node recognizes as the raft leader, resolved from the
@@ -2625,13 +2625,14 @@ mod tests {
     #[test]
     fn leader_hint_degrades_to_node_id_when_client_endpoint_unresolvable() {
         // The leader is a raft node NOT present in this node's committed slot map (e.g. a runtime
-        // joiner whose table entry has not yet committed here) -> degrade to naming the leader's
-        // raft node id rather than inventing an address.
-        let unknown = NodeId(0x9999_9999_9999_9999);
+        // joiner whose table entry has not yet committed here) -> degrade to the beginning of the
+        // leader's id rather than inventing an address.
+        let unknown =
+            ironcache_raft_net::node_id_from_announce("0a99999999999999999999999999999999999999");
         let ctx = ctx_map_with_raft(Some(unknown));
         assert_eq!(
             resolve_leader_hint(&ctx),
-            LeaderHint::NodeId(format!("{}", unknown.0))
+            LeaderHint::NodeId("0a99999999999999".to_owned())
         );
     }
 
