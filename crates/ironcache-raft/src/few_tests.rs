@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 
+use ironcache_env::SplitMix64;
+
 use super::*;
 
 /// A follower waits at least so long for its leader, and a leader so long for the others.
@@ -38,6 +40,8 @@ struct Few {
     now: Monotonic,
     /// What the first one sends to the second one is lost.
     cut: Option<(u64, u64)>,
+    /// How long each of them goes on without a word from the leader before it wants to be elected itself.
+    patience: BTreeMap<u64, Duration>,
 }
 
 impl Few {
@@ -46,6 +50,7 @@ impl Few {
             nodes: nodes.into_iter().map(|node| (node.id(), node)).collect(),
             now: Monotonic::ZERO,
             cut: None,
+            patience: BTreeMap::new(),
         }
     }
 
@@ -57,40 +62,57 @@ impl Few {
         self.now = self.now.saturating_add(time);
     }
 
+    /// This node does something. Returns what it sends then.
+    fn step(
+        &mut self,
+        id: u64,
+        does: impl FnOnce(&mut RaftNode<MemStorage>, Monotonic, &mut Effects),
+    ) -> Vec<(NodeId, RaftMsg)> {
+        let (now, mut out) = (self.now, Effects::new());
+        does(self.node(id), now, &mut out);
+        for timer in out.timer_ops {
+            if let TimerOp::Set {
+                token: ELECTION_TIMEOUT,
+                after,
+            } = timer
+            {
+                self.patience.insert(id, after);
+            }
+        }
+        out.sends
+    }
+
+    /// The first one says this to the second one. Returns what that one sends then.
+    fn says(&mut self, from: u64, to: u64, msg: RaftMsg) -> Vec<(NodeId, RaftMsg)> {
+        self.step(to, |node, now, out| {
+            node.on_message(now, &mut ZeroRng, NodeId(from), msg, out);
+        })
+    }
+
     /// A timer of this node goes off, and all of them answer until nobody has anything left to say. Returns how
     /// many messages that takes.
     fn goes_off(&mut self, id: u64, timer: u64) -> usize {
-        let (now, mut out) = (self.now, Effects::new());
-        self.node(id).on_timer(now, &mut ZeroRng, timer, &mut out);
+        let sends = self.step(id, |node, now, out| {
+            node.on_timer(now, &mut ZeroRng, timer, out);
+        });
         let sent_by = |from: u64| move |(to, msg): (NodeId, RaftMsg)| (from, to.0, msg);
-        let mut waiting: VecDeque<_> = out.sends.into_iter().map(sent_by(id)).collect();
+        let mut waiting: VecDeque<_> = sends.into_iter().map(sent_by(id)).collect();
         let mut count = 0;
         while let Some((from, to, msg)) = waiting.pop_front() {
             if self.cut != Some((from, to)) && self.nodes.contains_key(&NodeId(to)) {
-                let mut out = Effects::new();
-                self.node(to)
-                    .on_message(now, &mut ZeroRng, NodeId(from), msg, &mut out);
-                waiting.extend(out.sends.into_iter().map(sent_by(to)));
+                let sends = self.says(from, to, msg);
+                waiting.extend(sends.into_iter().map(sent_by(to)));
                 count += 1;
             }
         }
         count
     }
 
-    /// The first one says this to the second one, and nobody hears the answer.
-    fn says(&mut self, from: u64, to: u64, msg: RaftMsg) {
-        let (now, mut out) = (self.now, Effects::new());
-        self.node(to)
-            .on_message(now, &mut ZeroRng, NodeId(from), msg, &mut out);
-    }
-
     /// This node gets a message. Returns what it answers, which nobody else hears.
     fn hears(&mut self, id: u64, from: u64, msg: RaftMsg) -> Option<RaftMsg> {
-        let (now, mut out) = (self.now, Effects::new());
-        self.node(id)
-            .on_message(now, &mut ZeroRng, NodeId(from), msg, &mut out);
-        let (to, answer) = out.sends.pop()?;
-        assert_eq!((to, out.sends.len()), (NodeId(from), 0));
+        let mut sends = self.says(from, id, msg);
+        let (to, answer) = sends.pop()?;
+        assert_eq!((to, sends.len()), (NodeId(from), 0));
         Some(answer)
     }
 
@@ -400,6 +422,96 @@ fn a_leader_that_goes_is_there_until_everybody_knows_it() {
         few.goes_off(2, ELECTION_TIMEOUT);
         assert_eq!(few.view(), (vec![2], vec![3, 4]));
     }
+}
+
+/// It says so itself when that is decided. So the others don't have to wait as long as for one that has crashed.
+#[test]
+fn another_one_leads_soon_after_the_leader_has_left() {
+    let mut few = Few::new((1..=4).map(|id| started(id, &[1, 2, 3, 4], MemStorage::new())));
+    few.goes_off(1, ELECTION_TIMEOUT);
+    few.goes_off(1, HEARTBEAT);
+    for id in 1..=4 {
+        // In the same moment, what is decided may be compacted away.
+        few.node(id).config.snapshot_threshold = 1;
+    }
+    let leaves = MembershipChange::RemoveVoter(NodeId(1));
+    assert!(propose_member(few.node(1), leaves).is_some());
+    few.goes_off(1, HEARTBEAT);
+    assert_eq!(few.view(), (vec![], vec![1; 4]));
+    for id in 1..=4 {
+        assert_eq!(few.node(id).leader_id(), None);
+    }
+    for id in 2..=4 {
+        assert_eq!(few.patience[&id], Duration::ZERO);
+    }
+    // No time has gone by since they have heard from it.
+    few.goes_off(3, ELECTION_TIMEOUT);
+    assert_eq!(few.view(), (vec![3], vec![1, 2, 2, 2]));
+    for id in 2..=4 {
+        assert_eq!(few.node(id).leader_id(), Some(NodeId(3)));
+        assert_eq!(few.node(id).voters().len(), 3);
+    }
+}
+
+/// The leader has left once and has come back. And now somebody else leaves. Only its own removal counts, in its own term, and
+/// once it is decided.
+#[test]
+fn a_leader_that_has_been_away_before_still_leads() {
+    let of_term = |term, index, payload| LogEntry {
+        term,
+        index,
+        payload,
+    };
+    let change = EntryPayload::ConfigChange;
+    let leaves = |id| change(MembershipChange::RemoveVoter(NodeId(id)));
+    let log = [
+        of_term(1, 1, EntryPayload::Members(members(1, &[1, 2, 3], &[]))),
+        of_term(1, 2, leaves(1)),
+        of_term(1, 3, change(MembershipChange::AddVoter(NodeId(1)))),
+        of_term(2, 4, EntryPayload::Noop),
+        of_term(2, 5, leaves(3)),
+        of_term(2, 6, leaves(1)),
+    ];
+    let says = |from: usize, to: usize, decided| RaftMsg::AppendEntries {
+        term: 2,
+        leader: NodeId(1),
+        prev_log_index: from as u64,
+        prev_log_term: from.checked_sub(1).map_or(0, |last| log[last].term),
+        entries: log[from..to].to_vec(),
+        leader_commit: decided,
+    };
+    let mut few = Few::new([started(2, &[1, 2, 3], MemStorage::new())]);
+    for (from, to, decided, is_there) in [(0, 2, 5, true), (2, 6, 5, true), (6, 6, 6, false)] {
+        few.says(1, 2, says(from, to, decided));
+        let leader = few.node(2).leader_id();
+        let (then, soon) = (is_there.then_some(NodeId(1)), Duration::ZERO);
+        assert_eq!(leader, then, "after the entries {from} to {to}");
+        let patience = if is_there { PATIENCE } else { soon };
+        assert_eq!(
+            few.patience[&2], patience,
+            "after the entries {from} to {to}"
+        );
+    }
+}
+
+/// All of them hear of it at the same time. If they also asked for the votes at the same time, nobody would win.
+#[test]
+fn chance_says_who_is_the_next_leader() {
+    let config = RaftConfig::default();
+    let mut node = started(2, &[1, 2, 3], MemStorage::new());
+    let mut random = SplitMix64::new(1);
+    let mut out = Effects::new();
+    for _ in 0..1000 {
+        node.elect_soon(&mut random, &mut out);
+    }
+    let after = |timer: &TimerOp| match timer {
+        TimerOp::Set { token, after } if *token == ELECTION_TIMEOUT => Some(*after),
+        _ => None,
+    };
+    let times: BTreeSet<Duration> = out.timer_ops.iter().filter_map(after).collect();
+    let longest = *times.last().unwrap();
+    assert!(longest < config.election_timeout_base / 4, "{longest:?}");
+    assert!(times.len() > 30, "only {} different times", times.len());
 }
 
 /// The ones after it find that in their logs.

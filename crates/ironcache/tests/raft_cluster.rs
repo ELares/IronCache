@@ -1402,3 +1402,70 @@ fn raft_mode_meet_stages_a_learner_auto_promotes_then_forget_removes_it() {
     clean_raft_logs(voter_ports);
     clean_raft_logs([ports4[3], ports4[3], ports4[3]]);
 }
+
+/// A cluster gets smaller, and the first node that leaves it happens to lead it. It says so itself. So nobody takes it for the
+/// leader any more, and the next change waits for the new one, instead of being refused until the others give the old one up.
+#[test]
+fn raft_mode_the_cluster_can_be_changed_when_its_leader_has_just_left() {
+    use ironcache::raft_boot::node_id_from_announce;
+    use ironcache::test_support::run_raft_node_with_handle;
+
+    let ids = [ID0, ID1, ID2, ID3];
+    let ports = [(); 4].map(|()| port_for_node());
+    let clean = || {
+        clean_raft_logs([ports[0], ports[1], ports[2]]);
+        clean_raft_logs([ports[3]; 3]);
+    };
+    clean();
+    let start = |node: usize| {
+        let (server, raft) =
+            run_raft_node_with_handle(ports[node], four_node_topology(ports), ids[node]);
+        (server, raft.expect("a raft-mode node has a RaftHandle"))
+    };
+    let nodes = [0, 1, 2, 3].map(start);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (env, pause) = (SystemEnv::new(), Duration::from_millis(20));
+        let start = env.now();
+        let leads = |id: &&str| {
+            let id = Some(node_id_from_announce(id));
+            nodes.iter().all(|(_, raft)| raft.leader_id() == id)
+        };
+        let leader = loop {
+            if let Some(leader) = ids.iter().position(leads) {
+                break leader;
+            }
+            assert!(!deadline_passed(&env, start, CONVERGENCE_TIMEOUT));
+            tokio::time::sleep(pause).await;
+        };
+        // It is another node that is asked for everything.
+        let [here, next] = [1, 2].map(|more| (leader + more) % 4);
+        let raft = &nodes[here].1;
+        let mut client = connect_retry(ports[here]).await;
+        for leaves in [leader, next] {
+            let start = env.now();
+            loop {
+                let answer = cmd(&mut client, &["CLUSTER", "FORGET", ids[leaves]]).await;
+                if answer.starts_with("+OK") {
+                    break;
+                }
+                // A new leader may not have heard from enough of the others yet. But nobody is sent to the one that has gone.
+                let its = [&ids[leader][..16], &ports[leader].to_string()];
+                let names_it = its.iter().any(|its| answer.contains(its));
+                assert!(leaves == leader || !names_it, "{answer:?}");
+                let is_late = deadline_passed(&env, start, CONVERGENCE_TIMEOUT);
+                assert!(!is_late, "{answer:?}");
+                tokio::time::sleep(pause).await;
+            }
+            let members = raft.members().await.expect("the control plane goes on");
+            let gone = node_id_from_announce(ids[leaves]);
+            assert!(!members.voters.contains(&gone), "{members:?}");
+            assert_ne!(raft.leader_id(), Some(gone), "it has left");
+        }
+    });
+    clean();
+}

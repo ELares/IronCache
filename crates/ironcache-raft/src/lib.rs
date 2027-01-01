@@ -65,6 +65,7 @@
 
 #![forbid(unsafe_code)]
 
+use core::ops::RangeInclusive;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -223,7 +224,8 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// a single disruptive / flapping server cannot force the cluster to elect. Set on every
     /// accepted current-term AppendEntries / InstallSnapshot; left as `None` until the node
     /// first hears from a leader (so a brand-new node never spuriously rejects, which would
-    /// stall the very first election). Read-only outside the (pre-)vote grant path.
+    /// stall the very first election), and `None` again once the leader has left the cluster.
+    /// Read-only outside the (pre-)vote grant path.
     last_leader_contact: Option<Monotonic>,
     /// When this leader has last had an answer from each voter (CHECK-QUORUM, Ongaro section 6.2 / 9.6). Every
     /// answer of its term counts, also one that says no: then the other node has another log, but it follows this
@@ -240,8 +242,9 @@ pub struct RaftNode<S: RaftStorage, M: StateMachine = CountingSm> {
     /// replays byte-identically with it present. Set when a current-term AppendEntries
     /// is accepted, set to self on becoming leader, cleared as soon as the election timer
     /// runs out (nothing has come from the leader for that long, so with pre-vote also
-    /// before there is an election) and on the higher-term step-down (the new leader is not
-    /// yet known). So a node that is cut off from the others knows no leader.
+    /// before there is an election), when the leader says that it has left the cluster, and on
+    /// the higher-term step-down (the new leader is not yet known). So a node that is cut off
+    /// from the others knows no leader.
     leader_id: Option<NodeId>,
     /// See [`contradicted_by`](RaftNode::contradicted_by).
     contradicted_by: Option<(NodeId, u64)>,
@@ -1022,6 +1025,8 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
     ///    the LAST entry this RPC reconciled into our log (`prev_log_index +
     ///    entries.len()`), not our overall last index, so a lagging follower does
     ///    not over-advance commit past what this leader vouched for.
+    /// 7. If the leader says with this that it has left the cluster, there is none any more, and the
+    ///    next election begins soon ([`elect_soon`](RaftNode::elect_soon)).
     // Takes `entries` by value to match `on_message`'s by-value step surface (the
     // transport hands ownership of the decoded message in); we only borrow/slice it
     // here, hence the needless_pass_by_value allow, same as `on_message`.
@@ -1151,13 +1156,7 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
 
         // Rule 5: advance commit_index toward leader_commit, capped at the index of
         // the last entry THIS RPC vouched for (prev_log_index + entries.len()).
-        if leader_commit > self.commit_index {
-            let new_commit = leader_commit.min(last_new_index);
-            if new_commit > self.commit_index {
-                self.commit_index = new_commit;
-                self.apply_committed(now);
-            }
-        }
+        self.hear_what_is_decided(leader, leader_commit.min(last_new_index), now, rng, out);
         // A new leader does not know yet which of the older entries are committed. It does once it has committed one
         // of its own term, because they are all below that one (section 5.4.2). Then `leader_commit` tells what this
         // node needs.
@@ -1205,6 +1204,52 @@ impl<S: RaftStorage, M: StateMachine> RaftNode<S, M> {
         self.leader_id = Some(leader);
         self.last_leader_contact = Some(now);
         self.pre_votes = None;
+    }
+
+    /// The leader says that everything up to `decided` is decided. So it is applied now.
+    fn hear_what_is_decided(
+        &mut self,
+        leader: NodeId,
+        decided: u64,
+        now: Monotonic,
+        rng: &mut dyn RaftRng,
+        out: &mut Effects,
+    ) {
+        if decided <= self.commit_index {
+            return;
+        }
+        // Before they are applied: that may compact them away.
+        let has_left = self.has_left(leader, self.commit_index + 1..=decided);
+        self.commit_index = decided;
+        self.apply_committed(now);
+        if has_left {
+            self.elect_soon(rng, out);
+        }
+    }
+
+    /// Whether the leader of this term leaves the cluster with one of these entries. It steps down as soon as that is
+    /// decided, right after it has told the others ([`maybe_advance_commit`](RaftNode::maybe_advance_commit)). An entry of an
+    /// earlier term does not count: the node has come back since then, or it would not be the leader.
+    fn has_left(&self, leader: NodeId, mut decided: RangeInclusive<u64>) -> bool {
+        let leaves = EntryPayload::ConfigChange(MembershipChange::RemoveVoter(leader));
+        let term = self.storage.current_term();
+        decided.any(|index| {
+            let entry = self.storage.entry_at(index);
+            entry.is_some_and(|entry| entry.term == term && entry.payload == leaves)
+        })
+    }
+
+    /// The leader is gone, and has said so itself. So nobody waits for a sign of life from it, as after a crash: until there is
+    /// another one, nothing can be decided. All others hear of it at about the same time, and chance says which of them is
+    /// the first one to ask for the votes. If two of them are too close to each other, they try again like after any other
+    /// election.
+    fn elect_soon(&mut self, rng: &mut dyn RaftRng, out: &mut Effects) {
+        self.leader_id = None;
+        self.last_leader_contact = None;
+        let longest = self.min_election_timeout() / 4;
+        let longest = u64::try_from(longest.as_millis()).unwrap_or(u64::MAX);
+        let after = Duration::from_millis(rng.gen_below(longest));
+        out.set_timer(ELECTION_TIMEOUT, after);
     }
 
     /// APPENDENTRIES response handler (Figure 2, "Leaders": on AppendEntries
