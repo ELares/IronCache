@@ -78,13 +78,13 @@ impl Kept {
         };
     }
 
-    /// What is left if the `later` things happen to the list as well.
+    /// What is left if the `later` things happen to the list as well. (If nothing was left of what the list was then, all
+    /// of it has gone from one end or the other, so nothing is left here either.)
     pub(crate) fn then(mut self, later: Kept) -> Kept {
         for end in [FRONT, BACK] {
             self.take(end, later.gone[end]);
             self.add(end, later.new[end]);
         }
-        self.count = self.count.min(later.count);
         self
     }
 }

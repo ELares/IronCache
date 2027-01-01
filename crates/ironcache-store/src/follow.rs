@@ -608,7 +608,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             (DataType::List, len) => {
                 let kept = touched.kept;
                 debug_assert!(kept.count == 0 || kept.after() == len, "{kept:?} of {len}");
-                (kept.count > 0).then_some(Edit::List(kept))
+                Some(Edit::List(kept))
             }
             (kind, len) => Some(Edit::Named {
                 kind,
@@ -1521,6 +1521,15 @@ mod tests {
             let elements = is_part.then_some(2);
             assert_eq!(changed(&mut store, id), news(elements)[1..], "{len}");
         }
+        // It changes again before it is its turn. So it waits for the next news, and those are about both changes.
+        edit_it(&mut store, "large", |list| list.push_front(b"1", limits));
+        let earlier = store.take_news(id).unwrap().changed;
+        let large = earlier.with_elements().next().unwrap();
+        assert!(!store.is_new_again(id, &large));
+        assert_eq!(changed(&mut store, id), []);
+        edit_it(&mut store, "large", |list| list.push_back(b"2", limits));
+        assert!(store.is_new_again(id, &large));
+        assert_eq!(changed(&mut store, id), news(Some(2))[1..]);
     }
 
     #[test]
