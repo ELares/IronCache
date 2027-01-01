@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 # What is tested, and what nobody has tried yet
 
-For whoever decides whether to run IronCache where it matters. As of December 2026. (Until then there was a
+For whoever decides whether to run IronCache where it matters. As of January 2027. (Until December there was a
 report from July here, with the findings of that time. It is in the git history.)
 
 **In short:** a single server does what Redis does for the commands that it has, and that is tested a lot. A
@@ -40,14 +40,19 @@ All of this runs before a change is merged, if it concerns what is tested:
 
 Or not since much of it was written anew in December 2026:
 
-- **Clusters on several machines.** An earlier version ran on AWS. What a slow or bad network does to today's is only
-  simulated.
-- **Kubernetes on real machines.** With three to eight nodes it was only tried by hand, in December 2026, on Kubernetes
-  1.37 with all machines on one computer (kind): that a cluster forms, with and without replicas and TLS between the pods,
-  updates, a crash, a drained machine, one that is gone, a lost volume, growing with `helm upgrade`
+- **Clusters on several machines.** An earlier version ran on AWS. What a slow network does to today's is only
+  simulated. A bad one was tried by hand in January 2027, on one computer where each node had a network of its own. For 0.3
+  to 14 seconds a node, or the connection between two of them, was cut off, in both directions or only in one, or lost 20 to
+  80 % of its packets, while clients tried to write on all nodes. That was done 233 times with three and with five nodes, and
+  54 times a replica took over. Never did two nodes take writes of the same slot at a time, nothing was lost that all replicas
+  had, and afterwards all had the same data. (Without the rule that a primary stops that is cut off, this test finds two at a
+  time within 20 seconds.) But for up to 7 seconds nobody took the writes of some slots. And a primary that is cut off goes on
+  for up to 4 seconds: what it confirms in this time is lost if a replica takes its place.
+- **Kubernetes on real machines.** With three to eight nodes it was only tried by hand, in December 2026 and January 2027, on
+  Kubernetes 1.37 with all machines on one computer (kind): that a cluster forms, with and without replicas and TLS between the
+  pods, updates, a crash, a drained machine, one that is gone, a lost volume, more nodes and fewer nodes
   ([what clients noticed](../deploy/KUBERNETES.md#what-clients-notice)), another version of the chart, bigger disks (without
-  a storage that really makes them bigger), and going from 0.1.0 to today's version, there also on Kubernetes 1.32. Making
-  a cluster smaller has not been tried there either.
+  a storage that really makes them bigger), and going from 0.1.0 to today's version, there also on Kubernetes 1.32.
 - **`ironcache upgrade` as a whole, with a signed release and a real systemd.** The steps are tested one by one.
 - **Throughput on a server.** All figures in the README are from July 2026.
 - **Long runs.** Days or weeks of traffic, and what becomes of the memory then. There is only a plan
