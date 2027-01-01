@@ -248,8 +248,8 @@ impl MetricsState {
     }
 
     /// Assemble the process gauges for a `/metrics` scrape: uptime (Env clock), the jemalloc
-    /// memory figures (one mallctl read), maxmemory, the persistence atomics, and the raft
-    /// status. Each is a cheap, lock-free read off the command hot path.
+    /// memory figures (one mallctl read), the processor time (one system call), maxmemory, the
+    /// persistence atomics, and the raft status. Each is a cheap, lock-free read off the command hot path.
     fn gauges(&self) -> MetricsGauges {
         let (used_memory, used_memory_rss) = process_memory();
         let off = ironcache_observe::PersistRuntime::new();
@@ -269,6 +269,7 @@ impl MetricsState {
             shards: self.shards,
             used_memory,
             used_memory_rss,
+            cpu_time: crate::serve::cpu_time(),
             maxmemory: (self.maxmemory)(),
             last_save_unix: saves.last_save_unix_secs(),
             last_save_ok: saves.last_bgsave_ok(),

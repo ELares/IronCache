@@ -564,6 +564,7 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
         tracking_prefixes: tracking.prefixes,
         instantaneous_ops_per_sec,
         rejected_connections: ctx.conn_gate.rejected(),
+        cpu_time: (ctx.cpu_time)(),
     };
     let mut body = build_info(
         clock,

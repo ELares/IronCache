@@ -82,6 +82,7 @@ fn ctx_cfg(port: u16, pass: Option<&str>, cluster_enabled: bool) -> ServerContex
         conn_gate: std::sync::Arc::new(ironcache_observe::ConnectionGate::new()),
         slowlog: std::sync::Arc::new(ironcache_observe::SlowLog::new()),
         latency: std::sync::Arc::new(ironcache_observe::LatencyMonitor::new()),
+        cpu_time: ironcache_observe::CpuTime::default,
         clients: std::sync::Arc::new(ironcache_observe::ClientRegistry::new()),
         hotkeys: std::sync::Arc::new(ironcache_observe::Hotkeys::new()),
         boot,

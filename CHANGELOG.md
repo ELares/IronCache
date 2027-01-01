@@ -353,9 +353,10 @@ these three:
   the texts of Redis, and if several things are wrong with a command, the same one is named.
 - `RESTORE` made keys without elements from a damaged payload. Those are refused now. `LINDEX` with an
   index that is no number returns nil if there is no such list, as in Redis.
-- `INFO` has the figures of all shards. `errorstats` had those of one, `expires` and `avg_ttl` were
-  always 0, and only the first of several sections was shown. `MEMORY USAGE` and `DEBUG OBJECT` only
-  found the keys of one shard, `MEMORY STATS` always showed 0 bytes.
+- `INFO` has the figures of all shards. `errorstats` had those of one, `expires`, `avg_ttl` and the
+  processor time (`used_cpu_sys`, `used_cpu_user`) were always 0, and only the first of several
+  sections was shown. `MEMORY USAGE` and `DEBUG OBJECT` only found the keys of one shard,
+  `MEMORY STATS` always showed 0 bytes.
 - `keyspace_hits` and `keyspace_misses`, and with them the hit ratio in dashboards and the console, count
   every key that a command looks for in order to read it, as in Redis. Only `GET`, `GETEX` and `GETDEL`
   did, so `MGET` and all reads of hashes, lists, sets and sorted sets were missing.
@@ -479,6 +480,7 @@ these three:
 - `CLIENT LIST` shows how many messages wait for a client, and how much memory they take (`oll`,
   `omem`). `INFO stats` counts the clients that were cut off because they did not read
   (`client_output_buffer_limit_disconnections`).
+- `/metrics` says how much processor time the server has used (`ironcache_cpu_seconds_total`).
 - `/readyz` of a replica waits until it has everything from its primary. `/readyz?exclude=copy`, for
   startup probes, does not.
 - `ironcache upgrade` has `--save-timeout`, `--user`, `--tls-ca`, `--tls-name` and

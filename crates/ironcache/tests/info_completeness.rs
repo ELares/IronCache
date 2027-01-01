@@ -186,3 +186,39 @@ fn commandstats_get_calls_are_summed_across_shards() {
         );
     });
 }
+
+/// `INFO` says how long the processors have worked for the process. The server is in the process of this test, so the test
+/// can ask the system itself.
+#[test]
+fn info_says_how_much_processor_time_the_process_has_used() {
+    let (rt, local) = rt();
+    local.block_on(&rt, async {
+        let port = free_port();
+        let server = run_server_for_test(port, 2);
+        let mut c = connect_retry(port).await;
+
+        let (user_before, system_before) = ironcache_runtime::cpu_time();
+        let info = cmd(&mut c, &["INFO", "cpu"]).await;
+        let (user_after, system_after) = ironcache_runtime::cpu_time();
+
+        let time = |name: &str| {
+            let line = info.lines().find_map(|line| line.strip_prefix(name));
+            Duration::from_secs_f64(line.unwrap_or_else(|| panic!("{info}")).parse().unwrap())
+        };
+        let (user, system) = (time("used_cpu_user:"), time("used_cpu_sys:"));
+        // What `f64` can't say exactly is less than this.
+        let a_bit = Duration::from_micros(1);
+        assert!(
+            user + a_bit >= user_before && user <= user_after + a_bit,
+            "{user:?} of {user_after:?}"
+        );
+        assert!(
+            system + a_bit >= system_before && system <= system_after + a_bit,
+            "{system:?} of {system_after:?}"
+        );
+        assert!(user + system > Duration::ZERO);
+
+        drop(c);
+        server.shutdown_and_join().unwrap();
+    });
+}
