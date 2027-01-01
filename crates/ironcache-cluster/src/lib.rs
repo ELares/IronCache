@@ -304,9 +304,11 @@ impl NodeTable {
     /// `node` copies `primary` from now on, and so do the nodes that copied `node`.
     fn copy_from(&mut self, node: usize, primary: usize) {
         let (entries, names) = (self.entries_of(node), self.names_of(node));
-        let copies = |entry: &usize| {
-            let its = self.primaries[*entry].as_deref();
-            entries.contains(entry) || its.is_some_and(|its| names.contains(&its))
+        let copies = |&entry: &usize| {
+            let its = self.primaries[entry].as_deref();
+            let copied = entries.contains(&entry) || its.is_some_and(|its| names.contains(&its));
+            // The id of `node` may stand for two servers, and `primary` be the second one.
+            copied && entry != primary
         };
         let copies: Vec<usize> = (0..self.nodes.len()).filter(copies).collect();
         for copy in copies {
@@ -2346,6 +2348,9 @@ impl SlotMap {
     /// stays where it is, and nobody copies it any more. For whoever holds the lock.
     fn cut_ties(&self, table: &mut NodeTable, node: usize, other: Option<usize>) {
         let id = table.nodes[node].id.clone();
+        // That id may also stand for a second server with the same address. If this one is a replica, it gets no slots, and
+        // nobody copies it. (If `node` is one itself, there is nothing that could go on.)
+        let other = other.filter(|&other| table.primary_of(other).is_none());
         let left = table.leftovers.remove(&id).unwrap_or_default();
         if let Some(other) = other {
             let other_id = table.nodes[other].id.clone();

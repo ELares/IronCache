@@ -161,10 +161,13 @@ fn can_be(map: &SlotMap, id: &str) -> bool {
     })
 }
 
-/// Whether `slot` is about to move to the node that has it.
-fn stays(map: &SlotMap, slot: u16) -> bool {
+/// Whether `slot` is about to move to the node that has it, or to a replica, which never gets any.
+fn goes_wrong(map: &SlotMap, slot: u16) -> bool {
     let (owner, to) = (map.owner_id(slot), map.destination_of(slot));
-    to.is_some_and(|to| owner.is_some_and(|owner| map.names_of(&owner).contains(&to)))
+    to.is_some_and(|to| {
+        let is_there = owner.is_some_and(|owner| map.names_of(&owner).contains(&to));
+        is_there || map.primary_of(&to).is_some()
+    })
 }
 
 /// Lets all nodes apply random decisions. Now and then one of them gets the state of another one instead.
@@ -228,10 +231,18 @@ fn decide(seed: u64, ids: Ids) {
                 "seed {seed}, change {index}: {id} copies {primary:?} after {last:#?}"
             );
         }
-        let stay: Vec<u16> = (0..9).filter(|&slot| stays(map, slot)).collect();
+        for (id, _) in &members {
+            let primary = map.primary_of(id);
+            let second = primary.as_ref().and_then(|its| map.primary_of(its));
+            assert!(
+                second.is_none(),
+                "seed {seed}, change {index}: {id} copies {primary:?}, which copies {second:?}, after {last:#?}"
+            );
+        }
+        let wrong: Vec<u16> = (0..9).filter(|&slot| goes_wrong(map, slot)).collect();
         assert!(
-            stay.is_empty(),
-            "seed {seed}, change {index}: {stay:?} move to where they are after {last:#?}"
+            wrong.is_empty(),
+            "seed {seed}, change {index}: {wrong:?} move to where they are, or to a replica, after {last:#?}"
         );
         if random.gen_below(10) == 0 {
             let starts = random.gen_below(5) as usize;
