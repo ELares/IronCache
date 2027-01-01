@@ -16,7 +16,7 @@ use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking;
 use ironcache_server::{
-    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_AT_ONCE, Room, ShardAccounting,
+    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_AT_ONCE, Patience, Room, ShardAccounting,
     TIMERS_PER_CYCLE, UnixMillis, make_room, maybe_hot_swap_policy,
 };
 use ironcache_storage::{ActiveExpiry, Admit};
@@ -345,6 +345,8 @@ pub(crate) fn make_way_tick(
 ) -> bool {
     let pause = ctx.clients.paused(|| env.borrow().now().as_millis());
     if pause.is_some() {
+        // The other shards may not evict anything either, so that says nothing about them.
+        state_rc.borrow_mut().patience = Patience::default();
         return false;
     }
     let more_to_expire = expire_cycle_tick(env, store_rc, state_rc, &ctx.runtime);
@@ -435,6 +437,8 @@ pub(crate) fn evict_cycle_tick(
     store_rc: &Rc<RefCell<ShardStoreImpl>>,
     state_rc: &Rc<RefCell<ShardState>>,
 ) -> bool {
+    // It begins anew unless it is needed now.
+    let mut patience = std::mem::take(&mut state_rc.borrow_mut().patience);
     // As in `expire_cycle_tick`.
     if is_shard_loading() {
         return false;
@@ -455,7 +459,12 @@ pub(crate) fn evict_cycle_tick(
     if !store.policy_evicts() {
         return false;
     }
-    let (evicted, room) = make_room(limit, &mut *store, now, 0);
+    let is_up_to_all = patience.is_over(&limit, store.node_memory(), now);
+    let (evicted, room) = make_room(limit, &mut *store, now, 0, is_up_to_all);
+    // If it was up to this shard as well, and it has done its part, the next time begins anew, too.
+    if !is_up_to_all || room == Room::MoreToDo {
+        state.patience = patience;
+    }
     state.counters.apply(CounterDeltas {
         evicted,
         ..CounterDeltas::default()
@@ -532,6 +541,7 @@ pub(crate) fn shard_state() -> Rc<RefCell<ShardState>> {
                 // CONFIG SET maxmemory-policy bumps it, and this shard notices on its
                 // next command.
                 last_policy_generation: 0,
+                patience: Patience::default(),
             })));
         }
         Rc::clone(b.as_ref().unwrap())

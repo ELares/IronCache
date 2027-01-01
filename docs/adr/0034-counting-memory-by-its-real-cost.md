@@ -221,3 +221,27 @@ is memory that the node has in use, and that no shard counts.
 - **For the other shards, the room is there at once.** If one of them removes something very large, and the
   others add as much before it is freed, the node is above its limit by that much, mostly for less than
   a second.
+
+## Amendment (2027-01-01): each shard keeps its share
+
+The decision stands, except for what happens when the node is over its limit by more than a 64th.
+Then all shards evicted, down to a quarter of their part. But that is also so each time that somebody
+lowers `maxmemory`, or when a node starts with more data than it may have. The shards do not begin at
+the same moment, and with large values one is done before the next one begins. So the first ones
+evicted nearly everything, and nothing was left to do for the last. With 200 MB in values of 10 KB on
+four shards, and half of that as the new limit, they kept 13, 13, 75 and 100 % of their keys, and
+more than a third of the keys that had just been read were gone.
+
+- **A shard goes down to its share**, however much the node is over its limit. If it has less than that,
+  another one has more, and has to give way. It does so at its next write, or within 100 ms.
+- **Meanwhile the excess must not grow.** As long as the node is over by more than a 64th, a shard that
+  has less than its share makes room for what a write is about to add to it.
+- **If the others do not give way, all shards do**, as before, and none of them below a quarter of its
+  part. The others may not be able to: a `volatile-*` policy finds nothing to evict there, or a long
+  command keeps the shard busy. So once the node is over by more than a 64th, each shard looks every
+  100 ms at how much less it has become. If that is less than a 50th, which would take more than five
+  seconds for all of it, the shard gives way as well, until the node is within its limit.
+
+With the same data, each shard then keeps 50 %, and so the node has all keys that had just been read. If one
+shard has nothing that may be evicted, the node is within its limit after 0.4 to 0.6 seconds. As long
+as clients write to such a node it is over by up to a 64th most of the time, as before.

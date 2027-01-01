@@ -95,7 +95,7 @@ pub use dispatch::{
     dispatch_with_cmd, exec_denies, is_logged_out, look_up, maybe_hot_swap_policy, must_log_in,
     parse_bgsave, parse_shutdown, refuse, replicas_up_to_date, subscription_denies,
 };
-pub use memory::{MemoryLimit, Room, ShardAccounting, admit, make_room, room_needed};
+pub use memory::{MemoryLimit, Patience, Room, ShardAccounting, admit, make_room, room_needed};
 pub use replication::replication_info;
 pub use replies::{Allowance, Rest, Values};
 pub use route::{CommandClass, KeySpec, Layout, classify, command_keys, single_key};
