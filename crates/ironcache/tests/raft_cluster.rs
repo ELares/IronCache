@@ -1447,20 +1447,8 @@ fn raft_mode_the_cluster_can_be_changed_when_its_leader_has_just_left() {
         let raft = &nodes[here].1;
         let mut client = connect_retry(ports[here]).await;
         for leaves in [leader, next] {
-            let start = env.now();
-            loop {
-                let answer = cmd(&mut client, &["CLUSTER", "FORGET", ids[leaves]]).await;
-                if answer.starts_with("+OK") {
-                    break;
-                }
-                // A new leader may not have heard from enough of the others yet. But nobody is sent to the one that has gone.
-                let its = [&ids[leader][..16], &ports[leader].to_string()];
-                let names_it = its.iter().any(|its| answer.contains(its));
-                assert!(leaves == leader || !names_it, "{answer:?}");
-                let is_late = deadline_passed(&env, start, CONVERGENCE_TIMEOUT);
-                assert!(!is_late, "{answer:?}");
-                tokio::time::sleep(pause).await;
-            }
+            let answer = cmd(&mut client, &["CLUSTER", "FORGET", ids[leaves]]).await;
+            assert_eq!(answer, "+OK\r\n");
             let members = raft.members().await.expect("the control plane goes on");
             let gone = node_id_from_announce(ids[leaves]);
             assert!(!members.voters.contains(&gone), "{members:?}");

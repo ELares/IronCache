@@ -183,7 +183,7 @@ pub(super) async fn decide(
     raft: &RaftHandle,
     cmd: ConfigCmd,
 ) -> Result<Outcome, ErrorReply> {
-    let index = index_of(ctx, raft.propose(cmd).await)?;
+    let index = index_of(ctx, raft.keep_proposing(cmd).await)?;
     let outcome = tokio::time::timeout(OWN_COPY, raft.outcome_of(index)).await;
     outcome.ok().flatten().ok_or_else(|| {
         ErrorReply::clusterdown(
@@ -199,8 +199,7 @@ pub(super) fn index_of(ctx: &ServerContext, outcome: ProposeOutcome) -> Result<u
         ProposeOutcome::TooFew => Err(ErrorReply::err(
             "Can't forget this node: without it, too few of the nodes with a vote are up to decide anything",
         )),
-        // Commands do not propose anything for which it can be too early, except the changes of the members, and there
-        // it has been tried again.
+        // If it was too early, it has been proposed again and again. So nobody leads the cluster for long.
         ProposeOutcome::NotLeader | ProposeOutcome::TooEarly(_) => Err(no_leader(ctx)),
     }
 }

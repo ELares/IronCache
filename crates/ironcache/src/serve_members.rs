@@ -332,16 +332,10 @@ async fn change_members(
     raft: &RaftHandle,
     change: MembershipChange,
 ) -> Result<u64, ErrorReply> {
-    let work = async {
-        loop {
-            match raft.propose(change).await {
-                ProposeOutcome::TooEarly(wait) => sleep(wait).await,
-                outcome => return index_of(ctx, outcome),
-            }
-        }
-    };
-    let done = timeout(PATIENCE, work).await;
-    done.unwrap_or_else(|_| Err(not_agreed()))
+    match timeout(PATIENCE, raft.keep_proposing(change)).await {
+        Err(_) | Ok(ProposeOutcome::TooEarly(_)) => Err(not_agreed()),
+        Ok(outcome) => index_of(ctx, outcome),
+    }
 }
 
 #[cfg(test)]
@@ -522,6 +516,8 @@ mod tests {
             Nothing,
             GetsSlots,
             IsForgotten,
+            /// The leader changes: everything only works the second time.
+            IsTooEarly,
         }
         let [me, other] = ["0", "a"].map(|digit| digit.repeat(40));
         let goes = |id: &str, before: Before| {
@@ -538,7 +534,13 @@ mod tests {
             let voters = [&me, &other].map(|id| node_id_from_announce(id));
             let (tell, proposals) = mpsc::channel();
             let (its, node) = (id.clone(), Arc::clone(&map));
+            let mut refused = None;
             let raft = RaftHandle::with_a_log(voters[0], map, move |log, what| {
+                if before == Before::IsTooEarly
+                    && refused.replace(what.clone()) != Some(what.clone())
+                {
+                    return ProposeOutcome::TooEarly(Duration::from_millis(1));
+                }
                 let is_first =
                     tell.send(what.clone()).is_ok() && matches!(what, EntryPayload::Config(_));
                 match before {
@@ -558,6 +560,7 @@ mod tests {
         let gone = (Ok(()), true);
         for id in [&me, &other] {
             assert_eq!(goes(id, Before::Nothing), gone);
+            assert_eq!(goes(id, Before::IsTooEarly), gone);
             let why = format!("-ERR Can't forget node {id} while it still serves slots");
             assert_eq!(goes(id, Before::GetsSlots), (Err(why), false));
         }

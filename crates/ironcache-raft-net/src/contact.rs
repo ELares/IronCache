@@ -108,6 +108,9 @@ const AGREES_EARLIER: Duration = Duration::from_millis(500);
 /// A leader that has only just been elected does not know enough yet, but it will after about this time.
 pub(crate) const SOON: Duration = Duration::from_millis(100);
 
+/// By then, a new leader has heard from everybody who is there. It asks them ten times a second.
+pub(crate) const HEARS_FROM_ALL: Duration = Duration::from_secs(1);
+
 /// A node that was not in contact for so long says that it is not well. That is longer than most elections
 /// take, and it is not longer than any primary goes on.
 const HEARS_NOBODY: Duration = Duration::from_secs(3);
@@ -417,6 +420,12 @@ impl Heard {
         } else {
             self.well_since = None;
         }
+    }
+
+    /// Whether this node leads the cluster for so short a time that somebody may be there from whom it has not heard yet.
+    pub(crate) fn leads_since_just_now(&self, now: Monotonic) -> bool {
+        let is_new = |(_, since)| now.saturating_duration_since(since) < HEARS_FROM_ALL;
+        self.leads.is_some_and(is_new)
     }
 
     /// The node `from` has sent a message with these times. Returns as of when it was well, if that is certain.

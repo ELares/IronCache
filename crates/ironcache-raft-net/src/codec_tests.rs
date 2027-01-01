@@ -2,6 +2,7 @@
 //! What a node makes of messages that no other node would send. They may cost it its place in the cluster, if they say so,
 //! but it has to go on, also after another start.
 
+use core::mem::discriminant;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -498,6 +499,32 @@ fn a_message_that_contradicts_itself_is_not_taken() {
         },
     ] {
         assert!(!is_taken(&wrong), "{wrong:?}");
+    }
+}
+
+/// When a node of 0.1.0 has passed something on to the leader, it takes every answer for a yes that does not begin with a 0.
+#[test]
+fn a_node_of_0_1_0_takes_no_refusal_for_a_yes() {
+    for outcome in [
+        ProposeOutcome::NotLeader,
+        ProposeOutcome::TooFew,
+        ProposeOutcome::TooEarly(Duration::ZERO),
+        ProposeOutcome::TooEarly(Duration::from_millis(100)),
+        ProposeOutcome::TooEarly(Duration::MAX),
+    ] {
+        let message = encode_raft_msg(&RaftMsg::ForwardProposeResult { corr: 7, outcome });
+        // Before the answer, it says which kind of message it is, and which proposal it is about.
+        assert_eq!((message.len(), message[1 + 8]), (1 + 8 + 1 + 8, 0));
+        let Some(RaftMsg::ForwardProposeResult { outcome: read, .. }) = decode_raft_msg(&message)
+        else {
+            panic!("{outcome:?}");
+        };
+        // For the others, no reason becomes another one.
+        assert_eq!(
+            discriminant(&read),
+            discriminant(&outcome),
+            "{outcome:?}: {read:?}"
+        );
     }
 }
 

@@ -11,6 +11,9 @@
 //! Nobody waits for ever. If nothing is heard of the leader in time, or if it loses its place, the outcome is
 //! [`ProposeOutcome::NotLeader`]. The entry can be committed later nevertheless, and then somebody may have proposed the
 //! same thing again. So whatever is proposed here must do no harm if it happens twice.
+//!
+//! If the leader has lost its place before that, so that there is no entry, this is certain: the outcome is
+//! [`ProposeOutcome::TooEarly`]. Whoever proposes the same thing again in a moment reaches the next leader.
 
 use core::time::Duration;
 use std::collections::btree_map::Entry;
@@ -105,7 +108,7 @@ where
         }
         let leader = self.raft.leader_id();
         let Some(leader) = leader.filter(|&leader| self.can_reach(leader)) else {
-            let _ = ack.send(ProposeOutcome::NotLeader);
+            let _ = ack.send(ProposeOutcome::TooEarly(SOON));
             return;
         };
         let corr = self.next_corr;
@@ -154,7 +157,7 @@ where
     ) -> Result<u64, ProposeOutcome> {
         let raft = &self.raft;
         if !raft.is_leader() {
-            return Err(ProposeOutcome::NotLeader);
+            return Err(ProposeOutcome::TooEarly(SOON));
         }
         if let Some(wait) = self.is_too_early(&payload, now) {
             return Err(ProposeOutcome::TooEarly(wait));
@@ -172,11 +175,15 @@ where
             payload
         };
         if change_of_members(&payload).is_some_and(|change| !raft.can_decide_after(change, now)) {
-            return Err(ProposeOutcome::TooFew);
+            return Err(if self.heard.leads_since_just_now(now) {
+                ProposeOutcome::TooEarly(SOON)
+            } else {
+                ProposeOutcome::TooFew
+            });
         }
         let rng: &mut dyn RaftRng = self.env.rng();
         let index = self.raft.propose(payload, now, rng, effects);
-        index.ok_or(ProposeOutcome::NotLeader)
+        index.ok_or(ProposeOutcome::TooEarly(SOON))
     }
 
     /// Whoever waits for a proposal is told what has become of it, as soon as that is certain. This has to be asked after
@@ -241,6 +248,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contact::HEARS_FROM_ALL;
     use crate::{Envelope, RecordingSm};
     use ironcache_clusterbus::PeerEndpoint;
     use ironcache_env::SystemEnv;
@@ -256,6 +264,7 @@ mod tests {
     const NEW: NodeId = NodeId(3);
 
     const NOT_LEADER: ProposeOutcome = ProposeOutcome::NotLeader;
+    const TOO_EARLY: ProposeOutcome = ProposeOutcome::TooEarly(SOON);
     const SOMETHING: EntryPayload = EntryPayload::Noop;
 
     /// The nodes start tasks for the time limits. In most of these tests, they never get to run.
@@ -286,10 +295,20 @@ mod tests {
 
     /// The same, and it leads the others. They have confirmed nothing yet.
     fn leader(voters: u64, snapshot_threshold: u64) -> Node {
+        leader_since(voters, snapshot_threshold).0
+    }
+
+    /// The same, and since when it leads them.
+    fn leader_since(voters: u64, snapshot_threshold: u64) -> (Node, Monotonic) {
         let mut node = node(voters, snapshot_threshold);
+        let now = node.contact.now();
+        let mut give = |event| {
+            let effects = node.take(event, now).expect("the node ignores it");
+            (effects.sends, node.raft.is_leader())
+        };
         let (token, generation) = (ELECTION_TIMEOUT, 0);
-        let mut sends = give(&mut node, Event::Timer { token, generation });
-        while !node.raft.is_leader() {
+        let (mut sends, mut is_leader) = give(Event::Timer { token, generation });
+        while !is_leader {
             let vote_granted = true;
             let answer = match sends.pop() {
                 Some((_, RaftMsg::PreVote { term, .. })) => {
@@ -300,9 +319,9 @@ mod tests {
                 }
                 other => panic!("{other:?}"),
             };
-            sends = hears(&mut node, OTHER, answer);
+            (sends, is_leader) = give(says(OTHER, answer));
         }
-        node
+        (node, now)
     }
 
     /// Returns what the node sends.
@@ -312,15 +331,17 @@ mod tests {
     }
 
     fn hears(node: &mut Node, from: NodeId, msg: RaftMsg) -> Vec<(NodeId, RaftMsg)> {
+        give(node, says(from, msg))
+    }
+
+    /// This comes from the node `from`.
+    fn says(from: NodeId, msg: RaftMsg) -> Event {
         let envelope = Envelope::default();
-        give(
-            node,
-            Event::Inbound {
-                from,
-                msg,
-                envelope,
-            },
-        )
+        Event::Inbound {
+            from,
+            msg,
+            envelope,
+        }
     }
 
     /// The other node leads this one.
@@ -446,13 +467,8 @@ mod tests {
             success: match_index > 0,
             match_index,
         };
-        let envelope = Envelope::default();
-        let event = Event::Inbound {
-            from,
-            msg,
-            envelope,
-        };
-        node.take(event, now).expect("the node ignores it");
+        node.take(says(from, msg), now)
+            .expect("the node ignores it");
     }
 
     /// Two nodes have joined, and the first one is gone again.
@@ -490,7 +506,8 @@ mod tests {
     fn it_makes_no_difference_which_node_somebody_asks() {
         on_a_local_set(async || {
             let mut node = node(2, 1000);
-            assert_eq!(asks_here(&mut node, SOMETHING).try_recv(), Ok(NOT_LEADER));
+            // Nobody leads them. So nothing is proposed, but it can be as soon as somebody does.
+            assert_eq!(asks_here(&mut node, SOMETHING).try_recv(), Ok(TOO_EARLY));
             hears(&mut node, OTHER, heartbeat());
 
             let commands: [EntryPayload; 3] = [
@@ -533,8 +550,8 @@ mod tests {
                 assert_eq!(outcome.try_recv(), Ok(expected));
             }
 
-            // Nothing is passed on twice.
-            assert_eq!(asks_there(&mut node, 7, SOMETHING), [(7, NOT_LEADER)]);
+            // Nothing is passed on twice. The other one should ask again, and it knows then who leads them.
+            assert_eq!(asks_there(&mut node, 7, SOMETHING), [(7, TOO_EARLY)]);
         });
     }
 
@@ -634,13 +651,12 @@ mod tests {
     fn the_leader_changes_the_members_whoever_asks_for_it() {
         on_a_local_set(async || {
             let mut node = leader(2, 1000);
-            let too_early = ProposeOutcome::TooEarly(SOON);
             let committed = |node: &Node| ProposeOutcome::Committed(node.raft.commit_index());
             let members = |node: &Node| node.raft.members().clone();
 
             // The leader before it may have begun another change.
             let comes = MembershipChange::AddLearner(NEW);
-            assert_eq!(asks_there(&mut node, 1, comes), [(1, too_early)]);
+            assert_eq!(asks_there(&mut node, 1, comes), [(1, TOO_EARLY)]);
             let at = last(&node);
             confirms(&mut node, OTHER, at);
 
@@ -650,7 +666,7 @@ mod tests {
             assert_eq!(node.config_tx.borrow().learners, [NEW].into());
             assert!(!node.config_tx.borrow().is_decided);
             for change in [comes, MembershipChange::RemoveVoter(OTHER)] {
-                assert_eq!(asks_here(&mut node, change).try_recv(), Ok(too_early));
+                assert_eq!(asks_here(&mut node, change).try_recv(), Ok(TOO_EARLY));
             }
             let at = last(&node);
             assert_eq!(
@@ -688,18 +704,22 @@ mod tests {
             assert_eq!(there, [(8, committed(&node))]);
 
             // The last one can't go.
-            assert_has_to_stay(&mut node, ME);
+            let late = node.contact.now().saturating_add(HEARS_FROM_ALL);
+            assert_has_to_stay(&mut node, ME, late, ProposeOutcome::TooFew);
         });
     }
 
-    /// Nobody can take away the vote of `who`, and it does not even leave the table.
-    fn assert_has_to_stay(node: &mut Node, who: NodeId) {
+    /// Nobody can take away the vote of `who`, and it does not even leave the table. This is the answer at the moment `now`.
+    fn assert_has_to_stay(node: &mut Node, who: NodeId, now: Monotonic, answer: ProposeOutcome) {
         let at = last(node);
         let id = format!("{:016x}{:024}", who.0, 0);
-        let leaves_the_table = asks_there(node, 1, ConfigCmd::RemoveNode { id });
-        assert_eq!(leaves_the_table, [(1, ProposeOutcome::TooFew)]);
-        let loses_its_vote = asks_there(node, 2, MembershipChange::RemoveVoter(who));
-        assert_eq!(loses_its_vote, [(2, ProposeOutcome::TooFew)]);
+        let leaves_the_table = ConfigCmd::RemoveNode { id };
+        let loses_its_vote = MembershipChange::RemoveVoter(who);
+        for payload in [leaves_the_table.into(), loses_its_vote.into()] {
+            let asks = says(OTHER, RaftMsg::ForwardPropose { corr: 1, payload });
+            let effects = node.take(asks, now).expect("the node ignores it");
+            assert_eq!(answers(effects.sends), [(1, answer)]);
+        }
         assert_eq!(last(node), at);
     }
 
@@ -707,11 +727,17 @@ mod tests {
     fn a_node_can_not_go_if_too_many_of_the_others_are_down() {
         on_a_local_set(async || {
             // The third one does not answer.
-            let mut node = leader(3, 1000);
+            let (mut node, elected) = leader_since(3, 1000);
             let at = last(&node);
             confirms(&mut node, OTHER, at);
+            // At first, it may just not have had the time for that.
+            let late = elected.saturating_add(HEARS_FROM_ALL);
+            let early = late.checked_sub(Duration::from_nanos(1)).unwrap();
             for needed in [ME, OTHER] {
-                assert_has_to_stay(&mut node, needed);
+                for now in [elected, early] {
+                    assert_has_to_stay(&mut node, needed, now, TOO_EARLY);
+                }
+                assert_has_to_stay(&mut node, needed, late, ProposeOutcome::TooFew);
             }
 
             // That one can go, and after that, nobody needs the other one any more.

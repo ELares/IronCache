@@ -63,11 +63,13 @@ const MSG_INSTALL_SNAPSHOT_RESP: u8 = 9;
 const MSG_PRE_VOTE: u8 = 10;
 const MSG_PRE_VOTE_RESP: u8 = 11;
 
-// What has become of a forwarded proposal (the `ProposeOutcome` variant tag).
-const OUTCOME_NOT_LEADER: u8 = 0;
+// What has become of a forwarded proposal: whether it is committed, and a number. In 0.1.0, that is the index of the entry, and
+// means nothing if there is none. So here it can say why not. Anything but 0 and 1 in the first place would be a yes for 0.1.0.
+const OUTCOME_NO: u8 = 0;
 const OUTCOME_COMMITTED: u8 = 1;
-const OUTCOME_TOO_EARLY: u8 = 2;
-const OUTCOME_TOO_FEW: u8 = 3;
+/// Why not. Each other number is the time for which it is too early, in nanoseconds.
+const NOT_LEADER: u64 = 0;
+const TOO_FEW: u64 = u64::MAX;
 
 // ---------------------------------------------------------------------------
 // Encoding.
@@ -217,17 +219,16 @@ pub fn encode_raft_msg(msg: &RaftMsg) -> Vec<u8> {
     out
 }
 
-/// Append a [`ProposeOutcome`]: its discriminant byte, then a number, whatever the outcome is. That is the index of the
-/// entry, the time to wait in nanoseconds, or nothing in particular.
+/// Append a [`ProposeOutcome`]: whether it is a yes, and then the index of the entry, or why not.
 fn put_outcome(out: &mut Vec<u8>, outcome: ProposeOutcome) {
     let (tag, number) = match outcome {
-        ProposeOutcome::NotLeader => (OUTCOME_NOT_LEADER, 0),
         ProposeOutcome::Committed(index) => (OUTCOME_COMMITTED, index),
+        ProposeOutcome::NotLeader => (OUTCOME_NO, NOT_LEADER),
+        ProposeOutcome::TooFew => (OUTCOME_NO, TOO_FEW),
         ProposeOutcome::TooEarly(wait) => {
             let nanos = u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX);
-            (OUTCOME_TOO_EARLY, nanos)
+            (OUTCOME_NO, nanos.clamp(NOT_LEADER + 1, TOO_FEW - 1))
         }
-        ProposeOutcome::TooFew => (OUTCOME_TOO_FEW, 0),
     };
     out.push(tag);
     put_u64(out, number);
@@ -422,16 +423,15 @@ pub(crate) fn term_of(msg: &RaftMsg) -> Option<u64> {
     }
 }
 
-/// Read a [`ProposeOutcome`] by its discriminant byte, then the number.
+/// Read a [`ProposeOutcome`].
 fn get_outcome(cur: &mut Cursor<'_>) -> Option<ProposeOutcome> {
-    let (tag, number) = (cur.u8()?, cur.u64()?);
-    match tag {
-        OUTCOME_NOT_LEADER => Some(ProposeOutcome::NotLeader),
-        OUTCOME_COMMITTED => Some(ProposeOutcome::Committed(number)),
-        OUTCOME_TOO_EARLY => Some(ProposeOutcome::TooEarly(Duration::from_nanos(number))),
-        OUTCOME_TOO_FEW => Some(ProposeOutcome::TooFew),
-        _ => None,
-    }
+    Some(match (cur.u8()?, cur.u64()?) {
+        (OUTCOME_COMMITTED, index) => ProposeOutcome::Committed(index),
+        (OUTCOME_NO, NOT_LEADER) => ProposeOutcome::NotLeader,
+        (OUTCOME_NO, TOO_FEW) => ProposeOutcome::TooFew,
+        (OUTCOME_NO, nanos) => ProposeOutcome::TooEarly(Duration::from_nanos(nanos)),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
