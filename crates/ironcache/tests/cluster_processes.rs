@@ -1108,6 +1108,61 @@ fn a_node_can_only_go_without_slots() {
     });
 }
 
+/// Otherwise it would go on copying its old primary, while all others take it for a node without slots: nobody could copy it,
+/// and no slot would ever get there.
+#[test]
+fn a_replica_that_was_forgotten_comes_back_as_a_new_node() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, ALL), (2, &[]), (1, &[])];
+        let mut cluster = Processes::new("again", "", nodes);
+        cluster.start().await;
+        one_leader(&cluster, &[0, 1, 2], None).await;
+        let mut client = cluster.nodes[0].client().await;
+        let mut again = cluster.nodes[1].client().await;
+        change(&mut again, format!("CLUSTER REPLICATE {}", id(0))).await;
+        cluster
+            .until("0 has 0-16383, 1 copies 0, 2 has nothing")
+            .await;
+        for key in ["a", "b", "c", "d"] {
+            assert_eq!(client.ask(format!("SET {key} old")).await, "+OK");
+        }
+        assert_eq!(client.ask("WAIT 1 15000").await, ":1");
+
+        let forget = format!("CLUSTER FORGET {}", id(1));
+        assert_eq!(client.ask(forget).await, "+OK");
+        let role = async {
+            while !again.ask("INFO replication").await.contains("role:master") {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let in_time = timeout(AGREEMENT, role).await;
+        in_time.expect("it still takes itself for a replica");
+        for command in ["SET b new", "DEL c"] {
+            client.ask_well(command).await;
+        }
+
+        let meet = format!("CLUSTER MEET 127.0.0.1 {}", cluster.nodes[1].port);
+        change(&mut client, meet).await;
+        cluster
+            .until("0 has 0-16383, 1 has nothing, 2 has nothing")
+            .await;
+        let mut replica = cluster.nodes[2].client().await;
+        change(&mut replica, format!("CLUSTER REPLICATE {}", id(1))).await;
+        // It still has the old values of `b` and `c`, which are in the first half. They give way to what has come of them.
+        let half = format!("CLUSTER MIGRATESLOTS SLOTSRANGE 0 8191 NODE {}", id(1));
+        change(&mut client, half).await;
+        cluster
+            .until("0 has 8192-16383, 1 has 0-8191, 2 copies 1")
+            .await;
+        assert_eq!(again.ask("WAIT 1 15000").await, ":1");
+        replica.ask_well("READONLY").await;
+        for client in [&mut again, &mut replica] {
+            assert_eq!(client.ask("GET b").await, "$new");
+            assert_eq!(client.ask("GET c").await, "$-1");
+        }
+    });
+}
+
 #[test]
 fn a_node_can_not_go_if_the_others_are_down() {
     run(async {

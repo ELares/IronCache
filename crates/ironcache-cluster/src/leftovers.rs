@@ -120,8 +120,9 @@ pub(crate) fn runs_of(slots: &BTreeSet<u16>) -> Vec<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::made_up_id;
     use crate::moves::tests::{Cluster, one_of_four};
-    use crate::tests::{ID0, ID1, ID2, ID3};
+    use crate::tests::{ID0, ID1, ID2, ID3, node};
 
     const NONE: [Vec<u16>; 4] = [const { Vec::new() }; 4];
 
@@ -245,6 +246,17 @@ mod tests {
         // So if nobody has them any more, each of them stays where it was last.
         cluster.change(16, |map| map.clear_slot_owners(&[7, 9, 10, 11]));
         let its = [vec![8, 11], vec![10], vec![], vec![]];
+        assert_eq!(left(&cluster), its);
+        assert_eq!(left_after_a_start(&cluster), its);
+
+        // It gives one to an id that was made up for an address. Then it moves there itself, so it has this slot again.
+        let made_up = &*made_up_id("h9", 7009);
+        cluster.change(17, |map| map.meet(node(made_up, "h9", 7009)));
+        hand_over(&cluster, 18, &[12], (ID0, made_up));
+        assert!(cluster.0[0].is_left_over(12));
+        cluster.change(21, |map| map.set_address(ID0, "h9", 7009).unwrap());
+        assert!(cluster.0[0].owns(12));
+        cluster.change(22, |map| map.clear_slot_owners(&[12]));
         assert_eq!(left(&cluster), its);
         assert_eq!(left_after_a_start(&cluster), its);
     }

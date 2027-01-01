@@ -983,7 +983,8 @@ missing, because they are sent to the other nodes.
 1. This happens if a server with data becomes one of several nodes that share the slots from the beginning. For the right way
    see "From a single server to a cluster" in [DEPLOY.md](../DEPLOY.md). It also happens if somebody has given slots to another node
    with `CLUSTER DELSLOTS` and `CLUSTER ADDSLOTS`, which moves no keys. If version 0.1.0 has moved the slots, the other node
-   has the keys as well, and those here are only old copies.
+   has the keys as well, and those here are only old copies. The same is true for a former replica that was forgotten
+   (`CLUSTER FORGET`) and let in again with its old `data_dir`.
 2. `CLUSTER COUNTKEYSINSLOT <slot>` and `CLUSTER GETKEYSINSLOT <slot> <count>` on this node show what there is.
 3. If you need these keys, copy the `data_dir` of the node, and start a server without `cluster_enabled` with this copy, on
    another port. All keys can be read there, and a client can write them into the cluster.

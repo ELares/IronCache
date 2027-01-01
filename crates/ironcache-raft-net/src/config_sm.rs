@@ -56,7 +56,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ironcache_cluster::{CLUSTER_SLOTS, NodeEntry, SHORTEST_PATIENCE, SlotMap};
+use ironcache_cluster::{CLUSTER_SLOTS, NodeEntry, SHORTEST_PATIENCE, SlotMap, SlotMutError};
 use ironcache_raft::{
     ConfigCmd, EntryPayload, FoundingNode, LogEntry, NodeId, SlotMove, StateMachine,
 };
@@ -184,6 +184,12 @@ impl ConfigSm {
     /// Whether that is possible is the same on every node, for all have the same map at this point of the log. Only a node
     /// that is to be forgotten itself still knows itself after that.
     fn carry_out(&self, cmd: &ConfigCmd) -> Outcome {
+        // In its own map, a node is always there, also if it has not been let in yet, or was forgotten. But the others do not
+        // know it then. So what is decided about it must have no effect here, either.
+        let is_unknown = |id: &&str| self.map.address_of(id).is_none();
+        if let Some(id) = nodes_in(cmd).into_iter().find(is_unknown) {
+            return Err(SlotMutError::UnknownNode(id.to_owned()));
+        }
         match cmd {
             ConfigCmd::Form { nodes } => {
                 // Whatever else has been decided was decided about a cluster that exists already.
@@ -373,6 +379,41 @@ impl StateMachine for ConfigSm {
     }
 }
 
+/// The nodes that have to be a part of the cluster already, or nothing comes of `cmd`. They are in the order in which the map
+/// looks for them.
+fn nodes_in(cmd: &ConfigCmd) -> Vec<&str> {
+    match cmd {
+        ConfigCmd::SetAddress { id, .. } | ConfigCmd::RemoveNode { id } => vec![id],
+        ConfigCmd::SetSlotOwner { node, .. }
+        | ConfigCmd::AddSlots { node, .. }
+        | ConfigCmd::AssignSlots { node, .. }
+        | ConfigCmd::ReleaseSlots { node, .. }
+        | ConfigCmd::Serves { node, .. }
+        | ConfigCmd::AssignReplica { node, .. }
+        | ConfigCmd::PromoteReplica {
+            new_primary: node, ..
+        } => vec![node],
+        ConfigCmd::SetPrimary { node, primary } => vec![primary, node],
+        ConfigCmd::FailOver { from, to, .. } | ConfigCmd::HandOverSlots { from, to, .. } => {
+            vec![from, to]
+        }
+        ConfigCmd::MoveSlots { moves } => {
+            let nodes = moves
+                .iter()
+                .flat_map(|its| [Some(&its.to), its.from.as_ref()]);
+            nodes.flatten().map(String::as_str).collect()
+        }
+        ConfigCmd::Form { .. }
+        | ConfigCmd::AddNode { .. }
+        | ConfigCmd::UnassignSlots { .. }
+        | ConfigCmd::KeepSlots { .. }
+        | ConfigCmd::SetSlotMigrating { .. }
+        | ConfigCmd::SetSlotImporting { .. }
+        | ConfigCmd::SetSlotStable { .. }
+        | ConfigCmd::SetConfigEpoch(_) => Vec::new(),
+    }
+}
+
 /// Whether all these slots exist. Where a command gives slots to a node, the map itself leaves out the ones that do not.
 fn has_real_slots(cmd: &ConfigCmd) -> bool {
     let is_real = |slot: &u16| *slot < CLUSTER_SLOTS;
@@ -442,24 +483,17 @@ mod tests {
         assert_eq!(sm.config_epoch(), 0);
         assert_eq!(map.slots_assigned(), 0);
 
-        // AddNode a peer, then self claims [0, 2], then flip slot 1 to the peer.
+        // Add both nodes, then self claims [0, 2], then flip slot 1 to the peer.
+        apply_all(&mut sm, 2, &[add(ID0, 7000), add(ID1, 7001)]);
         sm.apply(&config_entry(
-            2,
-            ConfigCmd::AddNode {
-                id: ID1.to_owned(),
-                host: "127.0.0.1".to_owned(),
-                port: 7001,
-            },
-        ));
-        sm.apply(&config_entry(
-            3,
+            4,
             ConfigCmd::AssignSlots {
                 node: ID0.to_owned(),
                 slots: vec![0, 1, 2],
             },
         ));
         sm.apply(&config_entry(
-            4,
+            5,
             ConfigCmd::SetSlotOwner {
                 slot: 1,
                 node: ID1.to_owned(),
@@ -471,9 +505,9 @@ mod tests {
         assert!(map.owns(0));
         assert!(!map.owns(1), "slot 1 was flipped to the peer");
         assert!(map.owns(2));
-        // Three Config entries applied -> log-driven epoch 3, published into the map.
-        assert_eq!(sm.config_epoch(), 3);
-        assert_eq!(map.current_epoch(), 3);
+        // Four Config entries applied -> log-driven epoch 4, published into the map.
+        assert_eq!(sm.config_epoch(), 4);
+        assert_eq!(map.current_epoch(), 4);
     }
 
     /// Two independent ConfigSms over their OWN empty_self maps, fed the IDENTICAL committed
@@ -541,7 +575,8 @@ mod tests {
     fn a_slot_that_does_not_exist_does_no_harm() {
         let map = Arc::new(SlotMap::empty_self(ID0, "node-0", 7000));
         let mut sm = ConfigSm::new(Arc::clone(&map));
-        sm.apply(&config_entry(1, assign(ID0, &[16_383, 16_384, 20_000])));
+        let log = [add(ID0, 7000), assign(ID0, &[16_383, 16_384, 20_000])];
+        apply_all(&mut sm, 1, &log);
         assert!(map.owns(16_383));
         assert_eq!(map.slots_assigned(), 1);
     }
@@ -718,10 +753,11 @@ mod tests {
     #[test]
     fn a_failover_in_the_log_says_whose_place_it_takes() {
         let (mut sm, _) = started_as(1);
-        let nodes = [add(ID1, 7001), add(ID2, 7002), assign(ID0, &[0])];
-        apply_all(&mut sm, 1, &nodes);
+        let nodes = [(ID0, 7000), (ID1, 7001), (ID2, 7002)];
+        apply_all(&mut sm, 1, &nodes.map(|(id, port)| add(id, port)));
+        apply_all(&mut sm, 4, &[assign(ID0, &[0])]);
         assert!(!sm.has_replicas());
-        apply_all(&mut sm, 4, &[set_primary(ID1, ID0)]);
+        apply_all(&mut sm, 5, &[set_primary(ID1, ID0)]);
         assert!(sm.has_replicas());
 
         for (cmd, is_mine) in [
@@ -729,7 +765,7 @@ mod tests {
             (fail_over(ID2, ID1), false),
             (set_primary(ID0, ID1), false),
         ] {
-            assert_eq!(sm.replaces_me(&config_entry(5, cmd)), is_mine);
+            assert_eq!(sm.replaces_me(&config_entry(6, cmd)), is_mine);
         }
     }
 
@@ -826,6 +862,7 @@ mod tests {
     fn nobody_sees_the_roles_of_long_ago() {
         // ID0 was a primary, then the replica of ID1, and a primary again. Now it is the replica of ID1.
         let log = [
+            add(ID0, 7000),
             add(ID1, 7001),
             assign(ID0, &[0, 1]),
             set_primary(ID1, ID0),
@@ -855,13 +892,13 @@ mod tests {
         assert!(shared.copies(0) && shared.copies(1) && !shared.owns(0));
         assert_eq!(primaries(&shared), [ID1, "-", "-"]);
         assert_eq!(shared.role_number(), once.role_number());
-        assert_eq!(shared.current_epoch(), 6);
+        assert_eq!(shared.current_epoch(), 7);
 
         // From now on it shows everything at once.
-        sm.apply(&config_entry(7, fail_over(ID1, ID0)));
+        sm.apply(&config_entry(8, fail_over(ID1, ID0)));
         assert!(shared.owns(0) && !shared.copies(0));
         assert_eq!(primaries(&shared), ["-", ID0, "-"]);
-        assert_eq!(shared.current_epoch(), 7);
+        assert_eq!(shared.current_epoch(), 8);
         assert!(Arc::ptr_eq(sm.map(), &shared));
     }
 
@@ -870,6 +907,7 @@ mod tests {
     #[test]
     fn a_map_that_was_held_back_is_the_same_in_the_end() {
         let log = [
+            add(ID0, 7000),
             add(ID1, 7001),
             add(ID2, 7002),
             assign(ID0, &[0, 1, 2]),
@@ -909,8 +947,8 @@ mod tests {
             assert_eq!(shared.serialize_committed(), direct.serialize_committed());
             assert_eq!(shared.current_epoch(), log.len() as u64);
             assert!(shared.owns(0) && shared.owns(1) && !shared.owns(2) && !shared.owns(4));
-            assert_eq!(shared.departures_to(ID1), BTreeMap::from([(1, 7)]));
-            assert_eq!(shared.arrivals()[ID1], BTreeMap::from([(4, 6)]));
+            assert_eq!(shared.departures_to(ID1), BTreeMap::from([(1, 8)]));
+            assert_eq!(shared.arrivals()[ID1], BTreeMap::from([(4, 7)]));
             assert_eq!(shared.moved_target(2), None);
         }
     }
@@ -1003,6 +1041,7 @@ mod tests {
     /// In its last run ID0 was the primary of ID1. This is its run number 2, and it has caught up.
     fn a_primary_that_is_back() -> (ConfigSm, Arc<SlotMap>) {
         let log = [
+            add(ID0, 7000),
             add(ID1, 7001),
             assign(ID0, &[0, 1]),
             set_primary(ID1, ID0),
@@ -1022,27 +1061,27 @@ mod tests {
         // It may go on.
         let (mut sm, shared) = a_primary_that_is_back();
         let others = [add(ID2, 7002), serves(ID1, 3), serves(ID0, 1)];
-        apply_all(&mut sm, 5, &others);
+        apply_all(&mut sm, 6, &others);
         assert!(!sm.is_shown(), "this says nothing about it");
         // A replica that has not heard yet that it is back.
         let late = fail_over_in(ID0, Some(1), ID1);
-        apply_all(&mut sm, 8, &[serves(ID0, 2), late]);
+        apply_all(&mut sm, 9, &[serves(ID0, 2), late]);
         assert!(sm.is_shown() && shared.owns(0) && shared.owns(1));
-        assert_eq!((shared.run_of(ID0), shared.current_epoch()), (Some(2), 9));
+        assert_eq!((shared.run_of(ID0), shared.current_epoch()), (Some(2), 10));
         // Whatever comes now is shown at once, also if somebody says that this node serves with another run.
-        apply_all(&mut sm, 10, &[serves(ID0, 1)]);
+        apply_all(&mut sm, 11, &[serves(ID0, 1)]);
         assert!(sm.is_shown() && shared.is_unknown_as(2) && shared.owns(0));
 
         // The replica has more, or has not waited any longer.
         let (mut sm, shared) = a_primary_that_is_back();
         let newer = fail_over_in(ID0, Some(1), ID1);
-        apply_all(&mut sm, 5, &[newer, serves(ID0, 2)]);
+        apply_all(&mut sm, 6, &[newer, serves(ID0, 2)]);
         assert!(sm.is_shown() && shared.copies(0) && !shared.owns(0));
         assert_eq!(primaries(&shared), [ID1, "-", "-"]);
 
         // There is no replica any more.
         let (mut sm, shared) = a_primary_that_is_back();
-        apply_all(&mut sm, 5, &[ConfigCmd::RemoveNode { id: ID1.to_owned() }]);
+        apply_all(&mut sm, 6, &[ConfigCmd::RemoveNode { id: ID1.to_owned() }]);
         assert!(sm.is_shown() && shared.owns(0));
 
         // All of it can also come as a snapshot of another node.
@@ -1067,11 +1106,12 @@ mod tests {
     #[test]
     fn a_node_without_replicas_serves_as_soon_as_it_has_caught_up() {
         let (mut sm, shared) = started_as(1);
-        apply_all(&mut sm, 1, &[add(ID1, 7001), assign(ID0, &[0])]);
+        let log = [add(ID0, 7000), add(ID1, 7001), assign(ID0, &[0])];
+        apply_all(&mut sm, 1, &log);
         sm.caught_up();
         assert!(sm.is_shown() && shared.owns(0));
         // When it gets its first replica, it goes on like that.
-        apply_all(&mut sm, 3, &[set_primary(ID1, ID0)]);
+        apply_all(&mut sm, 4, &[set_primary(ID1, ID0)]);
         assert!(shared.is_unknown_as(1) && shared.owns(0));
 
         // A new cluster has nothing yet.
@@ -1299,6 +1339,62 @@ mod tests {
         }
     }
 
+    /// A node is always in its own map. But as long as the others do not know it, nothing that is decided about it has an
+    /// effect there, or it would have another idea of the cluster than all others.
+    #[test]
+    fn nothing_can_be_decided_about_a_node_that_is_no_member() {
+        let id = str::to_owned;
+        let slots = || vec![7];
+        let hand_over = |from, to| ConfigCmd::HandOverSlots {
+            slots: vec![5],
+            from: id(from),
+            to: id(to),
+            run: 1,
+            as_of: 9,
+        };
+        let remove = ConfigCmd::RemoveNode { id: id(ID0) };
+        #[rustfmt::skip]
+        let about_it = [
+            remove.clone(),
+            set_address(ID0, 8000),
+            ConfigCmd::SetSlotOwner { slot: 7, node: id(ID0) },
+            ConfigCmd::AddSlots { node: id(ID0), slots: slots() },
+            ConfigCmd::ReleaseSlots { node: id(ID0), slots: slots() },
+            assign(ID0, &[7]),
+            move_slots(&[5], None, ID0),
+            move_slots(&[5], Some(ID0), ID1),
+            hand_over(ID0, ID1),
+            hand_over(ID1, ID0),
+            serves(ID0, 1),
+            set_primary(ID0, ID1),
+            set_primary(ID1, ID0),
+            fail_over(ID0, ID1),
+            fail_over(ID1, ID0),
+            ConfigCmd::AssignReplica { node: id(ID0), slots: vec![5] },
+            ConfigCmd::PromoteReplica { new_primary: id(ID0), slots: vec![5] },
+        ];
+        for was_member in [false, true] {
+            let map = empty();
+            let mut sm = ConfigSm::new(Arc::clone(&map));
+            let outcomes = sm.outcomes();
+            apply_all(&mut sm, 1, &[add(ID1, 7001), assign(ID1, &[5])]);
+            if was_member {
+                apply_all(&mut sm, 3, &[add(ID0, 7000), remove.clone()]);
+            }
+            let state = || (map.serialize_committed().split_off(8), map.role_number());
+            let before = state();
+            for (index, cmd) in (10..).zip(&about_it) {
+                sm.apply(&config_entry(index, cmd.clone()));
+                let unknown = Err(ironcache_cluster::SlotMutError::UnknownNode(id(ID0)));
+                assert_eq!(outcomes.of(index), Some(unknown), "{cmd:?}");
+                assert_eq!(state(), before, "{cmd:?}");
+            }
+            // As soon as it is let in, or back, it is one like all others.
+            apply_all(&mut sm, 30, &[add(ID0, 7000), assign(ID0, &[7])]);
+            assert!(map.owns(7) && !map.owns(5));
+        }
+    }
+
     #[test]
     fn what_each_node_once_noted_for_itself_does_not_count() {
         let log = [assign(ID0, &[7])];
@@ -1332,10 +1428,11 @@ mod tests {
     fn unassign_slots_clears_owner_bumps_epoch_and_is_idempotent() {
         let map = Arc::new(SlotMap::empty_self(ID0, "127.0.0.1", 7000));
         let mut sm = ConfigSm::new(Arc::clone(&map));
+        apply_all(&mut sm, 1, &[add(ID0, 7000)]);
 
         // Self claims [0, 1, 2, 16383] (the boundary slot included).
         sm.apply(&config_entry(
-            1,
+            2,
             ConfigCmd::AssignSlots {
                 node: ID0.to_owned(),
                 slots: vec![0, 1, 2, 16_383],
@@ -1345,12 +1442,12 @@ mod tests {
         for slot in [0u16, 1, 2, 16_383] {
             assert!(map.owns(slot), "ID0 owns {slot} after AssignSlots");
         }
-        assert_eq!(sm.config_epoch(), 1);
+        assert_eq!(sm.config_epoch(), 2);
 
         // UN-assign a SUBSET (slots 1 and 16383): each loses its owner (owns() -> false, the slot
         // is unassigned), the untouched slots (0, 2) stay owned, and the epoch bumps once.
         sm.apply(&config_entry(
-            2,
+            3,
             ConfigCmd::UnassignSlots {
                 slots: vec![1, 16_383],
             },
@@ -1363,12 +1460,12 @@ mod tests {
         assert!(map.owns(0), "slot 0 (not named) stays owned");
         assert!(map.owns(2), "slot 2 (not named) stays owned");
         assert_eq!(map.slots_assigned(), 2, "two slots remain assigned");
-        assert_eq!(sm.config_epoch(), 2, "UnassignSlots bumps the epoch once");
+        assert_eq!(sm.config_epoch(), 3, "UnassignSlots bumps the epoch once");
 
         // IDEMPOTENT: re-applying the SAME UnassignSlots (clearing already-clear slots) leaves the
         // map identical; only the per-entry epoch advances (every committed entry does).
         sm.apply(&config_entry(
-            3,
+            4,
             ConfigCmd::UnassignSlots {
                 slots: vec![1, 16_383],
             },
@@ -1386,7 +1483,7 @@ mod tests {
             2,
             "idempotent re-apply: still 2 assigned"
         );
-        assert_eq!(sm.config_epoch(), 3);
+        assert_eq!(sm.config_epoch(), 4);
     }
 
     /// Two independent ConfigSms fed the IDENTICAL committed sequence (an AssignSlots then an

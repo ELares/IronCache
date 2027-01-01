@@ -527,6 +527,7 @@ mod tests {
         let goes = |id: &str, before: Before| {
             let id = id.to_owned();
             let map = Arc::new(SlotMap::empty_self(&me, "", 1));
+            map.meet(map.me());
             map.meet(NodeEntry {
                 id: other.as_str().into(),
                 host: "10.0.0.1".into(),
