@@ -258,9 +258,8 @@ fn mark_cache_invalid(buf: &mut [u8]) {
 }
 
 /// Whether `bytes` is a valid DENSE HLL object: the exact dense length, the `HYLL`
-/// magic, and the dense encoding tag. A string that is not a valid (dense) HLL is the
-/// [`ErrorReply::hll_invalid_value`] error; a non-string is WRONGTYPE (checked by the
-/// caller before this).
+/// magic, and the dense encoding tag. [`check_hll`] says what a client gets that has asked for
+/// another string; a non-string is WRONGTYPE (checked by the caller before this).
 #[must_use]
 fn is_valid_dense(bytes: &[u8]) -> bool {
     bytes.len() == HLL_DENSE_SIZE && &bytes[0..4] == b"HYLL" && bytes[4] == HLL_DENSE
@@ -386,22 +385,29 @@ fn sparse_walk(obj: &[u8], mut f: impl FnMut(usize, usize, u8)) -> Option<usize>
     Some(idx)
 }
 
-/// Whether `bytes` is a valid SPARSE HLL object: the `HYLL` magic, the sparse encoding tag,
-/// and an opcode stream that covers EXACTLY 16384 registers with no truncated opcode (the
-/// same structural check Redis applies in `hllSparseToDense` before trusting the stream).
-#[must_use]
-fn is_valid_sparse(bytes: &[u8]) -> bool {
-    bytes.len() >= HLL_HDR_SIZE
-        && &bytes[0..4] == b"HYLL"
-        && bytes[4] == HLL_SPARSE
-        && sparse_walk(bytes, |_, _, _| {}) == Some(HLL_REGISTERS)
+/// Whether `bytes` has the header of a SPARSE HLL object: the `HYLL` magic and the sparse encoding tag.
+fn has_sparse_header(bytes: &[u8]) -> bool {
+    bytes.len() >= HLL_HDR_SIZE && &bytes[0..4] == b"HYLL" && bytes[4] == HLL_SPARSE
 }
 
-/// Whether `bytes` is a valid HLL object of EITHER encoding (dense or sparse). An invalid one is
-/// [`ErrorReply::hll_invalid_value`].
+/// Whether `bytes` is a valid SPARSE HLL object: its header, and an opcode stream that covers
+/// EXACTLY 16384 registers with no truncated opcode (the same structural check Redis applies in
+/// `hllSparseToDense` before trusting the stream).
 #[must_use]
-fn is_valid_hll(bytes: &[u8]) -> bool {
-    is_valid_dense(bytes) || is_valid_sparse(bytes)
+fn is_valid_sparse(bytes: &[u8]) -> bool {
+    has_sparse_header(bytes) && sparse_walk(bytes, |_, _, _| {}) == Some(HLL_REGISTERS)
+}
+
+/// Whether `bytes` is a valid HLL object of EITHER encoding (dense or sparse), and if not, what the
+/// client gets. As in Redis, it can tell a string that is something else from an HLL that is damaged.
+fn check_hll(bytes: &[u8]) -> Result<(), ErrorReply> {
+    if is_valid_dense(bytes) || is_valid_sparse(bytes) {
+        Ok(())
+    } else if has_sparse_header(bytes) {
+        Err(ErrorReply::hll_corrupted())
+    } else {
+        Err(ErrorReply::hll_invalid_value())
+    }
 }
 
 /// Decode a validated sparse object's NONZERO registers into an index-sorted `(index, value)`
@@ -706,8 +712,8 @@ fn regs_reghisto(regs: &[u8; HLL_REGISTERS]) -> [i32; 64] {
 /// changed, 0 otherwise. A missing key is created as a fresh HLL (even with no
 /// elements): SPARSE when it fits (the memory win), else DENSE. A no-op (existing HLL,
 /// nothing changed) writes NOTHING (so a watched key stays clean and no dirty fires).
-/// WRONGTYPE on a non-string; the [`ErrorReply::hll_invalid_value`] error on a string that
-/// is not a valid HLL. `denyoom` (it can allocate a 12304-byte value).
+/// WRONGTYPE on a non-string; an error on a string that is not a valid HLL ([`check_hll`]).
+/// `denyoom` (it can allocate a 12304-byte value).
 pub fn cmd_pfadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     if req.args.len() < 2 {
         return Value::error(ErrorReply::wrong_arity("pfadd"));
@@ -724,8 +730,8 @@ pub fn cmd_pfadd<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
                 let Some(string) = entry.as_string_mut() else {
                     return keep_err(ErrorReply::wrong_type());
                 };
-                if !is_valid_hll(string.bytes()) {
-                    return keep_err(ErrorReply::hll_invalid_value());
+                if let Err(error) = check_hll(string.bytes()) {
+                    return keep_err(error);
                 }
                 let object = string.bytes_mut();
                 if is_sparse_encoded(object) {
@@ -784,14 +790,10 @@ pub fn cmd_pfcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     // working-array copy needed).
     if req.args.len() == 2 {
         return match store.read(db, &req.args[1], now) {
-            Some(v) if v.data_type() == DataType::String => {
-                if is_valid_hll(v.as_bytes()) {
-                    let reghisto = hll_reghisto(v.as_bytes());
-                    Value::Integer(estimate_reply(&reghisto))
-                } else {
-                    Value::error(ErrorReply::hll_invalid_value())
-                }
-            }
+            Some(v) if v.data_type() == DataType::String => match check_hll(v.as_bytes()) {
+                Ok(()) => Value::Integer(estimate_reply(&hll_reghisto(v.as_bytes()))),
+                Err(error) => Value::error(error),
+            },
             Some(_) => Value::error(ErrorReply::wrong_type()),
             None => Value::Integer(0),
         };
@@ -803,8 +805,8 @@ pub fn cmd_pfcount<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     for key in &req.args[1..] {
         match store.read(db, key, now) {
             Some(v) if v.data_type() == DataType::String => {
-                if !is_valid_hll(v.as_bytes()) {
-                    return Value::error(ErrorReply::hll_invalid_value());
+                if let Err(error) = check_hll(v.as_bytes()) {
+                    return Value::error(error);
                 }
                 merge_into(&mut max_regs, v.as_bytes());
             }
@@ -827,10 +829,9 @@ pub fn read_hll<S: Store>(
     now: UnixMillis,
     key: &[u8],
 ) -> Result<Option<Vec<u8>>, ErrorReply> {
-    match crate::cmd_string::read_string(store, db, now, key)? {
-        Some(object) if !is_valid_hll(&object) => Err(ErrorReply::hll_invalid_value()),
-        object => Ok(object),
-    }
+    let object = crate::cmd_string::read_string(store, db, now, key)?;
+    object.as_deref().map_or(Ok(()), check_hll)?;
+    Ok(object)
 }
 
 /// The reply of a `PFCOUNT`: how many elements the union of `objects` has.
@@ -873,8 +874,8 @@ pub fn cmd_pfmerge<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     for key in &req.args[1..] {
         match store.read(db, key, now) {
             Some(v) if v.data_type() == DataType::String => {
-                if !is_valid_hll(v.as_bytes()) {
-                    return Value::error(ErrorReply::hll_invalid_value());
+                if let Err(error) = check_hll(v.as_bytes()) {
+                    return Value::error(error);
                 }
                 merge_into(&mut max_regs, v.as_bytes());
             }
@@ -942,7 +943,7 @@ pub fn cmd_pfdebug<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
 
 /// The shared PFDEBUG lookup: read `key` and validate it is a real HLL. Returns the
 /// object bytes, or the matching error reply (`The specified key does not exist` for a missing
-/// key -- Redis wording; WRONGTYPE for a non-string; `hll_invalid_value` for a bad HLL string).
+/// key -- Redis wording; WRONGTYPE for a non-string; what [`check_hll`] says for a bad HLL string).
 fn pfdebug_read_hll<'s, S: Store>(
     store: &'s mut S,
     db: u32,
@@ -950,13 +951,10 @@ fn pfdebug_read_hll<'s, S: Store>(
     key: &[u8],
 ) -> Result<&'s [u8], Value> {
     match store.read(db, key, now) {
-        Some(v) if v.data_type() == DataType::String => {
-            if is_valid_hll(v.as_bytes()) {
-                Ok(v.as_bytes())
-            } else {
-                Err(Value::error(ErrorReply::hll_invalid_value()))
-            }
-        }
+        Some(v) if v.data_type() == DataType::String => match check_hll(v.as_bytes()) {
+            Ok(()) => Ok(v.as_bytes()),
+            Err(error) => Err(Value::error(error)),
+        },
         Some(_) => Err(Value::error(ErrorReply::wrong_type())),
         None => Err(Value::error(ErrorReply::err(
             "The specified key does not exist",
@@ -1009,8 +1007,8 @@ fn pfdebug_todense<S: Store>(store: &mut S, db: u32, now: UnixMillis, key: &[u8]
         }
         RmwEntry::Occupied(o) => {
             let bytes = o.as_bytes();
-            if !is_valid_hll(bytes) {
-                return keep_err(ErrorReply::hll_invalid_value());
+            if let Err(error) = check_hll(bytes) {
+                return keep_err(error);
             }
             if !is_sparse_encoded(bytes) {
                 // Already dense: no write (Keep), so a watched key is not dirtied.
@@ -1425,7 +1423,7 @@ mod tests {
         // The dest is a valid HLL, and a ~600-cardinality union stays SPARSE (under the byte
         // cap), so PFMERGE keeps the result compact rather than always materializing dense.
         let dst = get_bytes(&mut store, b"dst").unwrap();
-        assert!(is_valid_hll(&dst), "merged dest is a valid HLL");
+        assert!(check_hll(&dst).is_ok(), "merged dest is a valid HLL");
         assert!(
             dst.len() < HLL_DENSE_SIZE,
             "a low-cardinality PFMERGE result stays sparse"
@@ -1441,7 +1439,7 @@ mod tests {
         // PFMERGE result is as compact as a fresh PFADD, not a 12304-byte dense object.
         let dst = get_bytes(&mut store, b"dst").unwrap();
         assert_eq!(dst.len(), 18, "an empty PFMERGE result is sparse");
-        assert!(is_valid_hll(&dst));
+        assert!(check_hll(&dst).is_ok());
         assert_eq!(
             int(&cmd_pfcount(
                 &mut store,
@@ -1929,10 +1927,10 @@ mod tests {
         // A dense object is not a valid SPARSE object (and vice versa), but both are valid HLLs.
         let dense = new_dense();
         assert!(!is_valid_sparse(&dense));
-        assert!(is_valid_hll(&dense));
+        assert!(check_hll(&dense).is_ok());
         let sparse = sparse_encode(&[(1, 1)]);
         assert!(!is_valid_dense(&sparse));
-        assert!(is_valid_hll(&sparse));
+        assert!(check_hll(&sparse).is_ok());
     }
 
     #[test]
@@ -1971,7 +1969,7 @@ mod tests {
             Value::ok()
         );
         let merged = get_bytes(&mut s, b"d").unwrap();
-        assert!(is_valid_hll(&merged), "PFMERGE output is a valid HLL");
+        assert!(check_hll(&merged).is_ok(), "PFMERGE output is a valid HLL");
         assert!(
             merged.len() < HLL_DENSE_SIZE,
             "a ~300-cardinality PFMERGE stays sparse"
@@ -2177,6 +2175,47 @@ mod tests {
             )),
             "-WRONGTYPE Key is not a valid HyperLogLog string value."
         );
+    }
+
+    /// Whoever gets this error knows that the HyperLogLog is damaged, and not that there is something else.
+    #[test]
+    fn a_damaged_hll_has_an_error_of_its_own() {
+        let mut s = test_store();
+        cmd_pfadd(&mut s, 0, NOW, &req(&[b"PFADD", b"good", b"a"]));
+        // It ends after the first register.
+        let mut damaged = sparse_header();
+        damaged.push(0);
+        store_string(&mut s, b"bad", &damaged);
+        let line = "-INVALIDOBJ Corrupted HLL object detected";
+        for words in [
+            "PFADD bad a",
+            "PFCOUNT bad",
+            "PFCOUNT good bad",
+            "PFMERGE good bad",
+            "PFMERGE bad good",
+            "PFDEBUG GETREG bad",
+            "PFDEBUG TODENSE bad",
+        ] {
+            let args: Vec<&[u8]> = words.split(' ').map(str::as_bytes).collect();
+            let run = match args[0] {
+                b"PFADD" => cmd_pfadd,
+                b"PFCOUNT" => cmd_pfcount,
+                b"PFMERGE" => cmd_pfmerge,
+                _ => cmd_pfdebug,
+            };
+            assert_eq!(err_line(&run(&mut s, 0, NOW, &req(&args))), line, "{words}");
+        }
+        let for_others = read_hll(&mut s, 0, NOW, b"bad");
+        assert_eq!(for_others.unwrap_err().line(), line);
+        // Without the right header or length it is no HyperLogLog at all.
+        let mut dense = new_dense();
+        dense.pop();
+        for other in [&b"HYLL"[..], &b"HYLL\x02             "[..], &dense] {
+            store_string(&mut s, b"bad", other);
+            let reply = cmd_pfcount(&mut s, 0, NOW, &req(&[b"PFCOUNT", b"bad"]));
+            let line = "-WRONGTYPE Key is not a valid HyperLogLog string value.";
+            assert_eq!(err_line(&reply), line);
+        }
     }
 
     /// Store a raw string value at `key` via the store's blind upsert (a test helper to

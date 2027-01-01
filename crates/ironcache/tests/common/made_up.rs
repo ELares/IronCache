@@ -58,8 +58,8 @@ pub async fn compare(
         let expected = replies(other_client, &commands, like).await;
         let found = replies(client, &commands, like).await;
         assert_eq!(found, expected, "seed {seed}, after\n{latest:#?}");
-        // If a key has the wrong type, it is not settled whether the command still looks for the next one.
-        let is_settled = found.iter().all(|(_, reply)| !is_wrong_type(reply));
+        // If a command can't use one of its keys, it is not settled whether it still looks for the next one.
+        let is_settled = found.iter().all(|(_, reply)| !is_of_no_use(reply));
         let (expected, found) = tokio::join!(other.lookups(), ours.lookups());
         assert!(
             found == expected || !is_settled,
@@ -285,8 +285,10 @@ pub(super) async fn replies(
     replies
 }
 
-fn is_wrong_type(reply: &Reply) -> bool {
-    matches!(reply, Reply::One(text) if text.starts_with("-WRONGTYPE"))
+/// Whether a key holds something else than the command needs, or a HyperLogLog that is damaged.
+fn is_of_no_use(reply: &Reply) -> bool {
+    let errors = ["-WRONGTYPE", "-INVALIDOBJ"];
+    matches!(reply, Reply::One(text) if errors.iter().any(|error| text.starts_with(error)))
 }
 
 pub(super) fn leave_out_what_may_differ(command: &str, reply: &mut Reply, like: Like) {

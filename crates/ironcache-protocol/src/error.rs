@@ -57,6 +57,8 @@ error_codes! {
     Oom = "OOM",
     /// Key already exists (e.g. `RESTORE` without `REPLACE`).
     BusyKey = "BUSYKEY",
+    /// The registers of a HyperLogLog are damaged.
+    InvalidObj = "INVALIDOBJ",
     /// `-MOVED <slot> <ip:port>` cluster redirection: the slot is permanently owned by
     /// another node (CLUSTER_CONTRACT.md #70). The client updates its cached slot
     /// map and retries at the advertised address.
@@ -1035,6 +1037,13 @@ impl ErrorReply {
             ErrorCode::WrongType,
             "Key is not a valid HyperLogLog string value.",
         )
+    }
+
+    /// `INVALIDOBJ Corrupted HLL object detected`: the string at a key is a HyperLogLog, but its registers can't be
+    /// read (`invalid_hll_err` in src/hyperloglog.c of Redis).
+    #[must_use]
+    pub fn hll_corrupted() -> Self {
+        ErrorReply::new(ErrorCode::InvalidObj, "Corrupted HLL object detected")
     }
 
     /// `BUSYKEY Target key name already exists.` - the byte-exact Redis reply for a
