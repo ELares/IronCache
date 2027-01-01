@@ -103,6 +103,10 @@ impl<A: AccountingHook> Admit for ShardStore<Policy, A> {
         evicted
     }
 
+    fn reaped(&self) -> u64 {
+        self.lazy_expired
+    }
+
     fn node_memory(&self) -> u64 {
         self.accounting.node_total().unwrap_or(self.used)
     }

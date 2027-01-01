@@ -25,7 +25,7 @@ const REPORT_AT: i64 = 8 * 1024;
 /// have done before they go on.
 const STEP: u64 = 16 * 1024;
 
-/// About the number of keys that one call of [`make_room`] evicts at most, unless more room is
+/// About the number of keys that one call of [`make_room`] removes at most, unless more room is
 /// needed for what is coming in. It takes a shard half a millisecond, or less.
 const KEYS_PER_CALL: u64 = 500;
 
@@ -259,12 +259,13 @@ pub fn make_room<S: Store + Admit>(
     incoming: u64,
     is_up_to_all: bool,
 ) -> (u64, Room) {
-    let before = store.used_memory();
+    let (before, reaped) = (store.used_memory(), store.reaped());
     let least_if_far = limit
         .share()
         .min(before.saturating_sub(incoming))
         .max(limit.floor());
-    let mut evicted = 0;
+    // How many keys were evicted, and how many have gone in all: if the time of a key was up, nobody has evicted it.
+    let (mut evicted, mut gone) = (0, 0);
     loop {
         let excess = limit.excess(store.node_memory());
         let own = store.used_memory();
@@ -278,15 +279,16 @@ pub fn make_room<S: Store + Admit>(
         if excess == 0 || own <= least {
             return (evicted, Room::Made);
         }
-        if evicted >= KEYS_PER_CALL && before.saturating_sub(own) >= incoming {
+        if gone >= KEYS_PER_CALL && before.saturating_sub(own) >= incoming {
             return (evicted, Room::MoreToDo);
         }
         let goal = own.saturating_sub(excess.min(STEP)).max(least);
-        let keys = store.evict_to_fit(goal, now);
-        if keys == 0 {
+        evicted += store.evict_to_fit(goal, now);
+        let all = evicted + store.reaped().saturating_sub(reaped);
+        if all == gone {
             return (evicted, Room::NothingToEvict);
         }
-        evicted += keys;
+        gone = all;
     }
 }
 
@@ -533,10 +535,98 @@ mod tests {
         fill(&mut st, "a", 1_000, false);
         let limit = MemoryLimit::new(st.used_memory() - 1, 0, 1).unwrap();
         assert_eq!(room(limit, &mut st), (0, Room::NothingToEvict));
-        // One key with a deadline is enough for this byte.
+        // One key with a deadline is enough for this byte, and for all that it takes itself.
         fill(&mut st, "b", 1, true);
         let limit = MemoryLimit::new(st.used_memory() - 1, 0, 1).unwrap();
         assert_eq!(room(limit, &mut st), (1, Room::Made));
+        let without = st.used_memory();
+        fill(&mut st, "b", 1, true);
+        let limit = MemoryLimit::new(without, 0, 1).unwrap();
+        assert_eq!(room(limit, &mut st), (1, Room::Made));
+        assert_eq!(st.used_memory(), without);
+    }
+
+    /// Nobody counts those as evicted, but they make room, too.
+    #[test]
+    fn keys_whose_time_is_up_make_room_as_well() {
+        for (policy, evicts) in [
+            ("allkeys-lru", true),
+            ("volatile-ttl", true),
+            ("volatile-lfu", false),
+        ] {
+            let gauge = Arc::new(ProcessMemoryGauge::new());
+            let mut st = shard(&gauge, policy);
+            fill(&mut st, "a", 50_000, true);
+            // By then, it is up for all keys, or for four of five.
+            let over = if evicts { 40_000 } else { 50_000 };
+            let now = UnixMillis(NOW.0 + 1_000_000 + over);
+            let limit = MemoryLimit::new(st.used_memory() / 20, 0, 1).unwrap();
+            let (mut all, mut calls) = (0, 0);
+            until_it_is_made(|| {
+                calls += 1;
+                let before = st.len() as u64;
+                let (evicted, made) = make_room(limit, &mut st, now, 0, false);
+                let gone = before - st.len() as u64;
+                assert_ne!(
+                    made,
+                    Room::NothingToEvict,
+                    "{policy}: {gone} keys have gone"
+                );
+                if made == Room::MoreToDo {
+                    // When the store looks for something to evict, it goes through more than a thousand keys.
+                    let as_many = (500..2_000).contains(&gone);
+                    assert!(as_many, "{policy}: {gone} keys in one call");
+                }
+                all += evicted;
+                (evicted, made)
+            });
+            assert!(calls > 20, "{policy}: in {calls} calls");
+            assert_eq!(limit.excess(st.node_memory()), 0, "{policy}");
+            assert_eq!(all > 0, evicts, "{policy}: {all} keys were evicted");
+            assert_eq!(
+                st.take_lazy_expired() + all + st.len() as u64,
+                50_000,
+                "{policy}"
+            );
+        }
+    }
+
+    /// The time of some keys is up before anybody has to evict them. Whatever makes the room, every write gets it.
+    #[test]
+    fn a_full_cache_refuses_no_write() {
+        for policy in [
+            "allkeys-lru",
+            "allkeys-random",
+            "volatile-lfu",
+            "volatile-ttl",
+        ] {
+            let gauge = Arc::new(ProcessMemoryGauge::new());
+            let mut st = shard(&gauge, policy);
+            // That is as much as it gets in about 200 milliseconds.
+            let limit = MemoryLimit::new(MIB, 0, 1).unwrap();
+            let mut evicted = 0;
+            for i in 0..40_000 {
+                let now = UnixMillis(NOW.0 + i / 30);
+                let (count, made) = make_room(limit, &mut st, now, 200, false);
+                assert_ne!(made, Room::NothingToEvict, "{policy}: write {i}");
+                evicted += count;
+                let (key, life) = (format!("key {i}"), 50 + i * 7 % 400);
+                let expire = ExpireWrite::Set(UnixMillis(now.0 + life));
+                st.upsert(
+                    0,
+                    key.as_bytes(),
+                    NewValue::Bytes(&[b'x'; 100]),
+                    expire,
+                    now,
+                );
+            }
+            let (expired, left) = (st.take_lazy_expired(), st.len() as u64);
+            assert_eq!(evicted + expired + left, 40_000, "{policy}");
+            assert!(
+                evicted > 1_000 && expired > 1_000,
+                "{policy}: {evicted}, {expired}"
+            );
+        }
     }
 
     #[test]

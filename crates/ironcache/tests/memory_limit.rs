@@ -222,6 +222,27 @@ fn a_full_node_uses_what_it_may_and_no_more() {
     }
 }
 
+/// All of these are over a moment after they were written, but they stay until somebody needs their room. Nobody counts them as
+/// evicted then, and no write is refused.
+#[test]
+fn keys_whose_time_is_up_give_way_to_new_ones() {
+    /// That is three times as much as there is room for.
+    const KEYS: usize = 48_000;
+    let (_node, mut clients) = node(LIMIT);
+    let mut command = Vec::new();
+    add(&mut command, &[b"DEBUG", b"SET-ACTIVE-EXPIRE", b"0"]);
+    clients[0].run(1, &command);
+    fill(&mut clients, KEYS, 50, |batch, i| {
+        let key = format!("p{i:06}");
+        add(
+            batch,
+            &[b"SET", key.as_bytes(), &[b'v'; 1_000], b"PX", b"1"],
+        );
+    });
+    let expired = clients[0].info("expired_keys:");
+    assert!(expired > KEYS as u64 / 2, "{expired}");
+}
+
 #[test]
 fn a_node_without_traffic_shrinks_to_a_lower_limit() {
     let (_node, mut clients) = node(2 * LIMIT);
