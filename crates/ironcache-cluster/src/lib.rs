@@ -2309,7 +2309,7 @@ impl SlotMap {
         if let Some(known) = table.other_entry(added) {
             table.note_second_id(known, added);
         }
-        if added == me {
+        if table.is_same(added, me) {
             self.note_addresses(&mut table);
             // Maybe the others know it by a second id. If its configuration does not say where it is, it only sees now that
             // this one is its own, too.
@@ -2423,6 +2423,7 @@ impl SlotMap {
         // whatever index self lands on). This is also WHY `owns()` (which reads only `mine`) does
         // not race this renumber: the renumber it would otherwise race no longer feeds `owns()`.
         let other = table.other_entry(removed);
+        let goes_on_here = other.is_some_and(|other| table.is_same(other, me));
         self.cut_ties(&mut table, removed, other);
         table.nodes.remove(removed);
         table.config_epochs.remove(removed);
@@ -2455,6 +2456,9 @@ impl SlotMap {
         }
         self.forget_runs(&mut table);
         self.note_addresses(&mut table);
+        if goes_on_here {
+            self.note_leftovers(&table);
+        }
         Ok(())
     }
 

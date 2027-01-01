@@ -643,6 +643,31 @@ mod tests {
         };
         assert_eq!(started_again(ID2), [(5, 7)]);
         assert_eq!(started_again(ID3), []);
+
+        // When that one is forgotten as well, all of it is noted under the made-up id. Now the first one may be meant by that.
+        cluster.change(8, |map| forget(map, ID2));
+        let goes_on = cluster.0[3].leftovers(0..CLUSTER_SLOTS);
+        assert_eq!([goes_on, started_again(ID3)], [[(5, 8)], [(5, 8)]]);
+    }
+
+    /// Another node has the address of one that was forgotten. Then an older version makes up an id for it, and that could be
+    /// either of them.
+    #[test]
+    fn a_forgotten_node_hears_of_an_id_for_its_address() {
+        let cluster = two_with_slots();
+        cluster.change(2, |map| forget(map, ID3));
+        cluster.change(3, |map| map.set_address(ID2, "h3", 7003).unwrap());
+        cluster.change(4, |map| map.set_primary(ID2, ID0).unwrap());
+        assert!(cluster.0[3].my_primary().is_none());
+        cluster.change(5, |map| {
+            map.meet(node(&made_up_id("h3", 7003), "h3", 7003));
+        });
+        let started_again = SlotMap::empty_self(ID3, "h3", 7003);
+        started_again.restore_committed(&cluster.0[0].serialize_committed());
+        for three in [&cluster.0[3], &started_again] {
+            assert_eq!(*three.my_primary().unwrap().id, *ID0);
+            assert!(three.copies(5));
+        }
     }
 
     /// A new node has the address of one that was known by two ids. Nobody knows which of the two the made-up one is, but each of
