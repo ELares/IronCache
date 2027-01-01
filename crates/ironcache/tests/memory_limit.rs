@@ -7,6 +7,7 @@ use ironcache::serve::run_server;
 use ironcache::test_support::run_server_for_test;
 use ironcache_config::Config;
 use ironcache_runtime::test_ports::free_port;
+use ironcache_server::Layout;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -80,6 +81,16 @@ impl Client {
         let mut line = String::new();
         self.0.read_line(&mut line).unwrap();
         line[1..].trim_end().parse().unwrap()
+    }
+
+    fn has(&mut self, key: &str) -> bool {
+        let stream = self.0.get_mut();
+        stream
+            .write_all(format!("EXISTS {key}\r\n").as_bytes())
+            .unwrap();
+        let mut line = String::new();
+        self.0.read_line(&mut line).unwrap();
+        line == ":1\r\n"
     }
 
     fn used_memory(&mut self) -> u64 {
@@ -235,6 +246,72 @@ fn a_node_without_traffic_shrinks_to_a_lower_limit() {
         (LIMIT * 85 / 100..=LIMIT + LIMIT / 10).contains(&used),
         "{used} bytes used, the limit is {LIMIT}"
     );
+}
+
+/// When the limit goes down, the shards do not begin to evict at the same moment. Still, the first ones must not do it for the
+/// last.
+#[test]
+fn a_lower_limit_takes_the_same_from_each_shard() {
+    const KEYS: usize = 6_000;
+    let (_node, mut clients) = node(0);
+    fill(&mut clients, KEYS, 50, add_value_of_10_kb);
+    let client = &mut clients[0];
+    let used = client.used_memory();
+    client.set_limit(used / 4);
+    let mut keys = client.keys();
+    loop {
+        std::thread::sleep(Duration::from_millis(300));
+        let before = std::mem::replace(&mut keys, client.keys());
+        if keys == before {
+            break;
+        }
+    }
+    let layout = Layout::ranges(SHARDS);
+    let (mut had, mut has) = ([0; SHARDS], [0; SHARDS]);
+    for i in 0..KEYS {
+        let key = format!("l{i:06}");
+        let shard = layout.shard_of(key.as_bytes());
+        had[shard] += 1;
+        has[shard] += usize::from(client.has(&key));
+    }
+    let share = keys / SHARDS;
+    let is_fair = |has: &usize| has.abs_diff(share) < share / 5;
+    assert!(has.iter().all(is_fair), "{has:?} of {had:?}");
+}
+
+/// One shard has more than its share, but only keys without a deadline, and the policy may not evict those. So the others
+/// make up for it.
+#[test]
+fn the_others_give_way_for_a_shard_that_can_not() {
+    const KEYS: usize = 6_000;
+    fn is_kept(key: &str) -> bool {
+        Layout::ranges(SHARDS).shard_of(key.as_bytes()) == 0
+    }
+    let (_node, mut clients) = node(0);
+    fill(&mut clients, KEYS, 50, |batch, i| {
+        let (key, value) = (format!("l{i:06}"), [b'v'; 10_000]);
+        let words: [&[u8]; 5] = [b"SET", key.as_bytes(), &value, b"EX", b"10000"];
+        add(batch, if is_kept(&key) { &words[..3] } else { &words });
+    });
+    let client = &mut clients[0];
+    client.run(1, b"CONFIG SET maxmemory-policy volatile-lru\r\n");
+    let all = client.used_memory();
+    for part in [50, 45, 40, 35] {
+        let limit = all * part / 100;
+        client.set_limit(limit);
+        let is_within = |used: u64| used <= limit + limit / 200;
+        let mut used = client.used_memory();
+        for _ in 0..500 {
+            if is_within(used) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            used = client.used_memory();
+        }
+        assert!(is_within(used), "{used} bytes, the limit is {limit}");
+    }
+    let mut keys = (0..KEYS).map(|i| format!("l{i:06}"));
+    assert!(keys.all(|key| !is_kept(&key) || client.has(&key)));
 }
 
 /// So many values of 10,000 bytes are about 50 MB in each shard.

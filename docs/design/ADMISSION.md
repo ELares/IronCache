@@ -54,9 +54,11 @@ single request, this bounds connections and buffers in aggregate.
 - While the node is over its limit, a shard evicts before each write that may add
   data (`admit` in `crates/ironcache-server/src/memory.rs`), and in a background
   cycle every 100 ms, so a node without traffic also shrinks to a new, lower limit.
-- Usually it is the shards with more than their share that evict. When the node is
-  over by more than a 64th of the limit, all of them do, but none goes below a
-  quarter of its part.
+- It is the shards with more than their share that evict, down to that share. Another
+  one only makes room for what a write is about to add to it, and only when the node is
+  over by more than a 64th of the limit. But if the others do not give way then, because
+  the policy finds nothing to evict there or because they are busy, all shards do after
+  100 to 200 ms. None goes below a quarter of its part.
 - The process needs more memory than this: for pages that are only partly used,
   pages that were freed a moment ago, free blocks that the allocator keeps for each
   thread, and the old state of tables that a running save still reads. Leave room

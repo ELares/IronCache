@@ -41,6 +41,7 @@ fn timer_fixtures() -> TimerFixtures {
     let state = Rc::new(RefCell::new(ShardState {
         counters: ShardCounters::new(),
         last_policy_generation: 0,
+        patience: Patience::default(),
     }));
     (env, store, state)
 }
@@ -576,6 +577,73 @@ fn evict_cycle_tick_makes_room_on_an_idle_shard() {
     while tick() {}
     let left_now = store.borrow().used_memory();
     assert!(left_now <= left * 3 / 4 + 10_000, "{left_now} of {left}");
+}
+
+/// The other shard of the node has more than its share, so it has to give way, and not this one. But it does not.
+#[test]
+fn an_idle_shard_gives_way_for_another_one_only_if_that_does_not() {
+    let ctx = context_of(ironcache_config::Config {
+        shards: 2,
+        ..ironcache_config::Config::default()
+    });
+    adopt_process_memory_gauge(&ctx.process_memory);
+    let (env, _, state) = timer_fixtures();
+    let store = Rc::new(RefCell::new(fresh_shard_store(16, "allkeys-lru")));
+    let now = UnixMillis(env.borrow().now_unix_millis());
+    for i in 0..5_000 {
+        let key = format!("k{i}").into_bytes();
+        let value = NewValue::Bytes(&[b'x'; 100]);
+        let mut store = store.borrow_mut();
+        store.upsert(0, &key, value, ExpireWrite::Clear, now);
+    }
+    let used = store.borrow().used_memory();
+    ctx.process_memory.count_more(3 * used);
+    ctx.runtime.set_policy_name("allkeys-lru");
+    let tick = || make_way_tick(&ctx, &env, &store, &state);
+    let cycle = || std::thread::sleep(EXPIRE_CYCLE_INTERVAL);
+
+    // After each of these the other one has as much time again.
+    let all_is_well: &dyn Fn() = &|| {
+        ctx.runtime.set_maxmemory(5 * used);
+        assert!(!tick());
+        ctx.runtime.set_maxmemory(3 * used);
+    };
+    let nobody_may_evict: &dyn Fn() = &|| {
+        let now = env.borrow().now().as_millis();
+        ctx.clients.pause(now, 3_600_000, true);
+        assert!(!tick());
+        ctx.clients.unpause();
+    };
+    for begin_anew in [all_is_well, nobody_may_evict, all_is_well] {
+        cycle();
+        begin_anew();
+        assert!(!tick());
+        cycle();
+        // It has done something about it.
+        ctx.process_memory.count_less(used / 4);
+        assert!(!tick());
+        ctx.process_memory.count_more(used / 4);
+    }
+    assert_eq!(store.borrow().len(), 5_000);
+    ctx.runtime.set_maxmemory(3 * used + used / 2);
+    cycle();
+    assert!(!tick());
+    cycle();
+    while tick() {}
+    // Now the node is within its limit, and this shard has not given more than it had to.
+    let left = store.borrow().used_memory();
+    assert!(
+        left <= used / 2 && left > used * 48 / 100,
+        "{left} of {used}"
+    );
+    // A little more is up to the other one again.
+    let keys = store.borrow().len();
+    ctx.process_memory.count_more(used / 100);
+    for _ in 0..3 {
+        assert!(!tick());
+        cycle();
+    }
+    assert_eq!(store.borrow().len(), keys);
 }
 
 /// Another shard has needed a lot until a moment ago. This one evicts nothing for that, because it asks the allocator again

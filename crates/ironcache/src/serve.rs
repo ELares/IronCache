@@ -19,8 +19,8 @@ use ironcache_observe::{ServerInfo, ShardCounters};
 use ironcache_runtime::Shutdown;
 use ironcache_runtime::bootstrap::{AcceptGate, ShardConfig, ShardId, ShardSet};
 use ironcache_server::ProtoVersion;
-use ironcache_server::ShardAccounting;
 use ironcache_server::dispatch::ServerContext;
+use ironcache_server::{Patience, ShardAccounting};
 use ironcache_store::ShardStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -302,6 +302,8 @@ pub(crate) struct ShardState {
     /// (per shard, shared-nothing ADR-0002): each shard catches up to a `CONFIG SET
     /// maxmemory-policy` on its next command.
     pub(crate) last_policy_generation: u64,
+    /// For its part in keeping the node within `maxmemory` ([`evict_cycle_tick`]).
+    pub(crate) patience: Patience,
 }
 
 /// Boot the server: derive the shard config from `config`, start the shard set,
