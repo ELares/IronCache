@@ -3045,6 +3045,13 @@ pub fn render_save_points(interval_secs: u64, min_changes: u64) -> String {
     }
 }
 
+/// In a live upgrade (docs/UPGRADE.md), a server starts the process that takes over from it, and tells it in these
+/// variables what it gets: the listening socket and the lock of the `data_dir`. They are no settings.
+const FROM_THE_OLD_PROCESS: [&str; 2] = [
+    "IRONCACHE_HANDOFF_LISTEN_FD",
+    "IRONCACHE_HANDOFF_DATA_DIR_LOCK",
+];
+
 /// WARN (never fail boot) on every `IRONCACHE_*` environment variable in `present` that `from_env`
 /// does not honor (its keys are `known`), each with a "did you mean" suggestion when a close known
 /// key exists. Returns the warning messages (for testability) AND emits each through
@@ -3061,12 +3068,13 @@ pub fn render_save_points(interval_secs: u64, min_changes: u64) -> String {
 /// unknown key there IS a mistake and still hard-fails; an env var is not, so a mistyped knob is
 /// surfaced LOUDLY but never silently swallowed and never aborts an otherwise-valid boot.
 ///
-/// Two `IRONCACHE_*` namespaces are additionally skipped entirely (not even warned):
+/// Some `IRONCACHE_*` variables are additionally skipped entirely (not even warned):
 ///
 /// * `IRONCACHE_CONSOLE_*` belongs to the SEPARATE `ironcache-console` binary (with its own strict
 ///   env validation); a shared deployment env may legitimately carry both.
 /// * `IRONCACHE_BUILD_VERSION` is the compile-time release stamp (read via `option_env!` in
 ///   `build.rs`); a build/deploy environment that exports it at runtime is harmless.
+/// * [`FROM_THE_OLD_PROCESS`] comes from the server itself.
 ///
 /// This is the PURE core (it takes the environment key names, not the process env) so it is
 /// unit-tested without mutating `std::env`; `from_env` wires in `std::env::vars()`.
@@ -3084,7 +3092,7 @@ where
         if key.starts_with("IRONCACHE_CONSOLE_") || key == "IRONCACHE_BUILD_VERSION" {
             continue;
         }
-        if known.contains(&key) {
+        if known.contains(&key) || FROM_THE_OLD_PROCESS.contains(&key) {
             continue;
         }
         let hint = nearest_env_key(key, known)

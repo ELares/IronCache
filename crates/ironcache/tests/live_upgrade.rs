@@ -375,6 +375,8 @@ async fn check_upgrade(mut server: Server, saves: bool) {
     let ended = server.end().await;
     assert!(ended.success(), "{ended}:\n{}", server.log());
     assert!(server.log().contains("another version"));
+    // The new process knows what the old one has told it.
+    assert!(!server.log().contains("unknown"), "{}", server.log());
     sleep(LOOK * 10).await;
     stop.set(true);
     visitor.await.unwrap();
