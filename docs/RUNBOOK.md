@@ -533,7 +533,8 @@ indexed below with the file that emits them. Message text is verbatim.
 - INFO `ironcache: this node had another port the last time, so the log of its cluster gets another name` (fields `was`, `is`)
   -- nothing to do. The node goes on with everything that it knew.
 - `the port for the other nodes of the cluster: cannot listen on <address>: <reason>` -- the server does not start,
-  because the port for the cluster bus is in use, or `bind` is not an address of this machine.
+  because the port for the cluster bus is in use, or `bind` is not an address of this machine. If it starts at the next try,
+  an outgoing connection had the port: choose a lower one for the clients ([Ports](../DEPLOY.md#ports)).
 - `the cluster's log in '<file>': <reason>` -- the server does not start. If it can't write to its `data_dir`, fix
   permissions / the mount. If the log or the snapshot beside it is damaged, or not complete:
   [A damaged log of the cluster](#a-damaged-log-of-the-cluster). `there is no such file, but more than one that this node may
@@ -736,7 +737,7 @@ indexed below with the file that emits them. Message text is verbatim.
   + 20000, or does not take the messages fast enough. Nobody sends them again. The log says it at most once a minute. INFO
   `ironcache: clients of another node hear again what is published here` (`lost`: how many more there were) -> all is well.
 - The server does not start: `the port for the replicas of this node: ...` -> somebody else uses the port
-  + 20000.
+  + 20000. If it starts at the next try, it was an outgoing connection ([Ports](../DEPLOY.md#ports)).
 
 ### Metrics endpoint (`metrics_http.rs`)
 - WARN `metrics: accept error; backing off` (field `error`) -- a transient accept error
