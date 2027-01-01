@@ -368,6 +368,50 @@ fn expired_keys_and_what_has_to_be_freed_have_turns_of_their_own() {
     });
 }
 
+/// A shard asks for what it has freed to go back to the system only when that is very much within a short time.
+#[test]
+fn a_shard_that_shrinks_very_much_gives_memory_back_again_and_again() {
+    use super::serve_shard_state::{MUCH, Shrinking};
+    /// So many times, the shard gets so many bytes more, or less. It has something more to remove each time but the last.
+    fn steps(count: usize, by: isize) -> Vec<(isize, bool)> {
+        (1..=count).map(|step| (by, step < count)).collect()
+    }
+    // Returns after which steps it asks. A cycle has ten of them.
+    let asks = |changes: &[Vec<(isize, bool)>]| -> Vec<usize> {
+        let (mut shrinking, mut bytes, mut asks) = (Shrinking::default(), 100 * MUCH, vec![]);
+        for (step, &(change, there_is_more)) in changes.iter().flatten().enumerate() {
+            if step % 10 == 0 {
+                shrinking.another_cycle(bytes);
+            }
+            bytes = bytes.saturating_add_signed(change);
+            if shrinking.is_time_to_give_back(bytes, there_is_more) {
+                asks.push(step);
+            }
+        }
+        asks
+    };
+    let mb = 1 << 20;
+    // It begins with 32 MB. After that it is each time that there are 4 MB more, and at the end.
+    assert_eq!(asks(&[steps(46, -mb)]), [31, 35, 39, 43, 45]);
+    assert_eq!(asks(&[steps(18, -3 * mb)]), [10, 12, 14, 16, 17]);
+    assert_eq!(asks(&[steps(7, -10 * mb)]), [3, 4, 5, 6]);
+    assert_eq!(asks(&[steps(1, -100 * mb), steps(20, 0)]), [0]);
+    // Nothing has become free since the last time.
+    let nothing = || steps(1, 0);
+    assert_eq!(asks(&[steps(1, -100 * mb), nothing(), nothing()]), [0]);
+    // It can also begin in the middle of a cycle, or when the shard has just grown.
+    assert_eq!(asks(&[steps(7, 0), steps(6, -8 * mb)]), [10, 11, 12]);
+    assert_eq!(asks(&[steps(7, 20 * mb), steps(6, -8 * mb)]), [10, 11, 12]);
+    // What is freed and needed again at once stays.
+    let again = [steps(3, -10 * mb), steps(3, 10 * mb)].concat();
+    assert_eq!(asks(&vec![again; 50]), []);
+    // So does what a shard frees over a long time. For that the allocator is quick enough.
+    assert_eq!(asks(&[steps(500, -mb / 3)]), []);
+    // After a cycle without much to free it begins anew.
+    let pause = [steps(30, -mb), steps(15, 0), steps(30, -mb)];
+    assert_eq!(asks(&pause), []);
+}
+
 #[test]
 fn an_idle_shard_leaves_expired_keys_alone_when_it_is_told_to() {
     let (env, store, state) = timer_fixtures();

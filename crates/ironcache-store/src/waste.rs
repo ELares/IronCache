@@ -179,6 +179,12 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.waste.bytes
     }
 
+    /// So many bytes are in use for this shard: its data, and what it has removed and is still there.
+    #[must_use]
+    pub fn bytes_in_use(&self) -> usize {
+        self.used as usize + self.lent.bytes() + self.waste.bytes
+    }
+
     /// Free a piece of what this shard has thrown away, which takes some microseconds. Returns whether there was one.
     ///
     /// Somebody has to do this again and again between the commands.

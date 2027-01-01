@@ -6,6 +6,7 @@
 use ironcache::serve::run_server;
 use ironcache::test_support::run_server_for_test;
 use ironcache_config::Config;
+use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_runtime::test_ports::free_port;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -227,6 +228,65 @@ fn a_node_without_traffic_shrinks_to_a_lower_limit() {
         (LIMIT * 85 / 100..=LIMIT + LIMIT / 10).contains(&used),
         "{used} bytes used, the limit is {LIMIT}"
     );
+}
+
+/// So many values of 10,000 bytes are about 50 MB in each shard.
+const MANY: usize = 20_000;
+
+/// Let a server have that many, until `end`. Returns how much memory it has then.
+fn add_many(client: &mut Client, end: u64) -> u64 {
+    for first in (0..MANY).step_by(100) {
+        let mut batch = Vec::new();
+        for i in first..first + 100 {
+            let (key, end) = (format!("key:{i}"), end.to_string());
+            let (key, end) = (key.as_bytes(), end.as_bytes());
+            add(&mut batch, &[b"SET", key, &[b'v'; 10_000], b"PXAT", end]);
+        }
+        client.run(100, &batch);
+    }
+    let most = client.info("used_memory_rss:");
+    assert!(most > 190 * MIB, "{} MB", most / MIB);
+    most
+}
+
+/// The allocator of this test would keep free memory for ten seconds, and for ever on a shard without anything to do.
+#[test]
+fn what_is_removed_at_once_goes_back_to_the_system_soon() {
+    let (_node, mut clients) = node(0);
+    let client = &mut clients[0];
+    // The first does nothing, but all keys expire at the same moment.
+    for (command, time) in [("PING", 3_000), ("FLUSHALL", 3_600_000)] {
+        add_many(client, SystemEnv::new().now_unix_millis() + time);
+        client.run(1, format!("{command}\r\n").as_bytes());
+        for look in 0.. {
+            let left = client.info("used_memory_rss:");
+            if left < 70 * MIB {
+                break;
+            }
+            assert!(look < 800, "{command}: {} MB", left / MIB);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// What a server removes little by little, it soon needs again for something else.
+#[test]
+fn what_is_removed_slowly_stays_for_what_comes_next() {
+    let (_node, mut clients) = node(0);
+    let client = &mut clients[0];
+    let most = add_many(client, SystemEnv::new().now_unix_millis() + 3_600_000);
+    // That is 2.5 MB of each shard in each of its cycles.
+    for first in (0..MANY).step_by(1_000) {
+        let mut batch = Vec::new();
+        for i in first..first + 1_000 {
+            add(&mut batch, &[b"DEL", format!("key:{i}").as_bytes()]);
+        }
+        client.run(1_000, &batch);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(client.keys(), 0);
+    let left = client.info("used_memory_rss:");
+    assert!(left > most * 3 / 4, "{} of {} MB", left / MIB, most / MIB);
 }
 
 /// The commands that make a sorted set of so many members, a thousand with each. About 60 bytes for each member.

@@ -38,7 +38,8 @@
 // (the per-shard table slot, kvobj.rs): `Entry` is a single 8-byte `NonNull<u8>`
 // tagged pointer (low bit 0 = a manually-allocated Str thin blob, low bit 1 = a
 // `Box<CollEntry>`), which halves the table slot from 16 to 8 bytes. `unsafe` is
-// AUTHORIZED and is CONFINED to the one heavily-documented `Entry` impl in kvobj.rs;
+// AUTHORIZED and is CONFINED to the one heavily-documented `Entry` impl in kvobj.rs, and
+// to two calls of the allocator in give_back.rs;
 // every `unsafe` block there carries a `// SAFETY:` justification. Everything else in
 // this crate stays safe. `deny(unsafe_op_in_unsafe_fn)` keeps each unsafe operation
 // inside an explicit `unsafe {}` block (no implicit-unsafe-body) so the SAFETY
@@ -51,6 +52,8 @@ mod expire;
 mod fields;
 mod follow;
 mod freeze;
+#[cfg(not(target_env = "msvc"))]
+mod give_back;
 mod hash;
 mod kept;
 mod key_set;
@@ -72,6 +75,8 @@ pub use kvobj::{Entry, KvObj};
 
 pub use follow::{BeginsWith, ChangedKey, ChangedKeys, FollowerId, News, Wanted};
 pub use freeze::FrozenSlot;
+#[cfg(not(target_env = "msvc"))]
+pub use give_back::give_back;
 pub use hash::seed_hashes;
 pub use kept::Kept;
 pub use key_set::{Elements, Named};
@@ -2036,6 +2041,10 @@ pub fn process_memory() -> (u64, u64) {
         .unwrap_or(0);
     (live_bytes(), resident)
 }
+
+/// There is nobody to ask with the system's allocator.
+#[cfg(target_env = "msvc")]
+pub fn give_back() {}
 
 /// MSVC fallback: the system allocator is selected there (no jemalloc to query),
 /// so the process-global allocator figure is unavailable and reported as 0. INFO

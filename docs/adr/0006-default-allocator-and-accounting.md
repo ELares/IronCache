@@ -97,3 +97,35 @@ four shards and 16 values of 24 MB, it was 595 MB at most instead of 403, and af
 six seconds what it had been before. This does not count against `maxmemory`, which
 is about live allocations. Without any limit, 16 values of 100 MB took up to 2,239
 MB instead of 1,643, so there is still one.
+
+## Amendment (#41, 2027-01-01): a shard that frees very much has it given back in portions
+
+Since a shard frees what is deleted in turns (KEYSPACE.md), the longest pauses after
+that came from the allocator. It joins free blocks with their neighbours, and gives
+them back to the system. It does a part of that in the thread that frees, and the
+rest in its background thread, which holds the lock of the shard's arena meanwhile.
+When hundreds of megabytes become free within moments, both take many milliseconds.
+With 500 MB in one shard (Linux), another client waited up to 50 ms in the seconds
+after a `FLUSHALL`.
+
+So there is now never that much to join. A thread of our own gives back what is free
+while the shard is still freeing (`give_back.rs` in `ironcache-store`, with
+`arena.<i>.purge`). It is one thread for all shards, and it starts when it is needed
+for the first time. A shard asks for it when it has come down by 32 MB, then after
+each 4 MB, and at the end. Then the longest wait was 3 ms. Up to 32 MB we have seen
+none above 2.1 ms without it. When all cores are busy it is not always quick enough:
+in two of eight runs, one request still waited 10 or 11 ms. Without it, some waited
+more than 5 ms in all eight, and up to 16.
+
+The price is that memory which is soon needed again has to come from the system once
+more. To empty a server and fill it again at once took 2 % longer with two million
+keys, and 17 % with 500 sets that had a million members together. And a shard that is
+as busy as it can be answers fewer requests while values of 1,000 bytes are freed: 12 %
+fewer for half a second. With 100 bytes there is no difference. A shard that frees
+less than 4 MB in 100 ms leaves everything to the allocator, as before.
+
+Three other cures were measured and do not work as well. If a shard gives the memory
+back by itself, its clients wait for the system instead: up to 5 ms, and more than a
+hundred times over 2 ms. Shorter turns only move the waits: there is as much to join
+in the end. And without a limit for large blocks (`oversize_threshold:0`) only the
+part of the shard's own thread is gone.
