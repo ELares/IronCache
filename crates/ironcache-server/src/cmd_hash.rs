@@ -157,25 +157,17 @@ fn remove_expired_fields(
     key: &[u8],
     db: u32,
 ) -> RmwAction {
-    let before = hash.len();
-    if hash.reap_expired_fields(now).is_empty() {
+    if hash.reap_expired_fields(now) == 0 {
         return RmwAction::Keep;
     }
     record(EventClass::Hash, "hexpired", key, db);
-    // A replica can do without this news: it knows when the time of a field is up. And it would get the whole hash for each
-    // field that goes. So it only gets that whenever the number of fields falls below a power of two. Then at most half of
-    // what it keeps is over. And if one field goes after the other, all of that together is less than twice the hash.
-    if before.checked_ilog2() == hash.len().checked_ilog2() {
-        RmwAction::Tidied
-    } else {
-        RmwAction::Mutated
-    }
+    RmwAction::Tidied
 }
 
 /// Answer something about the hash at `key`; WRONGTYPE if it is not one.
 ///
-/// This removes the fields whose time is up, unless the store is that of a replica. Such a one changes nothing by itself, and
-/// leaves them out. They go when its primary sends the hash the next time, or when it becomes a primary. (#408)
+/// This removes the fields whose time is up, unless the store is that of a replica. Such a one only leaves them out: they go
+/// when its primary does not have them any more, or when it becomes a primary. (#408)
 pub(crate) fn read_hash<S: Store>(
     store: &mut S,
     db: u32,
@@ -1721,9 +1713,9 @@ mod tests {
         assert_eq!(int(&cmd_hlen(&mut s, 0, NOW, &req(&[b"HLEN", b"h"]))), 1);
     }
 
-    /// Clients only read, and one field goes after the other.
+    /// Clients only read, and one field goes after the other. A replica knows their deadlines, too.
     #[test]
-    fn a_replica_seldom_gets_a_hash_because_of_fields_that_are_over() {
+    fn a_replica_does_not_get_a_hash_because_of_fields_that_are_over() {
         let (mut store, mut copy) = (test_store(), test_store());
         copy.set_passive(true);
         let follower = store.follow(BeginsWith::Everything);
@@ -1756,7 +1748,8 @@ mod tests {
             let [ours, its] = [&mut store, &mut copy].map(|store| ask(store, at, "HGETALL h"));
             assert_eq!(ours, its, "after {at} ms");
         }
-        assert_eq!(sent, [100, 63, 31, 15, 7, 3, 1, 0]);
+        // At the beginning, and that it is gone.
+        assert_eq!(sent, [100, 0]);
     }
 
     #[test]

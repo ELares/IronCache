@@ -216,6 +216,32 @@ fn a_key_whose_time_is_up_is_told_when_it_goes() {
     assert_eq!(store.len(), 0);
 }
 
+/// Whoever has read a hash has all its fields. One of them goes, and then the last one and the hash with it.
+#[test]
+fn a_field_whose_time_is_up_is_told_when_it_goes() {
+    for is_passive in [false, true] {
+        let mut store = store_with(&[]);
+        let pairs = ["a", "b"].map(|field| (field.into(), b"v".to_vec()));
+        let deadlines = [("a", LATER), ("b", MUCH_LATER)];
+        let deadlines = deadlines.map(|(field, deadline)| (field.into(), deadline));
+        let hash = NewValueOwned::HashEx(pairs.to_vec(), deadlines.to_vec());
+        step(&mut store, "h", RmwAction::Insert(hash), ExpireWrite::Clear);
+        store.set_passive(is_passive);
+        for (now, is_left) in [(LATER.0 + 500, true), (MUCH_LATER.0 + 500, false)] {
+            let watched = store.watch_snapshot(0, b"h", UnixMillis(now));
+            heard();
+            store.set_gone_there(Some(UnixMillis(now)));
+            while store.has_overdue(UnixMillis(now)) {
+                store.expire_due(UnixMillis(now), 10);
+            }
+            // No command has done this.
+            assert_eq!(heard(), ["dropped h"]);
+            assert!(store.watch_is_dirty(&watched, UnixMillis(now)));
+            assert_eq!(store.peek(0, b"h").is_some(), is_left);
+        }
+    }
+}
+
 /// It does not count as overwritten, whatever takes its place.
 #[test]
 fn a_key_whose_time_is_up_goes_before_something_takes_its_place() {

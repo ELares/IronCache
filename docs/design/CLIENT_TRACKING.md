@@ -116,9 +116,6 @@ A replica hears of a change when it gets it from its primary, and so do its clie
   with `NOLOOP` has not changed alone is told: somebody else pushes an element, and the client that
   waits for it takes it.
 - If several prefixes overlap, the error can name another pair of them.
-- A field of a hash whose time is up is told when a command that writes uses the hash the next time.
-  Redis has a background task that removes such fields. (Commands that read do not show the field any
-  more, so only a copy that was made earlier is concerned.)
 
 ### Costs
 

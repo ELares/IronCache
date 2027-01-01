@@ -76,6 +76,7 @@ pub use kept::Kept;
 pub use key_set::{Elements, Named};
 
 use bytes::Bytes;
+use expire::Times;
 use freeze::may_count;
 use hash::TableHash;
 use hashbrown::HashMap;
@@ -704,7 +705,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             Some(entry)
         })?;
         self.account_sub(entry.accounted_bytes());
-        self.deadlines.change(place.db, entry.expire_at(), None);
+        let times = Times::of(&entry);
+        self.deadlines.change(place.db, times, Times::default());
         Some(entry)
     }
 
@@ -894,10 +896,10 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.has_changed(place, key);
         let new_bytes = obj.accounted_bytes();
         let data_type = obj.data_type();
-        let deadline = obj.expire_at();
-        // The number of the timer for it, if it needs a new one.
+        let times = Times::of(&obj);
+        // The number of its timer, if it needs a new one.
         let mut number = None;
-        if deadline.is_some() {
+        if times.first().is_some() {
             let new = self.timers.next_number();
             obj.set_timer(new);
             number = Some(new);
@@ -913,7 +915,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 TableEntry::Occupied(mut e) => {
                     // The usage counter belongs to the key, so the new value takes it over.
                     obj.set_freq(e.get().freq());
-                    if expire::comes_in_time(e.get().expire_at(), deadline) {
+                    let old = Times::of(e.get());
+                    if expire::comes_in_time(old.first(), times.first()) {
                         obj.set_timer(e.get().timer());
                         number = None;
                     }
@@ -928,13 +931,13 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // The old entry is dropped at the end, after it was taken off the count, as in `take_entry`.
         let old_bytes = old.as_ref().map_or(0, Entry::accounted_bytes);
         self.account_change(old_bytes, new_bytes);
-        let old_deadline = old.as_ref().and_then(Entry::expire_at);
-        self.deadlines.change(place.db, old_deadline, deadline);
-        if deadline.is_some() {
+        let old_times = old.as_ref().map(Times::of).unwrap_or_default();
+        self.deadlines.change(place.db, old_times, times);
+        if times.key.is_some() {
             self.may_expire[place.db][place.table] = true;
         }
-        if let (Some(deadline), Some(number)) = (deadline, number) {
-            self.start_timer(place, number, deadline);
+        if let (Some(first), Some(number)) = (times.first(), number) {
+            self.start_timer(place, number, first);
         }
         // Everything that puts a key in its place comes through here, only edits in place do not.
         self.tell_followers(place, key);
@@ -1061,25 +1064,29 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             .slot_table_mut(place.db, place.table)
             .find_mut(place.hash, |e| e.key() == key)
         {
-            let old = obj.expire_at();
-            if old == deadline {
+            let old = Times::of(obj);
+            if old.key == deadline {
                 return;
             }
+            let new = Times {
+                key: deadline,
+                ..old
+            };
             let was = obj.accounted_bytes();
-            let keeps_timer = expire::comes_in_time(old, deadline);
+            let keeps_timer = expire::comes_in_time(old.first(), new.first());
             let number = if keeps_timer { obj.timer() } else { number };
             obj.set_expire_at(deadline);
-            if deadline.is_some() {
+            if new.first().is_some() {
                 obj.set_timer(number);
             }
             let is = obj.accounted_bytes();
             self.account_change(was, is);
-            self.deadlines.change(place.db, old, deadline);
-            if let Some(deadline) = deadline {
+            self.deadlines.change(place.db, old, new);
+            if deadline.is_some() {
                 self.may_expire[place.db][place.table] = true;
-                if !keeps_timer {
-                    self.start_timer(place, number, deadline);
-                }
+            }
+            if let Some(first) = new.first().filter(|_| !keeps_timer) {
+                self.start_timer(place, number, first);
             }
         }
     }
@@ -1330,7 +1337,8 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             // mutable handle carries the same encoding/TTL the read-only
             // `view_of()` path exposes.
             let encoding = obj.encoding();
-            let expire_at = obj.expire_at();
+            let times = Times::of(obj);
+            let expire_at = times.key;
             // Build the typed mutable view: a list yields the list arm, etc. (An `as_*_mut`
             // of the handler for another type returns None -> WRONGTYPE.) The
             // empty-collection check after
@@ -1391,7 +1399,11 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             if is_observed {
                 edited = follow::passed_on_in_parts(obj);
             }
+            let is_first_the_same = obj.first_field_deadline() == times.field;
             self.account_change(was, is);
+            if !is_first_the_same {
+                self.change_first_field(place, at, times);
+            }
             if let Some((names, _)) = names {
                 self.touched = names;
             }
@@ -1440,11 +1452,12 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                             self.set_entry_expire(place, key, new_deadline);
                         }
                         // An edit in place does not come through `put_object`.
-                        let is_news = is_new || matches!(action, RmwAction::Mutated);
-                        if is_observed {
-                            self.tell_followers_of_edit(place, key, edited, is_news);
-                        } else if is_news {
-                            self.tell_followers(place, key);
+                        if is_new || matches!(action, RmwAction::Mutated) {
+                            if is_observed {
+                                self.tell_followers_of_edit(place, key, edited);
+                            } else {
+                                self.tell_followers(place, key);
+                            }
                         }
                     }
                 }
@@ -1842,16 +1855,21 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     ) -> bool {
         let place = self.place_of(db, key);
         let table = self.slot_table_mut(place.db, place.table);
-        let Some(entry) = table.find_mut(place.hash, |entry| entry.key() == key) else {
+        let at = table.find_bucket_index(place.hash, |entry| entry.key() == key);
+        let Some((at, entry)) = at.and_then(|at| Some((at, table.get_bucket_mut(at)?))) else {
             return false;
         };
-        let was = entry.accounted_bytes();
+        let (was, times) = (entry.accounted_bytes(), Times::of(entry));
         let Some(value) = entry.as_coll_val_mut() else {
             return false;
         };
         let is_same = change(value);
         let (is, is_empty) = (entry.accounted_bytes(), entry.is_empty_collection());
+        let is_first_the_same = entry.first_field_deadline() == times.field;
         self.account_change(was, is);
+        if !is_first_the_same {
+            self.change_first_field(place, at, times);
+        }
         if is_empty {
             self.remove_object(place, key, Removal::Asked);
             return false;

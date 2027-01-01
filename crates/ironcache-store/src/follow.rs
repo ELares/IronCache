@@ -584,24 +584,19 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let entry = self.dbs[place.db][place.table].find(place.hash, |entry| entry.key() == key);
         let edited = entry.and_then(passed_on_in_parts);
         self.touched.begin(edited.map_or(0, |(_, len)| len), 0);
-        self.tell_followers_of_edit(place, key, edited, true);
+        self.tell_followers_of_edit(place, key, edited);
     }
 
     /// A command has changed the collection at `key` where it is, and maybe its deadline. The elements are those in
-    /// [`Self::touched`], if it can be `edited` like that ([`passed_on_in_parts`]). If this `is_news` only for those who
-    /// want to know each element, it is about some that nobody could see any more
-    /// ([`ironcache_storage::RmwAction::Tidied`]).
+    /// [`Self::touched`], if it can be `edited` like that ([`passed_on_in_parts`]).
     #[inline(never)]
     pub(crate) fn tell_followers_of_edit(
         &mut self,
         place: Place,
         key: &[u8],
         edited: Option<(DataType, usize)>,
-        is_news: bool,
     ) {
-        if is_news {
-            self.count_change();
-        }
+        self.count_change();
         let (at, most) = ((place.db, place.table), most_names(self.used));
         let touched = &self.touched;
         let edit = || match edited? {
@@ -618,7 +613,6 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         };
         for follower in &mut self.followers {
             match edit() {
-                _ if !is_news && !follower.wants_elements => {}
                 Some(edit) => follower.note_edit(at, key, edit, most),
                 None => follower.note(at, key, most),
             }
@@ -701,15 +695,13 @@ mod tests {
         )
     }
 
-    /// What a value looks like. The elements of a large collection are in no particular order, and those of a small one can
-    /// be in another one in a copy. Fields whose time was up `before` that are left out, if somebody says so.
-    fn shown(value: &ValueRepr, before: Option<UnixMillis>) -> String {
+    /// What a value looks like `now`, without the fields whose time is up. The elements of a large collection are in no
+    /// particular order, and those of a small one can be in another one in a copy.
+    fn shown(value: &ValueRepr, now: UnixMillis) -> String {
         match value {
             ValueRepr::Hash(hash) => {
-                let is_there = |field: &[u8]| {
-                    let deadline = hash.field_ttl(field);
-                    before.is_none_or(|before| deadline.is_none_or(|deadline| deadline > before))
-                };
+                let is_there =
+                    |field: &[u8]| hash.field_ttl(field).is_none_or(|deadline| deadline > now);
                 let mut fields = hash.pairs();
                 fields.retain(|(field, _)| is_there(field));
                 fields.sort_unstable();
@@ -732,18 +724,18 @@ mod tests {
         }
     }
 
-    /// Everything a store has of what somebody wants, and also what should not be there any more, but no fields whose time
-    /// was up `before` that.
+    /// Everything a store has of what somebody wants, and also keys that should not be there any more, but no fields whose
+    /// time is up `now`.
     fn contents(
         store: &TestStore,
         wanted: Option<&Wanted>,
-        before: Option<UnixMillis>,
+        now: UnixMillis,
     ) -> BTreeMap<(u32, Vec<u8>), String> {
         let is_wanted = |key: &[u8]| wanted.is_none_or(|wanted| wanted.has(key));
         let entries = store.entries().filter(|(_, entry)| is_wanted(entry.key()));
         let entries = entries.map(|(db, entry)| {
             let object = entry.to_kvobj();
-            let value = shown(&object.value, before);
+            let value = shown(&object.value, now);
             let value = format!("{value} until {:?}", object.expire_at);
             ((db, object.key.into_vec()), value)
         });
@@ -791,8 +783,14 @@ mod tests {
             self.news = store.take_news(self.id);
         }
 
-        /// Pass on what these elements of the collection at `key` are now.
-        fn pass_on_elements(&mut self, entry: &Entry, db: u32, elements: Elements) {
+        /// Pass on what these elements of the collection at `key` are `now`.
+        fn pass_on_elements(
+            &mut self,
+            entry: &Entry,
+            db: u32,
+            elements: Elements,
+            now: UnixMillis,
+        ) {
             self.passed_on[0] += 1;
             let limits = &EncodingThresholds::unlimited();
             let deadline = entry.expire_at();
@@ -817,7 +815,8 @@ mod tests {
                         if hash.encoding() == ironcache_storage::Encoding::HashTable {
                             copy.force_large_encoding();
                         }
-                        copy.len() == hash.len()
+                        // Nobody has said whether fields whose time is up are still there.
+                        copy.len() - copy.count_expired(now) == hash.len() - hash.count_expired(now)
                     }
                     (CollVal::Set(copy), Some(CollVal::Set(set))) => {
                         for name in names {
@@ -880,7 +879,7 @@ mod tests {
         }
 
         /// Pass on what it has asked for, except for what is new again. Returns whether it has got all tables with that.
-        fn pass_on(&mut self, store: &mut TestStore) -> bool {
+        fn pass_on(&mut self, store: &mut TestStore, now: UnixMillis) -> bool {
             let news = self.news.take().unwrap();
             for db in news.emptied {
                 self.copy.flush_db(db);
@@ -892,12 +891,18 @@ mod tests {
                     self.copy.insert_object(table.db(), entry.to_kvobj());
                 }
             }
-            self.pass_on_keys(store, &news.changed, usize::MAX);
+            self.pass_on_keys(store, &news.changed, usize::MAX, now);
             is_last
         }
 
         /// Pass on so many of these keys.
-        fn pass_on_keys(&mut self, store: &mut TestStore, changed: &ChangedKeys, most: usize) {
+        fn pass_on_keys(
+            &mut self,
+            store: &mut TestStore,
+            changed: &ChangedKeys,
+            most: usize,
+            now: UnixMillis,
+        ) {
             for changed in changed.with_elements().take(most) {
                 let ChangedKey { db, key, elements } = changed;
                 if store.is_new_again(self.id, &changed) {
@@ -909,15 +914,15 @@ mod tests {
                 match (store.peek(db, key), elements) {
                     (Some(entry), Some(elements)) => {
                         assert!(elements.are_of(entry));
-                        self.pass_on_elements(entry, db, elements);
+                        self.pass_on_elements(entry, db, elements, now);
                     }
                     (Some(entry), _) => self.copy.insert_object(db, entry.to_kvobj()),
                     (None, _) => drop(self.copy.delete(db, key, NOW)),
                 }
-                // It is exactly the same now.
+                // It is the same now.
                 let [there, here] = [&*store, &self.copy].map(|store| {
                     let entry = store.peek(db, key);
-                    entry.map(|entry| shown(&entry.to_kvobj().value, None))
+                    entry.map(|entry| shown(&entry.to_kvobj().value, now))
                 });
                 assert_eq!(there, here, "{}", key.escape_ascii());
             }
@@ -925,14 +930,14 @@ mod tests {
 
         /// It does not know how much of what it has asked for it could pass on, so it has to ask again. Tables are not among
         /// it. So many keys have arrived.
-        fn put_back(&mut self, store: &mut TestStore, arrived: usize) {
+        fn put_back(&mut self, store: &mut TestStore, arrived: usize, now: UnixMillis) {
             let news = self.news.take().unwrap();
             assert!(news.table.is_none());
             if arrived > 0 {
                 for &db in &news.emptied {
                     self.copy.flush_db(db);
                 }
-                self.pass_on_keys(store, &news.changed, arrived);
+                self.pass_on_keys(store, &news.changed, arrived, now);
             }
             store.put_back(self.id, &news.emptied, &news.changed);
         }
@@ -945,16 +950,29 @@ mod tests {
                 if self.news.is_none() {
                     self.ask(store);
                 }
-                is_done = self.pass_on(store) && store.changed_keys(self.id) == Some(0);
+                is_done = self.pass_on(store, now) && store.changed_keys(self.id) == Some(0);
                 if is_done {
                     break;
                 }
             }
             assert!(is_done, "there is no end");
-            // The others do not hear of fields whose time is up.
-            let before = (!self.wants_elements).then_some(now);
-            let expected = contents(store, self.wanted.as_ref(), before);
-            assert_eq!(contents(&self.copy, None, before), expected);
+            let expected = contents(store, self.wanted.as_ref(), now);
+            assert_eq!(contents(&self.copy, None, now), expected);
+            // It removes keys and fields whose time is up when the store does not have them any more, and only then.
+            self.copy.set_passive(true);
+            self.copy.set_gone_there(store.gone_before());
+            while self.copy.has_overdue(now) {
+                assert_eq!(self.copy.expire_due(now, 2), 0);
+            }
+            self.copy.set_gone_there(None);
+            assert!(self.copy.all_deadlines_have_timers());
+            assert_eq!(contents(&self.copy, None, now), expected);
+            let end = store.gone_before().unwrap_or(NOW);
+            let first = self.copy.entries().filter_map(|(_, entry)| {
+                let deadlines = [entry.expire_at(), entry.first_field_deadline()];
+                deadlines.into_iter().flatten().min()
+            });
+            assert!(first.min().is_none_or(|first| first >= end), "{end:?}");
         }
     }
 
@@ -1447,6 +1465,24 @@ mod tests {
         changed.collect()
     }
 
+    /// Do something to the fields of a hash.
+    fn edit_fields(
+        store: &mut TestStore,
+        key: &str,
+        edit: impl FnOnce(&mut dyn HashValue) -> RmwAction,
+    ) {
+        store.rmw_mut(0, key.as_bytes(), NOW, |entry| {
+            let RmwEntry::OccupiedMut(mut entry) = entry else {
+                panic!("the hash is there");
+            };
+            RmwStep {
+                action: edit(entry.as_hash_mut().unwrap()),
+                expire: ExpireWrite::Unchanged,
+                reply: (),
+            }
+        });
+    }
+
     /// Do something to a list.
     fn edit_it(store: &mut TestStore, key: &str, edit: impl FnOnce(&mut dyn ListValue)) {
         store.rmw_mut(0, key.as_bytes(), NOW, |entry| {
@@ -1601,42 +1637,53 @@ mod tests {
         assert!(!store.elements_are_wanted);
     }
 
-    /// A replica has to know which fields are still there although their time is up. Nobody else wants to hear of them.
+    /// Whoever has a copy of a hash knows when the time of each field is up.
     #[test]
-    fn what_nobody_could_see_any_more_is_only_news_for_those_who_want_each_element() {
+    fn nobody_hears_of_what_nobody_could_see_any_more() {
         let mut store = test_store(1, 16);
-        set_fields(&mut store, "a", (0..1_000).map(|i| i.to_string()));
+        set_fields(&mut store, "large", (0..1_000).map(|i| i.to_string()));
+        set_fields(&mut store, "small", ["1".to_owned()].into_iter());
+        for (key, field, deadline) in [
+            ("large", "5", 100),
+            ("large", "6", 200),
+            ("small", "1", 200),
+        ] {
+            edit_fields(&mut store, key, |hash| {
+                hash.set_field_ttl(field.as_bytes(), UnixMillis(deadline));
+                RmwAction::Mutated
+            });
+        }
         let [id, other] = [(); 2].map(|()| store.follow(BeginsWith::Everything));
         store.follow_elements(id);
         let count = store.changes();
-        for (action, field, is_news) in [
-            (RmwAction::Tidied, "5", false),
-            (RmwAction::Mutated, "6", true),
-        ] {
-            let before = count.load(Ordering::Relaxed);
-            store.rmw_mut(0, b"a", NOW, |entry| {
-                let RmwEntry::OccupiedMut(mut entry) = entry else {
-                    panic!("the hash is there");
-                };
-                let hash = entry.as_hash_mut().unwrap();
-                hash.set_field_ttl(field.as_bytes(), NOW);
-                assert_eq!(hash.reap_expired_fields(NOW), [field.as_bytes()]);
-                RmwStep {
-                    action,
-                    expire: ExpireWrite::Unchanged,
-                    reply: (),
-                }
-            });
-            let news = [("a".to_owned(), Some(1))];
-            assert_eq!(changed(&mut store, id), news);
-            let others: Vec<_> = is_news
-                .then(|| ("a".to_owned(), None))
-                .into_iter()
-                .collect();
-            assert_eq!(changed(&mut store, other), others);
-            let counted = count.load(Ordering::Relaxed) - before;
-            assert_eq!(counted, u64::from(is_news));
+        let before = count.load(Ordering::Relaxed);
+        // A command comes across the first of them, and the store finds the others.
+        edit_fields(&mut store, "large", |hash| {
+            assert_eq!(hash.reap_expired_fields(UnixMillis(100)), 1);
+            RmwAction::Tidied
+        });
+        for id in [id, other] {
+            assert_eq!(changed(&mut store, id), []);
         }
+        assert_eq!(store.expire_due(UnixMillis(1_000), 10), 0);
+        assert!(store.peek(0, b"small").is_none());
+        // Only the key that has gone with them is news, as any other whose time is up.
+        for id in [id, other] {
+            assert_eq!(changed(&mut store, id), [("small".to_owned(), None)]);
+        }
+        assert_eq!(count.load(Ordering::Relaxed), before);
+
+        // If a command does something else, too, only that is news.
+        edit_fields(&mut store, "large", |hash| {
+            hash.set_field_ttl(b"7", NOW);
+            assert_eq!(hash.reap_expired_fields(NOW), 1);
+            hash.set(b"8", b"new", &EncodingThresholds::defaults());
+            RmwAction::Mutated
+        });
+        assert_eq!(count.load(Ordering::Relaxed), before + 1);
+        // To give it a deadline was a change.
+        assert_eq!(changed(&mut store, id), [("large".to_owned(), Some(2))]);
+        assert_eq!(changed(&mut store, other), [("large".to_owned(), None)]);
     }
 
     #[test]
@@ -1743,17 +1790,8 @@ mod tests {
                     has_changed = hash.persist_field(&field);
                 }
             }
-            _ => {
-                // As the commands do it.
-                let before = hash.len().checked_ilog2();
-                if hash.reap_expired_fields(now).is_empty() {
-                    return RmwAction::Keep;
-                }
-                if before == hash.len().checked_ilog2() {
-                    return RmwAction::Tidied;
-                }
-                has_changed = true;
-            }
+            _ if hash.reap_expired_fields(now) > 0 => return RmwAction::Tidied,
+            _ => {}
         }
         if has_changed {
             RmwAction::Mutated
@@ -2002,9 +2040,9 @@ mod tests {
                                 None => mirror.ask(&mut store),
                                 Some(news) if news.table.is_none() && below(4) == 0 => {
                                     let arrived = below(news.changed.len() as u64 + 1);
-                                    mirror.put_back(&mut store, arrived as usize);
+                                    mirror.put_back(&mut store, arrived as usize, now);
                                 }
-                                Some(_) => drop(mirror.pass_on(&mut store)),
+                                Some(_) => drop(mirror.pass_on(&mut store, now)),
                             }
                         }
                     }

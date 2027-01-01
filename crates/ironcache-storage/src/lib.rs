@@ -939,12 +939,11 @@ pub trait HashValue {
         false
     }
 
-    /// Remove every field whose deadline is at or before `now` (matching Redis
-    /// `hashTypeIsExpired`), dropping each field's value and deadline, and return the reaped
-    /// field names (for the `hexpired` keyspace event). Does NOT delete the key when the hash
-    /// empties; the caller checks [`Self::is_empty`] and deletes the key, as Redis does.
-    fn reap_expired_fields(&mut self, _now: UnixMillis) -> Vec<Vec<u8>> {
-        Vec::new()
+    /// Remove every field whose deadline is at or before `now` (matching Redis `hashTypeIsExpired`), and
+    /// return how many those were. Does NOT delete the key when the hash empties; the caller checks
+    /// [`Self::is_empty`] and deletes the key, as Redis does.
+    fn reap_expired_fields(&mut self, _now: UnixMillis) -> usize {
+        0
     }
 }
 
@@ -1590,8 +1589,8 @@ pub enum RmwAction {
     /// [`RmwAction::Keep`] (no value was borrowed to edit).
     Mutated,
     /// The same, but the only thing that has gone is what nobody could see any more, because its time was up: fields of a
-    /// hash. A copy of the value has these times, too, so it does not have to hear of that. If nothing is left, the key goes,
-    /// and that is news again.
+    /// hash. A copy of the value has these times, too, so nobody who keeps one is told. If nothing is left, the key goes, and
+    /// that is news again.
     Tidied,
 }
 
@@ -1903,21 +1902,24 @@ pub trait Admit {
 // expired key is up to the four primitives, which check the deadline on every access.
 // ---------------------------------------------------------------------------
 
-/// Removing keys whose deadline has passed without waiting for someone to ask for them
-/// (EXPIRATION.md). NOT one of the frozen four primitives; an additive waist trait.
+/// Removing keys and fields of hashes whose deadline has passed without waiting for someone to ask for
+/// them (EXPIRATION.md). NOT one of the frozen four primitives; an additive waist trait.
 ///
-/// The store notes each deadline that a key gets, whatever gives it one, and finds the keys that
-/// are due without looking at the others.
+/// The store notes each deadline that a key gets, and the first one of the fields of a hash, whatever
+/// gives it to them, and finds what is due without looking at anything else.
 pub trait ActiveExpiry {
     /// Remove up to `max` keys whose deadline has passed at `now`, and return how many it were. Each
     /// removal is a write like any other: replicas are told of it, for example. A replica itself
     /// ([`Store::is_passive`]) only removes what its primary does not have any more. That has counted
     /// those keys, so here it is always 0.
     ///
+    /// The same goes for the fields of hashes, and a hash goes with its last field. These do not count
+    /// as keys whose deadline has passed.
+    ///
     /// The work that one call does is in proportion to `max`. As long as [`Self::has_overdue`]
     /// says so, there may be more to do, even if this has returned less than `max`.
     ///
-    /// A key can stay for a tenth of a second after its deadline.
+    /// A key or a field can stay for a tenth of a second after its deadline.
     fn expire_due(&mut self, now: UnixMillis, max: usize) -> u64;
 
     /// Whether another call of [`Self::expire_due`] at `now` has something to do.

@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! A store that is the copy of another one does not show a key whose time is up, but the key stays until the other
-//! store has removed it. So a read on a replica changes nothing, and `expired_keys` counts each key once.
+//! store has removed it. So a read on a replica changes nothing, and `expired_keys` counts each key once. The same goes for
+//! the fields of a hash.
 
 use bytes::Bytes;
 use ironcache_config::notify::{self, NotifyFlags};
-use ironcache_storage::{ActiveExpiry, ExpireWrite, NewValue, Store, UnixMillis};
+use ironcache_storage::{
+    ActiveExpiry, EncodingThresholds, ExpireWrite, HashValue, NewValue, NewValueOwned, RmwAction,
+    RmwEntry, RmwStep, Store, UnixMillis,
+};
 use ironcache_store::ShardStore;
+use ironcache_store::kvobj::CollVal;
 use std::collections::BTreeMap;
 
 #[test]
@@ -133,6 +138,54 @@ fn passive_replica_removes_what_is_gone_at_the_primary() {
     notify::set_command_flags(NotifyFlags::default());
 }
 
+/// The same with the fields of a hash. Nobody tells the replica that one of them has gone.
+#[test]
+fn passive_replica_removes_the_fields_that_are_gone_at_the_primary() {
+    let now = UnixMillis(1_000_000);
+    let mut s = ShardStore::new(1);
+    let fields = [("a", 1_000), ("b", 2_000), ("c", 2_050), ("d", 2_100)];
+    let pairs = fields.map(|(field, _)| (field.into(), b"v".to_vec()));
+    let deadlines = fields.map(|(field, deadline)| (field.into(), UnixMillis(deadline)));
+    let hash = NewValueOwned::HashEx(pairs.to_vec(), deadlines.to_vec());
+    s.rmw(0, b"h", UnixMillis(0), |_| RmwStep {
+        action: RmwAction::Insert(hash),
+        expire: ExpireWrite::Clear,
+        reply: (),
+    });
+    s.set_passive(true);
+    notify::set_command_flags(NotifyFlags::parse("KEA").unwrap());
+
+    let left = |s: &ShardStore| -> String {
+        let Some(CollVal::Hash(hash)) = s.peek(0, b"h").and_then(|h| h.as_coll_val()) else {
+            return "no hash".to_owned();
+        };
+        let fields = hash.fields().into_iter().flatten().map(char::from);
+        fields.collect()
+    };
+    let said = [
+        (None, "abcd"),
+        (Some(1_000), "abcd"),
+        (Some(1_100), "bcd"),
+        (Some(2_000), "bcd"),
+        (None, "bcd"),
+        (Some(2_100), "d"),
+        (Some(2_200), "no hash"),
+    ];
+    for (before, expected) in said {
+        s.set_gone_there(before.map(UnixMillis));
+        for _ in 0..10 {
+            assert_eq!(s.expire_due(now, 1), 0);
+        }
+        assert_eq!(left(&s), expected, "nothing before {before:?}");
+        assert!(!s.has_overdue(now));
+    }
+    assert!(
+        notify::drain().is_empty(),
+        "the primary has told its clients"
+    );
+    notify::set_command_flags(NotifyFlags::default());
+}
+
 /// A store must not say too much about itself: its replicas remove whatever they still have of that.
 #[test]
 fn a_store_only_says_that_keys_are_gone_when_they_are() {
@@ -168,6 +221,27 @@ fn a_store_only_says_that_keys_are_gone_when_they_are() {
     }
 }
 
+/// It must not say that a field is gone either, as long as it has only removed some of them.
+#[test]
+fn a_store_does_not_say_that_the_fields_are_gone_before_all_of_them_are() {
+    let ms = UnixMillis;
+    let mut s = ShardStore::new(1).starting_at(ms(10_020));
+    let names = (0..5).map(|n| vec![n]);
+    let hash = NewValueOwned::HashEx(
+        names.clone().map(|name| (name, b"v".to_vec())).collect(),
+        names.map(|name| (name, ms(10_550))).collect(),
+    );
+    s.rmw(0, b"h", ms(10_020), |_| RmwStep {
+        action: RmwAction::Insert(hash),
+        expire: ExpireWrite::Clear,
+        reply: (),
+    });
+    for before in [None, None, Some(ms(90_000))] {
+        assert_eq!(s.expire_due(ms(90_050), 2), 0);
+        assert_eq!((s.gone_before(), s.is_empty()), (before, before.is_some()));
+    }
+}
+
 /// Numbers that look random and are the same in every run.
 fn numbers(mut state: u64) -> impl FnMut(u64) -> u64 {
     move |below| {
@@ -179,16 +253,76 @@ fn numbers(mut state: u64) -> impl FnMut(u64) -> u64 {
     }
 }
 
+/// A key, or a field of it.
+type Name = (Vec<u8>, Option<Vec<u8>>);
+
+/// All keys of a store and all fields of its hashes, with their deadlines.
+fn deadlines(store: &ShardStore) -> BTreeMap<Name, Option<UnixMillis>> {
+    let mut deadlines = BTreeMap::new();
+    for (_, entry) in store.entries() {
+        let key = entry.key().to_vec();
+        if let Some(CollVal::Hash(hash)) = entry.as_coll_val() {
+            for field in hash.fields() {
+                let deadline = hash.field_ttl(&field);
+                deadlines.insert((key.clone(), Some(field)), deadline);
+            }
+        }
+        deadlines.insert((key, None), entry.expire_at());
+    }
+    deadlines
+}
+
+/// Set a field, and whether it has a deadline.
+fn set_in(hash: &mut dyn HashValue, field: &[u8], deadline: Option<UnixMillis>) {
+    hash.set(field, b"v", &EncodingThresholds::default());
+    match deadline {
+        Some(deadline) => hash.set_field_ttl(field, deadline),
+        None => _ = hash.persist_field(field),
+    }
+}
+
+/// Set a field as a command does: first, those go whose time is up. The replica only hears of what the command has done.
+fn set_field(
+    [primary, replica]: [&mut ShardStore; 2],
+    key: &[u8],
+    (field, deadline): (&[u8], Option<UnixMillis>),
+    now: UnixMillis,
+) {
+    primary.rmw_mut(0, key, now, |entry| {
+        let action = if let RmwEntry::OccupiedMut(mut entry) = entry {
+            let hash = entry.as_hash_mut().expect("it is a hash");
+            hash.reap_expired_fields(now);
+            set_in(hash, field, deadline);
+            RmwAction::Mutated
+        } else {
+            let deadlines = deadline.into_iter().map(|at| (field.to_vec(), at));
+            let pairs = vec![(field.to_vec(), b"v".to_vec())];
+            RmwAction::Insert(NewValueOwned::HashEx(pairs, deadlines.collect()))
+        };
+        RmwStep {
+            action,
+            expire: ExpireWrite::Unchanged,
+            reply: (),
+        }
+    });
+    let is_there = replica.change_object(0, key, None, |value| {
+        let CollVal::Hash(hash) = value else {
+            return false;
+        };
+        set_in(hash, field, deadline);
+        true
+    });
+    if !is_there {
+        let hash = primary.peek(0, key).expect("it has just been changed");
+        replica.insert_object(0, hash.to_kvobj());
+    }
+}
+
 /// The primary is started again now and then, without the keys whose time was up. Nobody tells its replica which ones these were.
 #[test]
 fn passive_replica_ends_up_with_the_same_keys_as_its_primary() {
     /// The clock of the replica is wrong by so much. That is not always worth it to begin anew with its timers.
     const AHEAD: [u64; 3] = [0, 5_000, 3_600_000];
-    let deadlines = |store: &ShardStore| -> BTreeMap<Vec<u8>, Option<UnixMillis>> {
-        let entries = store.entries();
-        let deadlines = entries.map(|(_, entry)| (entry.key().to_vec(), entry.expire_at()));
-        deadlines.collect()
-    };
     for seed in 0..60 {
         let mut number = numbers(seed);
         let ahead = AHEAD[seed as usize % 3];
@@ -203,15 +337,21 @@ fn passive_replica_ends_up_with_the_same_keys_as_its_primary() {
             if sets_the_clock_back && number(50) == 0 {
                 now -= number(120_000);
             }
-            let key = format!("k{}", number(50));
-            let expire = match number(4) {
-                0 => ExpireWrite::Clear,
-                _ => ExpireWrite::Set(UnixMillis(now + number(10_u64.pow(1 + step % 5)))),
-            };
+            let deadline =
+                (number(4) > 0).then(|| UnixMillis(now + number(10_u64.pow(1 + step % 5))));
             replica.set_gone_there(None);
-            for store in [&mut primary, &mut replica] {
-                let value = NewValue::Bytes(b"v");
-                store.upsert(0, key.as_bytes(), value, expire, UnixMillis(now));
+            if number(2) == 0 {
+                let (hash, field) = (format!("h{}", number(5)), format!("f{}", number(20)));
+                let field = (field.as_bytes(), deadline);
+                let stores = [&mut primary, &mut replica];
+                set_field(stores, hash.as_bytes(), field, UnixMillis(now));
+            } else {
+                let key = format!("k{}", number(50));
+                let expire = deadline.map_or(ExpireWrite::Clear, ExpireWrite::Set);
+                for store in [&mut primary, &mut replica] {
+                    let value = NewValue::Bytes(b"v");
+                    store.upsert(0, key.as_bytes(), value, expire, UnixMillis(now));
+                }
             }
             now += number(1_000);
             if number(20) == 0 {

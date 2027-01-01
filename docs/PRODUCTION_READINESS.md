@@ -66,8 +66,7 @@ Or not since much of it was written anew in December 2026:
   ([ADR-0044](adr/0044-the-newest-copy-takes-over.md)).
 - **A cluster without a majority stops.** Then the primaries with replicas refuse all commands about their keys
   ([ADR-0039](adr/0039-a-primary-that-is-cut-off-stops-first.md)).
-- **Small collections need about twice the memory that they need in Redis**, and hash fields with a TTL are only removed
-  when the hash is used the next time.
+- **Small collections need about twice the memory that they need in Redis.**
 - **Some commands are missing**: [the list](COMMAND_COVERAGE.md#what-is-missing).
 - **The images, and with them the chart and the Compose files, are still version 0.1.0** from July 2026. It has none of the
   corrections that the [CHANGELOG](../CHANGELOG.md) lists under "Unreleased".

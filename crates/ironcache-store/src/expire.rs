@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Removing keys whose deadline has passed (EXPIRATION.md).
+//! Removing keys and fields of hashes whose deadline has passed (EXPIRATION.md).
 //!
 //! That no client sees such a key is up to [`ShardStore::find_alive`], which every access goes
-//! through. This module frees the memory of the keys that nobody asks for. It goes by a timing
-//! wheel. Whatever gives a key a deadline (a command, a snapshot, a primary, another node), it goes
-//! through one of two functions, [`ShardStore::put_object`] and [`ShardStore::set_entry_expire`],
-//! and they start a timer for it.
+//! through, and the commands on hashes leave such fields out. This module frees the memory of what
+//! nobody asks for. It goes by a timing wheel.
+//!
+//! An object has one timer, for whatever of it is over first: the object itself, or a field
+//! ([`Times::first`]). Whatever gives it a deadline (a command, a snapshot, a primary, another node),
+//! it goes through one of three functions, and they start the timer: [`ShardStore::put_object`],
+//! [`ShardStore::set_entry_expire`], and [`ShardStore::change_first_field`] after an edit of a hash
+//! where it is. When the time of a field is up, the timer is started again for the next one.
 //!
 //! A timer names its key by the table that the key is in and by its hash, so it takes 16 bytes,
 //! however long the key is. The wheel cannot look a timer up, so it stays when its key is deleted or
@@ -17,20 +21,26 @@
 //! its timer ([`comes_in_time`]). That comes out too early, and is started again for the deadline that
 //! the key has by then. So there is one timer for such a key, however often its deadline moves, and it
 //! is looked at once in the time that the key has to live.
+//!
+//! A hash can have very many fields that are over at the same time. Then one call removes only some of
+//! them, and the timer waits for its next turn ([`TimingWheel::set_aside`]).
 
 use crate::hash::TableHash;
-use crate::kvobj::Entry;
-use crate::{HashTable, Place, Removal, ShardStore};
+use crate::kvobj::{CollVal, Entry};
+use crate::{Bucket, HashTable, Place, Removal, ShardStore};
 use ironcache_config::{EventClass, notify};
 use ironcache_expiry::{Timer, TimingWheel};
-use ironcache_storage::{AccountingHook, ActiveExpiry, EvictionHook, MAX_TABLES, UnixMillis};
+use ironcache_storage::changes::{self, Changed};
+use ironcache_storage::{
+    AccountingHook, ActiveExpiry, EvictionHook, HashValue, MAX_TABLES, UnixMillis,
+};
 use std::hash::BuildHasher;
 use std::sync::Arc;
 
 /// The number of timers that starting one looks at when there are too many.
 const LOOKS: usize = 4;
 
-/// The number of timers that a shard may have on top of one and a half for each key with a
+/// The number of timers that a shard may have on top of one and a half for each object with a
 /// deadline. Otherwise one with a single lock, which clients take and release all the time, would
 /// clean up a few hundred bytes with every command.
 const SLACK: usize = 64;
@@ -39,6 +49,32 @@ const SLACK: usize = 64;
 const NUMBER_BITS: u32 = 8;
 
 const _: () = assert!(MAX_TABLES <= 1 << (u32::BITS - NUMBER_BITS));
+
+/// The deadline of an object, and the first one of its fields if it is a hash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Times {
+    pub(crate) key: Option<UnixMillis>,
+    pub(crate) field: Option<UnixMillis>,
+}
+
+impl Times {
+    #[inline]
+    pub(crate) fn of(entry: &Entry) -> Self {
+        Times {
+            key: entry.expire_at(),
+            field: entry.first_field_deadline(),
+        }
+    }
+
+    /// The one that comes first. That is what the timer of the object is for.
+    #[inline]
+    pub(crate) fn first(self) -> Option<UnixMillis> {
+        match (self.key, self.field) {
+            (Some(key), Some(field)) => Some(key.min(field)),
+            (key, field) => key.or(field),
+        }
+    }
+}
 
 /// What a shard has to remember about deadlines, apart from what is in the objects.
 #[derive(Debug)]
@@ -85,41 +121,61 @@ impl Timers {
 /// How many keys have a deadline, and what the deadlines add up to.
 #[derive(Debug)]
 pub(crate) struct Deadlines {
-    /// The keys with a deadline in all databases.
+    /// The keys with a deadline in all databases, and the hashes that have a field with one. One that
+    /// is both counts twice.
+    all: usize,
+    of_db: Vec<DeadlinesOfDb>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DeadlinesOfDb {
+    /// The keys with a deadline, and the sum of the deadlines.
     keys: usize,
-    /// For each database its keys with a deadline, and the sum of the deadlines.
-    of_db: Vec<(usize, u128)>,
+    sum: u128,
+    /// The hashes that have a field with a deadline.
+    hashes: usize,
 }
 
 impl Deadlines {
     pub(crate) fn new(databases: usize) -> Self {
         Deadlines {
-            keys: 0,
-            of_db: vec![(0, 0); databases],
+            all: 0,
+            of_db: vec![DeadlinesOfDb::default(); databases],
         }
     }
 
-    /// The deadline of a key in the database `db` was `old` and is `new` now.
+    /// The deadlines of an object in the database `db` were `old` and are `new` now.
     #[inline]
-    pub(crate) fn change(&mut self, db: usize, old: Option<UnixMillis>, new: Option<UnixMillis>) {
-        if let Some(UnixMillis(new)) = new {
-            self.keys += 1;
-            let (keys, sum) = &mut self.of_db[db];
-            *keys += 1;
-            *sum += u128::from(new);
+    pub(crate) fn change(&mut self, db: usize, old: Times, new: Times) {
+        if let Some(UnixMillis(new)) = new.key {
+            self.all += 1;
+            let of_db = &mut self.of_db[db];
+            of_db.keys += 1;
+            of_db.sum += u128::from(new);
         }
-        if let Some(UnixMillis(old)) = old {
-            self.keys -= 1;
-            let (keys, sum) = &mut self.of_db[db];
-            *keys -= 1;
-            *sum -= u128::from(old);
+        if let Some(UnixMillis(old)) = old.key {
+            self.all -= 1;
+            let of_db = &mut self.of_db[db];
+            of_db.keys -= 1;
+            of_db.sum -= u128::from(old);
+        }
+        match (old.field, new.field) {
+            (None, Some(_)) => {
+                self.all += 1;
+                self.of_db[db].hashes += 1;
+            }
+            (Some(_), None) => {
+                self.all -= 1;
+                self.of_db[db].hashes -= 1;
+            }
+            _ => {}
         }
     }
 
     /// The database `db` has no keys any more.
     pub(crate) fn clear(&mut self, db: usize) {
-        let (keys, _) = std::mem::take(&mut self.of_db[db]);
-        self.keys -= keys;
+        let of_db = std::mem::take(&mut self.of_db[db]);
+        self.all -= of_db.keys + of_db.hashes;
     }
 
     pub(crate) fn swap_dbs(&mut self, a: usize, b: usize) {
@@ -128,9 +184,9 @@ impl Deadlines {
 
     /// How many keys of the database `db` have a deadline, and the average of these deadlines.
     pub(crate) fn of_db(&self, db: usize) -> (usize, UnixMillis) {
-        let (keys, sum) = self.of_db[db];
-        let average = sum / (keys as u128).max(1);
-        (keys, UnixMillis(average as u64))
+        let of_db = &self.of_db[db];
+        let average = of_db.sum / (of_db.keys as u128).max(1);
+        (of_db.keys, UnixMillis(average as u64))
     }
 }
 
@@ -167,8 +223,8 @@ impl Keyspaces {
     }
 }
 
-/// Whether the timer of a key does for its `new` deadline, when that was `old` before: it may come out
-/// too early, but not too late.
+/// Whether the timer of an object does for its `new` first deadline, when that was `old` before: it may
+/// come out too early, but not too late.
 #[inline]
 pub(crate) fn comes_in_time(old: Option<UnixMillis>, new: Option<UnixMillis>) -> bool {
     old.is_some() && old <= new
@@ -190,18 +246,19 @@ fn is_for(timer: Timer, entry: &Entry, hasher: &TableHash) -> bool {
         && hasher.hash_one(entry.key()) == timer.hash
 }
 
-/// The deadline that `timer` is for, or `None` if it is an old one. This is not a use of the key.
-fn deadline_of(
+/// The deadlines of the object that `timer` is for, or `None` if it is an old one. This is not a use of
+/// the key.
+fn times_of(
     timer: Timer,
     dbs: &[Vec<Arc<HashTable<Entry>>>],
     keyspaces: &Keyspaces,
     slots: usize,
     hasher: &TableHash,
-) -> Option<UnixMillis> {
+) -> Option<Times> {
     let place = place(timer, keyspaces, slots);
     let table = dbs.get(place.db)?.get(place.table)?;
     let entry = table.find(place.hash, |entry| is_for(timer, entry, hasher))?;
-    entry.expire_at()
+    Some(Times::of(entry))
 }
 
 impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
@@ -216,20 +273,21 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self
     }
 
-    /// There is no key with an earlier deadline than this. `None`: nobody knows that at the moment.
+    /// There is no key with an earlier deadline than this, and no field of a hash. `None`: nobody knows that
+    /// at the moment.
     #[must_use]
     pub fn gone_before(&self) -> Option<UnixMillis> {
         self.timers.wheel.done_before()
     }
 
     /// For the copy of another node's data ([`Self::set_passive`]): there, this is the answer of [`Self::gone_before`]. If there
-    /// are still such keys here, they go with the next calls of [`ActiveExpiry::expire_due`]. Before anything new comes from
-    /// there, this has to be `None` again: if its clock was set back, that can be a key with an earlier deadline.
+    /// are still such keys and fields here, they go with the next calls of [`ActiveExpiry::expire_due`]. Before anything new
+    /// comes from there, this has to be `None` again: if its clock was set back, that can be a key with an earlier deadline.
     pub fn set_gone_there(&mut self, before: Option<UnixMillis>) {
         self.gone_there = before;
     }
 
-    /// Up to which time the deadlines of the keys count, if it is `now`. On a replica a key goes when it is gone at the primary.
+    /// Up to which time the deadlines count, if it is `now`. On a replica a key goes when it is gone at the primary.
     #[inline]
     fn due_at(&self, now: UnixMillis) -> Option<UnixMillis> {
         if self.passive {
@@ -239,7 +297,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
-    /// Start a timer for the new deadline of the key at this place. The object must have its `number`
+    /// Start a timer for the new first deadline of the object at this place. It must have the `number`
     /// ([`Entry::set_timer`]) already.
     #[inline]
     pub(crate) fn start_timer(&mut self, place: Place, number: u8, deadline: UnixMillis) {
@@ -252,34 +310,133 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         self.trim_timers(LOOKS);
     }
 
+    /// The first deadline of a field is another one after an edit of the hash where it is, or there is none any more. The
+    /// hash is `at` this place, and its deadlines were `old` before.
+    #[inline(never)]
+    pub(crate) fn change_first_field(&mut self, place: Place, at: Bucket, old: Times) {
+        let number = self.timers.next_number();
+        let table = self.slot_table_mut(place.db, place.table);
+        let entry = table
+            .get_bucket_mut(at)
+            .expect("the table is still the same");
+        let new = Times::of(entry);
+        let keeps_timer = comes_in_time(old.first(), new.first());
+        let first = new.first().filter(|_| !keeps_timer);
+        if first.is_some() {
+            entry.set_timer(number);
+        }
+        self.deadlines.change(place.db, old, new);
+        if let Some(first) = first {
+            self.start_timer(place, number, first);
+        }
+    }
+
     /// [`ActiveExpiry::expire_due`] when there is something to do.
+    ///
+    /// Up to `max` fields go as well. Hashes wait for one another, so that as many fields of each as possible go at once: that
+    /// is less work, and clients hear of it less often. Keys do not wait for hashes.
     fn remove_due(&mut self, now: UnixMillis, max: usize) -> u64 {
-        let mut removed = 0;
+        let (mut removed, mut fields) = (0, max);
+        // Those that are waiting come first.
+        for _ in 0..max {
+            if fields == 0 {
+                break;
+            }
+            let Some(timer) = self.timers.wheel.next_set_aside() else {
+                break;
+            };
+            removed += self.take_turn(timer, now, &mut fields);
+        }
         for timer in self.timers.wheel.advance(now, max) {
-            let (keyspaces, slots) = (&self.timers.keyspaces, self.slots);
-            let deadline = deadline_of(timer, &self.dbs, keyspaces, slots, &self.hasher);
-            // Nothing to do for an old timer.
-            let Some(deadline) = deadline else { continue };
-            if now <= deadline {
-                // It has come out too early: the deadline has moved on, or the wheel did not know better.
-                self.timers.wheel.register(deadline, timer);
-                continue;
-            }
-            let place = place(timer, keyspaces, slots);
-            let hasher = self.hasher.clone();
-            let is_it = |entry: &Entry| is_for(timer, entry, &hasher);
-            if let Some(entry) = self.remove_entry(place, is_it, Removal::Due) {
-                // Its primary has counted it, and told those who want to hear of it.
-                if self.passive {
-                    continue;
-                }
-                removed += 1;
-                // Costs one flag test unless keyspace notifications are on (PROD-8).
-                notify::record(EventClass::Expired, "expired", entry.key(), place.db as u32);
-            }
+            removed += self.take_turn(timer, now, &mut fields);
         }
         self.count_timers();
         removed
+    }
+
+    /// Remove the key that `timer` is for, or those of its fields whose time is up. At most so many `fields` go, and if that
+    /// is not enough, the hash has to wait. Returns how many keys have gone, if it is up to this store to count them.
+    fn take_turn(&mut self, timer: Timer, now: UnixMillis, fields: &mut usize) -> u64 {
+        let (keyspaces, slots) = (&self.timers.keyspaces, self.slots);
+        let found = times_of(timer, &self.dbs, keyspaces, slots, &self.hasher);
+        // Nothing to do for an old timer.
+        let Some((of_key, first)) = found.and_then(|found| Some((found.key, found.first()?)))
+        else {
+            return 0;
+        };
+        if now <= first {
+            // It has come out too early: the deadline has moved on, or the wheel did not know better.
+            self.timers.wheel.register(first, timer);
+            return 0;
+        }
+        let place = place(timer, keyspaces, slots);
+        if of_key.is_none_or(|deadline| now <= deadline) {
+            if *fields == 0 {
+                self.timers.wheel.set_aside(timer);
+            } else {
+                let gone = self.remove_due_fields(place, timer, now, *fields);
+                *fields = fields.saturating_sub(gone);
+            }
+            return 0;
+        }
+        let hasher = self.hasher.clone();
+        let is_it = |entry: &Entry| is_for(timer, entry, &hasher);
+        let entry = self.remove_entry(place, is_it, Removal::Due);
+        // The primary of a passive store has counted it, and told those who want to hear of it.
+        let Some(entry) = entry.filter(|_| !self.passive) else {
+            return 0;
+        };
+        // Costs one flag test unless keyspace notifications are on (PROD-8).
+        notify::record(EventClass::Expired, "expired", entry.key(), place.db as u32);
+        1
+    }
+
+    /// Remove fields with a deadline before `now` from the hash that `timer` is for, at most so many, and the hash as well
+    /// if nothing is left of it. Returns how many fields that were.
+    ///
+    /// Followers do not hear of fields: a copy of the hash has these deadlines, too.
+    fn remove_due_fields(
+        &mut self,
+        place: Place,
+        timer: Timer,
+        now: UnixMillis,
+        most: usize,
+    ) -> usize {
+        let hasher = self.hasher.clone();
+        let is_it = |entry: &Entry| is_for(timer, entry, &hasher);
+        let table = self.slot_table_mut(place.db, place.table);
+        let Some(entry) = table.find_mut(place.hash, is_it) else {
+            return 0;
+        };
+        let (old, was) = (Times::of(entry), entry.accounted_bytes());
+        let Some(CollVal::Hash(hash)) = entry.as_coll_val_mut() else {
+            return 0;
+        };
+        let gone = hash.remove_due(now, most);
+        let is_empty = hash.is_empty();
+        let (new, is) = (Times::of(entry), entry.accounted_bytes());
+        let key: Box<[u8]> = entry.key().into();
+        self.account_change(was, is);
+        self.deadlines.change(place.db, old, new);
+        let (db, is_primary) = (place.db as u32, !self.passive);
+        if is_primary {
+            notify::record(EventClass::Hash, "hexpired", &key, db);
+        }
+        if is_empty {
+            self.remove_entry(place, is_it, Removal::Due);
+            if is_primary {
+                notify::record(EventClass::Generic, "del", &key, db);
+            }
+            return gone;
+        }
+        self.touch_watch(db, &key);
+        changes::tell(Changed::Dropped(&key));
+        match new.first() {
+            Some(first) if first < now => self.timers.wheel.set_aside(timer),
+            Some(first) => self.timers.wheel.register(first, timer),
+            None => {}
+        }
+        gone
     }
 
     /// Keep the count of what this shard's data costs up to date after a change of the wheel.
@@ -292,8 +449,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
-    /// Whether each key with a deadline has a timer that comes out in time. For tests: it must always
-    /// have one.
+    /// Whether each object has a timer that comes out in time for its first deadline, if it has any. For
+    /// tests: this must always be so.
     #[doc(hidden)]
     #[must_use]
     pub fn all_deadlines_have_timers(&self) -> bool {
@@ -301,8 +458,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         for (timer, at) in self.timers.wheel.iter() {
             let place = place(timer, &self.timers.keyspaces, self.slots);
             let table = self.dbs.get(place.db).and_then(|db| db.get(place.table));
-            let is_it =
-                |entry: &Entry| is_for(timer, entry, &self.hasher) && entry.expire_at() >= Some(at);
+            let is_it = |entry: &Entry| {
+                is_for(timer, entry, &self.hasher) && Times::of(entry).first() >= Some(at)
+            };
             found.extend(
                 table
                     .and_then(|t| t.find(timer.hash, is_it))
@@ -312,7 +470,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         found.sort_unstable();
         let entries = self.dbs.iter().flatten().flat_map(|table| table.iter());
         entries
-            .filter(|entry| entry.expire_at().is_some())
+            .filter(|entry| Times::of(entry).first().is_some())
             .all(|entry| found.binary_search(&entry.key().as_ptr()).is_ok())
     }
 
@@ -341,17 +499,17 @@ impl<E: EvictionHook, A: AccountingHook> ActiveExpiry for ShardStore<E, A> {
 
     #[inline]
     fn trim_timers(&mut self, looks: usize) {
-        let keys = self.deadlines.keys;
-        if keys == 0 {
+        let all = self.deadlines.all;
+        if all == 0 {
             // All of them are old. After a FLUSHALL, for example.
             self.timers.wheel.clear();
-        } else if self.timers.wheel.len() > keys + keys / 2 + SLACK {
+        } else if self.timers.wheel.len() > all + all / 2 + SLACK {
             let Timers {
                 wheel, keyspaces, ..
             } = &mut self.timers;
             let (dbs, slots, hasher) = (&self.dbs, self.slots, &self.hasher);
             wheel.sweep(looks, |timer| {
-                deadline_of(timer, dbs, keyspaces, slots, hasher)
+                times_of(timer, dbs, keyspaces, slots, hasher)?.first()
             });
         }
         self.count_timers();

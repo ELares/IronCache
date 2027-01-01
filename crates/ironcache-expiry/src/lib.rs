@@ -30,6 +30,10 @@
 //! they have arrived. It goes from one filled slot to the next, so the time in between costs
 //! nothing.
 //!
+//! What a timer stands for can be a lot of work as well, such as a hash with a million fields whose
+//! time is up. Then its owner does a part of it, sets the timer aside ([`TimingWheel::set_aside`]), and
+//! comes back to it later. Until then the wheel does not say that it is done.
+//!
 //! ## Determinism
 //!
 //! The time comes in as an argument, from the Env clock (ADR-0003). There is no other clock here,
@@ -110,6 +114,8 @@ pub struct TimingWheel {
     filled: [u64; LEVELS],
     /// Timers whose slot has had its time, on their way to a lower level.
     falling: Vec<Queue<Entry>>,
+    /// Timers that were handed out, but their owner is not done with them yet.
+    aside: Queue<Entry>,
     /// The tick, counted from 1970, that ticks are counted from in here.
     origin: u64,
     /// The tick that the wheel is at. All timers before it have been handed out, except for the `late` ones.
@@ -139,6 +145,7 @@ impl TimingWheel {
                 .collect(),
             filled: [0; LEVELS],
             falling: Vec::new(),
+            aside: Queue::default(),
             origin: 0,
             current: 0,
             late: false,
@@ -170,12 +177,14 @@ impl TimingWheel {
         self.bytes
     }
 
-    /// All timers for deadlines before this time have been handed out. `None`: there may be some whose deadline had passed already
-    /// when they went in. This can last if the clock was set back, and the wheel waits for it.
+    /// All timers for deadlines before this time have been handed out, and their owner is done with them. `None`: there may be
+    /// some whose deadline had passed already when they went in. This can last if the clock was set back, and the wheel waits
+    /// for it.
     #[must_use]
     pub fn done_before(&self) -> Option<UnixMillis> {
         let tick = self.origin + u64::from(self.current);
-        (!self.late).then(|| UnixMillis(tick.saturating_mul(TICK_MS)))
+        let is_done = !self.late && self.aside.is_empty();
+        is_done.then(|| UnixMillis(tick.saturating_mul(TICK_MS)))
     }
 
     /// Hand `timer` out when `deadline` has passed.
@@ -187,12 +196,38 @@ impl TimingWheel {
         });
     }
 
-    /// Whether there is anything to do for [`Self::advance`] at `now`.
+    /// Keep `timer`, which [`Self::advance`] has handed out. Its owner has more to do for it than it may
+    /// do at once, and asks for it again with [`Self::next_set_aside`].
+    pub fn set_aside(&mut self, timer: Timer) {
+        let before = self.aside.bytes();
+        self.aside.push_back(Entry {
+            hash: timer.hash,
+            tag: timer.tag,
+            tick: AT_ONCE,
+        });
+        self.bytes = self.bytes - before + self.aside.bytes();
+        self.len += 1;
+    }
+
+    /// Take out the timer that was set aside first.
+    pub fn next_set_aside(&mut self) -> Option<Timer> {
+        let before = self.aside.bytes();
+        let entry = self.aside.pop_front()?;
+        self.bytes = self.bytes - before + self.aside.bytes();
+        self.len -= 1;
+        Some(entry.timer())
+    }
+
+    /// Whether there is anything to do at `now`, for [`Self::advance`] or because of a timer that was set
+    /// aside.
     #[inline]
     #[must_use]
     pub fn is_behind(&self, now: UnixMillis) -> bool {
         let now = self.tick_of(now);
-        now > self.current || !self.falling.is_empty() || self.is_far_ahead_of(now)
+        now > self.current
+            || !self.falling.is_empty()
+            || !self.aside.is_empty()
+            || self.is_far_ahead_of(now)
     }
 
     /// Go on to `now` and return up to `max` timers whose deadline has passed. A deadline has passed
@@ -253,7 +288,8 @@ impl TimingWheel {
         mut deadline_of: impl FnMut(Timer) -> Option<UnixMillis>,
     ) {
         for _ in 0..looks {
-            if self.len == 0 {
+            // Somebody will ask for those that were set aside soon.
+            if self.len == self.aside.len() {
                 return;
             }
             // Those that are on their way down come first, and what is kept of them has arrived.
@@ -296,6 +332,7 @@ impl TimingWheel {
             }
         }
         self.falling.clear();
+        self.aside = Queue::default();
         self.filled = [0; LEVELS];
         self.late = false;
         self.len = 0;
@@ -310,6 +347,7 @@ impl TimingWheel {
         let time = |tick| UnixMillis((self.origin + u64::from(tick)) * TICK_MS);
         let queues = self.slots.iter().chain(&self.falling);
         queues
+            .chain([&self.aside])
             .flat_map(Queue::iter)
             .map(move |entry| (entry.timer(), time(entry.tick)))
     }
@@ -498,7 +536,7 @@ mod tests {
 
     /// Check what the wheel says about itself against a recount.
     fn check(w: &TimingWheel) {
-        let queues = || w.slots.iter().chain(&w.falling);
+        let queues = || w.slots.iter().chain(&w.falling).chain([&w.aside]);
         assert_eq!(w.len(), queues().map(|q| q.iter().count()).sum::<usize>());
         assert_eq!(w.bytes(), queues().map(Queue::bytes).sum::<usize>());
         for (at, queue) in w.slots.iter().enumerate() {
@@ -638,6 +676,48 @@ mod tests {
             }
             check(&w);
         }
+    }
+
+    #[test]
+    fn a_timer_that_was_set_aside_waits_for_its_owner() {
+        let mut w = TimingWheel::new(ms(TODAY));
+        for i in 0..5 {
+            w.register(ms(TODAY + 1_000), timer(i));
+        }
+        w.register(ms(TODAY + 2_000), timer(5));
+        let now = ms(TODAY + 1_100);
+        assert_eq!(w.advance(now, 2), [timer(0), timer(1)]);
+        w.set_aside(timer(1));
+        w.set_aside(timer(0));
+        check(&w);
+        // The others do not wait for them, but the wheel is not done.
+        assert_eq!(w.advance(now, 5), [timer(2), timer(3), timer(4)]);
+        assert_eq!((w.len(), w.iter().count(), w.done_before()), (3, 3, None));
+        // There is something to do, whatever time it is.
+        assert!(w.is_behind(now) && w.is_behind(ms(TODAY)));
+        // A sweep does not look at them, also if there is no other one.
+        for _ in 0..2 {
+            w.sweep(10, |t| {
+                assert_eq!(t, timer(5));
+                None
+            });
+            assert_eq!(w.len(), 2);
+        }
+        // Whoever has not had enough waits until the others had their turn.
+        assert_eq!(w.next_set_aside(), Some(timer(1)));
+        w.set_aside(timer(1));
+        assert_eq!(w.next_set_aside(), Some(timer(0)));
+        check(&w);
+        assert_eq!(w.next_set_aside(), Some(timer(1)));
+        assert_eq!(w.next_set_aside(), None);
+        check(&w);
+        assert!(!w.is_behind(now));
+        assert_eq!(w.done_before(), Some(ms(TODAY + 1_050)));
+        w.set_aside(timer(4));
+        w.clear();
+        check(&w);
+        assert_eq!((w.len(), w.bytes(), w.is_behind(now)), (0, 0, false));
+        assert_eq!(w.next_set_aside(), None);
     }
 
     #[test]
@@ -861,7 +941,14 @@ mod tests {
                 0..=59 => w.register(ms(now - 1_000 + number(reach)), timer(i)),
                 60..=79 => {
                     now += number(reach);
-                    w.advance(ms(now), number(200) as usize);
+                    for _ in 0..number(30) {
+                        w.next_set_aside();
+                    }
+                    for t in w.advance(ms(now), number(200) as usize) {
+                        if number(4) == 0 {
+                            w.set_aside(t);
+                        }
+                    }
                 }
                 80..=97 => w.sweep(number(50) as usize, |t| {
                     (t.hash % 2 == 0).then_some(ms(now))

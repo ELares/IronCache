@@ -330,7 +330,7 @@ const TOO_LATE_FOR_THE_KEY: &[(&str, &str)] = &[
 /// Commands that come just after the time of `g` in `hash` is up.
 const TOO_LATE_FOR_THE_FIELD: &[(&str, &str)] = &[
     ("HGET hash g", "hexpired hash"),
-    // Redis leaves `g` to its background task here. We have none for fields.
+    // Redis always leaves `g` to its background task. Here, whoever comes first removes it.
     ("HGET hash f", "hexpired hash"),
     ("HINCRBY hash g 1", "hexpired hash, hincrby hash"),
 ];
@@ -435,9 +435,47 @@ fn what_is_past_its_time_goes_first() {
     ] {
         for (command, events) in commands {
             let command: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
-            Server::new().check_after(time + 1, &command, events);
+            let mut server = Server::new();
+            if time > 500_000 {
+                // It would be gone long ago.
+                let mut client = server.client();
+                server.ask(&mut client, "HDEL hash g");
+                assert_eq!(told(), "hdel hash");
+            }
+            server.check_after(time + 1, &command, events);
         }
     }
+}
+
+/// There is one event for all fields that go at the same time, and the hash goes with the last one.
+#[test]
+fn fields_that_nobody_asks_for_are_told_too() {
+    let mut server = Server::new();
+    let [mut client, mut watching] = [server.client(), server.client()];
+    for command in [
+        "FLUSHALL",
+        "HSET fields a 1 b 2 c 3",
+        "HPEXPIRE fields 1000 FIELDS 2 a b",
+        "HPEXPIRE fields 3000 FIELDS 1 c",
+    ] {
+        server.ask(&mut client, command);
+    }
+    told();
+    for (wait, events) in [
+        (900, ""),
+        (300, "hexpired fields"),
+        (300, ""),
+        (1_700, "hexpired fields, del fields"),
+    ] {
+        server.ask(&mut watching, "WATCH fields");
+        server.now.0 += wait;
+        server.ask(&mut client, "PING");
+        assert_eq!(told(), events, "{wait}");
+        server.ask(&mut watching, "MULTI");
+        let reply = server.ask(&mut watching, "EXEC");
+        assert_eq!(reply == Value::Array(None), !events.is_empty(), "{wait}");
+    }
+    assert_eq!(server.ask(&mut client, "EXISTS fields"), Value::Integer(0));
 }
 
 /// Whatever happens to a key in another database, that database is named.

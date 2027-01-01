@@ -232,6 +232,9 @@ these three:
 - **Every key goes when it expires, also if nobody asks for it.** One that came from a snapshot or
   from another node, or had its TTL from `RENAME`, `COPY`, `MOVE` or `RESTORE`, stayed in memory
   until a client used it.
+- **Fields of a hash go when they expire, also if nobody asks for the hash**, and it goes with the last
+  of them. Until now they stayed until a command used it. So a hash that nobody needed any more took
+  up its memory for good, and was still counted and listed as a key.
 - Many keys with the same deadline no longer hold up other commands. With 5 million of them on a
   shard, a single command could take 0.4 seconds. Keys whose TTL is renewed again and again no
   longer fill up the memory, and to renew it takes about a tenth less processor time.

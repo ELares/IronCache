@@ -1077,7 +1077,7 @@ impl CollVal {
 pub struct CollEntry {
     /// The usage counter that decides which keys are evicted ([`Entry::freq`]).
     pub eviction_rank: u8,
-    /// The number of the timer for the deadline ([`Entry::timer`]).
+    /// The number of the timer for its first deadline ([`Entry::timer`]).
     pub timer: u8,
     /// The forkless-snapshot version stamp (#60; RESERVED, mirrors the old
     /// `Header::snapshot_version`).
@@ -1750,12 +1750,22 @@ impl Entry {
         }
     }
 
-    /// The number of the timer for the deadline that this object has now (`expire.rs`). 0 if there
-    /// is none: the object has no deadline, or it is not in a store.
+    /// The first deadline of a field, if this is a hash in which one has any.
+    #[inline]
+    #[must_use]
+    pub fn first_field_deadline(&self) -> Option<UnixMillis> {
+        match &self.coll_ref()?.value {
+            CollVal::Hash(hash) => hash.first_deadline(),
+            _ => None,
+        }
+    }
+
+    /// The number of the timer for the first deadline of this object, its own or that of a field
+    /// (`expire.rs`). 0 if there is none: the object has no deadline, or it is not in a store.
     ///
-    /// A timer is for one key and one deadline, so the number does not go with the object to
-    /// another key ([`Self::rekey`]) and ends with the deadline ([`Self::set_expire_at`]). It is of
-    /// no use outside this shard and not part of a [`KvObj`].
+    /// A timer is for one key, so the number does not go with the object to another one
+    /// ([`Self::rekey`]), and it ends with a new deadline of the object ([`Self::set_expire_at`]). It is
+    /// of no use outside this shard and not part of a [`KvObj`].
     #[must_use]
     pub fn timer(&self) -> u8 {
         match self.str_blob() {

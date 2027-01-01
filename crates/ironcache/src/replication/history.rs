@@ -647,10 +647,10 @@ mod tests {
                                 true
                             }
                         };
-                        match (has_changed, expired.is_empty()) {
+                        match (has_changed, expired) {
                             (true, _) => RmwAction::Mutated,
-                            (false, false) => RmwAction::Tidied,
-                            (false, true) => RmwAction::Keep,
+                            (false, 0) => RmwAction::Keep,
+                            (false, _) => RmwAction::Tidied,
                         }
                     })
                 } else {
