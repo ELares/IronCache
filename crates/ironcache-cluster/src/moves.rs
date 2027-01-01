@@ -670,6 +670,40 @@ pub(crate) mod tests {
         assert_eq!(cluster.0[3].arriving_since(5), None);
     }
 
+    /// The same id stands for two nodes at its address again. One of them is a replica, and the other one is forgotten. That
+    /// one was about to get a slot, and had a replica itself.
+    #[test]
+    fn nothing_goes_on_with_a_replica_when_its_other_id_is_forgotten() {
+        let made_up = &*made_up_id("h3", 7003);
+        let cluster = Cluster::new();
+        let all: Vec<u16> = (0..CLUSTER_SLOTS).collect();
+        cluster.change(1, |map| map.release_slots(ID1, &all).unwrap());
+        cluster.change(2, |map| map.set_address(ID1, "h3", 7003).unwrap());
+        cluster.change(3, |map| map.meet(node(made_up, "h3", 7003)));
+        cluster.change(4, |map| map.set_primary(ID3, ID2).unwrap());
+        cluster.change(5, |map| map.move_slots(&[(&[16000], None, ID1)]).unwrap());
+        cluster.change(6, |map| map.release_slots(ID0, &all).unwrap());
+        cluster.change(7, |map| map.set_primary(ID0, ID1).unwrap());
+        for map in &cluster.0 {
+            assert_eq!(map.destination_of(16000).as_deref(), Some(ID1));
+            assert_eq!(map.primary_of(made_up).as_deref(), Some(ID2));
+            assert_eq!(map.primary_of(ID0).as_deref(), Some(ID1));
+        }
+        for (id, map) in [ID0, ID1, ID2, ID3].iter().zip(&cluster.0) {
+            map.set_committed_epoch(8);
+            assert_eq!(map.forget(ID1).is_ok(), *id != ID1);
+            assert_eq!(map.owner_id(16000).as_deref(), Some(ID2));
+            assert_eq!(map.destination_of(16000), None);
+            assert_eq!(map.primary_of(ID0), None);
+        }
+        // So nothing is about to come to it when it takes the place of its primary.
+        cluster.change(9, |map| map.fail_over(ID2, ID3, None).unwrap());
+        for map in &cluster.0 {
+            assert_eq!(map.owner_id(16000).as_deref(), Some(ID3));
+            assert_eq!(map.destination_of(16000), None);
+        }
+    }
+
     #[test]
     fn a_move_goes_on_after_a_failover() {
         let cluster = Cluster::new();

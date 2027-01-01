@@ -738,4 +738,23 @@ mod tests {
         map.restore_committed(&before.serialize_committed());
         assert!(map.owns(5) && map.is_self(&made_up));
     }
+
+    /// The made-up id stands for two servers at its address, and one of them copies the other one. When it takes the place of that
+    /// one, somebody calls it by this id.
+    #[test]
+    fn a_replica_takes_over_from_an_id_that_stands_for_it_as_well() {
+        let made_up = &*made_up_id("h0", 7000);
+        let cluster = Cluster::new();
+        let all: Vec<u16> = (0..crate::CLUSTER_SLOTS).collect();
+        cluster.change(1, |map| map.release_slots(ID3, &all).unwrap());
+        cluster.change(2, |map| map.set_primary(ID3, ID0).unwrap());
+        cluster.change(3, |map| map.set_address(ID3, "h0", 7000).unwrap());
+        cluster.change(4, |map| map.meet(node(made_up, "h0", 7000)));
+        cluster.change(5, |map| map.fail_over(made_up, ID3, None).unwrap());
+        for map in &cluster.0 {
+            assert_eq!(map.primary_of(ID3), None);
+            assert_eq!(map.primary_of(ID0).as_deref(), Some(ID3));
+            assert_eq!(map.owner_id(0).as_deref(), Some(ID3));
+        }
+    }
 }
