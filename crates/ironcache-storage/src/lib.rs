@@ -1866,6 +1866,10 @@ pub trait Admit {
     /// bumps the `evicted_keys` counter and, if still over budget, replies `-OOM`).
     fn evict_to_fit(&mut self, budget_bytes: u64, now: UnixMillis) -> u64;
 
+    /// How many keys this store has found and removed because their time was up, since somebody has
+    /// taken that count. [`Self::evict_to_fit`] also does that, and does not count them as evicted.
+    fn reaped(&self) -> u64;
+
     /// What all shards of the node count together ([`Store::used_memory`]), as far as this one
     /// knows ([`AccountingHook::node_total`]). A shard that knows of no others returns its own count.
     fn node_memory(&self) -> u64;
