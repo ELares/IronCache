@@ -16,6 +16,7 @@
 //! | source | `[3]` `[db u32]`: all keys of this database are gone |
 //! | source | `[4]` `[position u64]` `[time u64]` `[deadline u64]`: with this the target has everything up to that change |
 //! | source | `[5]` `[position u64]`: there is more to come, and the source is at that change |
+//! | source | `[6]` `[db u32]` `[length u64]` `[part]`: a few elements of a collection. The others are as they were ([`crate::part`]) |
 //! | target | `[1]` `[position u64]` `[time u64]` `[left u32]` `[contact u8]`: it has everything up to that change |
 //!
 //! The source sends a *unit*: some keys, and then the `[4]`, which completes it. The next unit does not begin
@@ -69,6 +70,7 @@ use ironcache_storage::UnixMillis;
 use ironcache_store::{Entry, KvObj};
 
 use crate::kvcodec::{RecordSource, decode_kvobj, record_len, write_entry};
+use crate::part::{self, Part};
 use crate::status::Point;
 
 /// The version of the messages after the [`Answer`].
@@ -83,12 +85,16 @@ pub const LONGEST_BLOCK: u32 = 64 * 1024;
 /// The number of slots of a cluster.
 const SLOTS: u16 = 16 * 1024;
 
+/// How long the length of a record is, and that of a part.
+const LENGTH: usize = size_of::<u64>();
+
 // What the source sends.
 const PUT: u8 = 1;
 const GONE: u8 = 2;
 const EMPTIED: u8 = 3;
 const COMPLETE: u8 = 4;
 const PING: u8 = 5;
+const PART: u8 = 6;
 
 // What the target sends.
 const ACK: u8 = 1;
@@ -745,6 +751,28 @@ pub fn put(out: &mut impl Write, db: u32, entry: &Entry) -> io::Result<()> {
     write_entry(out, entry)
 }
 
+/// Add to `out` what the elements with these `names` are now in the collection `entry` of the database `db`, for a target that
+/// has all the others already. If there is a time `now`, it has them as they are now, and with this it has the same collection.
+///
+/// # Errors
+///
+/// If this is no hash, no set and no sorted set, or if a string in it is longer than 4 GiB.
+pub fn part<'n>(
+    out: &mut Vec<u8>,
+    db: u32,
+    entry: &Entry,
+    names: impl Iterator<Item = &'n [u8]>,
+    now: Option<UnixMillis>,
+) -> io::Result<()> {
+    begin(out, PART, db);
+    let at = out.len();
+    out.extend_from_slice(&[0; LENGTH]);
+    part::write(out, entry, names, now)?;
+    let len = (out.len() - at - LENGTH) as u64;
+    out[at..at + LENGTH].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
 /// Add to `out` that there is nothing at `key` in the database `db`.
 pub fn gone(out: &mut Vec<u8>, db: u32, key: &[u8]) {
     begin(out, GONE, db);
@@ -876,6 +904,8 @@ pub enum Change {
     Gone(u32, Box<[u8]>),
     /// There is nothing in this database now ([`emptied`]).
     Emptied(u32),
+    /// A few elements of a collection of this database are something else now ([`part`]).
+    Part(u32, Part),
 }
 
 impl Change {
@@ -883,7 +913,10 @@ impl Change {
     #[must_use]
     pub fn db(&self) -> u32 {
         match self {
-            Change::Put(db, _) | Change::Gone(db, _) | Change::Emptied(db) => *db,
+            Change::Put(db, _)
+            | Change::Gone(db, _)
+            | Change::Emptied(db)
+            | Change::Part(db, _) => *db,
         }
     }
 }
@@ -958,6 +991,13 @@ fn take_message(rest: &mut &[u8]) -> io::Result<Option<Message>> {
         }
         COMPLETE => take_complete(rest),
         PING => rest.take_u64().map(Message::Ping),
+        PART => {
+            let Some((db, part)) = take_record(rest) else {
+                return Ok(None);
+            };
+            let part = Part::read(part).ok_or_else(unknown)?;
+            Some(Message::Change(Change::Part(db, part)))
+        }
         _ => return Err(unknown()),
     })
 }
@@ -1260,6 +1300,13 @@ mod tests {
             store.insert_object(0, object);
             put(&mut out, i as u32, store.peek(0, key.as_bytes()).unwrap()).unwrap();
         }
+        // The last one of them is a set.
+        let (set, mut bytes) = (store.peek(0, b"key 4").unwrap(), Vec::new());
+        let names = || [&b"two"[..], b"three"].into_iter();
+        let now = Some(UnixMillis(5));
+        part(&mut out, 6, set, names(), now).unwrap();
+        part::write(&mut bytes, set, names(), now).unwrap();
+        expected.push(format!("part 6 {:?}", Part::read(&bytes).unwrap()));
         gone(&mut out, 7, b"a key");
         gone(&mut out, 8, b"");
         emptied(&mut out, 9);
@@ -1286,6 +1333,7 @@ mod tests {
                     Change::Put(_, object) => format!("put {db} {:?}", encode_kvobj(object)),
                     Change::Gone(_, key) => format!("gone {db} {}", String::from_utf8_lossy(key)),
                     Change::Emptied(_) => format!("emptied {db}"),
+                    Change::Part(_, part) => format!("part {db} {part:?}"),
                 }
             }
             Message::Complete {
@@ -1320,11 +1368,14 @@ mod tests {
 
     #[test]
     fn what_nobody_knows_is_an_error() {
-        // Another kind of message, and a record that is none.
-        let mut wrong = vec![PUT, 0, 0, 0, 0];
-        wrong.extend_from_slice(&3_u64.to_le_bytes());
-        wrong.extend_from_slice(b"???");
-        for bytes in [&[6][..], &[0][..], &wrong[..]] {
+        // Another kind of message, a record that is none, and a part that is none.
+        let [record, part] = [PUT, PART].map(|tag| {
+            let mut wrong = vec![tag, 0, 0, 0, 0];
+            wrong.extend_from_slice(&3_u64.to_le_bytes());
+            wrong.extend_from_slice(b"???");
+            wrong
+        });
+        for bytes in [&[7][..], &[0][..], &record, &part] {
             let mut decoder = Decoder::default();
             complete(decoder.room(), 1, time(2), Some(UnixMillis(3)));
             decoder.room().extend_from_slice(bytes);

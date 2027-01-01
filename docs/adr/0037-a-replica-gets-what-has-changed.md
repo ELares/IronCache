@@ -102,3 +102,32 @@ looked up when it is sent.**
 ## Amendment (2026-12-30): after a failover
 
 The other replicas do not copy everything any more (ADR-0049). The old primary still does.
+
+## Amendment (2026-12-31): a few elements of a large collection
+
+**If a command changes a few elements of a large hash, set or sorted set, the store also remembers their names, and
+only these elements are sent, with what they are now.** One changed field in a hash with a million of them used to cost
+55 MB on the network, and other clients of the shard waited for 50 ms. Now it is less than 1 KB, and nobody notices.
+
+- **Large** is a collection that takes 1 KB of memory or more. That was measured with one random change after the other:
+  in a hash with 32 fields (1.6 KB), remembering names saves the primary 2 % of its instructions, and with 16
+  fields (870 bytes) it costs 1 % more. For sets and sorted sets the limit is at about the same place. The replica and the
+  network are better off with any size.
+- **All of it is sent** if more than a quarter of the elements have changed since the last unit, because it would cost more
+  to look them up one by one. If a hash is written to so fast that this is so every time, there is nothing to gain, and the
+  primary has more to do than before, since it finds that out anew for each unit (5 and 8 % in two measurements).
+- **The replica has to have the rest as the primary has it.** With a name of a key it does not matter what the replica has
+  there, and that is why so little can go wrong with it. With names of elements it does. So names of elements are only kept
+  for somebody who has got the key in the same session. After a failover or a restart, whole keys are sent (ADR-0049).
+  If nothing else can have changed meanwhile, the replica also hears how many elements there are, and gets all of them if
+  it has another number.
+
+Rejected:
+
+- **To send the commands**, for large collections only. It is less for a command like `ZREMRANGEBYSCORE`, but it needs
+  every command in the right order and with the same clock, and a second way for random ones such as `SPOP`. A
+  counter in a hash that goes up a thousand times would be sent a thousand times again.
+- **To let each command say what it has changed.** There are thirty of them, and one that forgets something would make a
+  replica wrong without a word. Now they all go through the same wrapper around the collection.
+- **Lists in the same way.** An element of a list has no name. What can be counted is how many were added and removed at
+  the two ends. That comes later. Until then, a list is sent as a whole.

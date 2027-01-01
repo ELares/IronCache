@@ -220,7 +220,8 @@ impl History {
     }
 
     /// Do in `store` what has happened at the primary. `its` is true for the keys that this shard gets from the one that has
-    /// said so. `is_alone`: that are all of them.
+    /// said so. `is_alone`: that are all of them. The answer is `false` if this is about a few elements of a collection that is
+    /// not the same here as there. Then this shard still has to get all of it, so it notes that it is different.
     pub(super) fn apply(
         &mut self,
         store: &mut ShardStoreImpl,
@@ -228,7 +229,7 @@ impl History {
         now: UnixMillis,
         its: impl Fn(&[u8]) -> bool,
         is_alone: bool,
-    ) {
+    ) -> bool {
         match change {
             Change::Put(db, object) => {
                 if its(&object.key) {
@@ -253,7 +254,15 @@ impl History {
                 // There is no way to say that this goes for a part of the database only.
                 self.forget(store);
             }
+            Change::Part(db, part) => {
+                let is_same = !its(part.key()) || part.apply(store, db);
+                if let Some(noted) = self.0.as_ref().filter(|_| !is_same) {
+                    store.note_for(noted.follower, db, part.key());
+                }
+                return is_same;
+            }
         }
+        true
     }
 
     /// So much this shard has got of its primary at least, or of the one before if it has not got everything from this one yet.
@@ -373,12 +382,15 @@ mod tests {
     use super::super::Own;
     use super::*;
     use crate::serve::fresh_shard_store;
-    use crate::test_shard::{Contents, contents};
+    use crate::test_shard::{Contents, contents_at};
     use ironcache_env::{Rng as _, SplitMix64};
     use ironcache_protocol::key_slot;
     use ironcache_repl::pairing::Pairing;
     use ironcache_repl::wire::{self, Decoder, Message};
-    use ironcache_store::{KvObj, Wanted};
+    use ironcache_storage::{
+        EncodingThresholds, ExpireWrite, NewValueOwned, RmwAction, RmwEntry, RmwStep,
+    };
+    use ironcache_store::{ChangedKey, KvObj, Wanted};
     use std::mem::{replace, take};
 
     const NOW: UnixMillis = UnixMillis(0);
@@ -512,9 +524,9 @@ mod tests {
             self.pairing.of_slot(key_slot(key)) == (self.source, self.target)
         }
 
-        /// What a shard has of the keys that both have.
-        fn of(self, store: &ShardStoreImpl) -> Contents {
-            let mut contents = contents(store);
+        /// What a shard has of the keys that both have, without the fields whose time is up.
+        fn of(self, store: &ShardStoreImpl, now: UnixMillis) -> Contents {
+            let mut contents = contents_at(store, now);
             contents.retain(|(_, key), _| self.has(key));
             contents
         }
@@ -535,6 +547,8 @@ mod tests {
         /// How often a shard has gone on with what it had, and how often it began from scratch although it had something.
         kept: usize,
         begun: usize,
+        /// How often it has got only a few fields of a hash.
+        parts: usize,
     }
 
     impl Cluster {
@@ -567,6 +581,7 @@ mod tests {
                 may_restart: false,
                 kept: 0,
                 begun: 0,
+                parts: 0,
             }
         }
 
@@ -581,6 +596,9 @@ mod tests {
 
         /// A client of this node does something.
         fn write(&mut self, node: usize) {
+            if self.below(3) == 0 {
+                return self.write_field(node);
+            }
             let key = self.below(30).to_string();
             let key = key.as_bytes();
             let kinds = if self.may_flush { 100 } else { 98 };
@@ -602,6 +620,48 @@ mod tests {
                     }
                 }
             }
+        }
+
+        /// A client of this node does something to a field of a large hash, or only reads it.
+        fn write_field(&mut self, node: usize) {
+            let [key, field] = [6, 20].map(|limit| self.below(limit).to_string().into_bytes());
+            let (what, life) = (self.below(8), self.below(5_000));
+            // With twenty of these, it is large.
+            let value = format!("{:060}", self.number());
+            let now = time(self.now);
+            let store = &mut self.nodes[node].shard_of(&key).store;
+            store.rmw_mut(0, &key, NOW, |entry| {
+                let action = if let RmwEntry::OccupiedMut(mut entry) = entry {
+                    entry.as_hash_mut().map_or(RmwAction::Delete, |hash| {
+                        let expired = hash.reap_expired_fields(now);
+                        let has_changed = match what {
+                            0..2 => hash.del(&field),
+                            2..4 => false,
+                            _ => {
+                                hash.set(&field, value.as_bytes(), &EncodingThresholds::defaults());
+                                if what > 5 {
+                                    hash.set_field_ttl(&field, UnixMillis(now.0 + life as u64));
+                                }
+                                true
+                            }
+                        };
+                        match (has_changed, expired.is_empty()) {
+                            (true, _) => RmwAction::Mutated,
+                            (false, false) => RmwAction::Tidied,
+                            (false, true) => RmwAction::Keep,
+                        }
+                    })
+                } else {
+                    let fields = (0..20).map(|field: u32| field.to_string().into_bytes());
+                    let fields = fields.map(|field| (field, value.clone().into_bytes()));
+                    RmwAction::Insert(NewValueOwned::hash(fields.collect()))
+                };
+                RmwStep {
+                    action,
+                    expire: ExpireWrite::Unchanged,
+                    reply: (),
+                }
+            });
         }
 
         fn replicas(&self) -> Vec<usize> {
@@ -641,7 +701,7 @@ mod tests {
                     None => {}
                 }
             }
-            let changes = shard.streams[k as usize].news(from);
+            let changes = shard.streams[k as usize].news(from, time(self.now));
             let count = changes.len();
             let part = if is_whole {
                 count
@@ -652,10 +712,10 @@ mod tests {
                 shard.marks.set(k, None);
             }
             for change in changes.into_iter().take(part) {
+                self.parts += usize::from(matches!(change, Change::Part(..)));
                 let (store, its) = (&mut shard.store, |key: &[u8]| place.has(key));
-                shard
-                    .history
-                    .apply(store, change, NOW, its, place.is_alone());
+                let history = &mut shard.history;
+                assert!(history.apply(store, change, NOW, its, place.is_alone()));
             }
             let stream = &mut shard.streams[k as usize];
             if is_whole {
@@ -680,7 +740,8 @@ mod tests {
                 } else {
                     shard.history.reach(mark);
                 }
-                assert_eq!(place.of(&shard.store), place.of(&from.store));
+                let time = time(self.now);
+                assert_eq!(place.of(&shard.store, time), place.of(&from.store, time));
             } else {
                 stream.is_connected = false;
             }
@@ -861,6 +922,12 @@ mod tests {
         }
     }
 
+    /// What the clock of a client says at this moment.
+    fn time(now: Monotonic) -> UnixMillis {
+        let since = now.saturating_duration_since(Monotonic::ZERO);
+        UnixMillis(since.as_millis() as u64)
+    }
+
     /// What [`super::super::source`] and [`super::super::target`] do when there is a connection from a shard of the node with
     /// the number `node` to one of a node with this `run`. Whether that one goes on with what it has. `None`: that was
     /// clear, because the two know each other, or because it had nothing.
@@ -924,6 +991,7 @@ mod tests {
                 for (db, key) in names.iter().flat_map(|keys| keys.iter()) {
                     from.store.note_for(follower, db, key);
                 }
+                from.store.follow_elements(follower);
                 stream.follower = Some(follower);
                 return Some(true);
             }
@@ -939,13 +1007,14 @@ mod tests {
             }
         }
         let follower = from.store.follow_some(BeginsWith::Nothing, wanted());
+        from.store.follow_elements(follower);
         stream.follower = Some(follower);
         past.map(|_| false)
     }
 
     impl Stream {
         /// Everything that is new.
-        fn news(&mut self, from: &mut Shard) -> Vec<Change> {
+        fn news(&mut self, from: &mut Shard, now: UnixMillis) -> Vec<Change> {
             let mut decoder = Decoder::default();
             let out = decoder.room();
             loop {
@@ -957,10 +1026,13 @@ mod tests {
                         wire::put(out, table.db(), entry).unwrap();
                     }
                 }
-                for (db, key) in news.changed.iter() {
-                    match from.store.peek(db, key) {
-                        Some(entry) => wire::put(out, db, entry).unwrap(),
-                        None => wire::gone(out, db, key),
+                for ChangedKey { db, key, elements } in news.changed.with_elements() {
+                    match (from.store.peek(db, key), elements) {
+                        (Some(entry), Some(elements)) => {
+                            wire::part(out, db, entry, elements.names(), Some(now)).unwrap();
+                        }
+                        (Some(entry), None) => wire::put(out, db, entry).unwrap(),
+                        (None, _) => wire::gone(out, db, key),
                     }
                 }
                 self.on_its_way.push((news.emptied, Rc::new(news.changed)));
@@ -1211,7 +1283,7 @@ mod tests {
     #[test]
     fn whoever_goes_on_with_another_primary_has_the_same_as_that_one() {
         for may_restart in [false, true] {
-            let (mut kept, mut begun) = (0, 0);
+            let (mut kept, mut begun, mut parts) = (0, 0, 0);
             for seed in 0..300 {
                 let mut cluster = Cluster::new(seed, true);
                 cluster.may_restart = may_restart;
@@ -1220,7 +1292,9 @@ mod tests {
                 }
                 kept += cluster.kept;
                 begun += cluster.begun;
+                parts += cluster.parts;
             }
+            assert!(parts > 3_000, "{parts}");
             // The next failover often comes before all have got everything from the primary. And a node that had no time to save
             // is too far behind when it is back.
             let many = if may_restart { begun / 2 } else { begun };

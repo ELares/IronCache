@@ -10,6 +10,7 @@
 //! - [`pairing`]: which shards of the two nodes have keys in common, also if one has more shards than the other
 //! - [`wire`]: what the two ends of a connection say to each other
 //! - [`kvcodec`]: how a key and its value are written down, there and in the files of a snapshot
+//! - [`part`]: what a few elements of a large collection are now, for somebody who has the others
 //! - [`status`]: how far each copy is. That decides who may take the place of a primary, whether a replica may
 //!   answer reads, and what `WAIT` and `INFO` say.
 //!
@@ -19,6 +20,7 @@
 
 pub mod kvcodec;
 pub mod pairing;
+pub mod part;
 pub mod status;
 pub mod wire;
 

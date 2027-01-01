@@ -11,6 +11,10 @@
 //! halfway. If there are too many for that, all of them are sent without holding anybody up, and then those that
 //! have changed in the meantime, which are mostly fewer.
 //!
+//! **Large collections.** Of a large hash, set or sorted set only those elements are sent that have changed
+//! ([`ironcache_repl::part`]), as long as the other shard has all the others as they were here: it has got the key
+//! in the same session. The keys of slots that move are always sent as a whole.
+//!
 //! **If the connection breaks,** this shard remembers for a while how far the other one is ([`Session`]). When it
 //! comes back, it gets what it has missed, and not everything from scratch.
 //!
@@ -45,7 +49,9 @@ use ironcache_repl::wire::{
 use ironcache_runtime::{SecureStream, ShardId};
 use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
-use ironcache_store::{BeginsWith, ChangedKeys, Entry, FollowerId, FrozenSlot, News, Wanted};
+use ironcache_store::{
+    BeginsWith, ChangedKey, ChangedKeys, Entry, FollowerId, FrozenSlot, News, Wanted,
+};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
@@ -146,6 +152,12 @@ impl Session {
             None => Session::begin(this_shards_store(ctx), own, hello, wanted(), &earlier),
         };
         session.send_again();
+        if hello.wants == Wants::Everything {
+            // From now on. If this is a new session, the keys that are new for it so far are sent as a whole. That is right
+            // whatever the other shard has at them.
+            let mut store = session.store.borrow_mut();
+            store.follow_elements(session.follower);
+        }
         session.connection.replace(Some(connection));
         session.alone_since.set(None);
         SESSIONS.with_borrow_mut(|sessions| sessions.push(Rc::clone(&session)));
@@ -919,7 +931,7 @@ impl Service {
                 wire::emptied(&mut piece, db);
             }
             let changed = Rc::new(changed);
-            let mut keys = changed.iter().peekable();
+            let mut keys = changed.with_elements().peekable();
             if let Some(table) = table {
                 drop(turn.take());
                 self.session.note_loss();
@@ -930,15 +942,17 @@ impl Service {
             }
             if let Some(turn) = turn {
                 let is_enough = |bytes| bytes >= at_once;
-                let is_all = self.look_up(&mut piece, &mut keys, None, is_enough)?;
+                let is_all = self.look_up(&mut piece, &mut keys, Values::Same, is_enough)?;
                 if is_all || at_once >= MOST_AT_ONCE {
                     let (position, at) = (self.position(), self.now());
                     let gone_before = self.session.store.borrow().gone_before();
                     let asked_after = acks.borrow().time;
                     // If there is a rest, it is sent as it is now, whatever clients do to it meanwhile.
-                    let rest = self.session.store.borrow_mut().freeze_for(keys.clone());
+                    let names = keys.clone().map(|ChangedKey { db, key, .. }| (db, key));
+                    let rest = self.session.store.borrow_mut().freeze_for(names);
                     drop(turn);
-                    self.add_all(&mut piece, &mut keys, &mut out, Some(&rest))
+                    let values = Values::Frozen(&rest);
+                    self.add_all(&mut piece, &mut keys, &mut out, values)
                         .await?;
                     wire::complete(&mut piece, position, asked_after, gone_before);
                     acks.mark_unchanged();
@@ -948,7 +962,8 @@ impl Service {
                 at_once *= 4;
             }
             // These do not have to be from the same moment: if one of them changes now, it is among the next news.
-            self.add_all(&mut piece, &mut keys, &mut out, None).await?;
+            self.add_all(&mut piece, &mut keys, &mut out, Values::Latest)
+                .await?;
             out.send(piece).await?;
         }
     }
@@ -958,12 +973,12 @@ impl Service {
     async fn add_all<'a>(
         &self,
         piece: &mut Vec<u8>,
-        keys: &mut Peekable<impl Iterator<Item = (u32, &'a [u8])>>,
+        keys: &mut Peekable<impl Iterator<Item = ChangedKey<'a>>>,
         out: &mut Out<'_>,
-        frozen: Option<&[FrozenSlot]>,
+        values: Values<'_>,
     ) -> io::Result<()> {
         let is_enough = |bytes| bytes >= STEP && !self.share.goes_on(bytes);
-        while !self.look_up(piece, keys, frozen, is_enough)? {
+        while !self.look_up(piece, keys, values, is_enough)? {
             out.send(take(piece)).await?;
             self.share.rest().await;
         }
@@ -1016,16 +1031,15 @@ impl Service {
         }
     }
 
-    /// Add what is at the next of these `keys` to `piece`, until it has enough bytes. Whether those were all keys. If there are
-    /// `frozen` tables, it is what they have, and not what is there now.
+    /// Add what is at the next of these `keys` to `piece`, until it has enough bytes. Whether those were all keys.
     ///
     /// The largest value does not count, because it can only be looked up in one go anyway. If it was always too much, one
     /// that changes all the time would be sent several times in each unit.
     fn look_up<'a>(
         &self,
         piece: &mut Vec<u8>,
-        keys: &mut Peekable<impl Iterator<Item = (u32, &'a [u8])>>,
-        frozen: Option<&[FrozenSlot]>,
+        keys: &mut Peekable<impl Iterator<Item = ChangedKey<'a>>>,
+        values: Values<'_>,
         is_enough: impl Fn(usize) -> bool,
     ) -> io::Result<bool> {
         let (began, now) = (self.now(), unix_now());
@@ -1033,22 +1047,25 @@ impl Service {
         let mut largest = 0;
         let is_all = loop {
             let is_enough = is_enough(piece.len() - largest);
-            let Some((db, key)) = keys.next_if(|_| !is_enough) else {
+            let Some(ChangedKey { db, key, elements }) = keys.next_if(|_| !is_enough) else {
                 break keys.peek().is_none();
             };
-            let entry = match frozen {
-                Some(frozen) => FrozenSlot::find(frozen, db, key),
-                None => store.peek(db, key),
+            let entry = match values {
+                Values::Frozen(tables) => FrozenSlot::find(tables, db, key),
+                Values::Same | Values::Latest => store.peek(db, key),
             };
-            match entry {
-                _ if !self.is_to_be_told(key) => {}
-                Some(entry) if !entry.is_expired(now) => {
-                    let before = piece.len();
-                    wire::put(piece, db, entry)?;
-                    largest = largest.max(piece.len() - before);
+            let before = piece.len();
+            match (entry, elements) {
+                _ if !self.is_to_be_told(key) => continue,
+                // Also if its time is up: the other shard has it, and hears of it when it is gone here.
+                (Some(entry), Some(elements)) if entry.data_type() == elements.kind() => {
+                    let now = (!matches!(values, Values::Latest)).then_some(now);
+                    wire::part(piece, db, entry, elements.names(), now)?;
                 }
+                (Some(entry), _) if !entry.is_expired(now) => wire::put(piece, db, entry)?,
                 _ => wire::gone(piece, db, key),
             }
+            largest = largest.max(piece.len() - before);
         };
         self.add_work(began);
         Ok(is_all)
@@ -1086,6 +1103,17 @@ impl Service {
             }
         }
     }
+}
+
+/// What is sent of the keys that have changed.
+#[derive(Clone, Copy)]
+enum Values<'a> {
+    /// What is there now. Nothing has happened since the store has said that these keys have changed.
+    Same,
+    /// The same, but a while later. These tables still have it.
+    Frozen(&'a [FrozenSlot]),
+    /// What is there now, although more may have happened since.
+    Latest,
 }
 
 /// Takes the pieces of a unit to the connection. Whole tables are for a thread of their own, so that the clients of
@@ -1239,9 +1267,10 @@ pub(super) mod tests {
     use super::super::{Shard, contact};
     use super::*;
     use crate::coordinator::build_inboxes;
+    use crate::serve::fresh_shard_store;
     use crate::test_log::begin_log;
     use crate::test_shard::{
-        Clients, Contents, LONG, busy_clients, contents, differences, item, on_a_shard, run, until,
+        Clients, Contents, LONG, busy_clients, contents, differences, on_a_shard, run, until,
     };
     use crate::test_support::{
         PRIMARY, REPLICA, link_to_primary, one_of_two, one_of_two_with_raft,
@@ -1252,8 +1281,10 @@ pub(super) mod tests {
     use ironcache_repl::wire::Has;
     use ironcache_server::RaftHandle;
     use ironcache_storage::{
-        ActiveExpiry as _, ExpireWrite, Keyspace as _, NewValue, Store as _, UnixMillis,
+        ActiveExpiry as _, ExpireWrite, HashValue as _, Keyspace as _, NewValue, Store as _,
+        UnixMillis,
     };
+    use ironcache_store::kvobj::CollVal;
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
     use tokio::sync::Semaphore;
@@ -1266,9 +1297,11 @@ pub(super) mod tests {
         hello: Hello,
         stream: Option<SecureStream>,
         decoder: Decoder,
-        contents: Contents,
+        store: ShardStoreImpl,
         /// What has come since the last unit.
         news: Vec<String>,
+        /// How often only a few elements of a collection have come.
+        parts: usize,
         /// The last unit ended with this change.
         position: u64,
         /// There is no key with an earlier deadline at the shard, as it has said with the last unit.
@@ -1350,8 +1383,9 @@ pub(super) mod tests {
                 hello,
                 stream: None,
                 decoder: Decoder::default(),
-                contents: Contents::new(),
+                store: fresh_shard_store(ctx.databases, "noeviction"),
                 news: Vec::new(),
+                parts: 0,
                 position: 0,
                 gone_before: None,
                 time: Monotonic::ZERO,
@@ -1387,7 +1421,7 @@ pub(super) mod tests {
             assert_eq!((answer.version, answer.sources), (VERSION, 1));
             let Welcome { session, sends } = answer.outcome.map_err(|refusal| refusal.why)?;
             if sends == Sends::Everything {
-                self.contents.clear();
+                self.store.flush_all();
             }
             if sends != Sends::Rest {
                 self.position = 0;
@@ -1453,18 +1487,23 @@ pub(super) mod tests {
         fn change(&mut self, change: Change) {
             let news = match change {
                 Change::Put(db, object) => {
-                    let key = object.key.to_vec();
-                    let news = format!("{db} {}", String::from_utf8_lossy(&key));
-                    self.contents.insert((db, key), item(&object));
+                    let news = format!("{db} {}", String::from_utf8_lossy(&object.key));
+                    self.store.insert_object(db, object);
                     news
                 }
                 Change::Gone(db, key) => {
-                    self.contents.remove(&(db, key.to_vec()));
+                    self.store.delete(db, &key, UnixMillis(0));
                     format!("{db} {} is gone", String::from_utf8_lossy(&key))
                 }
                 Change::Emptied(db) => {
-                    self.contents.retain(|(its, _), _| *its != db);
+                    self.store.flush_db(db);
                     format!("{db} is empty")
+                }
+                Change::Part(db, part) => {
+                    let news = format!("{db} {} in part", String::from_utf8_lossy(part.key()));
+                    assert!(part.apply(&mut self.store, db), "{news}");
+                    self.parts += 1;
+                    news
                 }
             };
             self.news.push(news);
@@ -1524,7 +1563,11 @@ pub(super) mod tests {
         /// The keys that are not the same here and in the shard.
         fn differences(&self) -> Vec<String> {
             let ours = contents(&this_shards_store(&self.ctx).borrow());
-            differences(&ours, &self.contents).into_iter().collect()
+            differences(&ours, &self.contents()).into_iter().collect()
+        }
+
+        fn contents(&self) -> Contents {
+            contents(&self.store)
         }
     }
 
@@ -1933,6 +1976,7 @@ pub(super) mod tests {
     #[test]
     fn whatever_happens_a_replica_has_the_same_in_the_end() {
         static WENT_ON: AtomicUsize = AtomicUsize::new(0);
+        static PARTS: AtomicUsize = AtomicUsize::new(0);
         for seed in 1..=4 {
             on_a_shard(one_of_two(PRIMARY), move |ctx| async move {
                 let mut clients = Clients::new(&ctx, seed, seed % 2 == 0);
@@ -1980,10 +2024,94 @@ pub(super) mod tests {
                     target.unit().await;
                 }
                 assert_eq!(target.differences(), [""; 0], "seed {seed}");
-                assert!(clients.borrow().may_flush || target.contents.len() >= 2_000);
+                assert!(clients.borrow().may_flush || target.contents().len() >= 2_000);
+                PARTS.fetch_add(target.parts, Ordering::Relaxed);
             });
         }
         assert!(WENT_ON.load(Ordering::Relaxed) > 0);
+        let parts = PARTS.load(Ordering::Relaxed);
+        assert!(parts > 20, "{parts}");
+    }
+
+    #[test]
+    fn of_a_large_collection_only_what_has_changed_is_sent() {
+        on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let elements =
+                |form: fn(u32) -> String| (0..2_000).map(form).collect::<Vec<_>>().join(" ");
+            for (command, form) in [
+                (
+                    "HSET a",
+                    (|n| format!("field-{n} some-text")) as fn(u32) -> String,
+                ),
+                ("SADD b", |n| format!("member-{n}")),
+                ("ZADD c", |n| format!("1.5 member-{n}")),
+            ] {
+                send(&ctx, &format!("{command} {}", elements(form)));
+            }
+            let mut target = Target::new(&ctx, 0, 1);
+            target.connect().await.unwrap();
+            assert_eq!(target.unit().await, ["0 a", "0 b", "0 c"]);
+
+            let before = target.decoder.taken();
+            for command in [
+                "HSET a field-5 other-text new 1",
+                "HDEL a field-6",
+                "SADD b new",
+                "SREM b member-6",
+                "ZADD c 2.5 member-5 3.5 new",
+                "ZPOPMIN c",
+            ] {
+                send(&ctx, command);
+            }
+            let parts = ["0 a in part", "0 b in part", "0 c in part"];
+            assert_eq!(target.changes().await, parts);
+            let bytes = target.decoder.taken() - before;
+            assert!(bytes < 500, "{bytes}");
+            assert_eq!(target.differences(), [""; 0]);
+
+            // This unit is lost with the connection. The shard sends the same again, and nothing else.
+            send(&ctx, "HSET a field-7 other-text");
+            while !matches!(
+                target.message().await,
+                None | Some(Message::Complete { .. })
+            ) {}
+            target.stream = None;
+            send(&ctx, "HSET a field-8 other-text");
+            assert_eq!(target.connect().await, Ok(true));
+            assert_eq!(target.changes().await, ["0 a in part"]);
+            assert_eq!(target.differences(), [""; 0]);
+
+            // For a new session, it does not matter what the other shard has done with it meanwhile.
+            send(&ctx, "HSET a field-9 other-text");
+            let own = Own {
+                run: ctx.replication.clone().unwrap().run(),
+                index: 0,
+            };
+            target.hello.session = None;
+            target.hello.past = Some(own.at(target.position));
+            let has = own.now(&this_shards_store(&ctx).borrow());
+            assert_eq!(target.agree().await, Ok(Sends::Difference(has)));
+            assert_eq!(target.changes().await, ["0 a"]);
+            send(&ctx, "HSET a field-10 other-text");
+            assert_eq!(target.changes().await, ["0 a in part"]);
+            assert_eq!(target.differences(), [""; 0]);
+
+            // The other shard can see that it has lost something.
+            let lost = target
+                .store
+                .change_object(0, b"a", None, |value| match value {
+                    CollVal::Hash(hash) => hash.del(b"field-11"),
+                    _ => false,
+                });
+            assert!(lost);
+            send(&ctx, "HSET a field-12 other-text");
+            let part = loop {
+                if let Some(Message::Change(Change::Part(_, part))) = target.message().await {
+                    break part;
+                }
+            };
+            assert!(!part.apply(&mut target.store, 0));
+        });
     }
 
     #[test]
@@ -2040,15 +2168,22 @@ pub(super) mod tests {
         /// Together, that is more than what may be looked up in one go.
         const KEYS: usize = 40;
         const SIZE: usize = MOST_AT_ONCE / 32;
+        /// So many keys change with each step.
+        const CHANGES: u64 = KEYS as u64 + 3;
+        const FIELDS: usize = 2_000;
 
         on_a_shard(one_of_two(PRIMARY), |ctx| async move {
+            let fields: Vec<_> = (0..FIELDS).map(|n| format!("{n} 0")).collect();
+            send(&ctx, &format!("HSET hash {}", fields.join(" ")));
             let mut target = Target::new(&ctx, 0, 1);
             target.connect().await.unwrap();
             target.unit().await;
             let changes = this_shards_store(&ctx).borrow().changes();
             let before = changes.load(Ordering::Relaxed);
-            let its = ctx.clone();
+            let (its, is_text) = (ctx.clone(), Rc::new(Cell::new(false)));
+            let to_be_text = Rc::clone(&is_text);
             let writing = spawn_local(async move {
+                let mut was_text = true;
                 for step in 1_u64.. {
                     // After each step all of them end with its number, and the last key is there after every second one.
                     for key in 0..KEYS {
@@ -2060,15 +2195,30 @@ pub(super) mod tests {
                         "DEL last"
                     };
                     send(&its, last);
+                    // Both get one more field each time, but the other one is a string for a while.
+                    send(&its, &format!("HSET hash of-step-{step} 1"));
+                    match (was_text, to_be_text.get()) {
+                        (_, true) => send(&its, "SET other text"),
+                        (true, false) => send(&its, "COPY hash other REPLACE"),
+                        (false, false) => send(&its, &format!("HSET other of-step-{step} 1")),
+                    }
+                    was_text = to_be_text.get();
                     yield_now().await;
                 }
             });
             for _ in 0..2 {
-                let mut has_spoken = false;
+                let (mut has_spoken, parts) = (false, target.parts);
                 let begun = target.time;
                 while !target.take_next().await {
                     let rounds = target.news.iter().filter(|news| *news == "0 0").count();
                     assert!(rounds <= 4, "there is no end");
+                    if target.news.last().is_some_and(|news| news == "0 0") {
+                        // Another round has just begun, and `other` is the last key in it. If a few more fields were all that
+                        // was new, it is a string when its turn comes.
+                        let mut news = target.news.iter().rev();
+                        let other = news.find(|news| news.starts_with("0 other"));
+                        is_text.set(other.is_some_and(|news| news.ends_with("in part")));
+                    }
                     if rounds == 4 && !has_spoken {
                         // It says once in a while how far it is. That comes too late for this unit.
                         has_spoken = true;
@@ -2085,13 +2235,17 @@ pub(super) mod tests {
                 assert!(has_spoken, "less than four rounds were enough");
                 // This is what there was after one of the steps.
                 let changes = target.position - before;
-                let step = changes / (KEYS as u64 + 1);
-                assert_eq!(changes % (KEYS as u64 + 1), 0);
+                let step = changes / CHANGES;
+                assert_eq!(changes % CHANGES, 0);
+                assert!(target.parts >= parts + 4, "{}", target.parts - parts);
+                let hash = target.store.peek(0, b"hash").unwrap();
+                assert_eq!(hash.collection_len(), Some(FIELDS + step as usize));
+                let contents = target.contents();
                 for key in 0..KEYS {
-                    let (_, value) = &target.contents[&(0, key.to_string().into_bytes())];
+                    let (_, value) = &contents[&(0, key.to_string().into_bytes())];
                     assert!(value.ends_with(format!("\0{step}").as_bytes()), "{key}");
                 }
-                let has_last = target.contents.contains_key(&(0, b"last".to_vec()));
+                let has_last = contents.contains_key(&(0, b"last".to_vec()));
                 assert_eq!(has_last, step % 2 == 1);
                 target.confirm().await;
             }
@@ -2207,9 +2361,9 @@ pub(super) mod tests {
             for (i, target) in (0..).zip(&mut targets) {
                 target.connect().await.unwrap();
                 target.unit().await;
-                let mut contents = target.contents.keys();
-                assert!(contents.all(|(_, key)| key_slot(key) % 3 == i));
-                keys += target.contents.len();
+                let contents = target.contents();
+                assert!(contents.keys().all(|(_, key)| key_slot(key) % 3 == i));
+                keys += contents.len();
             }
             assert_eq!(keys, 1_000);
             // All of them are one replica.
@@ -2253,6 +2407,13 @@ pub(super) mod tests {
             assert_eq!(target.unit().await, ["0 a", "0 b"]);
             let replication = ctx.replication.as_ref().unwrap();
             assert!(replication.replicas().is_empty(), "it is no replica");
+
+            // These always come as a whole.
+            let fields: Vec<String> = (0..200).map(|n| format!("field-{n} 1")).collect();
+            send(&ctx, &format!("HSET {{b}} {}", fields.join(" ")));
+            assert_eq!(target.changes().await, ["0 {b}"]);
+            send(&ctx, "HSET {b} field-0 2");
+            assert_eq!(target.changes().await, ["0 {b}"]);
 
             // One of them has moved. What this node does with its keys from now on is nothing to the new owner.
             map.give_slots(&[15495], REPLICA).unwrap();

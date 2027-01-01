@@ -24,10 +24,11 @@
 //! sequence, so a replay is byte-identical.
 
 use ironcache_storage::{
-    ExpireWrite, Keyspace, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, Store,
+    ExpireWrite, Keyspace, NewValue, NewValueOwned, RmwAction, RmwEntry, RmwStep, SetValue, Store,
     UnixMillis, Watch,
 };
 use ironcache_store::ShardStore;
+use ironcache_store::kvobj::CollVal;
 
 const NOW: UnixMillis = UnixMillis(1_000);
 
@@ -311,6 +312,20 @@ fn whether_an_edit_dirties_is_for_the_command_to_say() {
         s.watch_is_dirty(&e, NOW),
         "HSET is a write also if the value is the same (Redis: hsetCommand always signals)"
     );
+}
+
+#[test]
+fn what_is_done_to_a_copy_as_to_the_original_dirties() {
+    let mut s = store();
+    for member in [b"a", b"b"] {
+        sadd(&mut s, b"s", member);
+    }
+    let e = s.watch_snapshot(0, b"s", NOW);
+    let same = s.change_object(0, b"s", None, |value| match value {
+        CollVal::Set(set) => set.remove(b"a"),
+        _ => false,
+    });
+    assert!(same && s.watch_is_dirty(&e, NOW));
 }
 
 #[test]

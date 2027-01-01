@@ -88,11 +88,38 @@ is at a key is looked up when it is sent.
   also says up to which deadline it has no key any more, and the replica removes those that it
   still has. The clock of the replica does not matter for that.
 - Only the primary evicts keys, so a replica needs as much memory as its primary.
-- The primary does not say so for every field of a hash whose time is up, because the replica
-  would get the whole hash each time. It gets that when the number of fields falls below a
-  power of two. Until then it leaves out what is over, which is at most half of its fields.
+- The primary does not say so for every field of a small hash whose time is up, because the
+  replica would get the whole hash each time. It gets that when the number of fields falls below
+  a power of two. Until then it leaves out what is over, which is at most half of its fields.
 
 A key is sent in the format that it has in a snapshot, with its encoding and its deadline.
+
+### Large collections
+
+Mostly a command changes a few elements of a collection, and the replica has all the others already.
+So if a hash, a set or a sorted set takes 1 KB of memory or more, the store also remembers the names of
+the elements that have changed, and only what those are now is sent
+(`crates/ironcache-repl/src/part.rs`).
+
+- No command has to know about that. If there is a replica, a command that changes such a collection
+  gets it in a wrapper that writes down the names (`crates/ironcache-store/src/touched.rs`).
+- As with keys, an element that changes a thousand times in the meantime is sent once.
+- It only works if the replica has the rest of the collection as the primary had it. So all of it
+  is sent in the first copy, if the key was set anew, and if the replica only knows that there may be
+  a difference (after a failover or a restart, see below).
+- All of it is also sent if more than a quarter of the elements have changed, and if the names of all
+  changed keys and elements take more memory than they may. Then the shard first forgets the names
+  of elements, and only if that is not enough, those of keys.
+- Below 1 KB, the primary has nothing to gain from it (measured, ADR-0037).
+
+The replica checks what it gets. Unless other elements may have changed meanwhile, it also hears how
+many the collection has. Fields whose time is up do not count, since maybe only one of the two nodes
+has removed them so far. If the replica has another number, or no such collection at all, it connects
+again, says that this key is different here, and gets all of it. Until then, clients can't read
+from it. This should only happen if the clocks of two nodes differ, or if one of them is set back: a
+key whose time is up is left out by one of them, and goes on living at the other one.
+
+Strings, lists, and all keys of slots that move to another node are always sent as a whole.
 
 ### Units
 
@@ -408,8 +435,8 @@ least first. One that does not have a complete copy yet, or does not answer with
 is about to stop itself does not get it.
 
 Nobody has to wait while the replica gets what it lacks at this moment, and mostly that is very little. But the primary waits
-only one second for that. Then it holds up all writes until a replica has everything. If a large value changes all the time,
-a replica gets the whole value again and again, and would never have everything otherwise. If there are several replicas, each
+only one second for that. Then it holds up all writes until a replica has everything. If a large string or list changes all the
+time, a replica gets all of it again and again, and would never have everything otherwise. If there are several replicas, each
 of them has a second in turn, and nobody can write anything in between. A replica that takes in a large value has no time for
 questions, so one that is connected but does not answer keeps the writers waiting as well. (If it hangs, that lasts until the
 time below is over, but its connection is closed after 30 seconds in any case.) Should it turn out that none of them can

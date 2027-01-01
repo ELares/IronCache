@@ -617,6 +617,124 @@ fn replicas_have_what_their_primary_has() {
     });
 }
 
+/// Commands about collections of which only what has changed is passed on, because they are large. `{name}` is one of 144.
+const FORMS_FOR_LARGE: &[&str] = &[
+    "HSET hash:[0|1] {name} {word} {name} {word} {name} {word}",
+    "HSET hash:[0|1] {name} {word}",
+    "HINCRBY hash:[0|1] number-{element} {element}",
+    "HDEL hash:[0|1] {name} {name}",
+    "HPEXPIRE hash:[0|1] [1|20|1000000] FIELDS 1 {name}",
+    "HPERSIST hash:[0|1] FIELDS 1 {name}",
+    "HMGET hash:[0|1] {name} {name}",
+    "SADD set:[0|1] {name} {name} {name} {name}",
+    "SREM set:[0|1] {name}",
+    "SPOP set:[0|1] [1|2]",
+    "ZADD zset:[0|1] {score} {name} {score} {name} {score} {name}",
+    "ZINCRBY zset:[0|1] {element} {name}",
+    "ZREM zset:[0|1] {name}",
+    "[ZPOPMIN|ZPOPMAX] zset:[0|1]",
+    "ZREMRANGEBYRANK zset:[0|1] 5 6",
+    "EXPIRE [hash|set|zset]:[0|1] 3000",
+    "PERSIST [hash|set|zset]:[0|1]",
+];
+
+/// What is at the keys of [`FORMS_FOR_LARGE`], with the form of each and all deadlines, whatever order it is in.
+async fn large_collections(node: &mut Client) -> Vec<String> {
+    let mut found = Vec::new();
+    for key in ["hash:0", "hash:1", "set:0", "set:1", "zset:0", "zset:1"] {
+        let kind = &key[..key.len() - 2];
+        let all = match kind {
+            "hash" => format!("HGETALL {key}"),
+            "set" => format!("SMEMBERS {key}"),
+            _ => format!("ZRANGE {key} 0 -1 WITHSCORES"),
+        };
+        let all = list(node, all).await;
+        let words = if kind == "set" { 1 } else { 2 };
+        let elements = all.chunks(words).map(|element| element.join(" "));
+        let mut elements: Vec<String> = elements.collect();
+        if kind == "hash" {
+            let names: Vec<&str> = all.iter().step_by(2).map(|name| &name[1..]).collect();
+            let deadlines = format!("{key} FIELDS {} {}", names.len(), names.join(" "));
+            let deadlines = list(node, format!("HPEXPIRETIME {deadlines}")).await;
+            for (element, deadline) in zip(&mut elements, deadlines) {
+                element.push_str(&deadline);
+            }
+        }
+        elements.sort_unstable();
+        for about in ["OBJECT ENCODING", "PEXPIRETIME"] {
+            elements.push(node.ask(format!("{about} {key}")).await);
+        }
+        found.extend(elements.iter().map(|element| format!("{key} {element}")));
+    }
+    found
+}
+
+/// The reply to this, which has to be a list.
+async fn list(node: &mut Client, command: String) -> Vec<String> {
+    node.send([command]).await;
+    match node.value().await {
+        Reply::Array(items) => items.iter().map(Reply::to_string).collect(),
+        one @ Reply::One(_) => panic!("{one} is no list"),
+    }
+}
+
+/// Every node is the primary once.
+#[test]
+fn large_collections_are_the_same_at_all_nodes() {
+    run(async {
+        let slots: [&[[u16; 2]]; 3] = [&[[0, 16383]], &[], &[]];
+        let cluster = Cluster::start(&slots, with_shards(&[2, 2, 3])).await;
+        let mut nodes = cluster.clients().await;
+        for node in &mut nodes {
+            node.ask_well("READONLY").await;
+        }
+        for replica in [1, 2] {
+            let copy = format!("CLUSTER REPLICATE {}", id(0));
+            change(&mut nodes[replica], copy).await;
+        }
+        let names = (0..144).map(|n| format!("one-of-the-names-{}-{}", n / 12, n % 12));
+        for name in names {
+            for key in [0, 1] {
+                nodes[0].ask(format!("HSET hash:{key} {name} {key}")).await;
+                nodes[0].ask(format!("SADD set:{key} {name}")).await;
+                nodes[0].ask(format!("ZADD zset:{key} {key} {name}")).await;
+            }
+        }
+        let name = "one-of-the-names-{element}-{element}";
+        let forms = FORMS_FOR_LARGE.iter();
+        let forms: Vec<String> = forms.map(|form| form.replace("{name}", name)).collect();
+        let forms: Vec<&str> = forms.iter().map(String::as_str).collect();
+        let mut script = Script::new(1, Like::OneShard);
+        for primary in 0..3 {
+            if primary > 0 {
+                take_over(&mut nodes[primary]).await;
+            }
+            for _ in 0..6 {
+                for _ in 0..20 {
+                    let commands = (0..20).map(|_| script.command(&forms));
+                    let commands: Vec<String> = commands.collect();
+                    nodes[primary].send(&commands).await;
+                    for command in commands {
+                        let reply = nodes[primary].reply().await;
+                        assert!(!reply.starts_with('-'), "{command}: {reply}");
+                    }
+                }
+                // By then, the fields that had only a moment are gone everywhere.
+                sleep(Duration::from_millis(30)).await;
+                assert_eq!(nodes[primary].ask("WAIT 2 15000").await, ":2");
+                let expected = large_collections(&mut nodes[primary]).await;
+                assert!(expected.len() > 300, "{expected:?}");
+                for node in &mut nodes {
+                    assert_eq!(large_collections(node).await, expected);
+                }
+            }
+        }
+
+        drop(nodes);
+        cluster.stop();
+    });
+}
+
 const LOADING: &str = "-LOADING server is loading the dataset in memory";
 
 /// All keys that a client gets from this node, step by step. `None`: once the node has said that it does not have all.

@@ -182,18 +182,7 @@ impl Record<'_> {
     /// Write the record to `out`. If it is not `sorted`, the elements of a large hash or set come in the
     /// order of its table, which is another one in every process. Sorting them takes copies of all of them.
     fn write(&self, out: &mut impl Write, sorted: bool) -> io::Result<()> {
-        let enc_tag = match self.value {
-            Value::Hash(hash) if hash.has_field_ttls() && self.encoding == Encoding::HashTable => {
-                enc_tag::HASHTABLEEX
-            }
-            _ => enc_to_tag(self.encoding),
-        };
-        let has_deadline = u8::from(self.expire_at.is_some());
-        out.write_all(&[type_to_tag(self.data_type), enc_tag, has_deadline])?;
-        if let Some(UnixMillis(deadline)) = self.expire_at {
-            out.write_all(&deadline.to_le_bytes())?;
-        }
-        put_bytes(out, self.key)?;
+        self.write_head(out)?;
         match &self.value {
             Value::String(value) => put_bytes(out, value),
             Value::List(list) => {
@@ -245,10 +234,26 @@ impl Record<'_> {
             }
         }
     }
+
+    /// Write everything that comes before the value ([`RecordHead`]).
+    fn write_head(&self, out: &mut impl Write) -> io::Result<()> {
+        let enc_tag = match self.value {
+            Value::Hash(hash) if hash.has_field_ttls() && self.encoding == Encoding::HashTable => {
+                enc_tag::HASHTABLEEX
+            }
+            _ => enc_to_tag(self.encoding),
+        };
+        let has_deadline = u8::from(self.expire_at.is_some());
+        out.write_all(&[type_to_tag(self.data_type), enc_tag, has_deadline])?;
+        if let Some(UnixMillis(deadline)) = self.expire_at {
+            out.write_all(&deadline.to_le_bytes())?;
+        }
+        put_bytes(out, self.key)
+    }
 }
 
 /// Write a byte string: its length and its bytes.
-fn put_bytes(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn put_bytes(out: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
     put_count(out, bytes.len())?;
     out.write_all(bytes)
 }
@@ -282,6 +287,11 @@ pub fn encode_kvobj(obj: &KvObj) -> Vec<u8> {
 /// elements.
 pub fn write_entry(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
     Record::from(entry).write(out, false)
+}
+
+/// Write only the beginning of the record of `entry`, for [`RecordHead::read`].
+pub(crate) fn write_head(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
+    Record::from(entry).write_head(out)
 }
 
 /// How many bytes [`write_entry`] writes for `entry`.
@@ -400,6 +410,23 @@ impl RecordHead {
         })
     }
 
+    /// What kind of value it is. `None`: this version does not know it.
+    pub(crate) fn data_type(&self) -> Option<DataType> {
+        Some(match self.type_tag {
+            type_tag::STRING => DataType::String,
+            type_tag::LIST => DataType::List,
+            type_tag::SET => DataType::Set,
+            type_tag::HASH => DataType::Hash,
+            type_tag::ZSET => DataType::ZSet,
+            _ => return None,
+        })
+    }
+
+    /// The form in which the value is kept.
+    pub(crate) fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
     /// Read the value, and put the object together. It gets the form that is in the record, whatever this
     /// server would choose for it. `None` if the value is cut off or followed by something else, or if this
     /// version does not know its type.
@@ -512,7 +539,7 @@ impl RecordHead {
 
 /// The next score. No command gives a member one that is not a number, and the order of a sorted set has
 /// no place for it.
-fn take_score(source: &mut impl RecordSource) -> Option<f64> {
+pub(crate) fn take_score(source: &mut impl RecordSource) -> Option<f64> {
     Some(f64::from_bits(source.take_u64()?)).filter(|score| !score.is_nan())
 }
 
