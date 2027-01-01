@@ -5,19 +5,19 @@
 //!
 //! The console's config is intentionally about WHERE to look and HOW to connect,
 //! never the node secret inline: `node_password_file` is a path to a secret
-//! (read at connect time in #355), so the plaintext never lands in the config
+//! (read at connect time), so the plaintext never lands in the config
 //! file, env, or the `config` dump.
 
 use std::path::{Path, PathBuf};
 
 /// Default HTTP listen address for the console (its API/UI/`/metrics` surface).
-/// LOOPBACK by default: the console is an admin/monitoring plane (it will hang
-/// the `/api/*` surface and the UI off this listener and authenticates to nodes
+/// LOOPBACK by default: the console is an admin/monitoring plane (the `/api/*`
+/// surface and the UI are on this listener, and it authenticates to nodes
 /// with an ACL user), so it must NOT be world-reachable unless deliberately
 /// exposed. Operators set `http_addr` explicitly (behind a VPN-locked LB, per
 /// the security plan #369) to expose it; a wildcard bind is warned about at boot.
 const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:9180";
-/// Default node-poll interval, used once polling lands in #355.
+/// Default node-poll interval, in seconds.
 const DEFAULT_POLL_INTERVAL_SECS: u64 = 10;
 /// Default TCP/TLS connect timeout to a node, in seconds (#355). A node that
 /// accepts the SYN but never finishes the handshake must not pin the poll loop.
@@ -295,7 +295,7 @@ impl ConsoleConfig {
 
     /// Validate the effective config. Hard errors stop boot; softer concerns are
     /// logged as warnings (so a partially-configured console still boots for
-    /// local inspection in PR-1).
+    /// local inspection).
     pub fn validate(&self) -> Result<(), ConsoleConfigError> {
         if self.http_addr.trim().is_empty() {
             return Err(ConsoleConfigError::Invalid {

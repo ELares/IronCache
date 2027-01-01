@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The narrow-waist storage API for IronCache (STORAGE_API.md, #34).
 //!
-//! This is THE freeze point between the RESP/command layer (#15/#128/#129) above
-//! and the per-shard store (#35, the `ironcache-store` crate) below. The command
-//! layer depends ONLY on the four primitives plus the hook types named here; it
-//! never names a concrete map or kvobj type, so the index/object layout can change
-//! without reopening the command layer (the layering contract). This crate carries
-//! NO hashbrown and NO concrete storage types by design.
+//! This is the boundary between the commands (`ironcache-server`) above and the store of
+//! a shard (#35, the `ironcache-store` crate) below. The commands depend ONLY on the
+//! traits named here and never name a concrete map or kvobj type, so the index and the
+//! object layout can change without them. This crate carries NO hashbrown and NO concrete
+//! storage types by design.
 //!
 //! ## The four primitives (STORAGE_API.md "the four primitives")
 //!
@@ -34,12 +33,8 @@
 //! those commands do not pay to materialize a [`ValueRef`]; they are NOT a fifth
 //! primitive.
 //!
-//! ## Freeze scope
-//!
-//! The FROZEN surface is: the key-level primitives (read/upsert/delete/rmw), the
-//! TTL effect ([`ExpireWrite`] and the per-entry `expire_at` deadline), the
-//! accounting hook, and the eviction hook ([`EvictionHook`]). The in-place mutation
-//! described above is an ADDITIVE extension that did not reopen this waist.
+//! What does not belong to a single value has traits of its own: the whole keyspace ([`Keyspace`]), the memory limit
+//! ([`Admit`]), keys whose time is up ([`ActiveExpiry`]), and `WATCH` ([`Watch`]).
 //!
 //! ## Determinism and shared-nothing (ADR-0002/0003/0005)
 //!
@@ -49,7 +44,7 @@
 //! single-threaded contract: there is no `async`, no lock, and no atomic, because
 //! the owning core has exclusive access.
 //!
-//! ## TTL (EXPIRATION.md, PR-2a slice)
+//! ## TTL (EXPIRATION.md)
 //!
 //! TTL is NOT a separate hook: it is an `Option<UnixMillis>` deadline carried on
 //! the entry. The lazy expiry-on-read backstop lives inside `read`/`rmw`/
@@ -65,11 +60,10 @@
 //! waist at the command-dispatch layer, matching Redis (`processCommand` checks the
 //! command's `denyoom` flag and runs `freeMemoryIfNeeded`/`performEvictions` BEFORE
 //! the command body, not inside the storage layer). This keeps the primitives
-//! frozen and lets the dispatch layer own the policy: the store exposes
+//! simple and lets the dispatch layer own the policy: the store exposes
 //! [`Store::used_memory`] (a read) and [`Admit::evict_to_fit`], which the dispatch
 //! layer calls before a `denyoom` write; it replies `-OOM` when the store is still
-//! over budget afterwards. This is a recorded decision, not a change to the FROZEN
-//! four primitives.
+//! over budget afterwards.
 
 #![forbid(unsafe_code)]
 
@@ -89,8 +83,8 @@ use std::ops::ControlFlow;
 
 /// Absolute wall-clock milliseconds since the Unix epoch, the deadline basis for
 /// TTL. Matches [`ironcache_env::Clock::now_unix_millis`] (the binary wraps that
-/// value in this newtype before calling the store). Frozen so the absolute-TTL
-/// commands (EXAT/PXAT/EXPIREAT, PR-3) all share one basis.
+/// value in this newtype before calling the store). The absolute-TTL
+/// commands (EXAT/PXAT/EXPIREAT) all share one basis.
 ///
 /// It is `Ord` so the deadline comparison (`now > deadline`, the Valkey
 /// strictly-greater expiry boundary) is a plain comparison.
@@ -105,22 +99,20 @@ pub const LATEST_FIELD_DEADLINE: UnixMillis = UnixMillis((1 << 48) - 1);
 // Type and encoding tags (OBJECT_LAYOUT.md #111, ENCODINGS.md #112).
 // ---------------------------------------------------------------------------
 
-/// The logical Redis data type of a value. Only [`DataType::String`] is produced
-/// in PR-2a; the collection variants are reserved so the WRONGTYPE check and the
-/// TYPE command do not churn the freeze-point enum when collections land.
+/// The logical Redis data type of a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DataType {
-    /// A string value (the only type produced in PR-2a).
+    /// A string.
     String,
-    /// A list (reserved, not produced in PR-2a).
+    /// A list.
     List,
-    /// A set (reserved).
+    /// A set.
     Set,
-    /// A hash (reserved).
+    /// A hash.
     Hash,
-    /// A sorted set (reserved).
+    /// A sorted set.
     ZSet,
-    /// A stream (reserved).
+    /// A stream. No value has this type: there are no commands for streams.
     Stream,
 }
 
@@ -139,9 +131,8 @@ impl DataType {
     }
 }
 
-/// The internal encoding of a value, surfaced by `OBJECT ENCODING` (ADR-0009).
-/// PR-2a produces the three string encodings; the collection encodings are
-/// reserved so the freeze-point enum does not churn (ENCODINGS.md, ADR-0018).
+/// The internal encoding of a value, surfaced by `OBJECT ENCODING` (ADR-0009, ENCODINGS.md,
+/// ADR-0018).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
     /// A canonical i64, stored with no value allocation (`OBJECT ENCODING` -> int).
@@ -150,11 +141,10 @@ pub enum Encoding {
     EmbStr,
     /// A string stored out-of-line (`OBJECT ENCODING` -> raw).
     Raw,
-    /// A small collection stored in one contiguous listpack-equivalent pack
-    /// (`OBJECT ENCODING` -> listpack). PR-5 produces this for a small LIST.
+    /// A small collection (`OBJECT ENCODING` -> listpack).
     ListPack,
     /// A large LIST stored as a quicklist-equivalent chunked deque (`OBJECT
-    /// ENCODING` -> quicklist). PR-5 produces this once a list exceeds the
+    /// ENCODING` -> quicklist): one that exceeds the
     /// `list-max-listpack-size` byte budget or the per-node element cap (#40,
     /// LIST_LARGE.md). The reported NAME is a pure function of the active repr.
     QuickList,
@@ -253,7 +243,7 @@ impl EncodingThresholds {
     /// reconstruction/replication path builds with this and then FORCES the recorded encoding, so a
     /// replicated/persisted object reproduces its SOURCE encoding regardless of the local runtime
     /// thresholds (a replica/restore set to a smaller threshold must not over-convert a streamed
-    /// object). This is what keeps the faithful-reconstruction invariant (HA-7b) intact while the
+    /// object). This is what keeps the faithful-reconstruction invariant intact while the
     /// live command path honors the live thresholds.
     #[must_use]
     pub const fn unlimited() -> Self {
@@ -504,13 +494,13 @@ pub enum NewValueOwned {
     Text(Bytes),
     /// An already-parsed integer; stored as the int encoding with no value alloc.
     Int(i64),
-    /// A new LIST value (PR-5 create-on-missing path: LPUSH/RPUSH/LMOVE-push on a
+    /// A new LIST value (create-on-missing path: LPUSH/RPUSH/LMOVE-push on a
     /// vacant key). The elements are in head-to-tail order; the store builds the
     /// concrete list value from them. The collection is built from a whole owned
     /// value here (the create case); SUBSEQUENT edits go through the in-place
     /// [`RmwAction::Mutated`] path, not a rebuild.
     List(Vec<Vec<u8>>),
-    /// A new HASH value (PR-6 create-on-missing path: HSET/HSETNX/HINCRBY/... on a
+    /// A new HASH value (create-on-missing path: HSET/HSETNX/HINCRBY/... on a
     /// vacant key). The `(field, value)` pairs are in insertion order; the store builds
     /// the concrete hash value from them. As with [`NewValueOwned::List`], this is the
     /// create case only; SUBSEQUENT edits go through the in-place [`RmwAction::Mutated`]
@@ -522,13 +512,13 @@ pub enum NewValueOwned {
     /// can be created already carrying field expirations (the in-place rmw path cannot run on a
     /// vacant key). A field in the TTL list that is not among the pairs is ignored.
     HashEx(Vec<(Vec<u8>, Vec<u8>)>, Vec<(Vec<u8>, UnixMillis)>),
-    /// A new SET value (PR-7 create-on-missing path: SADD/SMOVE-into-dst/*STORE on a
+    /// A new SET value (create-on-missing path: SADD/SMOVE-into-dst/*STORE on a
     /// vacant key). The members are in insertion order (deduplicated by the store as it
     /// builds the concrete set value, applying the intset/listpack/hashtable ladder). As
     /// with [`NewValueOwned::List`]/[`NewValueOwned::Hash`], this is the create case only;
     /// SUBSEQUENT edits go through the in-place [`RmwAction::Mutated`] path, not a rebuild.
     Set(Vec<Vec<u8>>),
-    /// A new ZSET value (PR-8 create-on-missing path: ZADD/ZINCRBY/*STORE/ZRANGESTORE on a
+    /// A new ZSET value (create-on-missing path: ZADD/ZINCRBY/*STORE/ZRANGESTORE on a
     /// vacant key). The `(member, score)` pairs are deduplicated by the store as it builds
     /// the concrete zset value (the LAST score for a repeated member wins, since the caller
     /// already resolved aggregation), applying the listpack/skiplist ladder and the
@@ -662,15 +652,15 @@ impl core::fmt::Debug for RmwEntry<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// The value-internal in-place-mutation surface (PR-5 collection extension,
+// The value-internal in-place-mutation surface (collection extension,
 // COLLECTIONS.md / STORAGE_API.md "the RMW in-place-mutation contract").
 //
 // `OccupiedEntryMut` is the MUTABLE analog of `ValueRef`: it exposes the same
 // read accessors PLUS a typed mutable view of the stored collection. The `*Value`
-// traits (`ListValue` here; `HashValue`/`SetValue`/`ZSetValue` in PR-6/7/8) are the
+// traits (`StringValue`, `ListValue`, `HashValue`, `SetValue`, `ZSetValue`) are the
 // ABSTRACT collection-op vocabulary the command layer calls -- the value-layer
 // analog of the `Keyspace` side-trait. The per-command `dyn` indirection is off the
-// string hot path and is an accepted cost; a #8 perf follow-up may monomorphize it.
+// string hot path and is an accepted cost.
 // ---------------------------------------------------------------------------
 
 /// A string that a command changes where it is: a `SETBIT` in a value of 8 MB writes one byte of it.
@@ -818,12 +808,11 @@ pub trait ListValue {
 }
 
 /// The abstract HASH mutation + read vocabulary the command layer calls through the
-/// in-place-mutation arm (PR-6, COLLECTIONS.md, COMMANDS.md hash semantics). The
+/// in-place-mutation arm (COLLECTIONS.md, COMMANDS.md hash semantics). The
 /// concrete hash value (`ironcache_store::kvobj::HashVal`) implements it; the command
 /// layer names ONLY this trait, never the concrete hash representation, so the listpack
 /// -> hashtable transition can change without reopening the command layer. This is the
-/// HASH analog of [`ListValue`], added ADDITIVELY in PR-6 (same shape, same `dyn`
-/// indirection off the string hot path).
+/// HASH analog of [`ListValue`].
 ///
 /// The method set is designed to cover ALL the hash commands: HSET
 /// ([`set`](HashValue::set)), HSETNX ([`set_nx`](HashValue::set_nx)), HGET
@@ -948,12 +937,12 @@ pub trait HashValue {
 }
 
 /// The abstract SET mutation + read vocabulary the command layer calls through the
-/// in-place-mutation arm (PR-7, COLLECTIONS.md, COMMANDS.md set semantics). The
+/// in-place-mutation arm (COLLECTIONS.md, COMMANDS.md set semantics). The
 /// concrete set value (`ironcache_store::kvobj::SetVal`) implements it; the command
 /// layer names ONLY this trait, never the concrete set representation, so the
 /// intset -> listpack -> hashtable ladder can change without reopening the command
 /// layer. This is the SET analog of [`ListValue`]/[`HashValue`], added ADDITIVELY in
-/// PR-7 (same shape, same `dyn` indirection off the string hot path).
+/// (same shape, same `dyn` indirection off the string hot path).
 ///
 /// The method set is designed to cover ALL the set commands: SADD
 /// ([`add`](SetValue::add)), SREM ([`remove`](SetValue::remove)), SISMEMBER/SMISMEMBER
@@ -1019,7 +1008,7 @@ pub trait SetValue {
 }
 
 // ---------------------------------------------------------------------------
-// ZSet (sorted-set) range/decision vocabulary (PR-8, ZSET_LARGE.md, COMMANDS.md zset
+// ZSet (sorted-set) range/decision vocabulary (ZSET_LARGE.md, COMMANDS.md zset
 // semantics). The waist OWNS these small value types so the command layer can express
 // a score range, a lex range, and the ZADD NX/XX/GT/LT decision WITHOUT naming the
 // concrete zset representation (the layering contract). They are pure data (no store
@@ -1183,11 +1172,11 @@ pub enum IncrOutcome {
 }
 
 /// The abstract SORTED-SET (zset) mutation + read vocabulary the command layer calls
-/// through the in-place-mutation arm (PR-8, ZSET_LARGE.md, COMMANDS.md zset semantics).
+/// through the in-place-mutation arm (ZSET_LARGE.md, COMMANDS.md zset semantics).
 /// The concrete zset value (`ironcache_store::kvobj::ZSetVal`) implements it; the command
 /// layer names ONLY this trait, never the concrete zset representation, so the listpack
 /// -> skiplist transition can change without reopening the command layer. This is the
-/// ZSET analog of [`ListValue`]/[`HashValue`]/[`SetValue`], added ADDITIVELY in PR-8.
+/// ZSET analog of [`ListValue`]/[`HashValue`]/[`SetValue`].
 ///
 /// A zset member is UNIQUE; each carries an `f64` score; the zset is ordered by
 /// `(score ASC, member-bytes ASC)` for equal scores (the Redis skiplist order,
@@ -1365,14 +1354,14 @@ pub enum ValueMut<'a> {
     String(&'a mut dyn StringValue),
     /// A list value, borrowed mutably for the closure (LPUSH/LPOP/LSET/... edits).
     List(&'a mut dyn ListValue),
-    /// A hash value, borrowed mutably for the closure (HSET/HDEL/HINCRBY/... edits,
-    /// PR-6). The HASH analog of the [`ValueMut::List`] arm.
+    /// A hash value, borrowed mutably for the closure (HSET/HDEL/HINCRBY/... edits).
+    /// The HASH analog of the [`ValueMut::List`] arm.
     Hash(&'a mut dyn HashValue),
-    /// A set value, borrowed mutably for the closure (SADD/SREM/SPOP/... edits, PR-7).
+    /// A set value, borrowed mutably for the closure (SADD/SREM/SPOP/... edits).
     /// The SET analog of the [`ValueMut::List`]/[`ValueMut::Hash`] arms.
     Set(&'a mut dyn SetValue),
     /// A sorted-set (zset) value, borrowed mutably for the closure (ZADD/ZREM/ZPOPMIN/...
-    /// edits, PR-8). The ZSET analog of the other collection arms.
+    /// edits). The ZSET analog of the other collection arms.
     ZSet(&'a mut dyn ZSetValue),
 }
 
@@ -1394,7 +1383,7 @@ impl<'a> OccupiedEntryMut<'a> {
         }
     }
 
-    /// Construct a mutable view over a HASH value (PR-6: the store hands this out when
+    /// Construct a mutable view over a HASH value (the store hands this out when
     /// the stored value is a hash). The HASH analog of [`Self::list`].
     #[must_use]
     pub fn hash(
@@ -1411,7 +1400,7 @@ impl<'a> OccupiedEntryMut<'a> {
         }
     }
 
-    /// Construct a mutable view over a SET value (PR-7: the store hands this out when
+    /// Construct a mutable view over a SET value (the store hands this out when
     /// the stored value is a set). The SET analog of [`Self::list`]/[`Self::hash`].
     #[must_use]
     pub fn set(
@@ -1428,7 +1417,7 @@ impl<'a> OccupiedEntryMut<'a> {
         }
     }
 
-    /// Construct a mutable view over a ZSET value (PR-8: the store hands this out when
+    /// Construct a mutable view over a ZSET value (the store hands this out when
     /// the stored value is a sorted set). The ZSET analog of [`Self::list`]/[`Self::hash`]/
     /// [`Self::set`].
     #[must_use]
@@ -1511,8 +1500,7 @@ impl<'a> OccupiedEntryMut<'a> {
     }
 
     /// The typed mutable LIST view, or `None` if the stored value is not a list (the
-    /// handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`). PR-5's list
-    /// commands edit through this.
+    /// handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`).
     pub fn as_list_mut(&mut self) -> Option<&mut dyn ListValue> {
         match &mut self.value {
             ValueMut::List(l) => Some(&mut **l),
@@ -1521,8 +1509,7 @@ impl<'a> OccupiedEntryMut<'a> {
     }
 
     /// The typed mutable HASH view, or `None` if the stored value is not a hash (the
-    /// handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`). PR-6's hash commands
-    /// edit through this. The HASH analog of [`Self::as_list_mut`].
+    /// handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`).
     pub fn as_hash_mut(&mut self) -> Option<&mut dyn HashValue> {
         match &mut self.value {
             ValueMut::Hash(h) => Some(&mut **h),
@@ -1531,8 +1518,7 @@ impl<'a> OccupiedEntryMut<'a> {
     }
 
     /// The typed mutable SET view, or `None` if the stored value is not a set (the
-    /// handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`). PR-7's set commands
-    /// edit through this. The SET analog of [`Self::as_list_mut`]/[`Self::as_hash_mut`].
+    /// handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`).
     pub fn as_set_mut(&mut self) -> Option<&mut dyn SetValue> {
         match &mut self.value {
             ValueMut::Set(s) => Some(&mut **s),
@@ -1541,11 +1527,7 @@ impl<'a> OccupiedEntryMut<'a> {
     }
 
     /// The typed mutable ZSET view, or `None` if the stored value is not a sorted set
-    /// (the handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`). PR-8's zset
-    /// commands edit through this. The ZSET analog of [`Self::as_list_mut`]/
-    /// [`Self::as_hash_mut`]/[`Self::as_set_mut`]. This was the RESERVED slot the PR-5
-    /// docs named; PR-8 fills it additively alongside the [`ZSetValue`] trait and the
-    /// [`ValueMut::ZSet`] arm.
+    /// (the handler returns WRONGTYPE + [`RmwAction::Keep`] on `None`).
     pub fn as_zset_mut(&mut self) -> Option<&mut dyn ZSetValue> {
         match &mut self.value {
             ValueMut::ZSet(z) => Some(&mut **z),
@@ -1595,8 +1577,7 @@ pub enum RmwAction {
 }
 
 // ---------------------------------------------------------------------------
-// Hooks (STORAGE_API.md "callback hooks"). Carried NOW so PR-3 (eviction, honest
-// accounting) needs no primitive-signature change.
+// Hooks (STORAGE_API.md "callback hooks").
 // ---------------------------------------------------------------------------
 
 /// The largest usage counter a stored entry can hold. The counter has 7 bits there.
@@ -1853,7 +1834,7 @@ pub trait Store {
 }
 
 // ---------------------------------------------------------------------------
-// Admission surface (ADMISSION.md #128, ADR-0007). A SEPARATE trait from the frozen
+// Admission surface (ADMISSION.md #128, ADR-0007). A SEPARATE trait from the
 // four primitives: it lets the command-dispatch layer enforce the maxmemory ceiling
 // (evict-to-fit in cache mode, reply -OOM in datastore/noeviction) WITHOUT naming the
 // concrete store or the concrete policy. The store implements it over its configured
@@ -1861,8 +1842,7 @@ pub trait Store {
 // ---------------------------------------------------------------------------
 
 /// The maxmemory admission surface the dispatch layer drives (ADMISSION.md). This is
-/// NOT one of the frozen four primitives; it is an additive waist trait (the eviction
-/// victim-KEY selection it builds on, [`EvictionHook`], was always reserved). The
+/// NOT one of the four primitives. The
 /// concrete per-shard store implements it over its configured eviction policy, so
 /// dispatch enforces the ceiling generically.
 pub trait Admit {
@@ -1892,19 +1872,19 @@ pub trait Admit {
 
     /// The usage counter of `(db, key)` for OBJECT FREQ, or `None` if the key is absent or the
     /// policy does not rank keys by frequency (every non-LFU policy). Reading it is not a use of
-    /// the key. Additive (read-only introspection), NOT one of the frozen four primitives.
+    /// the key. Additive (read-only introspection), NOT one of the four primitives.
     fn access_freq(&self, db: u32, key: &[u8]) -> Option<u8>;
 }
 
 // ---------------------------------------------------------------------------
-// Active-expiry surface (EXPIRATION.md #51). A SEPARATE trait from the frozen four
+// Active-expiry surface (EXPIRATION.md #51). A SEPARATE trait from the four
 // primitives (like Admit): it lets the dispatch layer decide when a shard frees the
 // memory of expired keys, and how much of that it does at once. That no client sees an
 // expired key is up to the four primitives, which check the deadline on every access.
 // ---------------------------------------------------------------------------
 
 /// Removing keys and fields of hashes whose deadline has passed without waiting for someone to ask for
-/// them (EXPIRATION.md). NOT one of the frozen four primitives; an additive waist trait.
+/// them (EXPIRATION.md). NOT one of the four primitives; an additive waist trait.
 ///
 /// The store notes each deadline that a key gets, and the first one of the fields of a hash, whatever
 /// gives it to them, and finds what is due without looking at anything else.
@@ -1938,8 +1918,8 @@ pub trait ActiveExpiry {
 pub const MAX_TABLES: usize = 1 << 24;
 
 // ---------------------------------------------------------------------------
-// Runtime policy-swap surface (CONFIG.md maxmemory-policy hot-swap, #50/#85, PR-4b).
-// A SEPARATE trait from the frozen four primitives (like Admit/ActiveExpiry): it lets
+// Runtime policy-swap surface (CONFIG.md maxmemory-policy hot-swap, #50/#85).
+// A SEPARATE trait from the four primitives (like Admit/ActiveExpiry): it lets
 // the dispatch layer change a shard's eviction policy on a `CONFIG SET
 // maxmemory-policy` WITHOUT naming the concrete policy enum (which lives in
 // ironcache-eviction, a crate the waist does not depend on, to keep the waist
@@ -1950,7 +1930,7 @@ pub const MAX_TABLES: usize = 1 << 24;
 // ---------------------------------------------------------------------------
 
 /// The runtime eviction-policy swap surface (CONFIG.md `maxmemory-policy` hot-swap).
-/// NOT one of the frozen four primitives; an additive waist trait. A `CONFIG SET
+/// NOT one of the four primitives; an additive waist trait. A `CONFIG SET
 /// maxmemory-policy` on the dispatch path changes the serving shard's policy through
 /// this, seeded from the Env RNG (ADR-0003 determinism: the seed comes through the
 /// determinism seam, never std rand). The concrete per-shard store implements it.
@@ -1973,7 +1953,7 @@ pub trait PolicySwap {
 
 // ---------------------------------------------------------------------------
 // WATCH optimistic-lock surface (TRANSACTIONS.md "WATCH optimistic locking via
-// per-key dirty-CAS", #19, PR-10b). A SEPARATE trait from the frozen four primitives
+// per-key dirty-CAS", #19). A SEPARATE trait from the four primitives
 // (like Admit/ActiveExpiry/Keyspace/PolicySwap): it lets the command-dispatch layer
 // register a watched key + revalidate it at EXEC WITHOUT naming the concrete map or
 // the per-key version counter. The watch state is PER-SHARD, single-thread, plain
@@ -1988,7 +1968,7 @@ pub trait PolicySwap {
 // its own when the transaction runs (TRANSACTIONS.md).
 // ---------------------------------------------------------------------------
 
-/// A WATCH snapshot of one key (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Recorded
+/// A WATCH snapshot of one key (TRANSACTIONS.md per-key dirty-CAS). Recorded
 /// at WATCH time and revalidated at EXEC: a key is DIRTY iff its current version no
 /// longer equals [`Self::version`], OR its present/absent status at EXEC time differs
 /// from [`Self::present_at_watch`] (the Redis 6.0.9+ `wk->expired` rule: a key already
@@ -2016,7 +1996,7 @@ pub struct WatchEntry {
 }
 
 /// The WATCH optimistic-lock surface the dispatch layer drives (TRANSACTIONS.md
-/// per-key dirty-CAS, PR-10b). NOT one of the frozen four primitives; an additive
+/// per-key dirty-CAS). NOT one of the four primitives; an additive
 /// waist trait. The concrete per-shard store implements it over a per-key u64 version
 /// counter bumped on its write funnel (a deterministic counter, NOT a clock, ADR-0003);
 /// dispatch bounds on `S: Store + ... + Watch` so the WATCH/UNWATCH commands + the EXEC
@@ -2058,12 +2038,11 @@ pub trait Watch {
 }
 
 // ---------------------------------------------------------------------------
-// Keyspace iteration surface (KEYSPACE.md #129). A SEPARATE trait from the frozen
+// Keyspace iteration surface (KEYSPACE.md #129). A SEPARATE trait from the
 // four primitives (like Admit and ActiveExpiry): it lets the command-dispatch layer
 // run the generic keyspace commands (SCAN/KEYS/DBSIZE/RANDOMKEY/RENAME/COPY/MOVE/
 // SWAPDB/FLUSHDB/FLUSHALL) WITHOUT naming the concrete map or kvobj type. The new
-// iteration capability the SCAN cursor needs is additive, so it does NOT reopen the
-// frozen waist; dispatch bounds on `S: Store + Admit + ActiveExpiry + Keyspace`.
+// iteration capability the SCAN cursor needs is additive; dispatch bounds on `S: Store + Admit + ActiveExpiry + Keyspace`.
 // ---------------------------------------------------------------------------
 
 /// Where a `SCAN`, or the `HSCAN`, `SSCAN` or `ZSCAN` of one key, goes on. The client gets it as a
@@ -2164,7 +2143,7 @@ pub enum MoveOutcome {
 }
 
 /// The keyspace iteration + bulk-management surface the dispatch layer drives for the
-/// generic keyspace commands (KEYSPACE.md). NOT one of the frozen four primitives; an
+/// generic keyspace commands (KEYSPACE.md). NOT one of the four primitives; an
 /// additive waist trait alongside [`Admit`]/[`ActiveExpiry`]. The concrete per-shard
 /// store implements it; dispatch bounds on `S: Store + Admit + ActiveExpiry + Keyspace`.
 ///
@@ -2265,7 +2244,7 @@ mod tests {
         assert_eq!(Encoding::Int.encoding_name(), "int");
         assert_eq!(Encoding::EmbStr.encoding_name(), "embstr");
         assert_eq!(Encoding::Raw.encoding_name(), "raw");
-        // PR-5 collection encodings: the two list names.
+        // Collection encodings: the two list names.
         assert_eq!(Encoding::ListPack.encoding_name(), "listpack");
         assert_eq!(Encoding::QuickList.encoding_name(), "quicklist");
     }

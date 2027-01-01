@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Tier-0 command dispatch (COMMANDS.md, PROTOCOL.md "Tier 0 connection
-//! commands"). Maps a parsed [`Request`] to a [`Value`] reply, mutating the
-//! per-connection [`ConnState`] where a command does (HELLO, SELECT, RESET,
-//! CLIENT SETNAME, AUTH, QUIT).
+//! Command dispatch (COMMANDS.md, PROTOCOL.md): from a parsed [`Request`] to a [`Value`] reply. It asks
+//! [`crate::command_spec`] which command that is, and whether the client may use it now, and calls
+//! the function that carries it out (`cmd_*.rs`). Some commands change the
+//! [`ConnState`] of the connection (HELLO, SELECT, RESET, CLIENT SETNAME, AUTH, QUIT).
 //!
-//! Dispatch is case-insensitive on the command token. Unknown commands return the
-//! verbatim `ERR unknown command '...'` from the catalog. PR-1 implements only the
-//! handshake/connection tier; data commands (GET/SET/...) arrive with the store
-//! in PR-2.
+//! It is case-insensitive on the command token. Unknown commands return the
+//! verbatim `ERR unknown command '...'` from the catalog.
+//!
+//! Commands that concern several shards, or the server as a whole, are dealt with before this, in
+//! `crates/ironcache`.
 
 use crate::cmd_client::cmd_client;
 use crate::command_spec::{CommandSpec, check, spec_of};
@@ -27,16 +28,13 @@ use ironcache_protocol::{ErrorReply, ProtoVersion, Request, Value};
 use ironcache_storage::{ActiveExpiry, Admit, Keyspace, PolicySwap, Store, UnixMillis, Watch};
 use std::sync::Arc;
 
-// #625: the SLOWLOG/HOTKEYS/MEMORY/LATENCY/INFO introspection command handlers, relocated verbatim.
-// `dispatch_inner` (still here) calls these, so they are re-imported into this module's scope.
+// SLOWLOG, HOTKEYS, MEMORY, LATENCY and INFO.
 #[path = "dispatch_introspect.rs"]
 mod dispatch_introspect;
 use dispatch_introspect::{
     cmd_hotkeys, cmd_info, cmd_latency, cmd_memory, cmd_slowlog, keyspace_lines, memory_usage,
 };
-// #625: the connection + server-admin command handlers, relocated verbatim. `dispatch_inner` calls
-// the entrypoints; `ShutdownMode` / `parse_shutdown` / `replicas_up_to_date` are re-exported `pub`
-// so the crate root's `pub use dispatch::{...}` keeps resolving them.
+// The commands about the connection and about the server.
 #[path = "dispatch_conn_cmd.rs"]
 mod dispatch_conn_cmd;
 pub use dispatch_conn_cmd::{
@@ -46,13 +44,12 @@ use dispatch_conn_cmd::{
     cmd_auth, cmd_bgsave_fallback, cmd_echo, cmd_hello, cmd_lolwut, cmd_persist_lastsave_fallback,
     cmd_ping, cmd_save_fallback, cmd_select, cmd_shutdown_fallback, cmd_wait_fallback,
 };
-// #625: WATCH/UNWATCH/EXEC transaction handling; `dispatch_inner` calls the entrypoints.
+// WATCH, UNWATCH and EXEC.
 #[path = "dispatch_txn.rs"]
 mod dispatch_txn;
 use dispatch_txn::{cmd_unwatch, cmd_watch, end_transaction, exec_transaction};
 pub use dispatch_txn::{exec_denies, refuse};
-// #625: the ACL / pre-auth gating. The dispatch engine + the serve router both call these; they are
-// re-exported `pub` so the crate root's `pub use dispatch::{...}` keeps resolving them.
+// What a client may do before and after it has logged in.
 #[path = "dispatch_acl.rs"]
 mod dispatch_acl;
 pub(crate) use dispatch_acl::command_allowed_pre_auth;
@@ -77,7 +74,7 @@ pub const MAX_RECLAIM_AT_ONCE: usize = 100;
 pub const TIMERS_PER_CYCLE: usize = 2_000;
 
 /// The interval between background active-expiry cycles on each shard (the Redis `hz`
-/// analog, EXPIRATION.md). The PR-3c timer task awaits `Runtime::timer(EXPIRE_CYCLE_INTERVAL)`
+/// analog, EXPIRATION.md). The timer task awaits `Runtime::timer(EXPIRE_CYCLE_INTERVAL)`
 /// then drains a bounded batch, so an idle shard reclaims expired memory roughly every
 /// interval even with no traffic. The store finds out about a deadline in steps of 100ms
 /// too, so shorter intervals would find nothing more. A #8-tunable internal default, not a
@@ -101,7 +98,7 @@ pub enum Fate {
 /// Immutable, server-wide context a handler may read. It is cloned cheaply onto
 /// each shard; the dynamic per-rollup counters are passed in separately.
 ///
-/// ## The runtime-config cell (PR-4b, the one new cross-shard shared state)
+/// ## The runtime-config cell (the one new cross-shard shared state)
 ///
 /// `runtime` is the process-wide [`RuntimeConfig`] overlay, shared as an `Arc` cloned
 /// into every shard's context at boot (exactly like the shutdown `AtomicBool`
@@ -134,20 +131,18 @@ pub struct ServerContext {
     pub shards: usize,
     /// Static server facts for INFO/HELLO.
     pub info: ServerInfo,
-    /// The static cluster slot-ownership map (CLUSTER_CONTRACT.md #70, slice 2). `Some` iff
-    /// cluster mode is enabled AND a topology was configured; `None` for a standalone node OR
-    /// a cluster-enabled node with no topology (which stays single-node-owns-all, slice-1).
+    /// The cluster slot-ownership map (CLUSTER_CONTRACT.md #70): `Some` in cluster mode, `None` for a
+    /// standalone node.
     ///
-    /// Shared by `Arc` across every shard task (the map is immutable after boot in STATIC mode;
-    /// in RAFT mode the same `Arc` is written by the single control-plane task via the config
-    /// state machine and read concurrently by the shards). The `Arc` is a shared-ownership
+    /// Shared by `Arc` across every shard task. In STATIC mode, commands like `CLUSTER ADDSLOTS` change it
+    /// on the shard that they come to; in RAFT mode the single control-plane task does, via the config
+    /// state machine. The shards read it concurrently. The `Arc` is a shared-ownership
     /// pointer, NOT a lock, so the shared-nothing invariant (ADR-0002) holds. The CLUSTER
     /// projection reads it to render the real multi-node SLOTS/SHARDS/NODES/INFO; the
     /// serve-layer router reads it to decide MOVED/CROSSSLOT redirection.
     pub cluster: Option<Arc<ironcache_cluster::SlotMap>>,
-    /// The Raft control-plane handle (HA-4c), present ONLY in raft-governance mode
-    /// (`cluster_mode == Raft`); `None` for the DEFAULT static path (and every standalone /
-    /// slice-2/3 node), so that path is byte-unchanged and pays zero new cost.
+    /// The Raft control-plane handle, present ONLY in raft-governance mode
+    /// (`cluster_mode == Raft`); `None` otherwise.
     ///
     /// When `Some`, a CLUSTER MUTATOR (ADDSLOTS / SETSLOT / MEET / FORGET / SET-CONFIG-EPOCH)
     /// PROPOSES a `ConfigCmd` through the log via this handle instead of mutating the local map
@@ -171,7 +166,7 @@ pub struct ServerContext {
     /// durable persistence is enabled (a `data_dir` is configured); `None` on the persistence-OFF
     /// default path. Shared by `Arc` with the binary's persistence state (which writes it) and the
     /// `/metrics` gauges (which read it), so the INFO `# Persistence` section reports the SAME live
-    /// `rdb_last_save_time` / `rdb_changes_since_last_save` atomics (durability footgun fix #5). The
+    /// `rdb_last_save_time` / `rdb_changes_since_last_save` atomics. The
     /// save POLICY itself is read from [`Self::runtime`] (the runtime overlay a `CONFIG SET save`
     /// mutates); this cell carries only the last-save + dirty signal. Lives in `ironcache-observe`
     /// so this crate holds it without depending on the binary above it. `None` renders the honest
@@ -181,15 +176,15 @@ pub struct ServerContext {
     /// allocator has handed out. ONE per node, shared by `Arc` onto every shard. The `maxmemory`
     /// gate decides by it ([`Self::memory_limit`]).
     pub process_memory: Arc<ironcache_observe::ProcessMemoryGauge>,
-    /// The process-GLOBAL live-connection gate (PROD-SAFETY #3, the `maxclients` connection-
+    /// The process-GLOBAL live-connection gate (the `maxclients` connection-
     /// exhaustion DoS fix): ONE per node, shared by `Arc` onto every shard's accept path. The
     /// per-connection serve loop calls `try_admit(maxclients)` at the TOP of the connection (a cold
     /// accept-path check, never per command) and rejects a connection over the cap with `-ERR max
     /// number of clients reached`, releasing the slot on close. The cap is read from the runtime
-    /// overlay (`maxclients`), so `0` disables it (unlimited, the pre-fix behavior) and a
+    /// overlay (`maxclients`), so `0` disables it and a
     /// `CONFIG SET maxclients` takes effect for subsequent connections.
     pub conn_gate: Arc<ironcache_observe::ConnectionGate>,
-    /// The node-level SLOWLOG ring (PROD-7 operability): the slowest recent commands plus the live
+    /// The node-level SLOWLOG ring (operability): the slowest recent commands plus the live
     /// `slowlog-log-slower-than` / `slowlog-max-len` knobs. ONE per node, shared by `Arc` onto every
     /// shard's context. The per-command timing HOOK lives in the serve layer (it needs the client
     /// addr/name + the Env clock); the `SLOWLOG` command handler here reads/resets this ring. When
@@ -197,15 +192,15 @@ pub struct ServerContext {
     /// so the fast path costs a single compare and never touches the ring (see
     /// [`ironcache_observe::SlowLog`]).
     pub slowlog: Arc<ironcache_observe::SlowLog>,
-    /// The node-level LATENCY monitor (PROD-7): the worst spike + bounded history per named event.
+    /// The node-level LATENCY monitor: the worst spike + bounded history per named event.
     /// ONE per node, shared by `Arc`. Updated on the same slow-path the SLOWLOG hook runs on (only
     /// when a sample exceeds a floor), read only by the `LATENCY` admin command, so it is off the
     /// per-command hot path.
     pub latency: Arc<ironcache_observe::LatencyMonitor>,
-    /// The node-level live-connection REGISTRY (PROD-7): the directory `CLIENT LIST` / `CLIENT KILL`
+    /// The node-level live-connection REGISTRY: the directory `CLIENT LIST` / `CLIENT KILL`
     /// / `CLIENT PAUSE` operate over. ONE per node, shared by `Arc`. A connection registers itself
-    /// on accept and deregisters on close (cold paths, not per command); the registry is consulted
-    /// only by the rare CLIENT admin verbs and the serve loop's post-batch kill/pause check.
+    /// on accept and deregisters on close (cold paths, not per command). Apart from these commands, the
+    /// shards ask it whether there is a pause.
     pub clients: Arc<ironcache_observe::ClientRegistry>,
     /// The node-level HOTKEYS tracking container (#428): the faithful Redis 8.6 hot-key tracker the
     /// `HOTKEYS START`/`STOP`/`GET`/`RESET` verbs drive. ONE per node, shared by `Arc`. The
@@ -254,8 +249,8 @@ impl ServerContext {
         self.memory_limit().filter(is_exceeded)
     }
 
-    /// HOW the cluster's slot map is governed (HA-4c): the boot `cluster_mode`. The DEFAULT is
-    /// [`ClusterMode::Static`] (the byte-unchanged pre-HA-4c path). Only [`ClusterMode::Raft`]
+    /// HOW the cluster's slot map is governed: the boot `cluster_mode`. The DEFAULT is
+    /// [`ClusterMode::Static`]. Only [`ClusterMode::Raft`]
     /// routes a CLUSTER mutator through the control plane (and only then is [`Self::raft`] set).
     /// Boot-only (like `cluster_enabled`), so it reads the boot config, not the runtime overlay.
     #[must_use]
@@ -357,44 +352,7 @@ pub type KeyspaceFn<'a> = &'a dyn Fn() -> Option<Vec<KeyspaceDbLine>>;
 /// commands that show it ask: `INFO`, `MEMORY STATS` and `MEMORY DOCTOR`, also in a transaction.
 pub type MemoryFn<'a> = &'a dyn Fn() -> MemoryInfo;
 
-/// Dispatch one request to its handler, returning the reply [`Value`].
-///
-/// `env` is the per-shard determinism seam (ADR-0003): its CLOCK half provides INFO
-/// uptime (no direct time) and its RNG half is the source RANDOMKEY draws a random
-/// index from (the CALLER draws through the seam; the store reads no RNG, KEYSPACE.md).
-/// It is `&mut E` because the RNG needs `&mut self`; dispatch is the single owner of
-/// the env borrow for the command, so the clock read and the RNG draw do not alias.
-/// `store` is the per-shard storage waist (#34) the data commands run against; `now`
-/// is the
-/// absolute wall-clock deadline basis for this command, computed once per command
-/// by the caller from the Env clock (ADR-0003: the store reads no clock). `state`
-/// is the mutable per-connection state. `rollup` yields the counters for INFO;
-/// `mem` is the process-global allocator snapshot (ADR-0006) the caller read ONCE at
-/// the binary edge for INFO `used_memory`/`used_memory_rss` (the server crate cannot
-/// read the concrete store's mallctl by the layering contract, so the figure is
-/// supplied in).
-///
-/// Tier-0 (connection) commands ignore `store`/`now`; the data commands use them.
-/// The function is generic over `S: Store + Admit + ActiveExpiry + Keyspace` for
-/// monomorphization, and over `E: Env` (clock + RNG). The [`Admit`] bound lets the
-/// dispatcher enforce the maxmemory ceiling (evict-to-fit / `-OOM`); the [`Keyspace`]
-/// bound adds the iteration + bulk-management surface (SCAN/KEYS/DBSIZE/RANDOMKEY/
-/// RENAME/COPY/MOVE/SWAPDB/FLUSH) without naming the concrete store.
-///
-/// `deltas` is an out-parameter dispatch accumulates this command's dynamic counter
-/// changes into (eviction count, active-expiry reclamation count);
-/// it starts zeroed and the serve loop folds it into the shard's [`ShardCounters`]
-/// AFTER dispatch returns. It is a `&mut` out-parameter rather than a counter handle so
-/// dispatch does not alias the `rollup` closure's borrow of the same per-shard counters.
-/// What the store counts by itself (keyspace hits and misses, [`Store::lookups`], and the
-/// expired keys that a command came across) the serve loop takes from there.
-///
-/// The arguments are each a distinct, orthogonal seam (ctx/state/clock/store/now/
-/// rollup/mem/deltas/req) the dispatcher fans out to handlers; bundling them into a
-/// struct would just move the same fields behind one name and obscure the per-command
-/// borrows (the lifetime-parameterized `rollup` closure in particular). The over-7-args
-/// lint is allowed here with that justification.
-/// The per-command `maxmemory-policy` hot-swap check (CONFIG.md, PR-4b). The hot-path
+/// The per-command `maxmemory-policy` hot-swap check (CONFIG.md). The hot-path
 /// cost is ONE Acquire atomic load (`generation`) + an integer compare against this
 /// shard's last-seen value; when nothing changed (the common case) it returns
 /// immediately with NO lock. The Acquire load pairs with the writer's Release bump
@@ -496,7 +454,7 @@ pub fn subscription_denies(state: &ConnState, cmd: &[u8], req: &Request) -> Opti
 /// Dispatch one CLIENT command: the top-of-command work that must run ONCE per
 /// command from the wire, then either QUEUE it (inside a transaction) or run it.
 ///
-/// ## Why this is split from [`dispatch_inner`] (PR-10a re-entrancy)
+/// ## Why this is split from [`dispatch_inner`] (re-entrancy)
 ///
 /// `EXEC` must re-run each queued command WITHOUT re-borrowing the store/env
 /// RefCells (the serve loop already holds them borrowed across the whole `dispatch`
@@ -508,12 +466,18 @@ pub fn subscription_denies(state: &ConnState, cmd: &[u8], req: &Request) -> Opti
 /// This outer `dispatch` does the work that must happen exactly ONCE per command
 /// arriving from the client and NOT per queued command at EXEC time:
 /// 1. reset `deltas` (a fresh per-command accumulator);
-/// 2. the `maxmemory-policy` hot-swap generation check (CONFIG.md, PR-4b);
+/// 2. the `maxmemory-policy` hot-swap generation check (CONFIG.md);
 /// 3. removing a few expired keys (EXPIRATION.md #51);
 /// 4. the auth gate (NOAUTH before authenticating);
-/// 5. THE QUEUE GATE (PR-10a): when inside `MULTI`, stage the command and reply `+QUEUED`;
+/// 5. THE QUEUE GATE: when inside `MULTI`, stage the command and reply `+QUEUED`;
 /// 6. the `maxmemory` admission gate. `EXEC` has one for all queued commands together, and
 ///    is refused as a whole, as in Redis.
+///
+/// `now` is the absolute wall-clock time of this command, which the caller reads once from the Env clock
+/// (ADR-0003: the store reads no clock). Only commands that show such figures ask `rollup`, `keyspace` and
+/// `mem`. `deltas` takes what changes in the counters (evicted and expired keys), and the serve loop adds
+/// it to those of the shard afterwards. What the store counts by itself (keyspace hits and misses,
+/// [`Store::lookups`], and the expired keys that a command came across) the serve loop takes from there.
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap + Watch>(
     ctx: &ServerContext,
@@ -552,7 +516,7 @@ pub fn dispatch<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwap 
     )
 }
 
-/// [`dispatch`] with the uppercased command token supplied by the caller (FIX 5). The
+/// [`dispatch`] with the uppercased command token supplied by the caller. The
 /// cross-shard serve loop computes `cmd_upper` once for routing
 /// ([`crate::route::classify`]) and passes the SAME slice here, so the hottest path (a
 /// home-owned single-key command) does NOT re-uppercase + re-allocate the command per
@@ -578,7 +542,7 @@ pub fn dispatch_with_cmd<
 ) -> Value {
     *deltas = CounterDeltas::default();
 
-    // KEYSPACE NOTIFICATIONS (PROD-8): snapshot the live `notify-keyspace-events` flags into THIS
+    // KEYSPACE NOTIFICATIONS: snapshot the live `notify-keyspace-events` flags into THIS
     // shard's emit gate ONCE per command (a single relaxed atomic load + a thread-local `Cell`
     // write), so every `notify::record` the handlers + the expiry/eviction paths make during this
     // command read the SAME flags without re-loading the atomic per event. On the default
@@ -587,7 +551,7 @@ pub fn dispatch_with_cmd<
     // recorded events and PUBLISHes them through the existing Pub/Sub fan-out after the reply.
     ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
 
-    // maxmemory-policy HOT-SWAP reach (CONFIG.md, PR-4b): a single relaxed atomic load
+    // maxmemory-policy HOT-SWAP reach (CONFIG.md): a single relaxed atomic load
     // + compare; the swap (rare) is factored into a helper to keep this fn small.
     maybe_hot_swap_policy(&ctx.runtime, env, store, shard_generation);
 
@@ -595,7 +559,7 @@ pub fn dispatch_with_cmd<
     // BOUNDED number of keys whose deadline has passed. This bounds resident memory for
     // expired keys under traffic; the lazy backstop in the store still prevents OBSERVING
     // an expired key, so this is purely a memory optimization. MAX_RECLAIM_PER_CALL caps
-    // the work per command so it never stalls the command path. The PR-3c background timer
+    // the work per command so it never stalls the command path. The background timer
     // task does the same for idle shards. It runs ONCE per client command (here), not per
     // queued command at EXEC time.
     //
@@ -628,14 +592,14 @@ pub fn dispatch_with_cmd<
         return Value::error(error);
     }
 
-    // THE QUEUE GATE (TRANSACTIONS.md "queue then apply", PR-10a). While inside a
+    // THE QUEUE GATE (TRANSACTIONS.md "queue then apply"). While inside a
     // transaction, every command EXCEPT the control commands MULTI/EXEC/DISCARD (and
     // RESET/QUIT, which act on the connection itself) is QUEUED rather than executed:
     // stage a CLONE of the request and reply +QUEUED. (One that cannot run at all, because it
     // is unknown or has the wrong number of words, does not get here: see [`refuse`].)
     // The control commands fall through to their arms in `dispatch_inner`.
     //
-    // WATCH (PR-10b) is SPECIAL: WATCH inside MULTI is rejected with `-ERR WATCH inside
+    // WATCH is SPECIAL: WATCH inside MULTI is rejected with `-ERR WATCH inside
     // MULTI is not allowed` and must NOT dirty the transaction (the txn stays open +
     // clean, so a following EXEC still runs). So WATCH is in the queue-gate exclusion set
     // (it does not queue) and its `dispatch_inner` arm returns the error when `in_multi`.
@@ -669,7 +633,7 @@ pub fn dispatch_with_cmd<
 /// strict `>` to match Redis's getMaxmemoryState (evict.c): a write at EXACTLY
 /// used==maxmemory is served, and only used>maxmemory triggers eviction/-OOM (the -OOM
 /// string itself reads "used memory > 'maxmemory'"). Non-denyoom commands (reads,
-/// DEL, Tier-0) are ALWAYS served, even over the limit, so a client can read and free
+/// DEL, PING) are ALWAYS served, even over the limit, so a client can read and free
 /// under pressure.
 ///
 /// This is for a command on its own. A transaction asks once for all its commands before the first
@@ -690,8 +654,8 @@ fn admit_command<S: Store + Admit>(
 }
 
 /// The command body: the big command-routing match. Split out from [`dispatch`] so `EXEC`
-/// can re-run each queued command here against the ALREADY-BORROWED store/env (PR-10a
-/// re-entrancy, see `dispatch`'s doc). The caller passes the uppercased command token `cmd` so this
+/// can re-run each queued command here against the ALREADY-BORROWED store/env
+/// (see `dispatch`'s doc). The caller passes the uppercased command token `cmd` so this
 /// fn does not re-uppercase per queued command.
 ///
 /// The dispatcher is one large command-routing match (the command table); its arms grow
@@ -726,7 +690,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
             Value::ok()
         }
         b"RESET" => {
-            // RESET clears any WATCH set too (TRANSACTIONS.md, PR-10b): deregister the
+            // RESET clears any WATCH set too (TRANSACTIONS.md): deregister the
             // watches from the store FIRST (the store holds the per-key watcher counts),
             // then clear the connection-side list, then run the rest of the reset (which
             // also aborts an open MULTI via clear_txn).
@@ -735,7 +699,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
             state.reset(ctx.requires_auth());
             Value::SimpleString("RESET".to_owned())
         }
-        // READONLY / READWRITE (REPLICA_READ.md #147, HA-7d): set / clear the per-connection
+        // READONLY / READWRITE (REPLICA_READ.md #147): set / clear the per-connection
         // read-only bit. On a REPLICA the bit lets a keyed READ for a replicated slot be served
         // locally; on any node it always replies +OK (Redis: these are accepted unconditionally,
         // the bit only changes routing).
@@ -747,7 +711,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
             state.readonly = false;
             Value::ok()
         }
-        // ASKING (HA-6 online slot migration): set the one-shot ASKING flag and reply +OK. In the
+        // ASKING (online slot migration): set the one-shot ASKING flag and reply +OK. In the
         // SERVE path this is intercepted by the router (which consumes the flag for the next
         // command); this home arm is the fallback (a non-cluster node, or any path that reaches
         // dispatch directly) so the command is never an unknown-command error and the flag is set
@@ -756,7 +720,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
             state.asking = true;
             Value::ok()
         }
-        // -- Transaction control: MULTI/EXEC/DISCARD (PR-10a) + WATCH/UNWATCH (PR-10b),
+        // -- Transaction control: MULTI/EXEC/DISCARD + WATCH/UNWATCH,
         // TRANSACTIONS.md. These reach `dispatch_inner` only as direct client commands
         // (the queue gate in `dispatch` excludes MULTI/EXEC/DISCARD/RESET/QUIT/WATCH from
         // queueing); UNWATCH is a normal queued command inside MULTI and reaches here
@@ -772,7 +736,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
             if !state.in_multi {
                 return Value::error(ErrorReply::discard_without_multi());
             }
-            // Nothing of it is applied. The WATCH set ends too (TRANSACTIONS.md, PR-10b).
+            // Nothing of it is applied. The WATCH set ends too (TRANSACTIONS.md).
             end_transaction(state, store);
             Value::ok()
         }
@@ -781,7 +745,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         b"EXEC" => exec_transaction(ctx, state, env, store, now, rollup, keyspace, mem, deltas),
         b"CLIENT" => cmd_client(ctx, state, env, req),
         b"COMMAND" => crate::cmd_command::cmd_command(req, &Allowance::of(ctx), state.proto),
-        // SLOWLOG GET/LEN/RESET/HELP (PROD-7 operability). Reads/resets the node-level ring in
+        // SLOWLOG GET/LEN/RESET/HELP (operability). Reads/resets the node-level ring in
         // `ctx.slowlog`; the per-command timing HOOK that POPULATES the ring lives in the serve
         // layer (it needs the client addr/name + the Env clock). AlwaysHome, no key.
         b"SLOWLOG" => cmd_slowlog(ctx, req),
@@ -790,10 +754,10 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // lives in the serve layer (it needs the command's elapsed micros + keys). `now` supplies the
         // Env-clock unix-ms for the session timestamps. AlwaysHome, no key.
         b"HOTKEYS" => cmd_hotkeys(ctx, now, req),
-        // MEMORY DOCTOR/STATS/HELP (PROD-7), about what the process takes from the allocator.
+        // MEMORY DOCTOR/STATS/HELP, about what the process takes from the allocator.
         // USAGE is about a key and runs below, with the other commands that are.
         b"MEMORY" if !names_a_key(cmd, req) => cmd_memory(mem, req),
-        // LATENCY RESET/HISTORY/LATEST/DOCTOR/HELP (PROD-7). Reads/resets the node-level monitor in
+        // LATENCY RESET/HISTORY/LATEST/DOCTOR/HELP. Reads/resets the node-level monitor in
         // `ctx.latency`; the per-command SAMPLE that feeds it lives in the serve layer. AlwaysHome.
         b"LATENCY" => cmd_latency(ctx, req),
         // DEBUG conformance subset (#411): JMAP/SLEEP/SET-ACTIVE-EXPIRE/STRINGMATCH-LEN/
@@ -805,14 +769,12 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         // yields `None`; on a multi-shard node the serve loop hands `keyspace` the NODE-WIDE per-db
         // counts (#531) so INFO matches DBSIZE.
         b"INFO" => cmd_info(ctx, env, store, rollup, keyspace, mem, req),
-        // CONFIG GET/SET/RESETSTAT/REWRITE/HELP (PR-4b). RESETSTAT signals the counter reset via
+        // CONFIG GET/SET/RESETSTAT/REWRITE/HELP. RESETSTAT signals the counter reset via
         // `deltas.reset_stats`; the serve loop honors it NODE-WIDE (#531) -- it zeroes the serving
         // shard's cell (ShardCounters::apply) AND fans the reset across every shard's cell.
         b"CONFIG" => cmd_config::cmd_config(ctx, deltas, req),
-        // CLUSTER (cluster-disabled-but-introspectable, CLUSTER_CONTRACT.md #70, slice 1):
-        // the read-only CLUSTER surface (KEYSLOT/MYID/INFO/SLOTS/SHARDS/NODES/...) plus the
-        // cluster-disabled reject for mutating subcommands. AlwaysHome, never key-routed; it
-        // reads only ctx.info (node id, listen addr, cluster_enabled). No store/state.
+        // CLUSTER (CLUSTER_CONTRACT.md #70). AlwaysHome, never key-routed. It needs only what is in
+        // `ctx`, no store/state. With Raft, the serve layer has dealt with a change of the cluster already.
         b"CLUSTER" => cmd_cluster::cmd_cluster(ctx, req),
         // PERSISTENCE (#58): SAVE / BGSAVE / LASTSAVE. The REAL cross-shard save (dump every
         // shard's partition + commit the manifest) + the LASTSAVE timestamp live in the binary's
@@ -824,14 +786,7 @@ fn dispatch_inner<E: Env, S: Store + Admit + ActiveExpiry + Keyspace + PolicySwa
         b"SAVE" => cmd_save_fallback(),
         b"BGSAVE" => cmd_bgsave_fallback(ctx, state, req),
         b"LASTSAVE" => cmd_persist_lastsave_fallback(ctx, req),
-        // GRACEFUL SHUTDOWN (#139, SHUTDOWN.md): the save-on-exit + the process exit-0 live in the
-        // binary's serve layer (which holds the per-shard stores, the data_dir, and the env Clock),
-        // and the serve router INTERCEPTS SHUTDOWN before this generic dispatch -- so this arm is
-        // ONLY the never-intercepted fallback (a SHUTDOWN reaching dispatch directly, e.g. inside an
-        // EXEC replay). It validates the NOSAVE/SAVE modifier grammar and returns a syntax error for
-        // a bad modifier; it never exits the process here (the process exit is the serve layer's job,
-        // which owns the runtime + the drain). A documented minor divergence from Redis, which would
-        // exit; the serve-layer interception is the live path for every non-MULTI SHUTDOWN.
+        // The serve layer does that (#139, SHUTDOWN.md), and refuses it in a transaction. So none gets here.
         b"SHUTDOWN" => cmd_shutdown_fallback(req),
         // The serve layer can wait. In a transaction, nobody does.
         b"WAIT" => cmd_wait_fallback(ctx, req),
@@ -883,7 +838,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
     cmd: &[u8],
 ) -> Value {
     match cmd {
-        // -- Data commands (PR-2a) over the storage waist. Whether a key was there that they read is counted
+        // -- Data commands over the storage waist. Whether a key was there that they read is counted
         // on the way (`Store::lookups`). --
         b"GET" => cmd_string::cmd_get(store, db, now, req),
         // If the keys of an MGET or MSET are on several shards, that is up to the coordinator (COORDINATOR.md
@@ -896,7 +851,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"SETNX" => cmd_string::cmd_setnx(store, db, now, req),
         b"GETSET" => cmd_string::cmd_getset(store, db, now, req),
         b"STRLEN" => cmd_string::cmd_strlen(store, db, now, req),
-        // -- Numeric RMW + APPEND (PR-2b) over the storage waist. --
+        // -- Numeric RMW + APPEND over the storage waist. --
         b"INCR" => cmd_string::cmd_incr(store, db, now, req),
         b"DECR" => cmd_string::cmd_decr(store, db, now, req),
         b"INCRBY" => cmd_string::cmd_incrby(store, db, now, req),
@@ -919,7 +874,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // -- DUMP / RESTORE (#129): the Redis-compatible serialization blob (string type). --
         b"DUMP" => cmd_dump::cmd_dump(store, db, now, req),
         b"RESTORE" => cmd_dump::cmd_restore(store, db, now, req),
-        // -- TTL / EXPIRE family (PR-3b) over the frozen waist. --
+        // -- TTL / EXPIRE family. --
         b"EXPIRE" => cmd_expire::cmd_expire(store, db, now, req),
         b"PEXPIRE" => cmd_expire::cmd_pexpire(store, db, now, req),
         b"EXPIREAT" => cmd_expire::cmd_expireat(store, db, now, req),
@@ -932,7 +887,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"GETEX" => cmd_expire::cmd_getex(store, db, now, req),
         b"SETEX" => cmd_expire::cmd_setex(store, db, now, req),
         b"PSETEX" => cmd_expire::cmd_psetex(store, db, now, req),
-        // -- Generic keyspace commands (PR-4a) over the additive Keyspace seam. Here they cover
+        // -- Generic keyspace commands over the additive Keyspace seam. Here they cover
         // the data of one shard; with several, the coordinator runs them on each and merges. --
         b"KEYS" => cmd_keyspace::cmd_keys(store, db, now, req),
         b"SCAN" => cmd_keyspace::cmd_scan(store, db, now, req),
@@ -958,7 +913,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"UNLINK" => cmd_keyspace::cmd_unlink(store, db, now, req),
         b"FLUSHDB" => cmd_keyspace::cmd_flushdb(store, ctx, db, req),
         b"FLUSHALL" => cmd_keyspace::cmd_flushall(store, ctx, req),
-        // BLOCKING list/zset pops (PROD-9): BLPOP / BRPOP / BLMOVE / BRPOPLPUSH / BLMPOP /
+        // BLOCKING list/zset pops: BLPOP / BRPOP / BLMOVE / BRPOPLPUSH / BLMPOP /
         // BZPOPMIN / BZPOPMAX / BZMPOP. The LIVE blocking path (the park-until-pushed-or-timeout)
         // is handled in the BINARY's serve layer (it needs the per-connection waker + the runtime
         // timer seam), which intercepts these BEFORE this generic dispatch. They come here from a
@@ -967,7 +922,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // notifications fire identically.
         b"BLPOP" | b"BRPOP" | b"BLMOVE" | b"BRPOPLPUSH" | b"BLMPOP" | b"BZPOPMIN" | b"BZPOPMAX"
         | b"BZMPOP" => crate::cmd_block::cmd_block_nonblocking(store, db, now, cmd, req),
-        // -- List commands (PR-5) over the in-place-mutation RMW extension. Mutating
+        // -- List commands over the in-place-mutation RMW extension. Mutating
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
         // Delete (emptied); reads only borrow. WRONGTYPE on a non-list. --
         b"LPUSH" => cmd_list::cmd_lpush(store, db, now, req),
@@ -989,7 +944,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // LMPOP: pop from the FIRST non-empty list among the named keys (the non-blocking
         // multi-key pop), which are all on this shard here.
         b"LMPOP" => cmd_list::cmd_lmpop(store, db, now, req),
-        // -- Hash commands (PR-6) over the in-place-mutation RMW extension. Mutating
+        // -- Hash commands over the in-place-mutation RMW extension. Mutating
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
         // Delete (emptied); reads only borrow. WRONGTYPE on a non-hash.
         // HRANDFIELD's randomness enters through the Env RNG seam (the caller draws the
@@ -1029,7 +984,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
             cmd_hash::cmd_hrandfield(store, db, seed, now, req, &Allowance::of(ctx))
         }
         b"HSCAN" => cmd_hash::cmd_hscan(store, db, now, req),
-        // -- Set commands (PR-7) over the in-place-mutation RMW extension. Mutating
+        // -- Set commands over the in-place-mutation RMW extension. Mutating
         // commands route through `rmw_mut` (OccupiedMut/Mutated) or Insert (create) /
         // Delete (emptied); reads only borrow. WRONGTYPE on a non-set; a
         // MISSING source key is treated as an EMPTY set for the read/algebra commands.
@@ -1063,7 +1018,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"SUNIONSTORE" => cmd_set::cmd_sunionstore(store, db, now, req),
         b"SDIFFSTORE" => cmd_set::cmd_sdiffstore(store, db, now, req),
         b"SSCAN" => cmd_set::cmd_sscan(store, db, now, req),
-        // -- Sorted-set (zset) commands (PR-8, COMMANDS.md zset semantics). --
+        // -- Sorted-set (zset) commands (COMMANDS.md zset semantics). --
         b"ZADD" => cmd_zset::cmd_zadd(store, db, now, req),
         b"ZINCRBY" => cmd_zset::cmd_zincrby(store, db, now, req),
         b"ZREM" => cmd_zset::cmd_zrem(store, db, now, req),
@@ -1105,7 +1060,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // ZMPOP: pop min/max from the FIRST non-empty zset among the named keys (the
         // non-blocking multi-key pop).
         b"ZMPOP" => cmd_zset::cmd_zmpop(store, db, now, req),
-        // -- Bitmap commands (PR-9, BITMAPS.md) over the STRING type. A bitmap is the
+        // -- Bitmap commands (BITMAPS.md) over the STRING type. A bitmap is the
         // string value addressed at bit granularity (TYPE=string, OBJECT ENCODING a
         // string encoding); these need no new type. Mutations (SETBIT, BITOP-dest,
         // BITFIELD with SET/INCRBY) route through the string `rmw` rebuild-Replace path;
@@ -1119,7 +1074,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"BITOP" => cmd_bitmap::cmd_bitop(store, db, now, req),
         b"BITFIELD" => cmd_bitmap::cmd_bitfield(store, db, now, req, max_bulk_len(ctx)),
         b"BITFIELD_RO" => cmd_bitmap::cmd_bitfield_ro(store, db, now, req, max_bulk_len(ctx)),
-        // -- HyperLogLog commands (PR-11, COMMANDS.md HLL) over the STRING type. An HLL
+        // -- HyperLogLog commands (COMMANDS.md HLL) over the STRING type. An HLL
         // is the dense (12304-byte) string object addressed opaquely (TYPE=string); these
         // need no new type. PFADD writes through the string `rmw` path (Insert on a new
         // key, Replace only when a register actually changed, Keep otherwise so a no-op
@@ -1139,7 +1094,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         // (no STORE). The keys that the BY and GET patterns lead to are all on this shard here. --
         b"SORT" => cmd_sort::cmd_sort(store, db, now, req, ctx.info.cluster_enabled),
         b"SORT_RO" => cmd_sort::cmd_sort_ro(store, db, now, req, ctx.info.cluster_enabled),
-        // -- Introspection: OBJECT ENCODING/REFCOUNT/IDLETIME/FREQ/HELP (PR-4a, #40). --
+        // -- Introspection: OBJECT ENCODING/REFCOUNT/IDLETIME/FREQ/HELP (#40). --
         b"OBJECT" => cmd_introspect::cmd_object(store, db, now, req),
         // The forms of MEMORY and DEBUG that name a key: MEMORY USAGE and DEBUG OBJECT.
         b"MEMORY" => memory_usage(store, db, now, req),
@@ -1163,7 +1118,7 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
 /// It runs the SAME keyed-arm bodies the home path does (via the shared
 /// [`dispatch_keyed_data`], so the two cannot diverge), preceded by the three per-command
 /// shard-owned steps the home `dispatch` also runs and the owning shard still owns:
-///   1. the `maxmemory-policy` hot-swap generation check (CONFIG.md, PR-4b) against THIS
+///   1. the `maxmemory-policy` hot-swap generation check (CONFIG.md) against THIS
 ///      shard's `shard_generation` (so a `CONFIG SET maxmemory-policy` reaches the owning
 ///      shard on its next remote command too);
 ///   2. removing a few expired keys (EXPIRATION.md #51) from THIS shard's store;
@@ -1197,8 +1152,8 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
     *deltas = CounterDeltas::default();
     let cmd = ascii_upper(req.command());
 
-    // Defense in depth: only KEYED data commands are ever routed here (COORDINATOR.md #107,
-    // Stage 1). KeyedSingle (args[1] key) AND KeyedMulti (DEL/EXISTS/RENAME/SINTER/BITOP/
+    // Defense in depth: only KEYED data commands are ever routed here (COORDINATOR.md
+    // #107). KeyedSingle (args[1] key) AND KeyedMulti (DEL/EXISTS/RENAME/SINTER/BITOP/
     // PFCOUNT/.../OBJECT) are BOTH routable: the serve loop routes a keyed command whose
     // keys ALL resolve to one shard, and every such handler is ConnState-free (it runs via
     // the shared `dispatch_keyed_data` arms below), so it executes correctly after the hop.
@@ -1216,13 +1171,13 @@ pub fn dispatch_remote_keyed<E: Env, S: Store + Admit + ActiveExpiry + Keyspace 
         ));
     }
 
-    // KEYSPACE NOTIFICATIONS (PROD-8): snapshot the live flags into THIS (owning) shard's emit
+    // KEYSPACE NOTIFICATIONS: snapshot the live flags into THIS (owning) shard's emit
     // gate, exactly like the home `dispatch_with_cmd`, so a CROSS-SHARD keyed write records its
     // keyspace events on the OWNER shard (where the mutation runs). The owner shard's drain loop
     // drains + publishes them. Disabled-default short-circuit keeps this byte-identical when off.
     ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
 
-    // (1) maxmemory-policy HOT-SWAP reach on the owning shard (CONFIG.md, PR-4b): one
+    // (1) maxmemory-policy HOT-SWAP reach on the owning shard (CONFIG.md): one
     // relaxed atomic load + compare; the swap (rare) is the shared helper.
     maybe_hot_swap_policy(&ctx.runtime, env, store, shard_generation);
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "ironcache-observe"
-description = "Minimal INFO/metrics scaffold: section-shaped INFO body and per-shard rollup counters (OBSERVABILITY.md)."
+description = "What a node tells about itself: INFO, metrics, SLOWLOG, LATENCY, HOTKEYS and the list of clients, from counters that each shard keeps for itself (OBSERVABILITY.md)."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true

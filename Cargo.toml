@@ -1,15 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# IronCache Cargo virtual workspace. The crate graph mirrors the design seams:
-# ironcache-env (determinism seam, ADR-0003), ironcache-protocol (RESP codec and
-# error catalog, PROTOCOL.md/ERRORS.md), ironcache-runtime (the swappable Runtime
-# trait, RUNTIME_ABSTRACTION.md over the shared-nothing ADR-0002), ironcache-config
-# (layered TOML config, CONFIG.md), ironcache-observe (INFO/metrics scaffold,
-# OBSERVABILITY.md), ironcache-server (dispatch and Tier-0 connection state machine,
-# COMMANDS.md/CONNECTION_LIFECYCLE.md), and the ironcache binary (CLI_BINARY.md,
-# ADR-0020). PR-1 scope: boot plus wire, Tier-0 commands only. PR-3a adds
-# ironcache-eviction (the maxmemory policies, EVICTION.md/ADR-0032) plus the
-# memory ceiling and denyoom admission.
+# IronCache Cargo virtual workspace. What each crate is for is in the `description` in its own Cargo.toml.
 
 [workspace]
 resolver = "2"
@@ -62,7 +53,7 @@ pedantic = { level = "warn", priority = -1 }
 # these named relaxations keep the signal high without blanket-allowing pedantic.
 module_name_repetitions = "allow"   # ironcache-* crate names repeat in type names by design.
 missing_errors_doc = "allow"        # Errors are typed enums documented at the type, not per fn.
-missing_panics_doc = "allow"        # PR-1 internal invariants; panics are asserted, not API contract.
+missing_panics_doc = "allow"        # Internal invariants; panics are asserted, not API contract.
 must_use_candidate = "allow"        # Noisy on small value-returning helpers.
 cast_possible_truncation = "allow"  # RESP lengths are bounded by the hardening caps (#138).
 cast_sign_loss = "allow"            # Same: bounded, checked at parse sites.
@@ -96,8 +87,8 @@ serde_json = "1.0"
 thiserror = "2.0"
 anyhow = "1.0"
 # Allocator, ADR-0006. Pinned to the 5.3.x jemalloc series the ADR specifies; the
-# stats (and profiling) features are enabled so the PR-3 mallctl accounting path
-# (epoch + stats.allocated) compiles in. NOT `background_threads`: it switches them on for every
+# stats (and profiling) features are enabled so that the server can ask how much is allocated
+# (epoch + stats.allocated). NOT `background_threads`: it switches them on for every
 # system, and on a Mac, which has none, jemalloc then stops half way through its own start. The
 # server asks for them itself where they exist (`malloc_conf` in crates/ironcache/src/main.rs).
 tikv-jemallocator = { version = "0.6", features = ["stats", "profiling"] }
@@ -141,7 +132,7 @@ ring = { version = "0.17", default-features = false }
 # boot/ops-path publish, never an engine clock/entropy source, so it stays off the determinism
 # boundary.
 arc-swap = "1.7"
-# The OPT-IN Linux io_uring backend (PROD-10 / #28, docs/design/IOURING_DATAPATH.md), behind the
+# The OPT-IN Linux io_uring backend (#28, docs/design/IOURING_DATAPATH.md), behind the
 # default-OFF `io_uring` feature in ironcache-runtime and target-gated to Linux there. PURE-RUST: it
 # pulls `io-uring` (raw syscall bindings, NO liburing / C library), so it does not disturb the
 # static-musl default build (the feature is off by default and never enters the default artifact). It

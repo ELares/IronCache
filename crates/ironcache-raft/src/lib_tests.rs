@@ -211,9 +211,9 @@ impl RaftCluster {
             .collect()
     }
 
-    // -- 3b log/commit accessors ---------------------------------------
+    // -- log/commit accessors ---------------------------------------
 
-    /// A node's committed index (the 3b watermark; see [`RaftNode::commit_index`]).
+    /// A node's committed index (see [`RaftNode::commit_index`]).
     fn commit_index(&self, id: NodeId) -> u64 {
         self.net
             .node(to_sim(id))
@@ -252,7 +252,7 @@ impl RaftCluster {
             .tell(to_sim(leader), to_sim(leader), RaftMsg::Propose { payload });
     }
 
-    // -- HA-3d membership helpers --------------------------------------
+    // -- Membership helpers --------------------------------------
 
     /// Propose a single-server membership change at `leader` THROUGH THE WIRE: a
     /// self-`tell`ed `RaftMsg::Propose` carrying the [`EntryPayload::ConfigChange`], so
@@ -274,7 +274,7 @@ impl RaftCluster {
         );
     }
 
-    /// Add a FRESH node `id` mid-run (a joining server, HA-3d). It does not know who the
+    /// Add a FRESH node `id` mid-run (a joining server). It does not know who the
     /// members are until that entry replicates into its log, and that it is one of them itself only
     /// with the AddVoter/AddLearner entry. The node is bootstrapped (its first callback arms the
     /// election timer) via the same harmless term-0 self-AppendEntries
@@ -298,7 +298,7 @@ impl RaftCluster {
         );
     }
 
-    /// The current (log-derived) voter set of `id`'s engine (HA-3d inspection).
+    /// The current (log-derived) voter set of `id`'s engine (inspection).
     fn voters_of(&self, id: NodeId) -> BTreeSet<NodeId> {
         self.net
             .node(to_sim(id))
@@ -308,7 +308,7 @@ impl RaftCluster {
             .clone()
     }
 
-    /// The current learner set of `id`'s engine (HA-3d inspection).
+    /// The current learner set of `id`'s engine (inspection).
     fn learners_of(&self, id: NodeId) -> BTreeSet<NodeId> {
         self.net
             .node(to_sim(id))
@@ -345,7 +345,7 @@ fn assert_election_safety(cluster: &RaftCluster) {
     }
 }
 
-// -- 3b invariant checkers: Log Matching + State Machine Safety --------
+// -- invariant checkers: Log Matching + State Machine Safety --------
 
 /// The Log Matching Property (Raft section 5.3): "if two logs contain an entry
 /// with the same index and term, then the logs are identical in all entries up
@@ -394,8 +394,8 @@ fn assert_log_matching(cluster: &RaftCluster) {
 
 /// State Machine Safety (Raft section 5.4.3 / Figure 3): "if a server has
 /// applied a log entry at a given index to its state machine, no other server
-/// will ever apply a different log entry for the same index." Because 3b's apply
-/// is a sink, we assert the equivalent over the COMMITTED prefix: no two nodes
+/// will ever apply a different log entry for the same index." The state machine of
+/// these tests only counts, so we assert the equivalent over the COMMITTED prefix: no two nodes
 /// hold a DIFFERENT entry at any index that BOTH consider committed (index <=
 /// their respective `commit_index`). A committed entry is, by definition, agreed;
 /// a divergence in a committed prefix is exactly the data loss 5.4.2 forbids.
@@ -633,9 +633,9 @@ fn leader_isolation_partition_then_heal() {
     );
 }
 
-// -- PROD-9 scenario A: a partitioned-then-rejoining node does NOT disrupt ----
+// -- Scenario A: a partitioned-then-rejoining node does NOT disrupt ----
 
-/// PROD-9 (pre-vote + stickiness): a node partitioned AWAY from a stable cluster and
+/// Pre-vote + stickiness: a node partitioned AWAY from a stable cluster and
 /// then REJOINED must NOT DEPOSE the standing leader -- the leader must keep its
 /// leadership and its TERM across the whole partition+heal, and on rejoin the victim must
 /// return as a follower with no election churn. WITHOUT pre-vote the isolated node would
@@ -718,9 +718,9 @@ fn partitioned_rejoining_node_does_not_disrupt_stable_leader() {
     }
 }
 
-// -- PROD-9 scenario B: a partitioned leader STEPS DOWN (check-quorum) ---------
+// -- Scenario B: a partitioned leader STEPS DOWN (check-quorum) ---------
 
-/// PROD-9 (check-quorum): a leader partitioned AWAY from a majority of voters must STEP
+/// Check-quorum: a leader partitioned AWAY from a majority of voters must STEP
 /// DOWN within roughly an election timeout, rather than indefinitely believing it is
 /// leader (and serving stale leader-only operations). We isolate the elected leader from
 /// the other four (a minority of one) and assert it RELINQUISHES leadership without ever
@@ -775,7 +775,7 @@ fn partitioned_leader_steps_down_on_quorum_loss() {
     }
 }
 
-/// PROD-9 (check-quorum, single-message): a partitioned leader steps down on its OWN
+/// Check-quorum, single-message: a partitioned leader steps down on its OWN
 /// heartbeat tick once the contact window lapses, with NO inbound message at all. This
 /// isolates the check-quorum mechanism from any higher-term step-down: we drive a
 /// leader's `on_heartbeat_timer` past the contact window and assert the self-demotion.
@@ -826,9 +826,9 @@ fn leader_steps_down_on_heartbeat_when_quorum_contact_is_stale() {
     );
 }
 
-// -- PROD-9 scenario C: liveness still holds (a real leader loss elects) -------
+// -- Scenario C: liveness still holds (a real leader loss elects) -------
 
-/// PROD-9 liveness: a genuine leader loss still elects a NEW leader promptly. Pre-vote +
+/// Liveness: a genuine leader loss still elects a NEW leader promptly. Pre-vote +
 /// check-quorum must not WEDGE elections: when the real leader is removed from contact,
 /// the surviving majority's pre-vote rounds succeed (they cannot hear the dead leader, so
 /// stickiness does not block them) and one of them wins. Swept over seeds; the existing
@@ -985,7 +985,7 @@ fn reply_granted(effects: &Effects, candidate: NodeId) -> bool {
 }
 
 /// Whether `effects` contains a `PreVoteResp` addressed to `candidate` with the given
-/// grant polarity (PROD-9). A pre-vote reply is always sent (grant or deny), so this
+/// grant polarity. A pre-vote reply is always sent (grant or deny), so this
 /// asserts the polarity rather than mere presence.
 fn pre_vote_reply(effects: &Effects, candidate: NodeId, granted: bool) -> bool {
     effects.sends.iter().any(|(to, msg)| {
@@ -997,7 +997,7 @@ fn pre_vote_reply(effects: &Effects, candidate: NodeId, granted: bool) -> bool {
     })
 }
 
-/// Count the `PreVote` solicitations in `effects` (PROD-9), to assert a pre-vote round
+/// Count the `PreVote` solicitations in `effects`, to assert a pre-vote round
 /// fans out to peers WITHOUT any term-bumping `RequestVote` having been emitted.
 fn count_pre_votes(effects: &Effects) -> usize {
     effects
@@ -1007,7 +1007,7 @@ fn count_pre_votes(effects: &Effects) -> usize {
         .count()
 }
 
-/// Count the (real, term-bumping) `RequestVote` messages in `effects` (PROD-9).
+/// Count the (real, term-bumping) `RequestVote` messages in `effects`.
 fn count_request_votes(effects: &Effects) -> usize {
     effects
         .sends
@@ -1018,7 +1018,7 @@ fn count_request_votes(effects: &Effects) -> usize {
 
 #[test]
 fn pre_vote_grants_only_when_log_up_to_date_and_no_fresh_leader() {
-    // PROD-9 pre-vote receiver logic (Ongaro section 9.6): a peer grants a pre-vote IFF
+    // Pre-vote receiver logic (Ongaro section 9.6): a peer grants a pre-vote IFF
     // the pre-candidate's log is at least as up-to-date AND no current leader is fresh,
     // and NEVER mutates persistent term / vote state (the non-binding poll property).
     let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
@@ -1094,7 +1094,7 @@ fn pre_vote_grants_only_when_log_up_to_date_and_no_fresh_leader() {
 
 #[test]
 fn election_timeout_runs_pre_vote_first_and_does_not_bump_term() {
-    // PROD-9: with pre-vote ON, an election timeout starts a PRE-VOTE round (fans out
+    // With pre-vote ON, an election timeout starts a PRE-VOTE round (fans out
     // PreVote, NOT RequestVote) and does NOT increment the term. The term only advances
     // once a quorum of pre-votes converts the node to a real candidate.
     let voters: BTreeSet<NodeId> = [NodeId(1), NodeId(2), NodeId(3)].into_iter().collect();
@@ -1346,11 +1346,11 @@ fn election_safety_holds_under_message_drops_and_converges_after_heal() {
 }
 
 // =====================================================================
-// 3b DST scenarios (log replication + commit; sections 5.3, 5.4.2).
+// DST scenarios (log replication + commit; sections 5.3, 5.4.2).
 // =====================================================================
 
 /// Run `cluster` to a single leader, then return it. A thin wrapper that also
-/// asserts the 3b structural invariants once quiescent.
+/// asserts the structural invariants once quiescent.
 fn elect_one_leader(cluster: &mut RaftCluster) -> NodeId {
     let leader = run_to_single_leader(cluster, 500, 200);
     // Drain any in-flight replication so the no-op the leader appended on
@@ -1371,7 +1371,7 @@ fn replicated_entry_commits_and_converges() {
     // 3 voters. Elect a leader, propose several entries, run to quiescence.
     // Assert: every node's log converges to the same sequence, commit_index
     // advances past the proposals on a majority, last_applied tracks it, and the
-    // two 3b structural invariants hold.
+    // two structural invariants hold.
     let mut cluster = RaftCluster::new(3, 11, RaftConfig::default());
     let leader = elect_one_leader(&mut cluster);
     let commit_before = cluster.commit_index(leader);
@@ -1652,8 +1652,8 @@ fn three_voter_commits_only_on_majority() {
     let now = Monotonic::from_since_origin(Duration::ZERO);
 
     // Drive the leader to power via the engine (term 1 election, then a majority of
-    // granted votes), so next_index / match_index initialize the Figure-2 way. PROD-9:
-    // the timeout runs a pre-vote round first, so promote through it (grant from node 2).
+    // granted votes), so next_index / match_index initialize the Figure-2 way.
+    // The timeout runs a pre-vote round first, so promote through it (grant from node 2).
     time_out_to_candidate(&mut leader, NodeId(2), now);
     assert_eq!(
         leader.role(),
@@ -1876,7 +1876,7 @@ fn determinism_replay_3b() {
 }
 
 // =====================================================================
-// 3d DST MEMBERSHIP-SAFETY GATE (the merge-blocker, Raft section 6).
+// DST MEMBERSHIP-SAFETY GATE (Raft section 6).
 //
 // Grow a cluster 1 -> 3 (then exercise learners + a leader self-removal) UNDER
 // PARTITIONS, across many seeds, asserting across the WHOLE timeline that
@@ -1990,7 +1990,7 @@ fn membership_grow_under_partition_keeps_election_safety() {
     }
 }
 
-/// FIX3 DISJOINT-MAJORITY GATE (Raft section 6 overlap proof). Grow 4 -> 5 and, DURING
+/// DISJOINT-MAJORITY GATE (Raft section 6 overlap proof). Grow 4 -> 5 and, DURING
 /// the reconfiguration window (after AddVoter(5) is appended on the leader, before it
 /// commits cluster-wide), PARTITION the cluster exactly along the OLD-vs-NEW majority
 /// boundary, then let BOTH sides try to elect under randomized timing.
@@ -2115,7 +2115,7 @@ fn run_membership_grow_disjoint_majority(seed: u64) -> Vec<(BTreeSet<NodeId>, Ve
 
 #[test]
 fn membership_grow_disjoint_majority_keeps_election_safety() {
-    // FIX3: the disjoint-majority gate across a seed sweep. Grow 4 -> 5 and partition
+    // The disjoint-majority gate across a seed sweep. Grow 4 -> 5 and partition
     // along the old-vs-new majority boundary mid-reconfiguration; ELECTION SAFETY (never
     // two leaders per term) plus Log-Matching + State-Machine-Safety +
     // committed-entries-survive hold across the WHOLE timeline (asserted inside the run),
@@ -2313,7 +2313,7 @@ fn log_terms(node: &RaftNode<MemStorage>) -> Vec<u64> {
     node.storage().log().iter().map(|e| e.term).collect()
 }
 
-/// Drive a multi-voter `node` from a Follower to a real Candidate the PROD-9 way: fire
+/// Drive a multi-voter `node` from a Follower to a real Candidate, with a pre-vote first: fire
 /// the election timeout (which starts a PRE-VOTE round under the default pre-vote-on
 /// config), then deliver ONE granted `PreVoteResp` from `granter` so the pre-vote quorum
 /// (granter + self) converts it to a real candidate (term bumped, RequestVotes sent).
@@ -2623,18 +2623,18 @@ fn uncommitted_prior_term_entry_is_safely_overwritten() {
     );
 }
 
-// -- HA-9 leader-forwarding: the leader_id passive record ----------------
+// -- Leader-forwarding: the leader_id passive record ----------------
 
 #[test]
 fn leader_id_tracks_accept_and_clears_on_election_start() {
-    // HA-9: after accepting a current-term AppendEntries a follower records the
+    // After accepting a current-term AppendEntries a follower records the
     // sender as its leader; on starting its own election (becoming Candidate) the
     // record clears (the new term's leader is not yet known). leader_id is a
     // PASSIVE record - asserting it here pins the forwarding-routing source without
     // touching any decision.
     let mut node = follower_with_log(2, 5, &[]);
     // This test pins the leader_id passive record across an IMMEDIATE candidate
-    // transition, so it drives the legacy (pre-vote OFF) election path -- the PROD-9
+    // transition, so it drives the legacy (pre-vote OFF) election path -- the
     // pre-vote-first timing is exercised by `election_timeout_runs_pre_vote_first_*`.
     node.config.pre_vote = false;
     assert_eq!(node.leader_id(), None, "a fresh follower knows no leader");
@@ -2707,7 +2707,7 @@ fn a_node_that_is_cut_off_knows_no_leader() {
 
 #[test]
 fn leader_id_is_self_on_winning_and_clears_on_higher_term_step_down() {
-    // HA-9: a node that wins leadership records ITSELF as leader (a forwarded
+    // A node that wins leadership records ITSELF as leader (a forwarded
     // proposal routed to it proposes locally); a later higher-term step-down clears
     // the record (the new term's leader is unknown until its first AppendEntries).
     let mut node = follower_with_log(1, 4, &[]);
@@ -2744,7 +2744,7 @@ fn leader_id_is_self_on_winning_and_clears_on_higher_term_step_down() {
 }
 
 // =====================================================================
-// 3d: RAFT CLUSTER-MEMBERSHIP (single-server changes + learners, section 6).
+// RAFT CLUSTER-MEMBERSHIP (single-server changes + learners, section 6).
 //
 // Engine-direct unit tests pinning the membership rules (append-time config
 // adoption, majority math over the current voter set, learner exclusion,
@@ -3102,7 +3102,7 @@ fn membership_config_survives_restart_via_snapshot() {
 
 #[test]
 fn compaction_baseline_excludes_an_uncommitted_configchange_then_reverts_on_truncation() {
-    // FIX1 REGRESSION (HA-3d): compaction must capture the COMMITTED config as of the
+    // REGRESSION: compaction must capture the COMMITTED config as of the
     // snapshot point, NOT the live `self.voters` (which adopts UNCOMMITTED ConfigChange
     // entries on append). A follower holds an uncommitted AddVoter ABOVE last_applied
     // when compaction fires; that entry is later truncated (it was on a deposed
@@ -3290,7 +3290,7 @@ fn a_node_that_comes_back_begins_with_nothing() {
 }
 
 // =====================================================================
-// 3e: config state-machine apply -> SlotMap (CONTROL_PLANE.md #73).
+// Config state-machine apply -> SlotMap (CONTROL_PLANE.md #73).
 //
 // These exercise the REAL apply: committed ConfigCmd entries replayed onto each
 // node's own SlotMap, proving the headline property - LINEARIZABLE SLOT
@@ -3301,7 +3301,7 @@ fn a_node_that_comes_back_begins_with_nothing() {
 
 use ironcache_cluster::{NodeEntry, SlotMap};
 
-/// The fixed `NodeId(u64)` -> SlotMap-string-id mapping the 3e sim adapter
+/// The fixed `NodeId(u64)` -> SlotMap-string-id mapping the sim adapter
 /// commits to. The SlotMap's node identity is a 40-lowercase-hex string (Redis
 /// node-id shape, validated by the cluster crate), distinct from the engine's
 /// transport `NodeId(u64)`; this is the analog of [`to_sim`] / [`to_raft`] for
@@ -3321,7 +3321,7 @@ fn slot_host(id: NodeId) -> String {
 
 const SLOT_PORT: u16 = 6379;
 
-/// The config state machine (3e): a [`StateMachine`] that replays committed
+/// The config state machine: a [`StateMachine`] that replays committed
 /// [`ConfigCmd`]s onto an [`ironcache_cluster::SlotMap`].
 ///
 /// Each raft node owns its OWN `ConfigSm`, seeded with `SlotMap::empty_self` for
@@ -3495,13 +3495,13 @@ impl StateMachine for ConfigSm {
             ConfigCmd::SetConfigEpoch(_epoch) => {
                 // The Raft-driven config epoch is the log-driven counter above;
                 // the SlotMap's own (Redis-client) epoch is not used for the
-                // linearizable-ownership property in 3e.
+                // linearizable-ownership property.
             }
         }
     }
 
     fn snapshot(&self) -> Vec<u8> {
-        // 3c: the applied config state is the SlotMap committed view + the log-driven
+        // The applied config state is the SlotMap committed view + the log-driven
         // epoch counter. Layout [u64 epoch][SlotMap committed-config bytes], the same
         // shape the production ConfigSm uses, so the round-trip + DST tests exercise
         // the real serialization.
@@ -3511,7 +3511,7 @@ impl StateMachine for ConfigSm {
     }
 
     fn restore(&mut self, data: &[u8]) {
-        // 3c: restore the log-driven epoch counter then rebuild the SlotMap committed
+        // Restore the log-driven epoch counter then rebuild the SlotMap committed
         // view in place (keeping this node's own empty_self identity). A short buffer
         // restores to the cleared baseline (never produced by `snapshot`).
         let (epoch_bytes, map_bytes) = data.split_at(data.len().min(8));
@@ -3637,13 +3637,13 @@ impl ConfigCluster {
     }
 
     /// Mutable engine access, for a test driver that must reach INTO a node between
-    /// steps (PROD-9: simulating a follower restart that drops its volatile
+    /// steps (simulating a follower restart that drops its volatile
     /// chunked-snapshot receive buffer).
     fn engine_mut(&mut self, id: NodeId) -> &mut RaftNode<MemStorage, ConfigSm> {
         &mut self.net.node_mut(to_sim(id)).expect("node exists").engine
     }
 
-    /// PROD-9: drop a follower's IN-PROGRESS chunked-snapshot receive buffer, modeling a
+    /// Drop a follower's IN-PROGRESS chunked-snapshot receive buffer, modeling a
     /// node restart mid-transfer (the buffer is VOLATILE, lost on a crash). The leader
     /// then restarts the transfer from offset 0 (the follower rejects the next non-zero
     /// chunk and replies `next_offset == 0`). Persistent storage is untouched, as a real
@@ -3652,7 +3652,7 @@ impl ConfigCluster {
         self.engine_mut(id).snapshot_rx = None;
     }
 
-    /// PROD-9: the byte length of `id`'s persisted snapshot (0 if none). Used to assert
+    /// The byte length of `id`'s persisted snapshot (0 if none). Used to assert
     /// a multi-chunk transfer actually spanned several chunks (snapshot len > chunk size).
     fn snapshot_len(&self, id: NodeId) -> usize {
         self.engine(id)
@@ -3692,13 +3692,13 @@ impl ConfigCluster {
         self.engine(id).state_machine().config_epoch()
     }
 
-    /// The 1-based index of the FIRST entry still in `id`'s log (HA-3c). `> 1` means
+    /// The 1-based index of the FIRST entry still in `id`'s log. `> 1` means
     /// the node has compacted a prefix (the snapshot subsumes it).
     fn log_start(&self, id: NodeId) -> u64 {
         self.engine(id).storage().log_start_index()
     }
 
-    /// Whether `id` holds a persisted snapshot (HA-3c).
+    /// Whether `id` holds a persisted snapshot.
     fn has_snapshot(&self, id: NodeId) -> bool {
         self.engine(id).storage().load_snapshot().is_some()
     }
@@ -3739,7 +3739,7 @@ impl ConfigCluster {
     }
 }
 
-// -- 3e checkers: linearizable slot ownership + epoch monotonicity ----------
+// -- checkers: linearizable slot ownership + epoch monotonicity ----------
 
 /// LINEARIZABLE SLOT OWNERSHIP (the headline #73 property): across all nodes,
 /// for each slot, no two nodes report a DIFFERENT owner while at the SAME
@@ -3798,7 +3798,7 @@ impl EpochMonotonic {
     }
 }
 
-/// Run both 3e checkers at a quiescent point (the epoch-monotonic one against a
+/// Run both checkers at a quiescent point (the epoch-monotonic one against a
 /// supplied tracker so it spans the whole scenario).
 fn assert_3e_invariants(cluster: &ConfigCluster, epochs: &mut EpochMonotonic) {
     assert_no_two_owners_per_epoch(cluster);
@@ -4170,7 +4170,7 @@ fn slot_ownership_under_partition() {
 }
 
 // =====================================================================
-// HA-8: FAILOVER (promotion).
+// FAILOVER (promotion).
 //
 // A committed FailOver gives the slots of a primary that is gone to one of its replicas. These scenarios break and heal
 // the network around that, and look at what the nodes make of the decisions: those that have applied the same ones agree
@@ -4470,7 +4470,7 @@ fn failover_split_brain_gate() {
 }
 
 // =====================================================================
-// HA-6: ONLINE SLOT MIGRATION -- THE CRASH-AT-FLIP GATE.
+// ONLINE SLOT MIGRATION -- THE CRASH-AT-FLIP GATE.
 //
 // A migration moves a slot's data SRC -> DEST, then transfers ownership in ONE committed
 // SetSlotOwner (the FLIP). The danger is LOST KEYS / DOUBLE-OWNERSHIP at the FLIP boundary: a
@@ -4486,7 +4486,7 @@ fn failover_split_brain_gate() {
 // link).
 // =====================================================================
 
-/// Replay the HA-6 crash-at-FLIP gate for one `seed` with `partition_after` controlling WHEN (in
+/// Replay the crash-at-FLIP gate for one `seed` with `partition_after` controlling WHEN (in
 /// chunks) the leader is partitioned away relative to the FLIP proposal, so the seed sweep
 /// randomizes the crash timing. Returns the final per-node owner-by-slot snapshot + epoch (for
 /// the seed-sweep convergence assertion). The split-brain checker and the epoch-monotonic checker
@@ -4666,7 +4666,7 @@ fn assert_nothing_moves(cluster: &ConfigCluster, seed: u64) {
     }
 }
 
-/// Replay the HA-6 crash-at-FLIP gate's COMPLEMENTARY half: the ABORT timeline, where the FLIP
+/// Replay the crash-at-FLIP gate's COMPLEMENTARY half: the ABORT timeline, where the FLIP
 /// does NOT commit. The `run_migration_crash_at_flip_gate` above always lands the FLIP on the
 /// majority (so it always commits and DEST always becomes the owner); it never exercises the
 /// other branch its comment claims -- "SRC remains the sole clean owner if the FLIP did not
@@ -4905,7 +4905,7 @@ fn migration_abort_leaves_one_owner_gate() {
 
 #[test]
 fn migration_crash_at_flip_gate() {
-    // THE HA-6 MERGE-BLOCKER, across thousands of (seed, partition-timing) pairs. For each seed
+    // Across thousands of (seed, partition-timing) pairs. For each seed
     // we vary `partition_after` so the leader is isolated at different points around the FLIP
     // (randomized crash timing). Throughout EVERY run:
     // - the split-brain checker (`assert_at_most_one_owner_per_slot`) runs at every quiescent
@@ -4947,7 +4947,7 @@ type NodeConfigSnapshot = (Vec<(u16, u16, usize)>, u64);
 /// One config-proposal + partition + heal run for `seed`, returning the trace
 /// plus a per-node (ranges, current_epoch) snapshot for byte-identical replay
 /// comparison. The fault script is fixed (partition the first leader after a
-/// fixed proposal set), so a same-seed replay is identical. The 3e checkers run
+/// fixed proposal set), so a same-seed replay is identical. Both checkers run
 /// inside the run (via the shared helper).
 fn replay_config_partition(
     seed: u64,
@@ -5023,7 +5023,7 @@ fn determinism_replay_3e() {
 }
 
 // =====================================================================
-// HA-3c: snapshot + log compaction (Raft section 7).
+// Snapshot + log compaction (Raft section 7).
 //
 // The state machine is snapshotted, the log is compacted below the snapshot
 // index, and a leader installs its snapshot on a follower whose required entries
@@ -5230,21 +5230,21 @@ fn config_propose_and_settle(cluster: &mut ConfigCluster, leader: NodeId, cmd: C
     panic!("a config proposal did not commit at the leader");
 }
 
-/// Replay the HA-3c snapshot DST gate for one `seed`: an N=3 cluster where the leader
+/// Replay the snapshot DST gate for one `seed`: an N=3 cluster where the leader
 /// takes snapshots + compacts, and a follower PARTITIONED long enough that its needed
 /// entries are compacted away is caught up via InstallSnapshot after heal, converging
-/// to the IDENTICAL state machine as the leader. Throughout, the 3e safety checkers
+/// to the IDENTICAL state machine as the leader. Throughout, the safety checkers
 /// (no-two-owners-per-epoch, epoch-monotonic) and the committed-prefix agreement hold.
 /// Returns the final per-node (owner-by-slot, epoch) snapshot for the seed-sweep
 /// convergence assertion.
 fn run_snapshot_catchup_gate(seed: u64) -> Vec<(BTreeMap<u16, String>, u64)> {
     // The original gate: the ENGINE-default chunk size (so the small config snapshot ships
-    // in a SINGLE `done` chunk, byte-equivalent to the pre-PROD-9 whole-snapshot install),
+    // in a SINGLE `done` chunk),
     // no extra chunk loss, no mid-transfer restart.
     run_snapshot_catchup_gate_with(seed, SnapshotCatchupOpts::default())
 }
 
-/// PROD-9: knobs for the chunked-InstallSnapshot DST gate, so one parameterized scenario
+/// Knobs for the chunked-InstallSnapshot DST gate, so one parameterized scenario
 /// drives the single-chunk (original), MULTI-CHUNK, DROPPED-CHUNK, and RESTART-MID-TRANSFER
 /// variants. All variants must converge to the SAME byte-identical state machine.
 #[derive(Clone, Copy)]
@@ -5282,7 +5282,7 @@ fn run_snapshot_catchup_gate_with(
     opts: SnapshotCatchupOpts,
 ) -> Vec<(BTreeMap<u16, String>, u64)> {
     // A small snapshot threshold so the leader compacts after a handful of entries.
-    // PROD-9: the chunk size comes from the opts so the multi-chunk path is exercised.
+    // The chunk size comes from the opts so the multi-chunk path is exercised.
     let config = RaftConfig {
         snapshot_threshold: 4,
         snapshot_chunk_bytes: opts.chunk_bytes,
@@ -5378,7 +5378,7 @@ fn run_snapshot_catchup_gate_with(
         "seed {seed}: the laggard must trail the leader's committed index while partitioned"
     );
 
-    // PROD-9: when a multi-chunk transfer is requested, the leader's snapshot MUST be larger
+    // When a multi-chunk transfer is requested, the leader's snapshot MUST be larger
     // than the chunk size, so catching up the laggard genuinely takes several chunks (the
     // multi-chunk path is actually exercised, not just configured). The default single-chunk
     // run uses a 64 KiB chunk that dwarfs the tiny config snapshot, so it does NOT assert this.
@@ -5393,16 +5393,16 @@ fn run_snapshot_catchup_gate_with(
     }
 
     // HEAL. The leader, seeing the laggard's next_index below its log start, ships its
-    // snapshot in bounded chunks (PROD-9); the laggard reassembles + installs on the final
+    // snapshot in bounded chunks; the laggard reassembles + installs on the final
     // chunk and then catches up the tail via AppendEntries.
     cluster.net.heal();
-    // PROD-9 DROPPED-CHUNK resilience: apply a per-message loss during the catch-up window.
+    // DROPPED-CHUNK resilience: apply a per-message loss during the catch-up window.
     // A lost chunk gets no ack, so the leader retransmits from the last acked offset on its
     // next heartbeat; a lost ack likewise re-drives the chunk. The follower NEVER installs a
     // partial (install is gated on the final `done` chunk of a contiguous run), so the only
     // observable effect of loss is a slower catch-up.
     if opts.lossy_catchup {
-        // PROD-9 DROPPED-CHUNK resilience, modeled by RE-PARTITIONING the laggard mid-transfer
+        // DROPPED-CHUNK resilience, modeled by RE-PARTITIONING the laggard mid-transfer
         // (rather than a global message drop, which would churn the 3-node election term and
         // confound the test). Each re-partition DROPS the chunks in flight to the laggard; on
         // heal the leader RESUMES the transfer from the last acked offset (heartbeat-driven),
@@ -5435,7 +5435,7 @@ fn run_snapshot_catchup_gate_with(
         // Heal for good so the transfer can finish + the cluster converges.
         cluster.net.heal();
     }
-    // PROD-9 RESTART-MID-TRANSFER: drop the laggard's volatile receive buffer partway
+    // RESTART-MID-TRANSFER: drop the laggard's volatile receive buffer partway
     // through, modeling a crash that loses the in-progress reassembly. The leader's next
     // non-zero-offset chunk is rejected (the follower replies next_offset == 0), so the
     // transfer restarts cleanly from offset 0 -- and still converges.
@@ -5490,7 +5490,7 @@ fn run_snapshot_catchup_gate_with(
 
 /// Assert every node in a catch-up gate's per-node `(owner-by-slot, epoch)` snapshots
 /// converged to one identical view (the headline byte-identical-install property). Shared
-/// by the original gate and the PROD-9 chunked variants.
+/// by the original gate and the chunked variants.
 fn assert_catchup_converged(seed: u64, snaps: &[(BTreeMap<u16, String>, u64)]) {
     let (ref_owner, ref_epoch) = &snaps[0];
     for (owner, epoch) in snaps {
@@ -5507,7 +5507,7 @@ fn assert_catchup_converged(seed: u64, snaps: &[(BTreeMap<u16, String>, u64)]) {
 
 #[test]
 fn snapshot_catchup_gate() {
-    // THE HA-3c MERGE-BLOCKER, across a seed sweep. For each seed: a leader snapshots +
+    // Across a seed sweep. For each seed: a leader snapshots +
     // compacts while a follower is partitioned past the compaction point, then on heal the
     // follower is caught up VIA InstallSnapshot and converges to the IDENTICAL state machine,
     // with State-Machine-Safety (no two owners per slot per epoch), Log-Matching (committed
@@ -5519,7 +5519,7 @@ fn snapshot_catchup_gate() {
 
 #[test]
 fn snapshot_catchup_gate_multi_chunk() {
-    // PROD-9: the SAME catch-up, but with a TINY chunk size (1 byte) so the config snapshot
+    // The SAME catch-up, but with a TINY chunk size (1 byte) so the config snapshot
     // is shipped in MANY bounded InstallSnapshot chunks. The follower reassembles them
     // contiguously and installs on the final `done` chunk, ending BYTE-IDENTICAL to the
     // single-chunk install (the gate asserts the snapshot len exceeds the chunk size, so the
@@ -5536,7 +5536,7 @@ fn snapshot_catchup_gate_multi_chunk() {
 
 #[test]
 fn snapshot_catchup_gate_dropped_chunks() {
-    // PROD-9: a MULTI-chunk catch-up under CHUNK LOSS. The laggard's link is repeatedly
+    // A MULTI-chunk catch-up under CHUNK LOSS. The laggard's link is repeatedly
     // re-partitioned mid-transfer, so chunks in flight to it are DROPPED and the leader must
     // RESUME the transfer from the last acked offset (heartbeat-driven) -- exercising
     // retransmit + the duplicate / reordered first-chunk reset paths. The laggard never
@@ -5557,7 +5557,7 @@ fn snapshot_catchup_gate_dropped_chunks() {
 
 #[test]
 fn snapshot_catchup_gate_restart_mid_transfer() {
-    // PROD-9: a MULTI-chunk catch-up where the laggard RESTARTS mid-transfer -- its volatile
+    // A MULTI-chunk catch-up where the laggard RESTARTS mid-transfer -- its volatile
     // receive buffer is dropped partway through. The leader's next non-zero-offset chunk is
     // rejected (the follower replies next_offset == 0 because it holds no buffer), so the
     // transfer cleanly RESTARTS from offset 0. No partial is ever installed, and the cluster
@@ -5733,7 +5733,7 @@ fn node_crash_restores_identical_applied_state_from_snapshot_and_tail() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn install_snapshot_resp_does_not_over_advance_match_index_on_second_compaction() {
-    // FIX 2 (Figure 13): the leader advances a follower's match_index from the index
+    // Figure 13: the leader advances a follower's match_index from the index
     // the follower ECHOED in its InstallSnapshotResp, NOT from the leader's OWN current
     // snapshot meta. So a SECOND compaction inside the in-flight InstallSnapshot window
     // must NOT push match_index past what the follower actually installed (a
@@ -5828,7 +5828,7 @@ fn install_snapshot_resp_does_not_over_advance_match_index_on_second_compaction(
         RaftMsg::InstallSnapshotResp {
             term: 4,
             last_included_index: first_k,
-            // PROD-9: the follower INSTALLED the (single-chunk) snapshot, so the leader
+            // The follower INSTALLED the (single-chunk) snapshot, so the leader
             // advances its markers from the echoed index.
             installed: true,
             next_offset: 0,
@@ -5872,7 +5872,7 @@ fn install_snapshot_resp_does_not_over_advance_match_index_on_second_compaction(
     );
 }
 
-// -- PROD-9: chunked InstallSnapshot offset/done state machine ---------------
+// -- Chunked InstallSnapshot offset/done state machine ---------------
 
 /// Build a fresh FOLLOWER (NodeId(2)) in a {1,2} cluster at `term`, ready to receive an
 /// InstallSnapshot from leader NodeId(1). A bare `CountingSm`-backed node: the chunk
@@ -5978,7 +5978,7 @@ fn chunked_install_first_chunk_resets_then_appends_then_installs_on_done() {
 #[test]
 fn chunked_install_single_chunk_equals_whole_snapshot() {
     // FORWARD-COMPAT: a single chunk at offset 0 with done == true installs the whole
-    // snapshot in one message (byte-equivalent to the pre-PROD-9 whole-snapshot install).
+    // snapshot in one message (the same as without chunks).
     let (mut node, now) = chunk_rx_follower(7);
     let (_, idx, installed, _) =
         deliver_chunk(&mut node, now, 7, 3, 7, 0, b"whole-snapshot".to_vec(), true);

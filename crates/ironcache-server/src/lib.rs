@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The IronCache server layer: per-connection state and Tier-0 command dispatch
+//! The IronCache server layer: per-connection state, and the commands with their dispatch
 //! (PROTOCOL.md, COMMANDS.md, CONNECTION_LIFECYCLE.md).
 //!
 //! This crate is runtime-agnostic and time-agnostic: it takes a [`ironcache_env`]
@@ -63,14 +63,14 @@ pub use acl::{AclParseError, AclResolution, AclState, Category, DEFAULT_USER, Us
 // the returned `AclSideEffect` (the aclfile SAVE/LOAD I/O it owns).
 pub use cmd_acl::{AclSideEffect, dispatch_acl};
 
-// PROD-9 leader-hint: the serve-layer raft-mode CLUSTER mutator resolves which node is the raft
+// Leader-hint: the serve-layer raft-mode CLUSTER mutator resolves which node is the raft
 // LEADER (and its advertised CLIENT endpoint) for a NOTLEADER redirect, so an operator who hit a
 // FOLLOWER knows where to reissue. `resolve_leader_hint` reads the leader the `RaftHandle`
 // recognizes and maps it to the leader's client `host:port` via the committed slot map.
 pub use cmd_cluster::{LeaderHint, SlotScan, parse_slot_scan, resolve_leader_hint};
 
 pub use admission::is_denyoom;
-// The BLOCKING command family (PROD-9): the serve layer parses a blocking command into a
+// The BLOCKING command family: the serve layer parses a blocking command into a
 // [`cmd_block::BlockSpec`] (timeout + keys + op), ATTEMPTS the non-blocking op via
 // [`cmd_block::try_block_op`], and has the client wait when every key is empty.
 // `is_blocking_command` is the router's interception gate; `block_timeout_reply` is the
@@ -100,7 +100,7 @@ pub use replication::replication_info;
 pub use replies::{Allowance, Rest, Values};
 pub use route::{CommandClass, KeySpec, Layout, classify, command_keys, single_key};
 
-// Re-export the Raft control-plane handle (HA-4c) carried by `ServerContext::raft`, so the
+// Re-export the Raft control-plane handle carried by `ServerContext::raft`, so the
 // serve layer can name it via `ironcache_server::RaftHandle` without taking its own raft-net
 // dependency edge. A `ProposeOutcome` says what has become of a change of the cluster, and a
 // `ClusterConfig` who belongs to it.
@@ -121,9 +121,9 @@ pub use ironcache_protocol::{
 // Re-export the storage WAIST types the binary needs to construct/pass a store and
 // the `now` basis. The binary depends on ironcache-storage transitively through
 // here for the trait, and on ironcache-store directly for the concrete impl. `Admit`
-// is the PR-3a admission surface dispatch bounds on (evict-to-fit + policy queries);
-// `ActiveExpiry` is the PR-3b active-drain surface (expire_due). `Watch` is the
-// PR-10b WATCH optimistic-lock surface (watch_snapshot/watch_is_dirty/unwatch) dispatch
+// is the admission surface dispatch bounds on (evict-to-fit + policy queries);
+// `ActiveExpiry` is the active-drain surface (expire_due). `Watch` is the
+// WATCH optimistic-lock surface (watch_snapshot/watch_is_dirty/unwatch) dispatch
 // bounds on; `WatchEntry` is the per-key snapshot the connection holds.
 pub use ironcache_storage::{
     ActiveExpiry, Admit, Keyspace, ScanCursor, Store, UnixMillis, Watch, WatchEntry,

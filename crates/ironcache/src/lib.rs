@@ -77,9 +77,7 @@ pub mod topology;
 /// A new raft cluster begins with the nodes, slots and replicas of the configuration, without a `CLUSTER MEET`,
 /// `CLUSTER ADDSLOTS` or `CLUSTER REPLICATE`.
 pub mod turnkey_bootstrap;
-/// `ironcache upgrade`: the operator-run, verified (sha256), data-safe (SAVE-first), health-gated,
-/// auto-rolling-back binary self-updater (#387 mechanism). The signature anchor (#386), HTTPS
-/// auto-fetch, and the lossless write-freeze (#388) are explicit follow-ups with seams left here
-/// (the `Verifier`/`BinarySource` traits). Operator-run + privileged; NEVER a RESP surface.
+/// `ironcache upgrade`: an operator puts a new version in the place of the one that runs. Operator-run +
+/// privileged; NEVER a RESP surface.
 pub mod upgrade;
 pub mod whole_keyspace;

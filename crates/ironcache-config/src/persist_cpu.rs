@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The `persist-cpu` knob: which CPU core(s) the dedicated persist thread pins to (#589).
 //!
-//! Follow-up to the per-slot Arc-COW snapshot (#588). That fix moved a save's O(N) encode+fsync onto
-//! a dedicated `ic-persist-<shard>` thread so the datapath stops paying it inline, but the thread
-//! still competes for a serving core: under the thread-per-core model (ADR-0002) the datapath threads
-//! are confined to a pinned cpuset, and the persist thread is an EXTRA runnable thread that the
-//! scheduler places on one of those same serving cores. This knob lets an operator DEDICATE a core to
-//! persistence so the encode stops stealing serving time.
+//! A save's O(N) encode+fsync runs on a dedicated `ic-persist-<shard>` thread (#588), so the datapath
+//! does not pay for it inline. But that is an EXTRA runnable thread, and with a shard for each core
+//! (ADR-0002) the scheduler places it on a core that serves clients. This knob lets an operator
+//! DEDICATE a core to persistence, so that the encode takes no serving time.
 //!
 //! This module is PURE (no syscalls, no `unsafe`): it only parses the knob string and, given the set
 //! of CPUs the process may run on, decides WHICH cpu(s) to pin to. The binary performs the actual

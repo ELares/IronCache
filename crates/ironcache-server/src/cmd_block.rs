@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! BLOCKING list/zset command parsing + the non-blocking ATTEMPT (PROD-9 HA polish).
+//! BLOCKING list/zset command parsing + the non-blocking ATTEMPT (HA polish).
 //!
 //! The blocking commands (BLPOP / BRPOP / BLMOVE / BRPOPLPUSH / BLMPOP / BZPOPMIN /
 //! BZPOPMAX / BZMPOP) first try the non-blocking op; only when it would have returned

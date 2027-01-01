@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! BLOCKING command acceptance tests (PROD-9): BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/
+//! BLOCKING command acceptance tests: BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOPMIN/
 //! BZPOPMAX/BZMPOP/WAIT over REAL sockets against the REAL `run_server` (the actual
 //! thread-per-core topology + cross-shard coordinator).
 //!
-//! These exercise the whole PROD-9 path end to end: the serve-layer blocking interception, the
+//! These exercise the whole path end to end: the serve-layer blocking interception, the
 //! non-blocking FAST path (data present), the PARK on an empty key, who is served by a push (whoever
 //! has waited longest), the runtime-timer-seam timeout (nil-array reply), the in-MULTI no-block
 //! behavior, a parked connection that closes, and WAIT on a single node.
@@ -935,7 +935,7 @@ fn pipelined_set_then_blpop_does_not_hang_under_concurrent_push() {
 }
 
 // ===========================================================================
-// MULTI-KEY BLPOP (PROD-9): BLPOP k1 k2 0.
+// MULTI-KEY BLPOP: BLPOP k1 k2 0.
 //   * with k2 non-empty, returns [k2, ...] immediately (left-to-right, the RIGHT
 //     key is named in the reply).
 //   * with both empty then a push to k2, returns [k2, v].

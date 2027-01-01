@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Sorted-set (ZSET) command handlers over the storage waist (COMMANDS.md zset
 //! semantics, ZSET_LARGE.md, COLLECTIONS.md / OBJECT_ENCODING_MAPPING.md #40, the
-//! in-place-mutation RMW extension, PR-8).
+//! in-place-mutation RMW extension).
 //!
 //! Every MUTATING zset command routes through [`Store::rmw_mut`] (the collection
 //! in-place-mutation arm): the closure edits the stored zset through the typed

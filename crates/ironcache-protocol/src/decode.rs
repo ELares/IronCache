@@ -779,7 +779,7 @@ mod tests {
     // -- Regression: no-op-frame skipping is iterative (O(1) stack), not
     // recursive. A flood of leading no-op frames must NOT overflow the stack and
     // abort the process (uncatchable SIGABRT), which would kill the whole shard.
-    // Pre-fix, `decode` recursed once per skipped frame.
+    // So `decode` must not call itself once per skipped frame.
 
     #[test]
     fn many_empty_multibulk_frames_do_not_overflow_stack() {

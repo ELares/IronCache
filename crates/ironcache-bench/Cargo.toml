@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "ironcache-bench"
-description = "Performance harness for IronCache (BENCHMARK.md #8): criterion micro-benches over the hot paths (codec + store primitives) plus an allocator-true memory model that reports bytes-per-key. PR-A1 of the performance track."
+description = "Performance harness for IronCache (BENCHMARK.md #8): criterion micro-benches over the hot paths (codec + store primitives) plus an allocator-true memory model that reports bytes-per-key."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -15,9 +15,7 @@ workspace = true
 
 [dependencies]
 # The hot paths under measurement: the RESP codec, the storage waist (types), and
-# the concrete per-shard store. The eviction crate is pulled in so a future
-# micro-bench (deferred in A1, see benches/) can name its concrete types without a
-# Cargo.toml churn.
+# the concrete per-shard store.
 ironcache-protocol = { workspace = true }
 ironcache-store = { workspace = true }
 ironcache-storage = { workspace = true }
@@ -69,11 +67,11 @@ tikv-jemalloc-ctl = { workspace = true }
 # (plotters) and rayon to keep the dependency tree and cargo-deny clean; only the
 # cargo_bench_support feature (the `cargo bench` harness shim) is enabled.
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
-# The two index backends the dashindex bench compares (#285 Stage 3 gate).
+# The two index backends the dashindex bench compares (#285).
 ironcache-dashtable = { workspace = true }
 hashbrown = { workspace = true }
 
-# The macro load generator (PR-A2): a RESP client driver with closed-loop peak-QPS
+# The macro load generator: a RESP client driver with closed-loop peak-QPS
 # and open-loop coordinated-omission-free latency-tail passes.
 [[bin]]
 name = "loadgen"
@@ -88,8 +86,8 @@ harness = false
 name = "store"
 harness = false
 
-# The DashIndex-vs-hashbrown index head-to-head (#285 Stage 3): quantifies the probe /
-# fill / iter gap the DASHTABLE.md gate requires measuring before any store wiring.
+# The DashIndex-vs-hashbrown index head-to-head (#285): quantifies the probe /
+# fill / iter gap.
 [[bench]]
 name = "dashindex"
 harness = false

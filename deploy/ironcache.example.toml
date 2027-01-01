@@ -25,7 +25,7 @@ port = 6379
 maxclients = 10000
 
 # --- Sharding ----------------------------------------------------------------------
-# Number of shards (per-core runtimes); one shard is owned by one pinned core. Omit
+# Number of shards. Each has a thread of its own, and a part of the keys. Omit
 # this key to default to the machine's available parallelism; set it to cap the count.
 shards = 4
 

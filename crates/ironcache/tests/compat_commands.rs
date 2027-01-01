@@ -218,7 +218,7 @@ fn config_durability_fixes_over_the_wire() {
     });
 }
 
-/// `CONFIG SET timeout` / `CONFIG GET timeout` over the wire (PROD-SAFETY #4: `timeout` is now
+/// `CONFIG SET timeout` / `CONFIG GET timeout` over the wire (`timeout` is now
 /// runtime-settable, was boot-only). Proves the registry plumbing + the wire encoding round-trip;
 /// the LIVE serve-loop effect (idle disconnection honoring the runtime change) is covered by the
 /// serve-loop self-review + the runtime/registry unit tests -- a timed idle-close behavioral test

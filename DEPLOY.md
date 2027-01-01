@@ -1076,7 +1076,8 @@ that is about to move to that node, and `[5-<-<id>]` for one that is about to co
   keys, and `DELSLOTSRANGE` would have it removed. See
   [docs/RUNBOOK.md](docs/RUNBOOK.md#slots-do-not-arrive-at-their-new-node) first.
 - `redis-cli --cluster reshard` and `rebalance` can't be used: they move the keys themselves, with `MIGRATE`, which does not
-  exist here.
+  exist here. `fix` can't give out slots that nobody has, because it does that in a `MULTI`, where a raft cluster can't be
+  changed. Use `CLUSTER ADDSLOTSRANGE` instead.
 
 **From a single server to a cluster** (raft mode), with its data:
 

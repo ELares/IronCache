@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Introspection command handlers split out of `dispatch.rs` (#625): SLOWLOG, HOTKEYS, MEMORY,
-//! LATENCY, and INFO. Each is a
-//! self-contained `cmd_*` returning a RESP `Value`, driven by the dispatch engine. Behavior-
-//! preserving relocation: the bodies are byte-identical to their former in-`dispatch.rs` definitions.
+//! Introspection command handlers: SLOWLOG, HOTKEYS, MEMORY, LATENCY, and INFO. Each is a
+//! self-contained `cmd_*` returning a RESP `Value`, driven by the dispatch engine.
 
 use super::{ServerContext, ascii_upper};
 use crate::cmd_util::parse_i64;
@@ -17,7 +15,7 @@ use ironcache_observe::{
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{Keyspace, Store, UnixMillis};
 
-/// `SLOWLOG GET [count] | LEN | RESET | HELP` (PROD-7). Reads / resets the node-level ring
+/// `SLOWLOG GET [count] | LEN | RESET | HELP`. Reads / resets the node-level ring
 /// (`ctx.slowlog`); the per-command timing HOOK that POPULATES the ring lives in the serve layer
 /// (it needs the client addr/name + the Env clock). The `slowlog-log-slower-than` / `slowlog-max-len`
 /// knobs are CONFIG params, not SLOWLOG subcommands.
@@ -288,9 +286,9 @@ fn hotkeys_pairs_array(pairs: &[(bytes::Bytes, u64)]) -> Value {
     Value::Array(Some(out))
 }
 
-// -- MEMORY (PROD-7) ---------------------------------------------------------------------------
+// -- MEMORY ---------------------------------------------------------------------------
 
-/// `MEMORY DOCTOR | STATS | HELP` (PROD-7). The first two are about what the whole process takes from the
+/// `MEMORY DOCTOR | STATS | HELP`. The first two are about what the whole process takes from the
 /// allocator (`mem`). For USAGE see [`memory_usage`].
 pub(crate) fn cmd_memory(mem: MemoryFn<'_>, req: &Request) -> Value {
     let (sub, args) = split(req);
@@ -345,7 +343,7 @@ pub(crate) fn memory_usage<S: Store>(
 
 /// `MEMORY DOCTOR` -> a human-readable health string. With no allocator figure (the system-allocator
 /// build / before the first publish) it reports the no-data message; otherwise a terse "sane"
-/// assessment with the live used/RSS figures (a real fragmentation-ratio judgment is a follow-up).
+/// assessment with the live used/RSS figures (it does not judge the fragmentation ratio).
 fn memory_doctor(mem: MemoryInfo) -> Value {
     if mem.used_memory == 0 {
         return Value::text(
@@ -393,9 +391,9 @@ fn memory_stats(mem: MemoryInfo) -> Value {
     Value::Map(named.into())
 }
 
-// -- LATENCY (PROD-7) --------------------------------------------------------------------------
+// -- LATENCY --------------------------------------------------------------------------
 
-/// `LATENCY RESET [event...] | HISTORY event | LATEST | DOCTOR | GRAPH event | HELP` (PROD-7). Reads /
+/// `LATENCY RESET [event...] | HISTORY event | LATEST | DOCTOR | GRAPH event | HELP`. Reads /
 /// resets the node-level monitor (`ctx.latency`); the per-command SAMPLE that feeds the `command` event
 /// lives in the serve layer.
 pub(crate) fn cmd_latency(ctx: &ServerContext, req: &Request) -> Value {
@@ -452,7 +450,7 @@ pub(crate) fn cmd_latency(ctx: &ServerContext, req: &Request) -> Value {
             };
             Value::text(msg)
         }
-        // The ASCII spark-graph is a cosmetic follow-up; return an empty text rather than an error so a
+        // There is no ASCII spark-graph; return an empty text rather than an error so a
         // client probing it does not fail (documented partial).
         (b"GRAPH", [_]) => Value::text(""),
         (b"HELP", []) => help(
@@ -502,7 +500,7 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
     req: &Request,
 ) -> Value {
     let sections = Sections::of(&req.args[1..]);
-    // PR-4b: report the CURRENT effective maxmemory + policy (read from the runtime
+    // Report the CURRENT effective maxmemory + policy (read from the runtime
     // overlay), so a `CONFIG SET maxmemory`/`maxmemory-policy` is reflected in INFO.
     // The policy name is cloned once here (off the per-command hot path: INFO is rare).
     let policy = ctx.runtime.policy_name();
@@ -511,10 +509,10 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
         maxmemory_policy: &policy,
     };
     let replication = replication_info(ctx.cluster.as_deref(), ctx.replication.as_deref());
-    // The `# Persistence` section facts (durability footgun fix #5): the last-save time + dirty
+    // The `# Persistence` section facts: the last-save time + dirty
     // counter from the shared persistence-stats cell (`None` -> the honest persistence-disabled
     // section), and the LIVE save policy from the runtime overlay (so a `CONFIG SET save` is
-    // reflected). `rdb_last_save_time` is seeded on boot from the loaded manifest (fix #2).
+    // reflected). `rdb_last_save_time` is seeded on boot from the loaded manifest.
     let persistence = match ctx.persist_stats.as_ref() {
         Some(stats) => {
             let (interval_secs, min_changes) = ctx.runtime.save_policy();
@@ -533,7 +531,7 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
         }
         None => PersistenceInfo::disabled(),
     };
-    // The `# Keyspace` section facts (operability fix #5, now NODE-WIDE #531): one line per
+    // The `# Keyspace` section facts, for the WHOLE NODE (#531): one line per
     // non-empty database with its live DBSIZE. The serve loop supplies the cross-shard sum via
     // `keyspace_rollup` (the SAME whole-keyspace scatter-gather DBSIZE uses), so on a multi-shard
     // node these `dbN:keys=...` counts equal DBSIZE and no longer vary by which shard homed the
@@ -544,7 +542,7 @@ pub(crate) fn cmd_info<C: Clock, S: Keyspace>(
     // `MetricsRegistry`, #531). Read ONCE here: it feeds both the `# Stats`/`# Clients` fields and the
     // ops/sec sampler below (the sampler must see the SAME total the section reports).
     let rolled = rollup();
-    // The PROD-7 completeness facts for the `# Clients` / `# Stats` / `# CPU` sections: the effective
+    // The completeness facts for the `# Clients` / `# Stats` / `# CPU` sections: the effective
     // `maxclients` (read from the runtime overlay so a `CONFIG SET maxclients` is reflected) and the
     // rejected-connection count off the connection gate. `blocked_clients` is the node-wide count of
     // clients currently parked on a blocking command (#661), summed from the per-shard

@@ -6,7 +6,7 @@
 //! (ADR-0002, shared-nothing). Per-shard state (such as the observability
 //! counters) is core-local: it lives in `Rc<RefCell<..>>` owned by the shard's
 //! tasks, never shared across cores, so there is no cross-core synchronization.
-//! The connection loop decodes RESP, dispatches Tier-0 commands, and writes the
+//! The connection loop decodes RESP, dispatches the commands, and writes the
 //! encoded reply.
 
 use crate::connection::{Connection, take_in};
@@ -25,9 +25,7 @@ use ironcache_store::ShardStore;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-// `Rc` / `RefCell` are used only by the `serve_tests.rs` unit tests (via
-// `use super::*`) now that the serve loops + router moved out of this file (#625), so their imports
-// are `#[cfg(test)]`.
+// Only the unit tests in `serve_tests.rs` need these (via `use super::*`).
 #[cfg(test)]
 use ironcache_server::{ConnState, Request, UnixMillis, route};
 #[cfg(test)]
@@ -35,10 +33,7 @@ use std::cell::RefCell;
 #[cfg(test)]
 use std::rc::Rc;
 
-// Cohesive sub-modules split out of this file (#625). Each is a behavior-preserving relocation of a
-// self-contained group of items; the `use` re-exports below keep every call site in `serve` +
-// `serve_tests` (which does `use super::*`) + `main.rs` (`serve::wait_for_signal` /
-// `serve::SignalOutcome`) resolving exactly as before.
+// The parts of this module. What the others need of them is re-exported below.
 #[path = "serve_addresses.rs"]
 mod serve_addresses;
 #[path = "serve_admin_cmd.rs"]
@@ -82,10 +77,9 @@ mod serve_wait;
 
 // The commands of a connection that run on other shards.
 pub(crate) use serve_hop::{Hop, Hops};
-// #625: the per-connection serve loop, which is spawned by `run_server_observed` (below).
+// The serve loop of a connection, which `run_server_observed` (below) starts.
 pub(crate) use serve_conn_loop::serve_connection;
-// #625: the serve-layer router. `pub(crate)` re-export so the serve loops (route_and_dispatch), the
-// transactions and the clients that wait (redirect_elsewhere, write_guardrail) resolve them unchanged.
+// The router.
 pub(crate) use serve_routing::{
     RoutePlan, comes_too_late, moved_if_unowned, redirect_channels, redirect_elsewhere,
     route_and_dispatch, shard_owner_announce_host, write_guardrail,
@@ -112,12 +106,11 @@ pub(crate) use serve_turn::Turn;
 pub(crate) use serve_wait::{PORTION, cut_off};
 // Blocking commands.
 pub(crate) use serve_blocking::{BlockPark, First, Parked, begin_blocking};
-// #625: the home-shard command dispatch and the INFO-keyspace gate, for the router.
+// Commands that run on the shard of their connection.
 pub(crate) use serve_home_dispatch::{
     dispatch_at_home, handle_request, info_reply_includes_keyspace, node_keyspace,
 };
-// #625: the admin (persist/ACL/shutdown) + raft-cluster mutator command handlers. `pub(crate)`
-// re-export of the route_and_dispatch entrypoints so the router resolves them unchanged.
+// The commands about saves, users and the end of the server, and changes of a cluster with Raft.
 pub(crate) use serve_admin_cmd::{
     handle_acl_command, handle_persist_command, handle_shutdown_command,
 };
@@ -125,13 +118,10 @@ pub(crate) use serve_cluster_cmd::{is_cluster_change, just_changed, try_raft_clu
 // Where the nodes are.
 pub(crate) use serve_addresses::{look_after_addresses, say_where_this_node_is};
 // These cluster builders are referenced ONLY by the cluster unit tests in `serve_tests.rs`
-// (via `use super::*`), so their re-exports are `#[cfg(test)]` (mirrors the serve_shard_state /
-// serve_signal test-only re-exports).
+// (via `use super::*`), so their re-exports are `#[cfg(test)]`.
 #[cfg(test)]
 pub(crate) use serve_cluster_cmd::{build_failover, build_flushslots};
-// #625: the serve-layer Pub/Sub command handlers. `pub(crate)` re-export of the entrypoints so
-// route_and_dispatch (interception), the transactions (the handlers of what they may contain) + the
-// connection close path resolve them unchanged.
+// Pub/Sub.
 pub(crate) use serve_pubsub_cmd::{
     deregister_all_subscriptions, handle_publish, handle_pubsub, is_subscribe_command,
     try_handle_pubsub,
@@ -142,9 +132,7 @@ pub(crate) use serve_tracking::{add_mail, stop_tracking, tell_shards};
 pub(crate) use serve_hooks::{
     count_error, hides_reply, is_queued, note_write, record_command, record_transaction,
 };
-// #625: the per-shard core-local state accessors + lifecycle flags. `pub(crate)` re-export so the
-// spine still in `serve` (serve loops, routing), every sibling submodule, and external callers
-// (`crate::coordinator`, `crate::replication`, `crate::upgrade`, INFO) resolve them unchanged.
+// What each shard has for itself.
 pub(crate) use serve_shard_state::{
     STORE_SLOTS_PER_DB, adopt_metrics_cell, adopt_persist, adopt_process_memory_gauge, begin_steps,
     ensure_shard_started, is_shard_closed, is_shard_loading, set_shard_loading, shard_env,
@@ -160,9 +148,7 @@ pub(crate) use serve_shard_state::{
     BACKGROUND_TURN, SlotsLost, evict_cycle_tick, expire_cycle_tick, expire_for_a_turn,
     free_for_a_turn, fresh_shard_store, housekeeping_tick, make_way_tick, spawn_expire_task,
 };
-// #625: `encode_into` (reply-encoder shim, ~28 call sites) + `ascii_upper` (routing-token
-// uppercaser, also used by `crate::coordinator` as `crate::serve::ascii_upper`). `pub(crate)` so the
-// coordinator path + every sibling serve submodule resolve them unchanged.
+// What nearly all of them need.
 pub(crate) use serve_util::{ascii_upper, encode_into};
 // `main.rs` calls `serve::wait_for_signal` and matches `serve::SignalOutcome`; `serve_tests.rs`
 // (via `use super::*`) references `resolve_signal`. Re-export the whole module so all of those paths
@@ -183,12 +169,11 @@ pub const GLOBAL_ALLOCATOR_NAME: &str = "jemalloc";
 #[cfg(target_env = "msvc")]
 pub const GLOBAL_ALLOCATOR_NAME: &str = "libc";
 
-/// An RAII guard for one admitted slot in the process-global `maxclients` connection gate (L1,
-/// PROD-SAFETY #3). It is created ONLY on a successful `try_admit` and RELEASES the slot on
+/// An RAII guard for one admitted slot in the process-global `maxclients` connection gate.
+/// It is created ONLY on a successful `try_admit` and RELEASES the slot on
 /// [`Drop`] -- on the normal close path, on an early `return`, AND on a PANIC unwinding through the
-/// serve loop. The release used to be a plain statement at the end of `serve_connection`, which a
-/// panic after `try_admit` would skip, permanently leaking the slot (a progressive, false "max
-/// number of clients reached" as leaked slots accumulate). Mirrors the `SaveGuard` pattern in the
+/// serve loop. Without that, a panic would leak the slot, and in the end there would be a false "max
+/// number of clients reached". Mirrors the `SaveGuard` pattern in the
 /// persistence code. The REJECT path and the TLS-handshake-fail path return BEFORE `try_admit`, so
 /// they never construct this guard (a rejected/handshake-failed connection was never admitted and
 /// must not release).
@@ -202,8 +187,8 @@ impl Drop for ConnGateGuard {
     }
 }
 
-/// RAII deregistration of a connection from the node-level [`ironcache_observe::ClientRegistry`]
-/// (PROD-7). A connection REGISTERS itself on accept; this guard DEREGISTERS it on EVERY exit path
+/// RAII deregistration of a connection from the node-level [`ironcache_observe::ClientRegistry`].
+/// A connection REGISTERS itself on accept; this guard DEREGISTERS it on EVERY exit path
 /// (normal close, early return, panic), so a closed connection never lingers in CLIENT LIST and a
 /// CLIENT KILL targeting a now-dead id is a clean no-op. Mirrors [`ConnGateGuard`].
 struct ClientRegistryGuard {
@@ -295,7 +280,7 @@ pub(crate) type ShardStoreImpl = ShardStore<Policy, ShardAccounting>;
 /// counter deltas into the OWNING shard's counters (the data lives there).
 pub(crate) struct ShardState {
     pub(crate) counters: ShardCounters,
-    /// The last runtime-config GENERATION this shard observed (PR-4b). Dispatch compares
+    /// The last runtime-config GENERATION this shard observed. Dispatch compares
     /// the shared `RuntimeConfig::generation()` against this once per command (a relaxed
     /// atomic load + integer compare, NO lock when unchanged) and, on a change, rebuilds
     /// this shard's eviction policy from the new `maxmemory-policy` name. Core-local
@@ -320,7 +305,7 @@ pub fn run_server(config: &Config) -> anyhow::Result<ShardSet> {
     run_server_inner(config).map(|(set, _raft)| set)
 }
 
-/// Like [`run_server`] but ALSO returns the raft-mode [`RaftHandle`] (HA-prod-membership), so a
+/// Like [`run_server`] but ALSO returns the raft-mode [`RaftHandle`], so a
 /// test can directly observe the live Raft CONFIGURATION (voter / learner sets via
 /// `RaftHandle::config`) without a new wire surface. `None` outside raft-governance mode. Boots
 /// exactly as `run_server` (which is `run_server_inner` discarding the handle); production never
@@ -413,7 +398,7 @@ impl Opening {
 /// publish the fresh cert. Cloning is cheap (an `Arc` bump on the acceptor + two `String` clones).
 ///
 /// Only the CLIENT listener is covered here (the cert that expires + rotates in practice); the
-/// intra-cluster bus/repl TLS reload is a documented follow-up (docs/TLS.md "Certificate rotation").
+/// certificate for the other nodes is only read at the start (docs/TLS.md "Certificate rotation").
 #[derive(Clone)]
 pub struct TlsReloadHandle {
     /// The shared, swappable client-listener acceptor every shard's serve closure reads from.
@@ -523,7 +508,7 @@ pub fn run_server_observed(
     // The BOOT eviction policy NAME is leaked to a 'static str so INFO/ServerInfo can
     // hold it cheaply for the process lifetime as the STATIC boot fact. The CURRENT
     // effective policy (which a `CONFIG SET maxmemory-policy` changes) lives in the
-    // RuntimeConfig cell; INFO reads it from there (PR-4b). One small leak at boot.
+    // RuntimeConfig cell; INFO reads it from there. One small leak at boot.
     let policy_name: &'static str = Box::leak(config.maxmemory_policy.clone().into_boxed_str());
 
     // The per-DB store slot partition count (#570): publish the boot config value so EVERY
@@ -537,15 +522,15 @@ pub fn run_server_observed(
     // IDENTICAL across every shard, and shared by value via the cloned ServerContext.
     // `CLUSTER MYID` / `CLUSTER NODES` report it. There are two sources, reconciled here:
     //
-    //   * CLUSTER-MAP MODE (slice 2: `cluster_enabled` + a topology + an announce id): the id
+    //   * CLUSTER-MAP MODE (`cluster_enabled` + a topology + an announce id): the id
     //     IS the configured announce id, so it is STABLE across boots and matches the node's
     //     entry in the static topology. `Config::validate` already proved the announce id is
     //     40-hex AND present in the topology, so this is the node's permanent identity and the
     //     MOVED target / `CLUSTER NODES` self line / `map.me().id` all agree on it.
-    //   * SLICE-1 / NON-CLUSTER / NO-MAP: keep the deterministic random id drawn from the
+    //   * OTHERWISE: a random id drawn from the
     //     binary's SystemEnv RNG (the sanctioned determinism seam, ADR-0003: no `rand` outside
     //     ironcache-env). A real Redis assigns a 40-hex id whether or not cluster mode is on,
-    //     and so does IronCache; this path and its determinism test are unchanged.
+    //     and so does IronCache.
     //
     // One small leak at boot in either case.
     let mut boot_env = SystemEnv::new();
@@ -611,19 +596,16 @@ pub fn run_server_observed(
     warn_if_open_to_the_network(config, &acl);
 
     // The cluster slot-ownership map (CLUSTER_CONTRACT.md #70), built ONCE here at boot and
-    // threaded (Arc) into every shard's context. Slice 3: a cluster-ENABLED node ALWAYS gets a
-    // `Some(map)`, in one of two shapes; a cluster-DISABLED standalone node gets `None` (and keeps
-    // the slice-1 single-node-owns-all CLUSTER projection bodies).
+    // threaded (Arc) into every shard's context. A cluster-ENABLED node ALWAYS gets a
+    // `Some(map)`; a cluster-DISABLED standalone node gets `None`.
     //
     //   * STATIC TOPOLOGY (cluster_enabled + a configured topology): build the validated multi-node
     //     map from config. The build cannot fail here: `Config::validate` already ran
     //     `SlotMap::build` on the same (topology, announce-id) input and the process would have
     //     exited non-zero on any error, so `.expect("validated")` documents that invariant.
     //   * NO TOPOLOGY (cluster_enabled, no topology): an EMPTY single-node map owning ZERO slots
-    //     (`SlotMap::empty_self`). The operator forms the cluster at runtime via `CLUSTER MEET /
-    //     ADDSLOTS / SETSLOT / ...` (slice 3). NOTE: a cluster-enabled no-topology node previously
-    //     (slice 1/2) reported single-node-owns-all (16384 slots, state:ok); it now owns ZERO slots
-    //     until ADDSLOTS and reports cluster_state:fail, matching a fresh real-Redis node.
+    //     (`SlotMap::empty_self`), which reports cluster_state:fail, like a fresh real-Redis node.
+    //     The operator forms the cluster at runtime via `CLUSTER MEET / ADDSLOTS / SETSLOT / ...`.
     // In RAFT mode the slot map is built fresh as `empty_self` and governed by the control plane
     // (handled in the raft block below), so the STATIC topology build (which requires a complete
     // map) is skipped: a raft-mode topology legitimately carries empty slot ranges. A raft-mode
@@ -634,11 +616,11 @@ pub fn run_server_observed(
     let mut cluster: Option<Arc<ironcache_cluster::SlotMap>> = if config.cluster_enabled
         && build_shard_owners
     {
-        // SHARD-OWNERS (#517 PR4): build the N-SHARD PROJECTION -- N synthetic cluster nodes, node i
+        // SHARD-OWNERS (#517): build the N-SHARD PROJECTION -- N synthetic cluster nodes, node i
         // at `(advertised_host, base_port + i)` owning the CONTIGUOUS slot range `shard_slot_range(i,
         // n)`, the SAME partition the internal router uses (`ServerContext::layout`).
         // A cluster-aware client reads this via CLUSTER SLOTS and dials each key's owner PORT, so the
-        // connection homes on the owning shard (PR3's per-shard listeners) and the internal cross-
+        // connection homes on the owning shard (each has a listener of its own) and the internal cross-
         // shard hop is ELIMINATED; a mis-routed key gets a MOVED to the owner's port (see
         // `moved_if_unowned`). Node 0 carries `cluster_node_id` (the announce id) so it is `self` in
         // the map and `CLUSTER MYID` is stable; nodes 1.. get deterministic synthetic ids.
@@ -712,13 +694,13 @@ pub fn run_server_observed(
         None
     };
 
-    // RAFT-GOVERNANCE MODE (HA-4c), strictly opt-in (`cluster_mode == Raft`, only meaningful
+    // RAFT-GOVERNANCE MODE, strictly opt-in (`cluster_mode == Raft`, only meaningful
     // with `cluster_enabled` + a topology). The DEFAULT (`Static`) path skips this ENTIRELY, so
-    // `raft` stays `None` and `cluster` keeps the slice-2/3 shape (byte-unchanged).
+    // `raft` stays `None`.
     //
     // In raft-mode the slot map is GOVERNED by the merged Raft control plane: build ONE shared
     // `Arc<SlotMap>` seeded `empty_self` (a fresh cluster-enabled node owning ZERO slots, exactly
-    // like the no-topology slice-3 boot), install it as BOTH `ctx.cluster` (routing + the CLUSTER
+    // like one without a topology), install it as BOTH `ctx.cluster` (routing + the CLUSTER
     // projection read committed state with NO change to those readers) AND the config state
     // machine's map, then spawn the per-node control-plane task. A CLUSTER mutator then PROPOSES a
     // ConfigCmd through the log; on commit every node applies the same change into its shared map.
@@ -787,7 +769,7 @@ pub fn run_server_observed(
     let arrival =
         Arrival::begin(config, persist.as_ref(), &accept_gate).map_err(anyhow::Error::msg)?;
 
-    // What the memory of the node consists of (PROD-SAFETY #1/#2, ADR-0034): ONE per node, shared by
+    // What the memory of the node consists of (ADR-0034): ONE per node, shared by
     // `Arc`. Every shard adds what it counts, and one of them asks the allocator for its figure in the
     // background cycle, OFF the command path. The `maxmemory` gate of all shards decides by it. With
     // `maxmemory == 0` (the default) nothing reads it.
@@ -798,14 +780,14 @@ pub fn run_server_observed(
         process_memory.begin_to_load();
     }
 
-    // The process-GLOBAL live-connection gate (PROD-SAFETY #3, the `maxclients` connection-
+    // The process-GLOBAL live-connection gate (the `maxclients` connection-
     // exhaustion DoS fix): ONE per node, shared by `Arc` onto every shard's accept path so the
     // per-connection serve loop can reject a connection over the `maxclients` ceiling (read from the
     // runtime overlay) and release the slot on close. Created unconditionally (a single atomic); the
     // default ceiling is 10000 (Redis parity), so an unconfigured node is protected.
     let conn_gate = Arc::new(ironcache_observe::ConnectionGate::new());
 
-    // The node-level OPERABILITY state (PROD-7): the SLOWLOG ring, the LATENCY monitor, and the
+    // The node-level OPERABILITY state: the SLOWLOG ring, the LATENCY monitor, and the
     // live-connection registry CLIENT KILL/PAUSE act through. ONE of each per node, shared by `Arc`
     // onto every shard's context. The SLOWLOG ring is seeded from the boot config's
     // `slowlog-log-slower-than` / `slowlog-max-len` so a node started with a configured threshold
@@ -840,8 +822,7 @@ pub fn run_server_observed(
             maxmemory_policy: policy_name,
             mem_allocator: GLOBAL_ALLOCATOR_NAME,
             // The boot-generated 40-hex node id (identical across shards) and the boot
-            // cluster-mode flag (CLUSTER_CONTRACT.md #70). Slice 1 is cluster-disabled, so
-            // `cluster_enabled` is `false` in practice, but it is sourced from config.
+            // cluster-mode flag (CLUSTER_CONTRACT.md #70).
             cluster_node_id,
             // The boot-generated per-boot 40-hex run id (#527), identical across shards, NEW every
             // process boot (drawn above from the same env seam as `cluster_node_id`).
@@ -854,7 +835,7 @@ pub fn run_server_observed(
         // by Arc-clone into every shard's context (immutable after boot in static mode; the
         // shared map written by the control plane in raft-mode; ADR-0002).
         cluster: cluster.clone(),
-        // The Raft control-plane handle (HA-4c): `Some` only in raft-governance mode, else
+        // The Raft control-plane handle: `Some` only in raft-governance mode, else
         // `None` (the default static path). Cloned by value onto every shard's context; the
         // clone is the cheap `Send` inbox/status handle, not the `!Send` engine.
         raft: raft.clone(),
@@ -868,17 +849,17 @@ pub fn run_server_observed(
         metrics_registry: Some(metrics_registry),
         // The shared persistence-stats cell (last-save + dirty), `Some` only when a data_dir is
         // configured. Cloned by Arc onto every shard's context so any shard serving INFO reads the
-        // same live atomics the persistence path writes (durability footgun fix #5). `None` on the
+        // same live atomics the persistence path writes. `None` on the
         // default persistence-off path -> INFO renders the honest persistence-disabled section.
         persist_stats: persist_stats.clone(),
-        // The process-global allocator-memory gauge (PROD-SAFETY #1/#2): the SAME `Arc` cloned onto
+        // The process-global allocator-memory gauge: the SAME `Arc` cloned onto
         // every shard's context, so each shard's admission gate reads the figure the shards'
         // periodic expiry ticks publish into it.
         process_memory: process_memory.clone(),
-        // The process-global live-connection gate (PROD-SAFETY #3): the SAME `Arc` cloned onto every
+        // The process-global live-connection gate: the SAME `Arc` cloned onto every
         // shard's context, so every shard's accept path enforces the one node-level `maxclients` cap.
         conn_gate: conn_gate.clone(),
-        // The node-level operability state (PROD-7): the SAME `Arc`s cloned onto every shard's
+        // The node-level operability state: the SAME `Arc`s cloned onto every shard's
         // context, so the SLOWLOG command reads/resets the same ring the per-command timing hook
         // populates, the LATENCY command reads the same monitor, and CLIENT KILL/PAUSE/LIST operate
         // over the one node-wide connection registry every connection registers itself in.
@@ -898,8 +879,7 @@ pub fn run_server_observed(
     // serve closure so any home core can route a single-key command to the shard that
     // OWNS the key; `rxs` (the matching receivers, one per shard, in shard-index order)
     // are handed to `run_shards`, which moves each into its shard's drain loop. With
-    // shards == 1 every key is home-owned, so the queues carry no traffic and the path is
-    // byte-identical to before this layer (verified by the coordinator_stage1 parity test).
+    // shards == 1 every key is home-owned, so the queues carry no traffic.
     let total = config.shards.max(1);
     let (inbox, rxs) = coordinator::build_inboxes(total);
     // A clone of the inbox senders returned in `BootHandles` so the `/metrics` endpoint can SAMPLE
@@ -1015,7 +995,7 @@ pub fn run_server_observed(
     let runtime_handle = ctx_template_runtime.clone();
     let persist_handle = persist_for_handles;
 
-    // RUNTIME BACKEND SELECTION (PROD-10 / #28). The DEFAULT (`runtime = tokio`, and the only
+    // RUNTIME BACKEND SELECTION (#28). The DEFAULT (`runtime = tokio`, and the only
     // option in the default no-feature build / off Linux) drives the per-shard bootstrap on the
     // portable tokio backend, byte-unchanged. `runtime = io_uring[_raw]` is honored ONLY when ALL of:
     //   * the binary was built with the feature of the same name,
@@ -1175,7 +1155,7 @@ pub fn run_server_observed(
 ///
 /// This is the FAIL-SAFE point: on a bad/missing/mismatched replacement the error is returned and
 /// the PREVIOUS good config stays live (the listener is never torn down). Only the CLIENT listener
-/// is reloaded; the intra-cluster bus/repl TLS reload is a documented follow-up.
+/// is reloaded; the certificate for the other nodes is only read at the start.
 ///
 /// # Errors
 ///

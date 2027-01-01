@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! List-type command handlers over the storage waist (COMMANDS.md list semantics,
-//! COLLECTIONS.md / LIST_LARGE.md, the in-place-mutation RMW extension, PR-5).
+//! COLLECTIONS.md / LIST_LARGE.md, the in-place-mutation RMW extension).
 //!
 //! Every MUTATING list command routes through [`Store::rmw_mut`] (the collection
 //! in-place-mutation arm): the closure edits the stored list through the typed
@@ -915,7 +915,7 @@ mod tests {
         }
     }
 
-    // ---- Fix 1: LMOVE/RPOPLPUSH SOURCE-FIRST ordering. ----
+    // ---- LMOVE/RPOPLPUSH SOURCE-FIRST ordering. ----
 
     #[test]
     fn lmove_missing_src_wrongtype_dst_returns_nil_not_wrongtype() {
@@ -1077,7 +1077,7 @@ mod tests {
         assert_eq!(contents(&mut store, b"dst"), vec![b"a".to_vec()]);
     }
 
-    // ---- Fix 3: LPOS specific option error strings. ----
+    // ---- LPOS specific option error strings. ----
 
     #[test]
     fn lpos_rank_zero_is_specific_error() {
@@ -1153,7 +1153,7 @@ mod tests {
         assert_eq!(err_line(&reply), "-ERR COUNT can't be negative");
     }
 
-    // ---- Fix 5: list integer args use the strict (string2ll) parser. ----
+    // ---- List integer args use the strict (string2ll) parser. ----
 
     #[test]
     fn lindex_rejects_leading_zero_index() {

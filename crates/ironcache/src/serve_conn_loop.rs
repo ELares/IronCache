@@ -55,8 +55,8 @@ pub(crate) async fn serve_connection<C: Connection>(
     // drain-loop boot usually adopts first; this is the idempotent fallback for a connection that
     // races ahead of the drain loop's first poll. A no-op when `/metrics` is disabled.
     adopt_metrics_cell(ctx.metrics_registry.as_ref(), home.index);
-    // Adopt THIS shard's reference to the shared process-global allocator-memory gauge (PROD-SAFETY
-    // #1/#2) so this shard's expiry tick publishes the live jemalloc figure the admission gate reads.
+    // Adopt THIS shard's reference to the memory gauge of the node, in which its store counts. So it has to be
+    // there before the store is.
     adopt_process_memory_gauge(&ctx.process_memory);
     let state_rc = shard_state();
     let store_rc = shard_store(ctx.databases, ctx.info.maxmemory_policy);
@@ -68,7 +68,7 @@ pub(crate) async fn serve_connection<C: Connection>(
     store_rc
         .borrow_mut()
         .set_encoding_thresholds(ctx.runtime.encoding_thresholds());
-    // Ensure this shard's background active-expiry timer is up (PR-3c, idempotent). The
+    // Ensure this shard's background active-expiry timer is up (idempotent). The
     // canonical spawn point is now SHARD BOOT (the coordinator drain loop calls
     // `ensure_shard_started` before its recv loop, COORDINATOR.md #107: a key-owning shard
     // must reclaim even with no connection). This call is the same idempotent helper, so a
@@ -78,12 +78,12 @@ pub(crate) async fn serve_connection<C: Connection>(
     // Correct the context's started_at to this shard's boot instant.
     ctx.info.started_at = shard_started_at();
 
-    // MAXCLIENTS gate (PROD-SAFETY #3, the connection-exhaustion DoS fix). Atomically admit this
+    // MAXCLIENTS gate (the connection-exhaustion DoS fix). Atomically admit this
     // connection against the process-GLOBAL live-connection count vs the `maxclients` ceiling (read
     // from the runtime overlay, so a `CONFIG SET maxclients` takes effect for new connections). When
     // the node is already AT the cap, reject: write the byte-exact Redis `-ERR max number of clients
     // reached` reply, then close, WITHOUT counting this connection (it was never admitted) and
-    // WITHOUT entering the serve loop. `maxclients == 0` disables the cap (the pre-fix behavior).
+    // WITHOUT entering the serve loop. `maxclients == 0` disables the cap.
     // This is a COLD accept-path check (once per connection, never per command). On admit, the
     // returned `ConnGateGuard` (L1) frees the slot on Drop -- on the normal close path, an early
     // return, OR a panic unwinding through the serve loop -- so a panic can never leak the slot.
@@ -115,7 +115,7 @@ pub(crate) async fn serve_connection<C: Connection>(
 
     state_rc.borrow_mut().counters.on_connection_open();
 
-    // Register this connection in the node-level client registry (PROD-7), where the other clients see it
+    // Register this connection in the node-level client registry, where the other clients see it
     // (CLIENT LIST) and reach it (CLIENT KILL and its relatives). The RAII guard deregisters it on every
     // exit path.
     let (addr, laddr) = ironcache_runtime::addresses(&stream);
@@ -197,7 +197,7 @@ pub(crate) async fn serve_connection<C: Connection>(
             listener.count()
         }};
     }
-    // OUTPUT-BUFFER hard cap (PROD-SAFETY #5): whether the replies so far take more memory than
+    // OUTPUT-BUFFER hard cap: whether the replies so far take more memory than
     // `output-buffer-limit` allows. The connection has to be closed then, and they are not sent (as Redis closes
     // a client over the limit). `0` disables the cap; the default is a high ceiling, so that a legitimate large
     // reply is never affected. A transaction has counted its replies itself, while it ran.
@@ -272,7 +272,7 @@ pub(crate) async fn serve_connection<C: Connection>(
             input.take(hops.skip_answered());
             match input.next(is_logged_out(&ctx, &conn)) {
                 DecodeOutcome::Complete { request, consumed } => {
-                    // CLIENT KILL (PROD-7): as in Redis, no other command begins, and the client does
+                    // CLIENT KILL: as in Redis, no other command begins, and the client does
                     // not get the replies either that it has not been sent yet.
                     if client.is_killed() {
                         break 'conn;
@@ -321,7 +321,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                             continue;
                         }
                     }
-                    // The SLOWLOG (PROD-7) has a command that takes this long, by the setting of the moment
+                    // The SLOWLOG has a command that takes this long, by the setting of the moment
                     // when it begins. There is none if this is negative.
                     let slow_threshold = ctx.slowlog.log_slower_than_micros();
                     // COMMANDSTATS (#413): each command is timed once, for this and for all other hooks,
@@ -334,7 +334,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     // CLIENT TRACKING: whatever the shards do now, they do for this client.
                     inbox.work_for(conn.on_behalf());
                     let wrote_as = plan.writes_as(&ctx, &conn);
-                    // Route + dispatch one decoded request (COORDINATOR.md #107, Stage 1),
+                    // Route + dispatch one decoded request (COORDINATOR.md #107),
                     // appending its encoded reply to `out`; returns whether to close (QUIT).
                     // Factored out of the serve loop so the connection loop stays small.
                     // `block_request` is set by a blocking command that has to wait; it stays `None` for
@@ -521,7 +521,7 @@ pub(crate) async fn serve_connection<C: Connection>(
     deregister_all_subscriptions(&conn, &inbox, home.index);
 
     // Connection close: deregister this connection's WATCHes from the shard store
-    // (TRANSACTIONS.md, PR-10b). `ConnState` holds the watch SNAPSHOTS but not the store
+    // (TRANSACTIONS.md). `ConnState` holds the watch SNAPSHOTS but not the store
     // handle (the store carries the per-key watcher counts), so the deregistration is
     // done explicitly here in the serve loop before `conn` drops. This is the only exit
     // that bypasses the dispatch arms (which deregister on EXEC/DISCARD/UNWATCH/RESET), so
@@ -533,7 +533,7 @@ pub(crate) async fn serve_connection<C: Connection>(
     release_watches(&inbox, &mut conn).await;
     stop_tracking(home, &inbox, &mut conn).await;
     state_rc.borrow_mut().counters.on_connection_close();
-    // This connection's slot in the process-GLOBAL connection gate (PROD-SAFETY #3) is released by
+    // This connection's slot in the process-GLOBAL connection gate is released by
     // the `_conn_gate_guard` RAII guard on Drop (L1) as this function returns, keeping the live count
     // accurate so the `maxclients` cap is enforced against a true figure over the node's lifetime.
     // The guard also covers any earlier return / panic, which the prior bare `release()` here did

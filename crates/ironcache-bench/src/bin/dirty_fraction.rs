@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! #676 Phase 1b measurement: the DIRTY-KEY FRACTION go/no-go for incremental delta snapshots.
+//! A measurement for #676: the DIRTY-KEY FRACTION, which says whether incremental delta snapshots are worth it.
 //!
 //! The during-snapshot p99.9 (291ms) is a persist-thread READ-bandwidth floor; the only lever is
 //! reading FEWER bytes, i.e. a delta save that re-encodes only the keys written since the last base.

@@ -19,7 +19,7 @@ workspace = true
 # `KvObj` into the store. A normal higher-level dep (persist sits ABOVE the store, the
 # SAME direction repl/serve use); the store has no edge back.
 ironcache-store = { workspace = true }
-# The frozen storage waist: `UnixMillis` (the TTL / save-timestamp basis) and the
+# The storage waist: `UnixMillis` (the TTL / save-timestamp basis) and the
 # data-type / encoding tags the on-disk record carries through the KvObj codec.
 ironcache-storage = { workspace = true }
 # How a key and its value are written down (`kvcodec`): in a file of a snapshot as on the way to a replica.

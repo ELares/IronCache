@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! The TTL / EXPIRE-family command handlers over the storage waist (COMMANDS.md,
-//! KEYSPACE.md, EXPIRATION.md). PR-3b: EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT (with
+//! KEYSPACE.md, EXPIRATION.md): EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT (with
 //! the Redis 7 NX/XX/GT/LT options), TTL / PTTL, EXPIRETIME / PEXPIRETIME, PERSIST,
 //! GETEX, SETEX / PSETEX.
 //!
-//! Every handler is a composition of the FROZEN four primitives (STORAGE_API.md), no
-//! Store-trait change:
+//! Every handler is a composition of the four storage primitives (STORAGE_API.md):
 //!
 //! - EXPIRE-family / PERSIST / GETEX -> `rmw`: the closure observes the current
 //!   `expire_at`, applies the option logic, and returns either `RmwAction::Keep` with
@@ -173,7 +172,7 @@ pub(crate) fn resolve_expire_at(kind: ExpireKind, n: i64, now: UnixMillis) -> Re
 /// The shared body of EXPIRE / PEXPIRE / EXPIREAT / PEXPIREAT.
 ///
 /// Reply: `1` if the timeout was set/updated (or the past-deadline delete fired), `0`
-/// if not (key missing or condition not met). One atomic `rmw` over the frozen waist:
+/// if not (key missing or condition not met). One atomic `rmw`:
 /// the closure observes the current `expire_at`, applies the NX/XX/GT/LT condition,
 /// and returns `RmwAction::Keep` + `ExpireWrite::Set` (or `RmwAction::Delete` for a
 /// past deadline).

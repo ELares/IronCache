@@ -7,13 +7,8 @@
 //! error string (ERRORS.md "internal mapping" rule). The serializer renders
 //! `-<TOKEN> <message>\r\n` from an [`ErrorReply`].
 //!
-//! ## Freeze point
-//!
-//! [`ErrorCode`] (the leading tokens) and the verbatim strings produced by
-//! [`ErrorReply`] are a freeze point. The handshake-critical and control-flow
-//! strings are pinned byte-exact against the Valkey/Redis oracle and covered by
-//! table tests; do not edit them without updating the oracle pin (ERRORS.md
-//! "fidelity rule").
+//! So the texts are the same as in Redis, byte by byte, and the tests in this file
+//! hold them to that (ERRORS.md "fidelity rule").
 
 use core::fmt::Write as _;
 
@@ -66,30 +61,29 @@ error_codes! {
     /// Redis. Index/offset out-of-range and `SELECT` use the plain `ERR` token
     /// (`ERR value is not an integer or out of range`, `ERR index out of range`,
     /// `ERR DB index is out of range`), so this variant has no live constructor.
-    /// It is kept only to avoid churning the freeze-point enum discriminants; do
-    /// not introduce a constructor that emits `-OUTOFRANGE`.
+    /// Do not introduce a constructor that emits `-OUTOFRANGE`.
     OutOfRange = "OUTOFRANGE",
     /// `SCRIPT KILL` / `FUNCTION KILL` with nothing currently running
     /// (`-NOTBUSY No scripts in execution right now.`). NOT `UNWATCH`/`DISCARD`:
     /// those reply with the plain `ERR` token, not `NOTBUSY`.
     NotBusy = "NOTBUSY",
     /// `-MOVED <slot> <ip:port>` cluster redirection: the slot is permanently owned by
-    /// another node (CLUSTER_CONTRACT.md #70, slice 2). The client updates its cached slot
+    /// another node (CLUSTER_CONTRACT.md #70). The client updates its cached slot
     /// map and retries at the advertised address.
     Moved = "MOVED",
     /// `-CROSSSLOT ...` a multi-key command whose keys do not all hash to one slot, rejected
-    /// in cluster mode (CLUSTER_CONTRACT.md #70, slice 2) rather than scattered.
+    /// in cluster mode (CLUSTER_CONTRACT.md #70) rather than scattered.
     CrossSlot = "CROSSSLOT",
     /// `-CLUSTERDOWN ...` a slot is unassigned / not served (the cluster is not fully
     /// covered), or a change of the cluster cannot be made now.
     ClusterDown = "CLUSTERDOWN",
-    /// `-ASK <slot> <ip:port>` the TRANSIENT cluster redirection (HA-6 online slot migration):
+    /// `-ASK <slot> <ip:port>` the TRANSIENT cluster redirection (online slot migration):
     /// the slot is MIGRATING and the requested key has already moved to the destination. UNLIKE
     /// MOVED, the client does NOT update its slot map (ownership has not changed); it sends
     /// `ASKING` then the command ONCE to the destination. Verified against redis/redis
     /// `src/cluster.c` (`clusterRedirectClient`, `"-ASK %d %s:%d"`).
     Ask = "ASK",
-    /// `-TRYAGAIN ...` (HA-6): a MULTI-KEY command on a MIGRATING slot whose keys are SPLIT (some
+    /// `-TRYAGAIN ...`: a MULTI-KEY command on a MIGRATING slot whose keys are SPLIT (some
     /// already migrated to the destination, some still local) cannot be served atomically on either
     /// side, so the client is asked to retry shortly (the migration will converge). Verified against
     /// redis/redis `src/cluster.c` (`"-TRYAGAIN Multiple keys request during rehashing of slot"`).
@@ -101,8 +95,7 @@ error_codes! {
     NoReplicas = "NOREPLICAS",
     /// `-LOADING <message>` the server cannot do this right now, but soon ([`ErrorReply::loading`],
     /// Redis 6+ `shared.loadingerr`). Clients pattern-match the leading `LOADING` token to try it again,
-    /// so the token is part of the contract. Added at the END of the enum so no existing discriminant
-    /// churns (the freeze-point rule above).
+    /// so the token is part of the contract.
     Loading = "LOADING",
     /// `-UNBLOCKED ...` a client that waited in a blocking command has to go on without what it waited for.
     Unblocked = "UNBLOCKED",
@@ -1107,19 +1100,14 @@ impl ErrorReply {
     /// CLUSTER subcommand that requires cluster mode (MEET / ADDSLOTS / SETSLOT / FORGET /
     /// REPLICATE / FAILOVER / RESET / ... and the other mutating/cluster-only verbs) when
     /// the server runs with `cluster-enabled no`. Byte-exact (plain `ERR` token, no
-    /// trailing period). IronCache slice 1 (CLUSTER_CONTRACT.md #70) is cluster-DISABLED,
-    /// so it matches this Redis behavior exactly; the introspection subcommands
-    /// (KEYSLOT / MYID / INFO / SLOTS / SHARDS / NODES / COUNTKEYSINSLOT / ...) still
-    /// reply normally, like a real `cluster-enabled no` instance. NO MOVED/ASK/CROSSSLOT
-    /// redirection codes are added in slice 1 (those are a later slice); this is the only
-    /// cluster-specific error this slice introduces.
+    /// trailing period).
     #[must_use]
     pub fn cluster_disabled() -> Self {
         ErrorReply::new(ErrorCode::Err, "This instance has cluster support disabled")
     }
 
     /// `-MOVED <slot> <ip:port>` - the permanent cluster redirection a node returns when a
-    /// keyed command's slot is owned by ANOTHER node (CLUSTER_CONTRACT.md #70, slice 2). The
+    /// keyed command's slot is owned by ANOTHER node (CLUSTER_CONTRACT.md #70). The
     /// client updates its cached slot map and retries at `<addr>`.
     ///
     /// Verified against redis/redis `src/cluster.c` (`clusterRedirectClient`,
@@ -1133,7 +1121,7 @@ impl ErrorReply {
 
     /// `-CROSSSLOT Keys in request don't hash to the same slot` - the reply a node returns
     /// for a multi-key command whose keys do not all resolve to one slot, in cluster mode
-    /// (CLUSTER_CONTRACT.md #70, slice 2). Best-effort scatter is rejected because it violates
+    /// (CLUSTER_CONTRACT.md #70). Best-effort scatter is rejected because it violates
     /// the client's atomicity expectation.
     ///
     /// Byte-exact to redis/redis `src/cluster.c` (`"-CROSSSLOT Keys in request don't hash to
@@ -1148,7 +1136,7 @@ impl ErrorReply {
     }
 
     /// `-ASK <slot> <ip:port>` - the TRANSIENT cluster redirection a node returns for a key that
-    /// has already migrated to `addr` while `slot` is MIGRATING (HA-6 online slot migration). The
+    /// has already migrated to `addr` while `slot` is MIGRATING (online slot migration). The
     /// client sends `ASKING` then re-issues the command ONCE at `addr`, WITHOUT updating its cached
     /// slot map (ownership is unchanged until the committed FLIP; only then does the node serve
     /// MOVED). The wire shape mirrors MOVED exactly (`<slot> <ip:port>`); only the leading token
@@ -1164,7 +1152,7 @@ impl ErrorReply {
     }
 
     /// `-TRYAGAIN Multiple keys request during rehashing of slot` - the reply for a MULTI-KEY
-    /// command on a MIGRATING slot whose keys are SPLIT across the source and destination (HA-6):
+    /// command on a MIGRATING slot whose keys are SPLIT across the source and destination:
     /// some keys have already migrated, some have not, so the command cannot run atomically on
     /// either node. The client retries shortly (the migration converges, after which all keys are
     /// on one side and the command serves or ASKs cleanly).
@@ -1189,7 +1177,7 @@ impl ErrorReply {
         ErrorReply::new(ErrorCode::ClusterDown, "Hash slot not served")
     }
 
-    /// `-CLUSTERDOWN <message>` with a CUSTOM message (HA-4c). Used by the raft-mode CLUSTER
+    /// `-CLUSTERDOWN <message>` with a CUSTOM message. Used by the raft-mode CLUSTER
     /// mutator redirect: a node that is not the current Raft leader cannot commit a config
     /// change, so it replies `-CLUSTERDOWN ...` and the client retries against the leader (the
     /// usual way a client discovers the leader in a forming cluster). The `-CLUSTERDOWN` code is
@@ -1323,7 +1311,7 @@ mod tests {
             ErrorReply::multi_nested().line(),
             "-ERR MULTI calls can not be nested"
         );
-        // WATCH inside MULTI (PR-10b): verified against redis/redis src/multi.c
+        // WATCH inside MULTI: verified against redis/redis src/multi.c
         // watchCommand. Plain `ERR` token; does NOT dirty the txn (the caller leaves the
         // transaction open + clean on this error).
         assert_eq!(
@@ -1486,9 +1474,7 @@ mod tests {
     #[test]
     fn cluster_disabled_is_byte_exact() {
         // Verified against redis/redis src/cluster.c clusterCommand (the
-        // cluster_enabled == 0 gate): the plain `ERR` token, no trailing period. This is
-        // the reply IronCache slice 1 (cluster-disabled, CLUSTER_CONTRACT.md #70) emits for
-        // a mutating/cluster-only CLUSTER subcommand.
+        // cluster_enabled == 0 gate): the plain `ERR` token, no trailing period.
         assert_eq!(
             ErrorReply::cluster_disabled().line(),
             "-ERR This instance has cluster support disabled"
@@ -1611,7 +1597,7 @@ mod tests {
             ErrorReply::invalid_expire_time("set").line(),
             "-ERR invalid expire time in 'set' command"
         );
-        // The PR-3b TTL-setting commands reuse the same constructor with their own
+        // The TTL-setting commands reuse the same constructor with their own
         // command name; pin the exact strings the EXPIRE family / GETEX / SETEX /
         // PSETEX emit (byte-exact to Redis addReplyErrorExpireTime).
         assert_eq!(

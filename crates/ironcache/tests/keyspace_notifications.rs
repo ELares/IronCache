@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Keyspace-notification acceptance tests (PROD-8, SERVER_PUSH.md "keyspace notifications off by
+//! Keyspace-notification acceptance tests (SERVER_PUSH.md "keyspace notifications off by
 //! default", the pinned claim [keyspace-notifications-off-by-default]).
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port and drive it over real

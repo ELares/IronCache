@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! PROD-3 acceptance test: the Raft cluster-bus over TLS + a shared cluster secret.
+//! Acceptance test: the Raft cluster-bus over TLS + a shared cluster secret.
 //!
 //! This is the security analog of the plaintext `loopback_cluster.rs` proof. It boots a THREE-node
 //! `RaftClusterBusNode` cluster on real loopback TCP, but every node's RAFTMSG listener performs a
@@ -39,7 +39,7 @@ const TEST_CERT: &str = include_str!("tls/cert.pem");
 const TEST_KEY: &str = include_str!("tls/key.pem");
 // A SECOND, distinct self-signed cluster cert (its own key, same CN/SAN). It is NOT signed by
 // TEST_CERT, so a dial that VERIFIES against TEST_CERT-as-CA must REJECT a server presenting it --
-// the active-MITM impersonation the PROD-3 fix blocks.
+// nobody in between can pass for a node.
 const OTHER_CERT: &str = include_str!("tls/cert-other.pem");
 const OTHER_KEY: &str = include_str!("tls/key-other.pem");
 const CLUSTER_SECRET: &[u8] = b"the-shared-cluster-secret";
@@ -55,7 +55,7 @@ fn voters() -> BTreeSet<NodeId> {
 /// Write the bundled test cert + key to temp files and build a [`ClusterSecurity`] with TLS (the
 /// acceptor presents the cert, the connector VERIFIES the peer cert against the cluster CA -- here
 /// the shared self-signed cert serving as its OWN CA, the secure no-PKI deployment) and the given
-/// `secret`. Exercising the VERIFYING dial path (not accept-any) is the PROD-3 MITM fix: a node only
+/// `secret`. Exercising the VERIFYING dial path (not accept-any) is the MITM fix: a node only
 /// talks to a peer whose cert is CA-signed. The temp files persist for the process; tests are
 /// short-lived.
 fn build_security(secret: &[u8]) -> ClusterSecurity {
@@ -93,7 +93,7 @@ fn write_cert_key(cert_pem: &str, key_pem: &str) -> (std::path::PathBuf, std::pa
 
 #[test]
 fn dial_verifying_against_a_ca_rejects_a_non_ca_signed_peer() {
-    // SECURITY (PROD-3 MITM fix): a dial that VERIFIES the peer cert against the cluster CA must
+    // SECURITY (MITM fix): a dial that VERIFIES the peer cert against the cluster CA must
     // REJECT a server presenting a cert NOT signed by that CA -- this is the active man-in-the-middle
     // who terminates TLS with its own cert. The handshake must FAIL, as opposed to the old accept-any
     // verifier that would have admitted the impostor.

@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Cross-shard coordinator SPANNING-MOVE acceptance tests (COORDINATOR.md #107, the PROD-9
-//! cross-shard atomicity slice).
+//! Cross-shard coordinator SPANNING-MOVE acceptance tests (COORDINATOR.md #107).
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
 //! thread-per-core topology) and drive it over real sockets, with keys CHOSEN
 //! to hash to DIFFERENT internal shards (via `ironcache_server::Layout`) so the spanning
 //! path is genuinely exercised, not just the co-located fast path.
 //!
-//! The headline guards (the bug PROD-9 closes is a SILENT home-subset partial-apply):
+//! The headline guards (without a coordinator there is a SILENT home-subset partial-apply):
 //! - a spanning SMOVE moves the member ATOMICALLY (removed from src, present in dst; not a
 //!   home-subset no-op) and replies :1;
 //! - a spanning LMOVE / RPOPLPUSH moves the element ATOMICALLY (popped from src, pushed to

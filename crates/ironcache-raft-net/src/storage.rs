@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! A durable, fsync-backed [`RaftStorage`] for the production adapter (HA-4b).
+//! A durable, fsync-backed [`RaftStorage`] for the production adapter.
 //!
-//! [`MemStorage`](ironcache_raft::MemStorage) (HA-4a) holds the persistent Raft state
+//! [`MemStorage`](ironcache_raft::MemStorage) holds the persistent Raft state
 //! (`currentTerm`, `votedFor`, `log[]`) in RAM, so a crashed-and-restarted node forgets
 //! everything. That is a SAFETY hole, not just an availability one: Raft's Figure 2
 //! lists those three as "Persistent state on all servers (Updated on stable storage
@@ -298,7 +298,7 @@ struct Mirror {
     snap_meta: Option<SnapshotMeta>,
     /// The most recent snapshot's serialized state-machine bytes, if any.
     snap_data: Vec<u8>,
-    /// Who the members were as of the most recent snapshot (HA-3d). The engine seeds its
+    /// Who the members were as of the most recent snapshot. The engine seeds its
     /// configuration from this on restart and replays the surviving log's `ConfigChange` entries on
     /// top, so a membership history that was compacted away is not lost across a restart.
     snap_members: Option<Members>,
@@ -339,7 +339,7 @@ impl Mirror {
             Record::SetCluster(cluster) => self.cluster = Some(cluster),
             Record::SetPartial(is_partial) => self.is_partial = is_partial,
             Record::SetOwner(node) => self.owner = Some(node),
-            // FIX 1 (snapshot-aware replay): DROP an entry that is BELOW the compacted
+            // SNAPSHOT-AWARE REPLAY: DROP an entry that is BELOW the compacted
             // start. After `save_snapshot` writes the `.snap` sidecar at index K but BEFORE
             // `compact_log_to` physically rewrites the log, a crash leaves the sidecar PLUS
             // the full pre-compaction log on disk. On reopen, `open` seeds `log_start = K+1`
@@ -415,21 +415,20 @@ struct Reserve {
 /// independently and the log can then be physically rewritten to drop the compacted
 /// prefix without losing the snapshot.
 ///
-/// DATA_DIR CO-LOCATION (FIX 4): the sidecar path is derived purely from the record-log
+/// DATA_DIR CO-LOCATION: the sidecar path is derived purely from the record-log
 /// path (`<log>.snap`), and the log path is `raft_log_path(data_dir, port)` -- so when a
 /// `data_dir` is configured the sidecar lands at
 /// `<data_dir>/ironcache-raft-<port>.log.snap` (durable across a `/tmp`-clearing reboot,
 /// right next to its log), and when `data_dir` is unset it stays beside the temp-dir log
 /// (the byte-unchanged default). There is no separate temp-dir fallback for the sidecar.
 ///
-/// STALE-SIDECAR CAVEAT (FIX 4): the "threshold-0 == byte-identical" property holds only
+/// STALE-SIDECAR CAVEAT: the "threshold-0 == byte-identical" property holds only
 /// when NO `.snap` sidecar pre-exists. A node that ran with compaction ON (a non-zero
 /// `snapshot_threshold`) leaves a sidecar on disk; if it then restarts at threshold 0, the
 /// sidecar is STILL loaded, so `load_snapshot()` is `Some` and the leader's
 /// `send_append_entries_to` can still take the InstallSnapshot branch for a far-behind
 /// peer. That is correct (the snapshot is a valid committed prefix), just not the
-/// pristine no-snapshot path. Removing the sidecar is what truly resets to the pre-3c
-/// shape.
+/// pristine no-snapshot path. Only without the sidecar is there none.
 const SNAPSHOT_SUFFIX: &str = ".snap";
 
 /// In 0.1.0 a snapshot did not say who the members are. That was in a file of its own beside it
@@ -473,7 +472,7 @@ impl FileStorage {
         // snapshot, seed the mirror's snapshot + `log_start` from it BEFORE replaying the
         // log, so the surviving log tail (the records still in the file after the last
         // compaction) is positioned just above `last_included_index`. An absent
-        // sidecar yields no snapshot (the whole-log path, byte-identical to pre-3c).
+        // sidecar yields no snapshot: then the log begins at its first entry.
         let snapshot = load_snapshot_file(&beside(&path, SNAPSHOT_SUFFIX))?;
         let mut seed = Mirror::default();
         if let Some(snapshot) = snapshot {
@@ -1954,7 +1953,7 @@ mod tests {
 
     #[test]
     fn snapshot_save_load_and_compaction_survive_reopen() {
-        // HA-3c: a FileStorage saves a snapshot, compacts the log below it, and on reopen
+        // A FileStorage saves a snapshot, compacts the log below it, and on reopen
         // recovers the snapshot + the surviving log tail with term_at(last_included_index)
         // answered from the snapshot meta. It also says who the members are.
         let path = fresh_path("snapshot_save_load_and_compaction_survive_reopen");
@@ -2190,7 +2189,7 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Production durability fix #3: the snapshot / compaction renames each fsync the PARENT
+    /// The snapshot / compaction renames each fsync the PARENT
     /// DIRECTORY, so a crash right after a rename cannot lose the directory-entry update. We
     /// exercise both rename paths (`persist_snapshot`, `compact_log_to`), then REOPEN the store and
     /// assert it is FULLY CONSISTENT -- the snapshot, the members, and the surviving tail all
@@ -2253,11 +2252,11 @@ mod tests {
 
     #[test]
     fn membership_config_reconstructs_via_snapshot_after_filestorage_restart() {
-        // FIX2 end-to-end (HA-3d): a node drives the REAL engine on a FileStorage with
+        // End to end: a node drives the REAL engine on a FileStorage with
         // compaction ON; an AddLearner(2) commits then is compacted away; after a restart
         // the recovered config must STILL be `baseline + surviving-tail deltas`, i.e. the
         // exact pre-restart voter/learner set -- proving the durable baseline closes the
-        // "membership history silently lost on restart" hole. Without FIX2 the restart
+        // "membership history silently lost on restart" hole. Without that, the restart
         // would seed the config from the constructor voter set (no learners) and the
         // compacted-away learner would VANISH.
         use ironcache_env::Monotonic;
@@ -2339,7 +2338,7 @@ mod tests {
 
     #[test]
     fn crash_in_save_compact_window_replays_without_log_start_desync() {
-        // FIX 1: `maybe_compact` does `save_snapshot` (writes the `.snap` sidecar) THEN
+        // `maybe_compact` does `save_snapshot` (writes the `.snap` sidecar) THEN
         // `compact_to` (rewrites the log). A crash BETWEEN them leaves the sidecar at index
         // K PLUS the FULL, un-rewritten pre-compaction log (entries 1..N) on disk. On reopen
         // `open` seeds `log_start = K+1` from the sidecar, but a NON-snapshot-aware replay
@@ -2380,7 +2379,7 @@ mod tests {
             std::fs::write(snap, frame).expect("write the surviving sidecar");
         }
 
-        // Reopen: the sidecar seeds log_start = 4 BEFORE replay; the FIX 1 guard drops the
+        // Reopen: the sidecar seeds log_start = 4 BEFORE replay, which drops the
         // now-compacted prefix (entries 1..=3) and keeps only the tail 4..=6.
         let s = FileStorage::open(&path).expect("reopen reconciles the crash-window state");
         assert_eq!(
@@ -2428,7 +2427,7 @@ mod tests {
 
     #[test]
     fn fully_compacted_log_recovers_from_snapshot_alone() {
-        // HA-3c edge: a snapshot whose last_included_index equals the last log index leaves an
+        // A snapshot whose last_included_index equals the last log index leaves an
         // EMPTY surviving log. A reopen must still report last_log_index / last_log_term from the
         // snapshot meta (a fully-compacted log ends at the snapshot), so the leader's prev-log
         // bookkeeping is correct.
@@ -2603,7 +2602,7 @@ mod tests {
     /// term + vote: open a store, run a node through an election (so it persists a term
     /// and a self-vote), drop the node, REOPEN the SAME FileStorage file into a fresh
     /// node, and assert the recovered node sees its prior term and vote (so it will not
-    /// re-vote in that term). This is the safety property HA-4b exists for, exercised
+    /// re-vote in that term). This is what the storage is for, exercised
     /// against the engine without needing the full TCP loopback harness.
     #[test]
     fn engine_recovers_persisted_term_and_vote_from_filestorage() {

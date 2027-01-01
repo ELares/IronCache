@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Intra-cluster transport security for the node-to-node links (PROD-3): TLS encryption +
+//! Intra-cluster transport security for the node-to-node links: TLS encryption +
 //! shared-secret peer authentication, wrapping the [`crate::PeerConn`] dial and the
 //! `ironcache-raft-net` `RAFTMSG` listener (and reused by the replication transport).
 //!
-//! ## Why this exists
+//! Without any of it, whoever can reach the ports of a node can read what the nodes send each other (the
+//! `RAFTMSG` control-plane messages and the replication streams), and can send such messages too. So there
+//! are two things that an operator can turn on, and should:
 //!
-//! A production-readiness audit found the Raft cluster-bus (the `RAFTMSG` control-plane messages)
-//! AND the replication links were PLAINTEXT, UNAUTHENTICATED, and bound to the operator interface
-//! (often `0.0.0.0`). An attacker on the network could FORGE consensus messages (fake AppendEntries
-//! / RequestVote to hijack the cluster) or SIPHON the full keyspace off the replication stream.
-//! This module adds, OPT-IN and default-off byte-unchanged:
-//!
-//! * TLS (rustls, the `ring` provider, reusing `ironcache-runtime`'s client-TLS infra) on the dial
-//!   and the listener, so the link is encrypted + integrity-protected.
+//! * TLS (rustls, the `ring` provider, as for clients) on the dial and the listener, so the link is
+//!   encrypted + integrity-protected.
 //! * A shared CLUSTER SECRET: right after the TLS handshake, both ends prove to each other that they
 //!   know it, without ever sending it (`ironcache_runtime::peer_auth`). A party lacking the secret is
-//!   dropped even if it can reach the port and complete a TLS handshake. mTLS with a cluster CA
-//!   (client-cert verification) is the documented stronger follow-up.
+//!   dropped even if it can reach the port and complete a TLS handshake.
 //!
 //! ## Determinism boundary (ADR-0003)
 //!
@@ -42,10 +37,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 #[cfg(feature = "tls")]
 use zeroize::Zeroizing;
 
-/// The configured intra-cluster transport security a node holds (PROD-3), shared by the bus dial,
+/// The configured intra-cluster transport security a node holds, shared by the bus dial,
 /// the bus listener, and the replication transport. Cheap to clone (the rustls configs and the
 /// secret are behind `Arc`s), so the boot wiring builds it ONCE and clones it onto every dial /
-/// accept. `None` everywhere it appears means the pre-PROD-3 plaintext path (byte-unchanged).
+/// accept. `None` means a plaintext connection everywhere.
 ///
 /// At least ONE of TLS or a secret is configured when a `ClusterSecurity` exists (a fully-empty one
 /// would be equivalent to plaintext): the boot wiring constructs it only when `cluster_tls = on`
@@ -60,8 +55,8 @@ pub struct ClusterSecurity {
     /// TLS is off. Built from the same cluster cert/key as the connector verifies against.
     acceptor: Option<TlsAcceptor>,
     /// The shared cluster secret. Both sides prove right after the TLS handshake that they know it.
-    /// `None` is permitted only when TLS is on with mTLS-style CA verification in a
-    /// future follow-up; in v1 the secret is always present when a `ClusterSecurity` exists.
+    /// It is always there when a `ClusterSecurity` exists: the configuration refuses TLS between the
+    /// nodes without a secret.
     ///
     /// ZEROIZE-ON-DROP (#145, the in-memory secret-lifetime defense-in-depth): the plaintext secret
     /// is held for the PROCESS LIFETIME (it is the key for the proofs, so unlike a
@@ -171,9 +166,9 @@ fn secret_error_to_io(e: SecretError) -> std::io::Error {
 /// the `Secure` arm reads/writes decrypted application bytes through rustls. The `Secure` variant is
 /// only constructed for the tokio backend (whose `Stream` is `TcpStream`).
 pub enum BusStream<R: Runtime> {
-    /// The plaintext runtime-seam stream (the default; byte-identical to the pre-PROD-3 path).
+    /// The plaintext runtime-seam stream (the default).
     Runtime(R::Stream),
-    /// A TLS / secret-authenticated secure stream (PROD-3, opt-in). Behind the `tls` feature.
+    /// A TLS / secret-authenticated secure stream (opt-in). Behind the `tls` feature.
     #[cfg(feature = "tls")]
     Secure(SecureStream),
 }

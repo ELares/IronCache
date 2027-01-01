@@ -48,9 +48,9 @@ pub struct FixedRing {
 impl FixedRing {
     /// Create a group of `count` buffers of `buf_size` bytes and register it with the current
     /// thread's io_uring. The slab is a FIXED budget (IOURING_DATAPATH.md "the per-shard slab is a
-    /// fixed budget set at startup"), never grown. NOTE: charging this registered, `RLIMIT_MEMLOCK`
-    /// -pinned slab against the shard's maxmemory share (the doc's intent) is NOT yet wired -- today
-    /// it is a fixed budget OUTSIDE the maxmemory accounting; wiring the accounting is a follow-up.
+    /// fixed budget set at startup"), never grown. NOTE: this registered, `RLIMIT_MEMLOCK`
+    /// -pinned slab is NOT charged against the shard's maxmemory share (the doc's intent): it is a
+    /// fixed budget OUTSIDE the maxmemory accounting.
     ///
     /// # Errors
     ///

@@ -4,8 +4,7 @@
 //! `data_dir`, and assert the keyspace (values + TTLs) is reconstructed from disk.
 //!
 //! These exercise the WHOLE persistence path end to end: the serve-router interception ->
-//! cross-shard `__ICSAVE` fan-out (each shard dumps its own partition via the forkless
-//! `snapshot_chunk`) -> the atomic manifest commit -> load-on-boot in each shard's drain loop.
+//! a save of all shards -> the atomic manifest commit -> load-on-boot in each shard.
 
 use ironcache::client::Server;
 use ironcache::metrics_http::ReadyState;
@@ -234,14 +233,14 @@ async fn save_restart_reloads_keyspace() {
     {
         let server = run_persist_server_for_test(port, 4, dir.clone(), 0, 0);
         let mut c = connect_retry(port).await;
-        // Durability footgun fix #2: LASTSAVE is SEEDED on boot from the loaded snapshot's manifest,
+        // LASTSAVE is SEEDED on boot from the loaded snapshot's manifest,
         // so it is NON-ZERO immediately (before any in-process save) -- external "snapshot stale"
         // monitoring does not misfire against a 0. The INFO `# Persistence` section reports the same
-        // seeded `rdb_last_save_time` (fix #5).
+        // seeded `rdb_last_save_time`.
         let ls = cmd1(&mut c, "LASTSAVE").await;
         assert!(
             ls.starts_with(b":") && ls != b":0\r\n",
-            "LASTSAVE seeded from the loaded manifest on boot (fix #2): {ls:?}"
+            "LASTSAVE seeded from the loaded manifest on boot: {ls:?}"
         );
         let info_s =
             String::from_utf8_lossy(&cmd(&mut c, &["INFO", "persistence"]).await).into_owned();
@@ -251,7 +250,7 @@ async fn save_restart_reloads_keyspace() {
         );
         assert!(
             !info_s.contains("rdb_last_save_time:0\r\n"),
-            "INFO rdb_last_save_time is seeded non-zero on boot (fix #2/#5): {info_s}"
+            "INFO rdb_last_save_time is seeded non-zero on boot: {info_s}"
         );
         for i in 0..50 {
             assert_eq!(
@@ -1107,7 +1106,7 @@ async fn all_types_round_trip_through_save_restart() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Durability footgun fixes #1 + #5 over the wire: `CONFIG SET save` ACTUALLY updates the runtime
+/// Over the wire: `CONFIG SET save` ACTUALLY updates the runtime
 /// save policy (and `CONFIG GET save` reports the real policy), `CONFIG SET appendonly yes` is
 /// REFUSED with an error (no AOF), and the INFO `# Persistence` / `# Keyspace` sections render with
 /// the live policy + per-db key counts. A booted-with-policy-OFF node is used to prove the policy is
@@ -1136,18 +1135,18 @@ async fn config_save_appendonly_and_info_sections_over_the_wire() {
     let g2 = cmd(&mut c, &["CONFIG", "GET", "save"]).await;
     assert!(
         String::from_utf8_lossy(&g2).contains("900 1"),
-        "CONFIG GET save reports the configured policy (fix #1): {:?}",
+        "CONFIG GET save reports the configured policy: {:?}",
         String::from_utf8_lossy(&g2)
     );
 
-    // CONFIG SET appendonly yes is REFUSED with an explicit error (no AOF in this build, fix #1).
+    // CONFIG SET appendonly yes is REFUSED with an explicit error (there is no AOF).
     // The error line is ~140 bytes and can arrive across more than one TCP segment, so read the
     // COMPLETE single-line reply (up to its terminating CRLF) rather than one socket read.
     let ao = cmd_line(&mut c, &["CONFIG", "SET", "appendonly", "yes"]).await;
     let aos = String::from_utf8_lossy(&ao);
     assert!(
         aos.starts_with("-ERR") && aos.contains("appendonly"),
-        "CONFIG SET appendonly yes is refused (fix #1): {aos}"
+        "CONFIG SET appendonly yes is refused: {aos}"
     );
     // CONFIG GET appendonly is always `no`.
     assert!(
@@ -1157,7 +1156,7 @@ async fn config_save_appendonly_and_info_sections_over_the_wire() {
     );
 
     // Populate some keys, then the FILTERED INFO sections reflect the live policy + changes-since-
-    // save (fix #5) and the per-db key counts. A filtered section reply is small (well under one
+    // save and the per-db key counts. A filtered section reply is small (well under one
     // socket read), so the simple `read_one`-based `cmd` reads it whole.
     for i in 0..7 {
         set(&mut c, &format!("k{i}"), "v").await;
@@ -1170,7 +1169,7 @@ async fn config_save_appendonly_and_info_sections_over_the_wire() {
     );
     assert!(
         persistence_section.contains("save:900 1\r\n"),
-        "INFO save policy reflects the live CONFIG SET save (fix #1/#5): {persistence_section}"
+        "INFO save policy reflects the live CONFIG SET save: {persistence_section}"
     );
     assert!(
         persistence_section.contains("rdb_changes_since_last_save:7\r\n"),
@@ -1195,7 +1194,7 @@ async fn config_save_appendonly_and_info_sections_over_the_wire() {
         String::from_utf8_lossy(&cmd(&mut c, &["INFO", "keyspace"]).await).into_owned();
     assert!(
         keyspace_section.contains("# Keyspace\r\n"),
-        "INFO keyspace section (fix #5): {keyspace_section}"
+        "INFO keyspace section: {keyspace_section}"
     );
     assert!(
         keyspace_section.contains("db0:keys="),

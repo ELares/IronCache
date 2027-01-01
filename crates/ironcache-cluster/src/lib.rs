@@ -1,24 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The 16384-slot ownership map (CLUSTER_CONTRACT.md #70). Slice 2 made it a STATIC,
-//! config-driven map resolved once at boot; slice 3 makes it RUNTIME-MUTABLE so a node can
-//! form a cluster from itself (`CLUSTER MEET / ADDSLOTS / SETSLOT / FORGET / ...`).
+//! What a node knows about its cluster (CLUSTER_CONTRACT.md #70): which node has which of the 16384 slots, where the nodes
+//! are, whose replica a node is, and which slots are about to move. The `-MOVED` replies and everything that
+//! `CLUSTER SLOTS / SHARDS / NODES / INFO` say come from here.
 //!
-//! Slice 1 gave IronCache the client-visible `CLUSTER` introspection surface and the pure
-//! CRC16/XMODEM slot projection, but every node still behaved as a single-node cluster that
-//! auto-owned all 16384 slots. Slice 2 introduced a REAL multi-node topology: a static map,
-//! resolved once at boot from config, assigning each of the 16384 wire slots to exactly one
-//! node. This map is what drives MOVED redirection, CROSSSLOT enforcement, and the multi-node
-//! `CLUSTER SLOTS / SHARDS / NODES / INFO` projection.
+//! ## Where it comes from
 //!
-//! ## Slice 3: runtime self-formation (Option A)
-//!
-//! A cluster-enabled node now boots with an EMPTY single-node map ([`SlotMap::empty_self`])
-//! that owns ZERO slots (matching a fresh real-Redis cluster-enabled node), and the operator
-//! drives it to a full cluster over the wire: `CLUSTER MEET` grows the node set, `CLUSTER
-//! ADDSLOTS / ADDSLOTSRANGE` claims slots, `CLUSTER SETSLOT <slot> NODE <id>` flips ownership,
-//! `CLUSTER FORGET` drops a node, and the epoch verbs (`SET-CONFIG-EPOCH` / `BUMPEPOCH`) set
-//! the config epoch. Inter-node SYNC of these mutations (gossip / outbound TCP) is DEFERRED to
-//! slice 3b; each node mutates only its OWN local view here.
+//! - From the configuration ([`SlotMap::build`]): the nodes of a static cluster all have the same topology in their files,
+//!   where every slot belongs to exactly one node. In shard-owners mode every shard is a node in this map.
+//! - From commands: without a topology a node begins alone and without slots ([`SlotMap::empty_self`]), like a new node of
+//!   Redis. `CLUSTER MEET`, `ADDSLOTS`, `SETSLOT`, `FORGET` and so on change its map. Only its own: the nodes do not tell
+//!   each other, so whoever sends such commands sends them to all nodes.
+//! - From the log of the cluster (`cluster_mode = "raft"`, `ironcache-raft-net`): every node makes the same changes in the
+//!   same order, so all of them have the same map.
 //!
 //! ## Replicas
 //!
@@ -42,9 +35,8 @@
 //!
 //! ## Concurrency model (mirrors `ironcache-config::RuntimeConfig`)
 //!
-//! Slice 2 was PURE (no rand, no time, no lock). Slice 3 must allow runtime mutation that is
-//! visible across every shard's `Arc<SlotMap>` clone, so it adopts the SAME shape
-//! `RuntimeConfig` uses: interior atomics for the HOT-PATH read (`owns`) plus a `Mutex` for the
+//! Every shard has a clone of the same `Arc<SlotMap>`, and asks it with every command, while the map may change. So it has
+//! the SAME shape as `RuntimeConfig`: interior atomics for the HOT-PATH read (`owns`) plus a `Mutex` for the
 //! rarely-written, cold-read node table:
 //!
 //! * `mine` is a dense `[AtomicBool; 16384]` SELF-ownership bitmap: the hot ownership query
@@ -196,9 +188,8 @@ struct NodeTable {
     /// THIS node as all the others know it, if they do. In `nodes` it has the address that its own configuration names. That
     /// one is different if the node has moved and the others have not agreed on that yet, or if it is empty.
     agreed: Option<NodeEntry>,
-    /// Each node's config epoch, parallel to `nodes` (`config_epochs[i]` is `nodes[i]`'s). Slice
-    /// 3 only ever sets THIS node's epoch (SET-CONFIG-EPOCH / BUMPEPOCH); peers stay 0 until
-    /// gossip lands them (slice 3b).
+    /// Each node's config epoch, parallel to `nodes` (`config_epochs[i]` is `nodes[i]`'s). Commands
+    /// only set THIS node's (SET-CONFIG-EPOCH / BUMPEPOCH), and nobody tells it about the others, which stay at 0.
     config_epochs: Vec<u64>,
     /// For each node that is a replica the id of its primary, parallel to `nodes`. By id, because FORGET
     /// moves the nodes behind the one that it removes. A primary is never a replica itself.
@@ -434,7 +425,8 @@ pub struct SlotMap {
     /// BUMPEPOCH.
     my_epoch: AtomicU64,
     /// The highest config epoch this node has observed (CLUSTER INFO `cluster_current_epoch`).
-    /// Raised by SET-CONFIG-EPOCH / BUMPEPOCH; in slice 3 (no gossip) it tracks `my_epoch`.
+    /// Raised by SET-CONFIG-EPOCH / BUMPEPOCH, so it tracks `my_epoch`, or set from the cluster's log
+    /// ([`SlotMap::set_committed_epoch`]).
     current_epoch: AtomicU64,
 }
 
@@ -455,8 +447,7 @@ pub enum SlotMapError {
     BadRange(u16, u16),
     /// Two nodes claim the same slot. Carries `(slot, first_owner_id, second_owner_id)`.
     Overlap(u16, String, String),
-    /// A slot has no owner (the map is not fully assigned). Carries the first unassigned slot.
-    /// Slice 2 requires a COMPLETE static map (partial maps need ASK/migration, deferred).
+    /// A slot has no owner. In a static map every slot needs one. Carries the first one without.
     Gap(u16),
     /// THIS node's announce id is not present in the topology. Carries the announce id.
     SelfNotPresent(String),
@@ -518,7 +509,7 @@ pub enum SlotMutError {
     ForgetSelf,
     /// FORGET on a node that still owns slots. Redis 7.4's FORGET has NO such guard (it
     /// blacklists + deletes any non-self, non-master node); this is an IronCache-specific
-    /// safety guard so a slot is never left orphaned (no gossip to re-home it in slice 3).
+    /// safety guard so a slot is never left orphaned.
     /// Documented deviation; carries the node id.
     NodeOwnsSlots(String),
     /// REPLICATE naming the node itself as its primary.
@@ -615,8 +606,8 @@ pub fn is_valid_node_id(id: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Compact, deterministic (de)serialization for the committed-config SNAPSHOT
-// (HA-3c). A tiny hand-rolled little-endian codec (no serde), mirroring the
+// Compact, deterministic (de)serialization for the committed-config SNAPSHOT.
+// A tiny hand-rolled little-endian codec (no serde), mirroring the
 // raft-net wire / fsync-log style: a `u64` length-prefixed string, fixed-width
 // scalars, every read bounds-checked so a malformed buffer yields None.
 // ---------------------------------------------------------------------------
@@ -846,7 +837,7 @@ fn new_bitmap() -> Box<[AtomicBool; CLUSTER_SLOTS as usize]> {
 }
 
 /// Allocate a dense `[AtomicU8; CLUSTER_SLOTS]` on the HEAP filled with `init` (the per-slot
-/// migration-phase tag, HA-6), avoiding an 8 KiB stack array (clippy::large_stack_arrays). Built
+/// migration-phase tag), avoiding an 8 KiB stack array (clippy::large_stack_arrays). Built
 /// via a `Vec` then converted to a boxed fixed-size array, mirroring [`new_bitmap`].
 fn new_mig_array(init: u8) -> Box<[AtomicU8; CLUSTER_SLOTS as usize]> {
     let mut v: Vec<AtomicU8> = Vec::with_capacity(CLUSTER_SLOTS as usize);
@@ -867,7 +858,7 @@ fn new_change_array() -> Box<[AtomicU64; CLUSTER_SLOTS as usize]> {
 
 impl SlotMap {
     /// Build and validate a STATIC slot map from the resolved topology and THIS node's announce
-    /// id (the slice-2 boot path, byte-for-byte unchanged in behaviour).
+    /// id.
     ///
     /// `nodes` carries each node's id, advertised endpoint, and the inclusive `[start, end]`
     /// slot ranges it owns (as `slot_ranges`, parallel to `nodes`). `self_id` is this node's
@@ -926,8 +917,7 @@ impl SlotMap {
             entries.push(entry);
         }
 
-        // (5) full coverage: no gap. Slice 2 requires a complete map (partial -> ASK, deferred),
-        // so a gap is a hard error and a successfully-built static map is ALWAYS fully assigned.
+        // (5) full coverage: a gap is a hard error, so a static map is ALWAYS fully assigned.
         for slot in 0..CLUSTER_SLOTS {
             if owner[slot as usize].load(Ordering::Relaxed) == UNASSIGNED {
                 return Err(SlotMapError::Gap(slot));
@@ -970,7 +960,7 @@ impl SlotMap {
             // A static topology has no replicas.
             copied: new_bitmap(),
             owner,
-            // No migration at boot (HA-6): all-NONE keeps the cold redirect path inert, so the
+            // No migration at boot: all-NONE keeps the cold redirect path inert, so the
             // static routing is byte-unchanged until a SETSLOT MIGRATING/IMPORTING commits.
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
@@ -986,7 +976,7 @@ impl SlotMap {
     }
 
     /// A fresh single-node map: THIS node alone, owning ZERO slots, epochs 0. The boot state of
-    /// a cluster-enabled node with no static topology (slice 3). The operator drives it to a
+    /// a cluster-enabled node with no static topology. The operator drives it to a
     /// full cluster with `CLUSTER MEET` / `ADDSLOTS` / ... (matching a fresh real-Redis node,
     /// which owns no slots until `CLUSTER ADDSLOTS`).
     ///
@@ -1016,7 +1006,7 @@ impl SlotMap {
             // It becomes a replica only by a `CLUSTER REPLICATE`.
             copied: new_bitmap(),
             owner: new_owner_array(UNASSIGNED),
-            // No migration at boot (HA-6); the cold redirect path stays inert (see the field docs).
+            // No migration at boot; the cold redirect path stays inert (see the field docs).
             migration_state: new_mig_array(MIG_NONE),
             migration_peer: new_owner_array(UNASSIGNED),
             arriving: new_change_array(),
@@ -1468,7 +1458,7 @@ impl SlotMap {
         self.current_epoch.load(Ordering::Acquire)
     }
 
-    /// UNCHECKED setter for `current_epoch`, used ONLY by the Raft apply path (HA-4c).
+    /// UNCHECKED setter for `current_epoch`, used ONLY by the Raft apply path.
     ///
     /// The Raft control plane drives a MONOTONIC, log-driven epoch (incremented once per applied
     /// config entry, a deterministic function of the committed prefix; CONTROL_PLANE.md). To
@@ -1479,14 +1469,13 @@ impl SlotMap {
     /// stores the value with no guard, with a `Release` store so a concurrent reader on a shard
     /// thread sees a consistent value (it follows the same ordering as the other epoch stores).
     ///
-    /// The static-governance (slice 2/3) path NEVER calls this; only `ConfigSm::apply` does, on
-    /// the single Raft control-plane task. So it does not perturb any pre-HA-4c behavior.
+    /// Only `ConfigSm::apply` calls this, on the single Raft control-plane task. Without Raft nobody does.
     pub fn set_committed_epoch(&self, epoch: u64) {
         self.current_epoch.store(epoch, Ordering::Release);
     }
 
     /// Serialize THIS map's COMMITTED CONFIG STATE to a compact, deterministic,
-    /// NODE-INDEPENDENT byte form (HA-3c Raft snapshot, CONTROL_PLANE.md). The bytes
+    /// NODE-INDEPENDENT byte form (Raft snapshot, CONTROL_PLANE.md). The bytes
     /// capture the committed slot-ownership view -- the node table, owner-per-slot,
     /// the primary of each replica, the runs with which primaries serve, the slots that are about to move, and the
     /// cluster epoch -- so a fresh node fed the SAME committed `ConfigCmd` prefix produces the SAME bytes and a
@@ -1613,7 +1602,7 @@ impl SlotMap {
     }
 
     /// REPLACE this map's committed config state with the one serialized in `data`
-    /// (HA-3c Raft snapshot restore). The inverse of
+    /// (Raft snapshot restore). The inverse of
     /// [`serialize_committed`](Self::serialize_committed): after a restore the map's
     /// committed view (node table, owners, moves, primaries, runs, epoch) is
     /// IDENTICAL to a map that had applied the same committed prefix, EXCEPT it keeps
@@ -1625,7 +1614,7 @@ impl SlotMap {
     /// because the production `ConfigSm` holds an `Arc<SlotMap>` ALSO read by the serve
     /// path; an in-place restore keeps that shared `Arc` valid.
     ///
-    /// ## ATOMIC vs concurrent `owns()` READERS (FIX 3)
+    /// ## ATOMIC vs concurrent `owns()` READERS
     ///
     /// This is the SINGLE writer (the Raft control-plane task), but it is NOT the only
     /// accessor: the serve / routing threads call [`owns`](Self::owns) (a lock-free
@@ -1775,7 +1764,7 @@ impl SlotMap {
     /// NON-contiguous spans yields two ranges. Unassigned slots are skipped, so a gap simply
     /// splits the surrounding ranges. Reads the owner array atomically; the `node_index` indexes
     /// the [`nodes`](Self::nodes) snapshot taken by the caller (the projection takes both in one
-    /// breath, and slice 3 mutates only from the single command path).
+    /// breath).
     #[must_use]
     pub fn ranges(&self) -> Vec<(u16, u16, usize)> {
         let mut out = Vec::new();
@@ -1811,7 +1800,7 @@ impl SlotMap {
         out
     }
 
-    // ----- MUTATORS (slice 3; validate-the-whole-batch-first, then mutate; all-or-nothing) -----
+    // ----- MUTATORS (validate-the-whole-batch-first, then mutate; all-or-nothing) -----
 
     /// For each node of the table: what its slots are to this one. For whoever holds the lock.
     fn shares(&self, table: &NodeTable) -> Vec<Share> {
@@ -1900,7 +1889,7 @@ impl SlotMap {
     pub fn add_slots(&self, slots: &[u16]) -> Result<(), SlotMutError> {
         // Validate the WHOLE batch first (all-or-nothing): each slot UNASSIGNED, no duplicate in
         // the request. We hold the node lock for the duration so a concurrent mutator cannot
-        // interleave (slice 3 mutates from one command path, but this keeps the batch atomic).
+        // interleave.
         let table = self.table.lock().expect("slot-map node lock poisoned");
         let mut seen = vec![false; CLUSTER_SLOTS as usize];
         for &slot in slots {
@@ -1993,14 +1982,14 @@ impl SlotMap {
     }
 
     /// `CLUSTER SETSLOT <slot> NODE <node-id>`: flip `slot`'s owner to the named node (the
-    /// ownership-transfer form; MIGRATING / IMPORTING / STABLE are slice 4). The node id must be
-    /// known.
+    /// ownership-transfer form; for MIGRATING / IMPORTING / STABLE there are methods of their own).
+    /// The node id must be known.
     ///
     /// # Errors
     ///
     /// [`SlotMutError::UnknownNode`] if `node_id` is not in the node table.
     ///
-    /// DOCUMENTED SLICE-3 BOUNDARY: this is a single owner store, so a slot flipped AWAY from self
+    /// A BOUNDARY: this is a single owner store, so a slot flipped AWAY from self
     /// can briefly still be served locally by an in-flight request that read `owns()` just before
     /// this store (and, symmetrically, a slot flipped TO self may be served a moment late). This is
     /// the inherent SETSLOT window; it is NOT a torn read (each atomic is internally consistent).
@@ -2499,7 +2488,7 @@ mod tests {
         .expect("a full 3-way split is valid")
     }
 
-    // ----- slice-2 behaviour (preserved byte-for-byte) -----
+    // ----- static maps -----
 
     #[test]
     fn owns_and_owner_are_consistent_across_all_slots() {
@@ -2681,7 +2670,7 @@ mod tests {
         }
     }
 
-    // ----- slice-3: empty_self + mutators -----
+    // ----- empty_self + mutators -----
 
     #[test]
     fn empty_self_owns_zero_slots() {
@@ -2839,7 +2828,7 @@ mod tests {
     fn set_committed_epoch_stores_unchecked_for_the_raft_apply_path() {
         // The Raft apply path drives a log-driven epoch directly, bypassing the Redis admin
         // guards. set_config_epoch is rejected once peers are known, but set_committed_epoch
-        // is unguarded (HA-4c): it just stores the value.
+        // is unguarded: it just stores the value.
         let map = SlotMap::empty_self(ID0, "h0", 1);
         map.meet(node(ID1, "h1", 2)); // now knows a peer -> set_config_epoch would reject
         assert!(matches!(
@@ -3049,7 +3038,7 @@ mod tests {
         );
     }
 
-    /// THE self-ownership invariant (FINDING 1): after EVERY mutator, `owns(slot)` (which reads only
+    /// THE self-ownership invariant: after EVERY mutator, `owns(slot)` (which reads only
     /// the `mine` bitmap) must agree with the cold `owner[slot] == self_idx` truth for ALL 16384
     /// slots. If `mine` and `owner`/`self_idx` ever disagreed, a node could mis-home a write; this
     /// drives a full add/del/set/flush/forget sequence and asserts they never diverge. The same for
@@ -3065,7 +3054,7 @@ mod tests {
             let self_idx = m.self_idx.load(Ordering::Acquire);
             for slot in 0..CLUSTER_SLOTS {
                 let owner = m.owner[slot as usize].load(Ordering::Acquire);
-                let cold = owner == self_idx; // the pre-fix definition of self-ownership
+                let cold = owner == self_idx; // what self-ownership means
                 assert_eq!(
                     m.owns(slot),
                     cold,
@@ -3719,7 +3708,7 @@ mod tests {
         assert_eq!(shown(&map)[2], format!("{ID2} {made_up} []"));
     }
 
-    // ----- HA-6: online slot migration state (the new parallel migration_state/peer arrays) -----
+    // ----- Online slot migration state (the new parallel migration_state/peer arrays) -----
 
     #[test]
     fn migration_state_set_and_clear_with_accessors_and_default_none() {
@@ -3771,9 +3760,9 @@ mod tests {
         assert_eq!(err, SlotMutError::UnknownNode(ID2.to_owned()));
     }
 
-    /// THE owns()-INDEPENDENCE invariant (HA-6 FINDING): migration state must NEVER affect owns().
+    /// THE owns()-INDEPENDENCE invariant: migration state must NEVER affect owns().
     /// Drive a full migrating/importing/clear sequence and assert owns() reflects ONLY ownership at
-    /// every step, and that the default (no migration) is byte-identical to the pre-HA-6 behavior.
+    /// every step, also without any migration.
     #[test]
     fn migration_state_never_affects_owns() {
         let map = SlotMap::empty_self(ID0, "h0", 1);
@@ -3853,7 +3842,7 @@ mod tests {
     // (The former test-only `owner_id` helper is now the PRODUCTION `SlotMap::owner_id` (#735), used
     // both by the `FailOver` re-home and these tests.)
 
-    // ----- HA-3c: committed-config serialize / restore (the Raft snapshot SlotMap half) -----
+    // ----- Committed-config serialize / restore (the Raft snapshot SlotMap half) -----
 
     /// `serialize_committed` -> `restore_committed` round-trips the WHOLE committed view: a map
     /// with peers, owners (incl. a foreign owner), replicas, and a live migration restores into a
@@ -3997,10 +3986,8 @@ mod tests {
     }
 
     /// A malformed / truncated buffer (never produced by `serialize_committed`) leaves the map
-    /// UNCHANGED rather than panicking (restore is total). FIX 3 made restore decode-first-then-
-    /// publish, so a bad snapshot is rejected DURING the decode phase before ANY mutation: a
-    /// malformed snapshot can no longer half-wipe a good committed view (strictly safer than the
-    /// prior clear-to-baseline behaviour, and an extension of the atomic-restore property).
+    /// UNCHANGED rather than panicking (restore is total). It decodes everything before it changes
+    /// anything, so a bad snapshot can't wipe a part of a good committed view.
     #[test]
     fn a_snapshot_does_not_have_more_nodes_or_slots_than_a_cluster() {
         let map = four_nodes(ID0);
@@ -4050,7 +4037,7 @@ mod tests {
         assert_eq!(map.current_epoch(), 5);
     }
 
-    /// FIX 3: a restore writes each `mine[slot]` ONCE to its FINAL value (compute-then-publish),
+    /// A restore writes each `mine[slot]` ONCE to its FINAL value (compute-then-publish),
     /// never through an all-cleared intermediate, so a concurrent lock-free `owns(slot)` for a
     /// slot that is self's both BEFORE and AFTER the restore can never observe a transient
     /// `false` (the spurious-MOVED window the old clear-then-reset shape had). We cannot easily

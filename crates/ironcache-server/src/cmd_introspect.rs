@@ -27,7 +27,7 @@
 //! - IDLETIME: integer seconds since last access. IronCache does not track per-key
 //!   access time yet, so for a present key it reports 0 (a fresh-access approximation)
 //!   under a non-LFU policy, and ERRORS under an LFU policy (Redis: idle time is not
-//!   tracked under LFU). The exact-idle-seconds tracking is a later follow-up.
+//!   tracked under LFU).
 //! - FREQ: the usage counter the LFU policies evict by, read via the additive
 //!   `Admit::access_freq` accessor. For a present key it ERRORS unless an LFU policy is
 //!   selected (Redis gates FREQ on an `*-lfu` maxmemory-policy). As in Redis it is a
@@ -108,8 +108,8 @@ fn object_idletime<S: Store + Admit>(store: &mut S, db: u32, now: UnixMillis, ke
     if is_lfu_policy(store) {
         return Value::error(ErrorReply::object_idletime_under_lfu());
     }
-    // Per-key last-access time is not tracked yet; report 0 idle seconds (a just-accessed
-    // approximation). Exact idle tracking is a later follow-up.
+    // Per-key last-access time is not tracked; report 0 idle seconds (a just-accessed
+    // approximation).
     Value::Integer(0)
 }
 

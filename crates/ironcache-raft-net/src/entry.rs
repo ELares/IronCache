@@ -16,12 +16,12 @@ use ironcache_raft::{
 const PAYLOAD_NOOP: u8 = 0;
 const PAYLOAD_BYTES: u8 = 1;
 const PAYLOAD_CONFIG: u8 = 2;
-// HA-3d raft cluster-membership change: the next free payload discriminant.
+// Raft cluster-membership change: the next free payload discriminant.
 const PAYLOAD_CONFIG_CHANGE: u8 = 3;
 // Who the members are (ADR-0040).
 const PAYLOAD_MEMBERS: u8 = 4;
 
-// Membership-change discriminants (the `MembershipChange` variant tag, HA-3d).
+// Membership-change discriminants (the `MembershipChange` variant tag).
 const MEMBER_ADD_VOTER: u8 = 0;
 const MEMBER_REMOVE_VOTER: u8 = 1;
 const MEMBER_ADD_LEARNER: u8 = 2;
@@ -93,7 +93,7 @@ pub(crate) fn put_payload(out: &mut Vec<u8>, payload: &EntryPayload) {
 }
 
 /// Append a [`MembershipChange`] led by its discriminant byte, then the one NodeId it
-/// names (HA-3d). Every variant carries exactly one node.
+/// names. Every variant carries exactly one node.
 fn put_membership(out: &mut Vec<u8>, change: MembershipChange) {
     match change {
         MembershipChange::AddVoter(node) => {
@@ -408,7 +408,7 @@ pub(crate) fn get_payload(cur: &mut Cursor<'_>) -> Option<EntryPayload> {
     }
 }
 
-/// Read a [`MembershipChange`] by its discriminant byte, then the one NodeId (HA-3d).
+/// Read a [`MembershipChange`] by its discriminant byte, then the one NodeId.
 fn get_membership(cur: &mut Cursor<'_>) -> Option<MembershipChange> {
     match cur.u8()? {
         MEMBER_ADD_VOTER => Some(MembershipChange::AddVoter(cur.node()?)),
@@ -699,7 +699,7 @@ pub(crate) mod tests {
                 term: 10,
                 index: 17,
                 payload: EntryPayload::Config(ConfigCmd::SetSlotMigrating {
-                    // HA-6: slot-then-node wire shape must round-trip byte-for-byte (incl. the
+                    // Slot-then-node wire shape must round-trip byte-for-byte (incl. the
                     // boundary slot 16383).
                     slot: 16_383,
                     dest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -709,7 +709,7 @@ pub(crate) mod tests {
                 term: 10,
                 index: 18,
                 payload: EntryPayload::Config(ConfigCmd::SetSlotImporting {
-                    // HA-6: slot-then-src-then-dest wire shape must round-trip byte-for-byte; the
+                    // Slot-then-src-then-dest wire shape must round-trip byte-for-byte; the
                     // distinct src/dest ids prove both string fields decode in order.
                     slot: 0,
                     src: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
@@ -783,7 +783,7 @@ pub(crate) mod tests {
                 index: 26,
                 payload: EntryPayload::Config(ConfigCmd::Form { nodes: vec![] }),
             },
-            // HA-3d: a LogEntry of every MembershipChange shape inside a ConfigChange
+            // A LogEntry of every MembershipChange shape inside a ConfigChange
             // payload, exercising the new wire discriminant + the one-NodeId tail.
             LogEntry {
                 term: 11,

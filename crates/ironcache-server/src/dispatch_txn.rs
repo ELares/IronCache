@@ -20,7 +20,7 @@ use ironcache_observe::CounterDeltas;
 use ironcache_protocol::{ErrorReply, Request, Value};
 use ironcache_storage::{ActiveExpiry, Admit, Keyspace, PolicySwap, Store, UnixMillis, Watch};
 
-/// `WATCH key [key ...]` (TRANSACTIONS.md per-key dirty-CAS, PR-10b). Marks each key
+/// `WATCH key [key ...]` (TRANSACTIONS.md per-key dirty-CAS). Marks each key
 /// watched on the connection's accept shard: per key, [`Watch::watch_snapshot`] records
 /// the key's current version + present/absent status into a [`WatchEntry`] pushed onto
 /// `state.watch`. Replies `+OK`. A key that the client watches already goes on as it is
@@ -50,7 +50,7 @@ pub(crate) fn cmd_watch<S: Store + Watch>(
     Value::ok()
 }
 
-/// `UNWATCH` (TRANSACTIONS.md, PR-10b). Flushes the connection's watch set: deregister
+/// `UNWATCH` (TRANSACTIONS.md). Flushes the connection's watch set: deregister
 /// every snapshot from the store ([`Watch::unwatch`]), then clear the connection-side
 /// list. Always replies `+OK` (UNWATCH never errors; an empty watch set is a clean
 /// no-op).
@@ -111,7 +111,7 @@ pub fn exec_denies(
     acl_enforce(state.acl_user.as_deref(), cmd_upper, req)
 }
 
-/// Run `EXEC` (TRANSACTIONS.md "queue then apply", PR-10a). Decides the three Redis
+/// Run `EXEC` (TRANSACTIONS.md "queue then apply"). Decides the three Redis
 /// outcomes and, on the apply path, REPLAYS each queued command against the SAME
 /// already-borrowed store/env by calling [`dispatch_inner`] per command (the
 /// re-entrancy the dispatch split exists for):
@@ -156,7 +156,7 @@ pub(crate) fn exec_transaction<
     }
     if state.dirty_exec {
         // A queue-time error dirtied the batch: refuse the whole thing and apply
-        // nothing. EXEC clears the WATCH set on EVERY exit path (TRANSACTIONS.md, PR-10b),
+        // nothing. EXEC clears the WATCH set on EVERY exit path (TRANSACTIONS.md),
         // the EXECABORT path included.
         end_transaction(state, store);
         return Value::error(ErrorReply::exec_abort());
@@ -169,7 +169,7 @@ pub(crate) fn exec_transaction<
             return refuse(state, store, b"EXEC", oom);
         }
     }
-    // WATCH dirty-CAS check (TRANSACTIONS.md per-key dirty-CAS, PR-10b), BEFORE running
+    // WATCH dirty-CAS check (TRANSACTIONS.md per-key dirty-CAS), BEFORE running
     // the batch. If ANY watched key was modified between WATCH and now (its version moved,
     // or its present/absent status changed), the optimistic lock failed: EXEC ABORTS,
     // returning a NULL ARRAY (`Value::Array(None)`, which the encoder renders as RESP2

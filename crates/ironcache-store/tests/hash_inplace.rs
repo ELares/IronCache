@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The PR-6 HASH value over the in-place-mutation RMW mechanism, exercised at the
+//! The HASH value over the in-place-mutation RMW mechanism, exercised at the
 //! store level (STORAGE_API.md "the RMW in-place-mutation contract", COLLECTIONS.md).
 //! These drive the concrete [`ShardStore`] through the additive `rmw_mut` /
 //! `OccupiedMut` / `as_hash_mut` / `RmwAction::Mutated` surface and assert:

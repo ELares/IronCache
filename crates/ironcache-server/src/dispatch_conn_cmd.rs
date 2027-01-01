@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Connection + server-admin command handlers split out of `dispatch.rs` (#625): PING/ECHO/LOLWUT,
+//! Connection + server-admin command handlers: PING/ECHO/LOLWUT,
 //! the SAVE/BGSAVE/LASTSAVE + SHUTDOWN + WAIT no-persistence fallbacks, and HELLO + AUTH + SELECT. Each
 //! is a self-contained handler returning a RESP `Value`. The commands about clients are in
 //! [`crate::cmd_client`].
@@ -149,14 +149,8 @@ pub fn parse_shutdown(req: &Request) -> Result<Shutdown, ErrorReply> {
     Ok(Shutdown { mode, is_now })
 }
 
-/// `SHUTDOWN [NOSAVE|SAVE]` NEVER-INTERCEPTED fallback (#139, SHUTDOWN.md): reached ONLY when the
-/// serve layer did NOT intercept the command (a SHUTDOWN reaching dispatch directly, e.g. an EXEC
-/// replay inside a transaction). The actual stop sequence -- drain, save-on-exit, process exit-0 --
-/// lives in the binary's serve layer, which owns the runtime + the per-shard stores; this generic
-/// dispatch path has neither, so it does NOT exit the process here. It still VALIDATES the modifier
-/// grammar (so a bad modifier replies `-ERR syntax error` consistently) and otherwise returns `+OK`
-/// without acting. A documented minor divergence from Redis (which would exit); the serve-layer
-/// interception is the live path for every non-MULTI SHUTDOWN.
+/// `SHUTDOWN` if it gets here, which it doesn't in a server: the serve layer has the runtime and the stores that it takes
+/// to save and to stop (#139, SHUTDOWN.md), and refuses it in a transaction. This only looks at the words.
 pub(crate) fn cmd_shutdown_fallback(req: &Request) -> Value {
     match parse_shutdown(req) {
         Ok(_) => Value::ok(),
@@ -285,7 +279,7 @@ fn is_hello_option(arg: &[u8]) -> bool {
     matches!(u.as_slice(), b"AUTH" | b"SETNAME")
 }
 
-/// `AUTH [user] pass` (PROTOCOL.md Tier-0, ERRORS.md auth strings).
+/// `AUTH [user] pass` (ERRORS.md auth strings).
 ///
 /// `AUTH <pass>` logs in as `default`; `AUTH <user> <pass>` as that ACL user (#106).
 pub(crate) fn cmd_auth(ctx: &ServerContext, state: &mut ConnState, req: &Request) -> Value {
@@ -336,7 +330,7 @@ fn log_in(ctx: &ServerContext, state: &mut ConnState, user: &[u8], pass: &[u8]) 
     super::dispatch_acl::acl_resolve(ctx, state)
 }
 
-/// `SELECT index` (PROTOCOL.md Tier-0). Validates the range `[0, databases)`.
+/// `SELECT index`. Validates the range `[0, databases)`.
 pub(crate) fn cmd_select(ctx: &ServerContext, state: &mut ConnState, req: &Request) -> Value {
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("select"));

@@ -95,7 +95,7 @@ pub struct ConnState {
     pub should_close: bool,
     /// Whether the connection is inside a transaction (`MULTI` opened, `EXEC`/
     /// `DISCARD`/`RESET` not yet seen). While `true`, every non-control command is
-    /// QUEUED rather than executed (TRANSACTIONS.md "queue then apply", PR-10a).
+    /// QUEUED rather than executed (TRANSACTIONS.md "queue then apply").
     pub in_multi: bool,
     /// The staged commands awaiting `EXEC`, in arrival order. Each is the parsed
     /// [`Request`] cloned at queue time; `EXEC` replays them in order against the
@@ -107,11 +107,11 @@ pub struct ConnState {
     /// table-arity error) has dirtied the transaction. When `true`, `EXEC` refuses the
     /// whole batch with `-EXECABORT` and applies nothing, faithful to Redis
     /// (TRANSACTIONS.md "queue-time command errors abort the whole batch"). WATCH's
-    /// dirty-CAS abort is a SEPARATE mechanism (the `watch` snapshot list below, PR-10b):
+    /// dirty-CAS abort is a SEPARATE mechanism (the `watch` snapshot list below):
     /// it makes EXEC return a null array, NOT EXECABORT, and does not set this flag.
     pub dirty_exec: bool,
-    /// The WATCHed-key snapshots for this connection (TRANSACTIONS.md per-key dirty-CAS,
-    /// PR-10b). Each [`WatchEntry`] is the version + present/absent snapshot taken at
+    /// The WATCHed-key snapshots for this connection (TRANSACTIONS.md per-key dirty-CAS).
+    /// Each [`WatchEntry`] is the version + present/absent snapshot taken at
     /// `WATCH` time on the connection's accept shard. At `EXEC` the dispatcher
     /// revalidates every entry against the store: if any is dirty, EXEC returns a null
     /// array and applies nothing. The list is cleared (and the store deregistered via
@@ -153,7 +153,7 @@ pub struct ConnState {
     /// The other shards do not know yet that [`Self::tracking`] has changed. This crate cannot reach
     /// them, so the serve loop looks here and tells them.
     pub tracking_changed: bool,
-    /// The per-connection CLUSTER read-only bit (REPLICA_READ.md #147, HA-7d). `false` (read
+    /// The per-connection CLUSTER read-only bit (REPLICA_READ.md #147). `false` (read
     /// -write) by default; `READONLY` sets it, `READWRITE` clears it. On a REPLICA node, a keyed
     /// READ for a slot this node replicates is served LOCALLY only when this bit is set; otherwise
     /// (or for any WRITE) the replica returns `-MOVED` to the slot owner. The bit is independent of
@@ -235,7 +235,7 @@ impl ConnState {
             // Read-write by default (the strong-read behavior unmodified clients expect); a client
             // opts into replica reads with READONLY (REPLICA_READ.md #147).
             readonly: false,
-            // No ASKING pending on a fresh connection (HA-6); set only by an explicit ASKING.
+            // No ASKING pending on a fresh connection; set only by an explicit ASKING.
             asking: false,
             // No transaction in flight on a fresh connection, so no transaction-scoped ASKING.
             txn_asking: false,
@@ -368,7 +368,7 @@ impl ConnState {
         self.track(None);
         // RESET clears the CLUSTER read-only bit back to read-write (Redis parity).
         self.readonly = false;
-        // RESET clears any pending one-shot ASKING (HA-6): a fresh baseline never carries a stale
+        // RESET clears any pending one-shot ASKING: a fresh baseline never carries a stale
         // ASKING into the next command. `clear_txn` (called above) already cleared the
         // transaction-scoped `txn_asking`, so a RESET inside a MULTI cannot carry ASKING forward.
         self.asking = false;
@@ -401,11 +401,11 @@ impl ConnState {
 
     /// Enter the transaction (queueing) state for a fresh `MULTI`: mark `in_multi`
     /// and clear any stale queue/dirty flag from a prior transaction so the new
-    /// transaction starts clean (TRANSACTIONS.md, PR-10a).
+    /// transaction starts clean (TRANSACTIONS.md).
     ///
     /// `txn_asking` is deliberately NOT touched here: the ASKING in effect when `MULTI`
     /// opens is the PRE-MULTI one-shot, which the router has already consumed by the time
-    /// dispatch reaches this arm (HA-6). The router therefore records it into `txn_asking`
+    /// dispatch reaches this arm. The router therefore records it into `txn_asking`
     /// for the MULTI command BEFORE this runs, and a prior transaction's `txn_asking` was
     /// already cleared by `clear_txn` / `reset` -- so a fresh transaction's `txn_asking`
     /// reflects exactly the pre-MULTI ASKING with no stale carry.
@@ -450,7 +450,7 @@ impl ConnState {
     /// `RESET`. All the MULTI fields are cleared together so no stale queue leaks into
     /// the next command (TRANSACTIONS.md "exiting MULTI clears the queue").
     ///
-    /// `txn_asking` (the HA-6 transaction-scoped ASKING for the in-MULTI queue-time
+    /// `txn_asking` (the transaction-scoped ASKING for the in-MULTI queue-time
     /// cluster redirect) is cleared here too, so the pre-MULTI ASKING applies ONLY to the
     /// transaction it opened and can NEVER leak past EXEC / DISCARD / RESET into a later
     /// command -- the one-shot leak-fix invariant, extended across the transaction.
@@ -473,7 +473,7 @@ impl ConnState {
         each_new(keys, here.map(|entry| &entry.key[..]))
     }
 
-    /// Clear the WATCH snapshot list (TRANSACTIONS.md, PR-10b). This drops the
+    /// Clear the WATCH snapshot list (TRANSACTIONS.md). This drops the
     /// connection-side snapshots ONLY; the dispatcher must deregister them from the store
     /// FIRST via `Watch::unwatch(&state.watch)` (the store holds the per-key watcher
     /// counts, which `ConnState` cannot reach), then call this. Invoked by `EXEC` (every

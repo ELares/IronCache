@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! [`DashIndex`]: the KEY-IN-OBJECT, EXPLICIT-HASH Dash index (#285 Stage 3).
+//! [`DashIndex`]: the KEY-IN-OBJECT, EXPLICIT-HASH Dash index (#285). The store has its keys in such tables.
 //!
-//! The store's per-slot index is `hashbrown::HashTable<Entry>`: the table stores ONLY the
-//! entry object (the key lives INSIDE it) and every operation takes the 64-bit hash plus an
+//! A table has ONLY the entry objects (the key lives INSIDE one), and every operation takes the 64-bit hash plus an
 //! `eq` closure from the caller (the store hashes with its own hasher and compares against
-//! the embedded key). This module is the Dash-shaped equivalent with the SAME API SHAPE, so
-//! the store can swap index types behind a `dashtable` feature flag with cfg'd IMPORTS (the
-//! table type alias plus one for the [`Entry`] enum) and otherwise byte-identical call
-//! sites (`find`/`find_mut`/`find_bucket_index`/`get_bucket`/`get_bucket_mut`/`entry`/
-//! `find_entry`/`iter`/`len`/`reserve`/`Clone`/`Debug`),
-//! per the Stage 3 plan (DASHTABLE.md "Implementation plan"). PR-2 (#653) wired exactly
-//! that seam, and the #285 stage-4 flip made this index THE DEFAULT (hashbrown remains
-//! behind the store's `hashbrown-index` fallback feature).
+//! the embedded key). That is how `hashbrown::HashTable` has it as well, and the SHAPE of the API is the same: the store
+//! can be built on either of the two (its feature `hashbrown-index`), and only its imports differ.
 //!
 //! ## Shape (extendible hashing, same mechanics as [`crate::Dashtable`])
 //!
@@ -32,7 +25,7 @@
 //! during `entry`, a pre-size in `reserve`) takes a `hasher` closure to recompute a
 //! record's hash from the object, exactly as `hashbrown::HashTable`'s `entry`/`reserve` do.
 //!
-//! ## The DENSE segment layout (PR-3)
+//! ## The DENSE segment layout
 //!
 //! A segment is ONE inline block: a packed fingerprint array `[u8; SEGMENT_CAP]`, then the
 //! record slots `[MaybeUninit<T>; SEGMENT_CAP]`, with `len` marking the initialized prefix
@@ -40,8 +33,8 @@
 //! needed. Segments live by value in one array, so the whole table is the
 //! directory + ONE segment array allocation: a probe is directory load -> segment load ->
 //! a fingerprint scan over contiguous bytes -> the matching slot, with no per-segment heap
-//! indirection (the safe PR-1 layout paid two `Vec` indirections per probe, which the
-//! microbench showed as a ~10x hit-probe gap vs hashbrown's SIMD group scan). The
+//! indirection. (Two `Vec` indirections per probe made a hit about ten times as slow as in
+//! hashbrown, `crates/ironcache-bench/benches/dashindex.rs`.) The
 //! fingerprint prescan is a plain byte loop over `[u8; 64]`, which LLVM vectorizes.
 //!
 //! That is how it is for a table with up to 512 segments, which is enough for about 23,000 records. An
@@ -51,7 +44,7 @@
 //! The pathological FORCE-PLACE path (see the guards in [`DashIndex::entry`]) spills past
 //! the inline capacity into `overflow: Option<Box<Vec<(u8, T)>>>` -- one pointer-width in
 //! the common segment (`None`), a rarely-taken branch on probes, and linear growth for the
-//! inseparable-records regime, mirroring the PR-1 behavior.
+//! inseparable-records regime.
 //!
 //! ### The `unsafe` inventory and its invariant
 //!
@@ -64,7 +57,7 @@
 //! prefix; `Clone` clones it behind a panic guard (a mid-clone panic drops the cloned
 //! prefix rather than leaking). The gate for all of this is `miri` over the crate's test
 //! suite (the oracle parity tests hammer these paths with drop-observing payloads) plus
-//! the store's full suite, which runs on this index by default since the stage-4 flip.
+//! the store's full suite, which runs on this index by default.
 //!
 //! ## The zero-allocation empty table (a store constraint)
 //!
@@ -135,7 +128,7 @@ pub struct Bucket {
 /// packed fingerprints, the inline record slots, and the pathological overflow spill. See
 /// the module doc ("The DENSE segment layout") for the layout rationale and the `unsafe`
 /// invariant (`items[0..len]` initialized; `len..` logically uninitialized).
-/// LAYOUT (`repr(C, align(64))`, the PR-5a probe-locality fix): `fps` is the FIRST field
+/// LAYOUT (`repr(C, align(64))`, the probe-locality fix): `fps` is the FIRST field
 /// and the segment is cache-line aligned, so the fingerprint prescan -- the one memory
 /// touch every probe makes before the matched item -- reads EXACTLY ONE cache line. The
 /// prior layout put `fps` at offset 2 of a 592-byte (non-64-multiple) stride: the scan

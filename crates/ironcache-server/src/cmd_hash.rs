@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Hash-type command handlers over the storage waist (COMMANDS.md hash semantics,
 //! COLLECTIONS.md / OBJECT_ENCODING_MAPPING.md #40, the in-place-mutation RMW
-//! extension, PR-6).
+//! extension).
 //!
 //! Every MUTATING hash command routes through [`Store::rmw_mut`] (the collection
 //! in-place-mutation arm): the closure edits the stored hash through the typed
@@ -1787,7 +1787,7 @@ mod tests {
             NOW,
             &req(&[b"HEXPIRE", b"h", b"10", b"FIELDS", b"1", b"a"]),
         );
-        // Mark the store a PASSIVE replica (HA-7d): it must never expire on its own, since the
+        // Mark the store a PASSIVE replica: it must never expire on its own, since the
         // authoritative removal arrives only via the replication stream. So a read at a later
         // time must NOT physically drop the expired field (no independent expiry, no divergence).
         // It must not show it either.

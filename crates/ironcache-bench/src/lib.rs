@@ -27,13 +27,11 @@
 //!   `OBJECT ENCODING` -> `int`.
 //! - [`EncodingClass::EmbStr`]: a short string at or below the embstr threshold
 //!   (44 bytes, [`ironcache_store::encoding::EMBSTR_THRESHOLD`]), stored in a single
-//!   boxed value allocation (memory Round 2 shrank the per-key slot by boxing the
-//!   embstr bytes rather than carrying a fixed inline buffer). `OBJECT ENCODING` ->
-//!   `embstr`.
+//!   boxed value allocation. `OBJECT ENCODING` -> `embstr`.
 //! - [`EncodingClass::Raw`]: a longer string stored out-of-line (a separate heap
 //!   allocation). `OBJECT ENCODING` -> `raw`.
 
-//! ## The load generator (PR-A2, BENCHMARK.md #8, PERF_REGRESSION_GATE.md #159)
+//! ## The load generator (BENCHMARK.md #8, PERF_REGRESSION_GATE.md #159)
 //!
 //! The other half of this crate is a self-contained macro load generator that
 //! drives a running IronCache (or any RESP server) over TCP with a SEEDED zipf

@@ -2,27 +2,12 @@
 //! The per-key object (`kvobj`): the entry the per-shard table stores for one key
 //! (OBJECT_LAYOUT.md #111, ENCODINGS.md #112).
 //!
-//! ## One-allocation target vs the safe representation used now
+//! In a table there is an [`Entry`] for each key, which is a pointer. For a string it points
+//! to ONE block with a small header, the deadline if there is one, the key and the value. For a
+//! collection it points to a [`CollEntry`], with the key and the collection in it.
 //!
-//! OBJECT_LAYOUT.md specifies the eventual `kvobj` as a SINGLE heap allocation
-//! holding, in order, a packed header, the key bytes inline, and (for small values)
-//! the value inline, with large values pointing out-of-line. That flexible-array
-//! -member (FAM) layout requires manual allocation and pointer arithmetic, i.e.
-//! `unsafe`. The house style forbids unsafe (`#![forbid(unsafe_code)]`), so PR-2a
-//! uses a SAFE multi-field representation here:
-//!
-//! ```text
-//! KvObj { header: Header, key: Box<[u8]>, value: ValueRepr, expire_at: Option<UnixMillis> }
-//! ```
-//!
-//! This is behaviorally identical for everything PR-2a observes (type/encoding/
-//! TTL/eviction-rank/snapshot-version are all readable from the one object with no
-//! side map, satisfying the OBJECT_LAYOUT.md "single kvobj, no side lookup"
-//! acceptance test) but it is two-to-three small allocations rather than one. The
-//! true single-allocation FAM packing is the #8/Efficient memory follow-up; it
-//! slots in behind this same `KvObj` API without changing the storage waist or the
-//! command layer. The folded-header metadata (below) is laid out as the FAM
-//! version will pack it, so that follow-up is a representation change only.
+//! A [`KvObj`] is a key with its value on its own, before it gets into a table. It comes
+//! from a command, from a snapshot, or from another node.
 
 use crate::encoding::{Classified, classify, without_number};
 pub use crate::fields::HashVal;
@@ -47,27 +32,20 @@ use std::ptr::NonNull;
 
 /// The packed per-key header (OBJECT_LAYOUT.md "packed header and metadata bits").
 ///
-/// In the eventual FAM layout these fields are bit-packed into a few bytes (type +
-/// encoding in 4 bits each, a 7-bit usage counter, a TTL-present flag, a reserved
-/// snapshot-version u32). Here they are plain fields with the SAME semantics; the
-/// packing is the #8 follow-up. None of the reserved fields are load-bearing in
-/// PR-2a (eviction is the no-op hook; the snapshot cut is PR-later), but they are
-/// carried so the object is read-complete per the OBJECT_LAYOUT.md acceptance test.
+/// This is how a [`KvObj`] has them. An [`Entry`] packs what it needs of them into a few bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
-    /// The logical data type (4-bit field in the packed layout).
+    /// The logical data type.
     pub data_type: DataType,
-    /// The value encoding (4-bit field in the packed layout).
+    /// The value encoding.
     pub encoding: Encoding,
     /// The usage counter that decides which keys are evicted (ADR-0032). The live one is in the
     /// table's `Entry` (see [`Entry::freq`]); this owned view is the read-complete decode helper
     /// and always starts at 0.
     pub eviction_rank: u8,
-    /// Whether a TTL deadline is present (the TTL-present flag bit). Mirrors
-    /// `expire_at.is_some()`; kept explicit to match the packed-header shape.
+    /// Whether a TTL deadline is present. Mirrors `expire_at.is_some()`.
     pub ttl_present: bool,
-    /// The forkless-snapshot version stamp (#60). Reserved u32 in PR-2a; the
-    /// snapshot cut that bumps it is a later PR.
+    /// Always 0. A snapshot does not need it: it reads the tables as they were ([`crate::ShardStore::freeze`]).
     pub snapshot_version: u32,
 }
 
@@ -78,7 +56,7 @@ impl Header {
         Header::with_type(DataType::String, encoding, ttl_present)
     }
 
-    /// A header for a freshly written value of an explicit data type (PR-5: the LIST
+    /// A header for a freshly written value of an explicit data type (the LIST
     /// path passes [`DataType::List`]; the string path uses [`Header::new`]).
     #[must_use]
     pub fn with_type(data_type: DataType, encoding: Encoding, ttl_present: bool) -> Self {
@@ -100,7 +78,7 @@ pub enum ValueRepr {
     Int(i64),
     /// A short string (embstr). `OBJECT ENCODING` -> embstr.
     ///
-    /// BOXED (memory Round 2): the bytes live behind a `Box<[u8]>` rather than a
+    /// BOXED: the bytes live behind a `Box<[u8]>` rather than a
     /// fixed inline buffer, so this variant is one pointer wide and the largest
     /// `ValueRepr` variant shrinks to a `Box<[u8]>`, cutting every per-key `KvObj`
     /// and the hashbrown table slot. The embstr-vs-raw distinction is the SAME (it is
@@ -650,7 +628,7 @@ impl KvObj {
             NewValueOwned::Text(b) => {
                 KvObj::from_classified(key, without_number(&b), &b, expire_at)
             }
-            // The PR-5 create-on-missing LIST path: build the list value from the
+            // The create-on-missing LIST path: build the list value from the
             // head-to-tail elements. Subsequent edits go through the in-place
             // RmwAction::Mutated path, not this rebuild.
             NewValueOwned::List(elems) => {
@@ -660,7 +638,7 @@ impl KvObj {
                 }
                 KvObj::from_list(key, list, expire_at)
             }
-            // The PR-6 create-on-missing HASH path: build the hash value from the
+            // The create-on-missing HASH path: build the hash value from the
             // insertion-ordered (field, value) pairs. Subsequent edits go through the
             // in-place RmwAction::Mutated path, not this rebuild.
             NewValueOwned::Hash(pairs) => {
@@ -676,14 +654,14 @@ impl KvObj {
                 }
                 KvObj::from_hash(key, hash, expire_at)
             }
-            // The PR-7 create-on-missing SET path: build the set value from the members
+            // The create-on-missing SET path: build the set value from the members
             // (deduped + ladder-applied by `SetVal::from_members`). Subsequent edits go
             // through the in-place RmwAction::Mutated path, not this rebuild.
             NewValueOwned::Set(members) => {
                 let set = SetVal::from_members(&members, thresholds);
                 KvObj::from_set(key, set, expire_at)
             }
-            // The PR-8 create-on-missing ZSET path: build the zset value from the
+            // The create-on-missing ZSET path: build the zset value from the
             // (member, score) pairs (deduped -- last score wins -- + ladder/ordering
             // applied by `ZSetVal::from_pairs`). Subsequent edits go through the in-place
             // RmwAction::Mutated path, not this rebuild.
@@ -694,7 +672,7 @@ impl KvObj {
         }
     }
 
-    /// Build a `KvObj` holding a LIST value (PR-5). The data type is
+    /// Build a `KvObj` holding a LIST value. The data type is
     /// [`DataType::List`] and the encoding is read off the list's active repr
     /// ([`ListVal::encoding`]); the store recomputes it after each in-place edit.
     #[must_use]
@@ -708,7 +686,7 @@ impl KvObj {
         }
     }
 
-    /// Build a `KvObj` holding a HASH value (PR-6). The data type is
+    /// Build a `KvObj` holding a HASH value. The data type is
     /// [`DataType::Hash`] and the encoding is read off the hash's active form
     /// ([`HashVal::encoding`]); the store recomputes it after each in-place edit.
     #[must_use]
@@ -722,7 +700,7 @@ impl KvObj {
         }
     }
 
-    /// Build a `KvObj` holding a SET value (PR-7). The data type is [`DataType::Set`]
+    /// Build a `KvObj` holding a SET value. The data type is [`DataType::Set`]
     /// and the encoding is read off the set's active form ([`SetVal::encoding`]); the
     /// store recomputes it after each in-place edit.
     #[must_use]
@@ -736,7 +714,7 @@ impl KvObj {
         }
     }
 
-    /// Build a `KvObj` holding a ZSET value (PR-8). The data type is [`DataType::ZSet`]
+    /// Build a `KvObj` holding a ZSET value. The data type is [`DataType::ZSet`]
     /// and the encoding is read off the zset's active form ([`ZSetVal::encoding`]); the
     /// store recomputes it after each in-place edit.
     #[must_use]
@@ -759,11 +737,11 @@ impl KvObj {
     }
 
     /// A mutable borrow of the stored LIST value, or `None` if this entry is not a
-    /// list (PR-5: the store hands this to the in-place-mutation arm; a non-list
+    /// list (the store hands this to the in-place-mutation arm; a non-list
     /// yields `None` -> WRONGTYPE).
     pub fn as_list_mut(&mut self) -> Option<&mut ListVal> {
         match &mut self.value {
-            // Deref through the `Box` (memory Round 1) to the `&mut ListVal` the
+            // Deref through the `Box` to the `&mut ListVal` the
             // collection trait + in-place RMW path expect.
             ValueRepr::List(l) => Some(&mut **l),
             _ => None,
@@ -771,7 +749,7 @@ impl KvObj {
     }
 
     /// A mutable borrow of the stored HASH value, or `None` if this entry is not a hash
-    /// (PR-6: the store hands this to the in-place-mutation arm; a non-hash yields
+    /// (the store hands this to the in-place-mutation arm; a non-hash yields
     /// `None` -> WRONGTYPE). The HASH analog of [`Self::as_list_mut`].
     pub fn as_hash_mut(&mut self) -> Option<&mut HashVal> {
         match &mut self.value {
@@ -781,7 +759,7 @@ impl KvObj {
     }
 
     /// A mutable borrow of the stored SET value, or `None` if this entry is not a set
-    /// (PR-7: the store hands this to the in-place-mutation arm; a non-set yields `None`
+    /// (the store hands this to the in-place-mutation arm; a non-set yields `None`
     /// -> WRONGTYPE). The SET analog of [`Self::as_list_mut`]/[`Self::as_hash_mut`].
     pub fn as_set_mut(&mut self) -> Option<&mut SetVal> {
         match &mut self.value {
@@ -791,7 +769,7 @@ impl KvObj {
     }
 
     /// A mutable borrow of the stored ZSET value, or `None` if this entry is not a sorted
-    /// set (PR-8: the store hands this to the in-place-mutation arm; a non-zset yields
+    /// set (the store hands this to the in-place-mutation arm; a non-zset yields
     /// `None` -> WRONGTYPE). The ZSET analog of [`Self::as_list_mut`]/[`Self::as_hash_mut`]/
     /// [`Self::as_set_mut`].
     pub fn as_zset_mut(&mut self) -> Option<&mut ZSetVal> {
@@ -801,40 +779,31 @@ impl KvObj {
         }
     }
 
-    /// Whether this entry holds a LIST value (PR-5).
+    /// Whether this entry holds a LIST value.
     #[must_use]
     pub fn is_list(&self) -> bool {
         matches!(self.value, ValueRepr::List(_))
     }
 
-    /// Whether this entry holds a HASH value (PR-6).
+    /// Whether this entry holds a HASH value.
     #[must_use]
     pub fn is_hash(&self) -> bool {
         matches!(self.value, ValueRepr::Hash(_))
     }
 
-    /// Whether this entry holds a SET value (PR-7).
+    /// Whether this entry holds a SET value.
     #[must_use]
     pub fn is_set(&self) -> bool {
         matches!(self.value, ValueRepr::Set(_))
     }
 
-    /// Whether this entry holds a ZSET value (PR-8).
+    /// Whether this entry holds a ZSET value.
     #[must_use]
     pub fn is_zset(&self) -> bool {
         matches!(self.value, ValueRepr::ZSet(_))
     }
 
-    /// Whether this entry is a COLLECTION at all (list/hash/set/...; PR-5 list, PR-6 hash,
-    /// PR-7 set). The SINGLE source of "what reprs are collections", so the store's
-    /// `rmw_mut` type-dispatch and the empty-collection check stay in sync (the PR-5
-    /// review's consolidation ask). A non-collection (string family) is `false`.
-    ///
-    /// PR-8 NOTE: when the zset repr lands, add its arm to the THREE collection sites that
-    /// share this enum -- [`Self::collection_len`] (which backs
-    /// [`Self::is_empty_collection`]), the `rmw_mut` type-dispatch in `lib.rs`
-    /// ([`crate::ShardStore`] selecting `as_*_mut`), and the
-    /// store's `view_of` -- IN LOCKSTEP.
+    /// Whether this is a COLLECTION (list, hash, set or sorted set), and no string.
     #[must_use]
     pub fn is_collection(&self) -> bool {
         matches!(
@@ -859,8 +828,8 @@ impl KvObj {
         }
     }
 
-    /// Whether this entry is a COLLECTION that currently holds zero ELEMENTS (PR-5/6:
-    /// the empty-collection-deletes-key check, by element COUNT, not byte count -- a
+    /// Whether this entry is a COLLECTION that currently holds zero ELEMENTS
+    /// (the empty-collection-deletes-key check, by element COUNT, not byte count -- a
     /// hash of empty-string values has zero value bytes but is NOT empty). Returns
     /// `false` for a non-collection value (a string is never "empty" in this sense).
     /// Defined in terms of [`Self::collection_len`] so it cannot drift from the
@@ -898,7 +867,7 @@ impl KvObj {
 }
 
 // ===========================================================================
-// The SINGLE-ALLOCATION table entry (memory Round 3, OBJECT_LAYOUT.md #111).
+// The SINGLE-ALLOCATION table entry (OBJECT_LAYOUT.md #111).
 //
 // The per-shard table now stores ONE `Entry` per key, NOT a `HashMap` key/value
 // pair. The previous representation was `hashbrown::HashMap<Box<[u8]>, KvObj>`:
@@ -1082,7 +1051,7 @@ impl CollVal {
     }
 }
 
-/// A COLLECTION table entry (memory Round 3): a small header, the key bytes, the
+/// A COLLECTION table entry: a small header, the key bytes, the
 /// optional TTL deadline, and the boxed-up collection value. One `Box<CollEntry>`
 /// behind the [`Entry::Coll`] arm. The key is stored INSIDE so the table's eq/hash
 /// closures read it (no separate map key allocation).
@@ -1092,8 +1061,7 @@ pub struct CollEntry {
     pub eviction_rank: u8,
     /// The number of the timer for its first deadline ([`Entry::timer`]).
     pub timer: u8,
-    /// The forkless-snapshot version stamp (#60; RESERVED, mirrors the old
-    /// `Header::snapshot_version`).
+    /// Always 0, as in [`Header`].
     pub snapshot_version: u32,
     /// The absolute TTL deadline, if any.
     pub expire_at: Option<UnixMillis>,
@@ -1104,7 +1072,7 @@ pub struct CollEntry {
 }
 
 /// One key/value table entry as a SINGLE allocation behind an 8-byte TAGGED-POINTER
-/// slot (the `perf/tagged-slot` shrink of memory Round 3, OBJECT_LAYOUT.md #111). The
+/// slot (OBJECT_LAYOUT.md #111). The
 /// per-shard `hashbrown::HashTable` stores `Entry` directly and derives the key from
 /// inside it.
 ///
@@ -2329,7 +2297,7 @@ mod tests {
         );
     }
 
-    // -- ListVal unit tests (PR-5): the abstract list-op vocabulary + the
+    // -- ListVal unit tests: the abstract list-op vocabulary + the
     // listpack->quicklist transition + accounting weight. --
 
     #[test]

@@ -185,16 +185,12 @@ pub fn single_key(req: &Request) -> Option<&[u8]> {
     req.args.get(1).map(bytes::Bytes::as_ref)
 }
 
-/// Extract the routing KEY(s) of `cmd_upper` from `req` (COORDINATOR.md #107, Stage 1).
+/// Extract the routing KEY(s) of `cmd_upper` from `req` (COORDINATOR.md #107).
 ///
-/// This is now a THIN WRAPPER over the #89 single-source-of-truth command registry: it
-/// looks the command's [`crate::command_spec::KeySpecKind`] up via
-/// [`crate::command_spec::spec_of`] and runs the GENERIC per-pattern extraction
+/// It looks the command's [`crate::command_spec::KeySpecKind`] up via
+/// [`crate::command_spec::spec_of`] and extracts the keys
 /// ([`crate::command_spec::extract_keys`]); an unknown command (no registry entry) yields
-/// [`KeySpec::None`]. The per-pattern extraction logic (the `numkeys` parse, the MSET
-/// stride, the dest+sources walk) is preserved EXACTLY, now in one place keyed by
-/// `KeySpecKind`, so this function's observable output is byte-identical to the legacy
-/// per-command match.
+/// [`KeySpec::None`].
 ///
 /// It returns the key positions Redis's command table defines, so the serve loop can
 /// compute the command's owner-shard SET and route the WHOLE command to one shard when
@@ -340,7 +336,7 @@ mod tests {
         ] {
             assert_eq!(classify(c), CommandClass::KeyedSingle, "{c:?} KeyedSingle");
         }
-        // KeyedMulti: multi-key commands stay home this pass.
+        // KeyedMulti: commands that can have several keys.
         for c in [
             b"DEL".as_slice(),
             b"EXISTS",

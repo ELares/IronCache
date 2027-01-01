@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Raft-mode CLUSTER command handling split out of `serve.rs` (#625, CONTROL_PLANE.md): the
+//! Raft-mode CLUSTER command handling (CONTROL_PLANE.md): the
 //! `CLUSTER` mutator -> `ConfigCmd` proposal path (ADDSLOTS/DELSLOTS/SETSLOT/SET-CONFIG-EPOCH/
 //! FAILOVER/REPLICATE/FLUSHSLOTS). MEET, FORGET and RECOVER are in `serve_members.rs`. The words are read by the
 //! same functions as without Raft (`cmd_cluster`).
@@ -24,13 +24,13 @@ use ironcache_server::{ConnState, LeaderHint, ProposeOutcome, RaftHandle, Reques
 use std::time::Duration;
 
 /// Handle a raft-mode `CLUSTER` MUTATOR by proposing the matching [`ConfigCmd`]
-/// through the control plane (HA-4c). Returns `Some(close)` (always `Some(false)`) when the
+/// through the control plane. Returns `Some(close)` (always `Some(false)`) when the
 /// subcommand WAS a mutator (a reply has been written to `out`), or `None` for a non-mutator
 /// subcommand (the caller falls through to the unchanged home dispatch, which reads the committed
 /// `ctx.cluster` map for the introspection projections).
 ///
 /// The caller has already established `cluster_mode == Raft` and `ctx.raft.is_some()`. The
-/// mutator -> ConfigCmd mapping (CONTROL_PLANE.md / the HA-3e `ConfigCmd` taxonomy):
+/// mutator -> ConfigCmd mapping (CONTROL_PLANE.md / the `ConfigCmd` taxonomy):
 ///   * `ADDSLOTS` / `ADDSLOTSRANGE`  -> `AddSlots { node: self_id, slots }`
 ///   * `SETSLOT <slot> NODE <id>`    -> `AddSlots { node: id, slots }` if nobody has the slot. Otherwise
 ///     `MoveSlots` to that node, and the reply comes when it has arrived
@@ -206,9 +206,9 @@ pub(super) fn index_of(ctx: &ServerContext, outcome: ProposeOutcome) -> Result<u
 }
 
 /// The reply when a change could not be committed: no leader is recognized, or a forward to it timed out (with
-/// HA-9 forwarding a follower normally COMMITS transparently).
+/// forwarding a follower normally COMMITS transparently).
 ///
-/// PROD-9: it names the leader's ADVERTISED CLIENT endpoint (the SAME host:port `CLUSTER SHARDS` reports,
+/// It names the leader's ADVERTISED CLIENT endpoint (the SAME host:port `CLUSTER SHARDS` reports,
 /// dial-able by an operator), not the cluster-bus port, which is not a client target.
 fn no_leader(ctx: &ServerContext) -> ErrorReply {
     ErrorReply::clusterdown(match ironcache_server::resolve_leader_hint(ctx) {

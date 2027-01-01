@@ -268,8 +268,8 @@ impl CommandPerms {
 }
 
 /// A user's KEY permissions: either `allkeys` (`~*`) or a list of glob patterns (`~pat`).
-/// The v1 surface is FULL-access patterns (`~pattern`); read-only / write-only sub-patterns
-/// (`%R~` / `%W~`) are a documented follow-up (a `~pattern` grants both read and write).
+/// There are FULL-access patterns only (a `~pattern` grants both read and write); read-only /
+/// write-only sub-patterns (`%R~` / `%W~`) are refused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeyPerms {
     /// `~*` / `allkeys`: every key is allowed; the pattern list is ignored.

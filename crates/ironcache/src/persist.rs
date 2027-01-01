@@ -123,7 +123,7 @@ pub struct PersistState {
     /// The LIVE node-level persistence stats (last-save time + dirty counter), shared by `Arc` with
     /// `ServerContext` (the INFO `# Persistence` path) and the `/metrics` gauges so all three read
     /// the SAME atomics. The last-save time is SEEDED ON BOOT from the loaded snapshot's
-    /// `dump.manifest` ([`seed_last_save_from_manifest`], durability fix #2) and stamped on every
+    /// `dump.manifest` ([`seed_last_save_from_manifest`]) and stamped on every
     /// committed save; the dirty counter is bumped per write while persistence is enabled, and a
     /// committed save takes off what was dirty when it began. Lives in `ironcache-observe` (below this
     /// binary) so the server crate's `ServerContext` can hold it without an upward dependency.
@@ -275,12 +275,12 @@ impl PersistState {
         self.stats.dirty()
     }
 
-    /// SEED the last-save time from a loaded snapshot's `dump.manifest` save timestamp on boot
-    /// (durability footgun fix #2): after the start restores a snapshot, `LASTSAVE` /
+    /// SEED the last-save time from a loaded snapshot's `dump.manifest` save timestamp on boot:
+    /// after the start restores a snapshot, `LASTSAVE` /
     /// INFO `rdb_last_save_time` must report the snapshot's save time, not `0` -- otherwise external
     /// "snapshot stale" monitoring misfires the instant the node boots. Reads the committed manifest
-    /// in `self.dir`; a missing / torn manifest (nothing was loaded) leaves the seed at `0`, the
-    /// pre-fix posture. Idempotent + cheap (one manifest read); called ONCE at boot before serving.
+    /// in `self.dir`; a missing / torn manifest (nothing was loaded) leaves the seed at `0`.
+    /// Idempotent + cheap (one manifest read); called ONCE at boot before serving.
     /// Does NOT overwrite a value a real save already set (it only seeds when still `0`), so it
     /// cannot clobber a fresher in-process save.
     pub fn seed_last_save_from_manifest(&self) {
@@ -1368,7 +1368,7 @@ mod tests {
         Arc::new(PersistState::in_dir("/nonexistent-test-dir".into()))
     }
 
-    /// Durability footgun fix #2: `seed_last_save_from_manifest` seeds `LASTSAVE` from a loaded
+    /// `seed_last_save_from_manifest` seeds `LASTSAVE` from a loaded
     /// snapshot's manifest save timestamp, so external "snapshot stale" monitoring does not misfire
     /// the instant a node boots from a snapshot. A node with no manifest stays at `0`; after a
     /// manifest is written with a save time, the seed reflects it; and the seed never clobbers a

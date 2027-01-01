@@ -13,10 +13,10 @@
 //!
 //! ## Why a userspace acceptor instead of per-shard `SO_REUSEPORT`
 //!
-//! Earlier each shard bound its own `SO_REUSEPORT` listener and ran its own accept
-//! loop, relying on the KERNEL to load-balance accepts across the listeners. That
+//! Each shard could bind its own `SO_REUSEPORT` listener and run its own accept
+//! loop, and the KERNEL would spread the accepts across the listeners. That
 //! balances on Linux but NOT on macOS/BSD, where accepts concentrate on a single
-//! listener, so N shards behaved like one shard for I/O (all connections funneled
+//! listener, so N shards would behave like one shard for I/O (all connections funneled
 //! to one core). Distributing accepts in USERSPACE (one acceptor, round-robin to
 //! per-shard channels) is portable: it balances identically on every platform and
 //! makes throughput scale with shard count. The acceptor only does `accept()` +
@@ -43,9 +43,8 @@ use tokio::sync::Notify;
 use crate::folder_lock::FolderLock;
 use crate::shutdown::Shutdown;
 
-/// A shard identity: which shard (`index`) of how many (`total`). Used for
-/// per-shard counters (OBSERVABILITY.md) and for the `k = HASH(KEY) % N` routing
-/// rule once a store exists (ADR-0002); PR-1 has no store, so it is identity only.
+/// A shard identity: which shard (`index`) of how many (`total`). Which keys it has is up to
+/// `ironcache_server::Layout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShardId {
     /// This shard's index in `[0, total)`.

@@ -29,5 +29,5 @@ ironcache-storage = { workspace = true }
 # The slot-map crate owns topology validation (gap/overlap/dup-id/self-present/bad-range),
 # so Config::validate delegates to it: ONE validator the router, projection, and config all
 # share (no second copy of the slot-assignment rules). It is a leaf (only ironcache-protocol),
-# so this is not a cycle: config -> cluster -> protocol (CLUSTER_CONTRACT.md #70, slice 2).
+# so this is not a cycle: config -> cluster -> protocol (CLUSTER_CONTRACT.md #70).
 ironcache-cluster = { workspace = true }

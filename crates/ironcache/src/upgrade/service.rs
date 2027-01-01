@@ -15,7 +15,7 @@ use std::time::Duration;
 use super::proc::{BoundedError, run_bounded};
 
 /// The bound on a `systemctl` invocation: a wedged systemctl / hung unit must not hang the upgrade
-/// forever (review fix #7). A restart waits until the old process has ended, for which our unit gives it 90 s
+/// forever. A restart waits until the old process has ended, for which our unit gives it 90 s
 /// (`TimeoutStopSec`), so this has to be longer. What the process may take to save comes on top.
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -40,7 +40,7 @@ pub enum ServiceError {
         /// The captured stderr (trimmed).
         stderr: String,
     },
-    /// The manager tool did not exit within its timeout and was killed (review fix #7).
+    /// The manager tool did not exit within its timeout and was killed.
     #[error("{tool} did not exit within {timeout:?} (killed); the restart is in an unknown state")]
     Timeout {
         /// The tool name.

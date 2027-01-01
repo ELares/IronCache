@@ -1,24 +1,20 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Deterministic single-threaded multi-node simulation harness (HA-2, TESTING.md
+//! Deterministic single-threaded multi-node simulation harness (TESTING.md
 //! "deterministic simulation (DST)" / JEPSEN_PLAN.md).
 //!
-//! This is the verification SUBSTRATE the Raft control plane (#73) and replication
-//! (#77) are written and tested against, before they are wired to real transport.
-//! It is a Flow/VOPR-style simulator [dst-fdb-tigerbeetle-single-seed]: a set of
-//! step-based node state machines, a virtual-time message network, and a fault
-//! injector, driven entirely off the [`ironcache_env`] determinism seam (ADR-0003)
-//! so every run replays byte-identically from its seed.
+//! The engine of the cluster's log (`ironcache-raft`, #73) is tested here against what a
+//! real network can do to it. This is a Flow/VOPR-style simulator
+//! [dst-fdb-tigerbeetle-single-seed]: a set of step-based node state machines, a
+//! virtual-time message network, and a fault injector, driven entirely off the
+//! [`ironcache_env`] determinism seam (ADR-0003) so every run replays byte-identically
+//! from its seed.
 //!
-//! ## Why standalone (not the real server)
+//! ## Why not the real server
 //!
-//! The shipped server (`ironcache::serve` / `ironcache-runtime::bootstrap`) is
-//! HARDCODED to the tokio backend: real threads, real time, real sockets. It is
-//! NOT generic over a simulated clock, so it cannot be driven in virtual time.
-//! HA-2 therefore does NOT run the server in simulation. It defines the SHAPE the
-//! consensus and replication protocols will be written in - a pure step function
-//! over messages and timers - and exercises that shape here. Production wires the
-//! SAME [`SimNode`] logic to `ironcache-clusterbus` + the tokio runtime later; the
-//! sim is the test harness, the real transport is the deployment.
+//! The server (`ironcache::serve`) has real threads, real time and real sockets, so it
+//! can't run in virtual time. What can is a pure step function over messages and timers
+//! ([`SimNode`]), and the engine is written like that. `ironcache-raft-net` runs the same
+//! engine with the real network, clock and files.
 //!
 //! ## The model
 //!
@@ -398,7 +394,7 @@ impl<N: SimNode> Network<N> {
     /// Mutably borrow the node stored under `id`, or `None` if absent. Used by a test
     /// driver that must reach INTO a node between steps to drive an out-of-band protocol
     /// action that is not a network message -- e.g. a Raft leader PROPOSING a membership
-    /// change (HA-3d), which the engine exposes as a direct method, not a wire RPC. The
+    /// change, which the engine exposes as a direct method, not a wire RPC. The
     /// effects of such a call are NOT auto-drained onto the network (this accessor does
     /// not run a step); the test must drain them itself if the action emits any. For pure
     /// network-driven protocols this is unused; the sim's own tests do not need it.

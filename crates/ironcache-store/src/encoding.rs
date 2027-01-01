@@ -2,7 +2,7 @@
 //! String value encoding classification (ENCODINGS.md #112, ADR-0009/ADR-0018).
 //!
 //! A string value is classified into one of three encodings, matching what
-//! `OBJECT ENCODING` reports (even though the OBJECT command itself is a later PR):
+//! `OBJECT ENCODING` reports:
 //!
 //! - `int`: the bytes are a canonical i64 (fits i64, round-trips with no leading
 //!   zero, no `+`, no surrounding whitespace). Stored as the raw integer with NO

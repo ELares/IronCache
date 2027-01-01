@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Cross-shard coordinator Stage 2a (multi-key DATA fan-out) acceptance tests
-//! (COORDINATOR.md #107).
+//! Cross-shard coordinator acceptance tests (COORDINATOR.md #107): the multi-key DATA fan-out.
 //!
 //! These boot the REAL multi-shard `run_server` on an ephemeral port (the actual
 //! thread-per-core topology) and drive it over real sockets, so they
@@ -371,9 +370,8 @@ fn del_exists_unlink_touch_across_shards_sum_correctly() {
 
 #[test]
 fn co_located_multikey_still_works_via_stage1() {
-    // Co-located: MGET / DEL with all keys on ONE shard still route via Stage 1 (the single
-    // owner). We force co-location by using the SAME key repeated (trivially co-located) and
-    // by a single-key invocation, both of which go to one shard.
+    // MGET / DEL with all keys on ONE shard go there as a whole. Here that is the SAME key several times, and a
+    // single key.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -386,7 +384,7 @@ fn co_located_multikey_still_works_via_stage1() {
 
         set(&mut c, &mut buf, "co:1", "a").await;
 
-        // MGET of the SAME key twice: co-located (same owner) -> [a, a], routed via Stage 1.
+        // MGET of the SAME key twice: co-located (same owner) -> [a, a]. It goes to that shard as a whole.
         let r = roundtrip(&mut c, &mut buf, &[b"MGET", b"co:1", b"co:1"]).await;
         assert_eq!(
             r,
@@ -394,7 +392,7 @@ fn co_located_multikey_still_works_via_stage1() {
                 Resp::Bulk(Some(b"a".to_vec())),
                 Resp::Bulk(Some(b"a".to_vec())),
             ])),
-            "co-located MGET (same key) must work via Stage 1"
+            "MGET of the same key twice"
         );
 
         // DEL of the same key twice: only one live key, removed once -> 1 (the co-located
@@ -414,8 +412,7 @@ fn co_located_multikey_still_works_via_stage1() {
 
 #[test]
 fn single_key_mget_mset_route_via_stage1() {
-    // Single-key MGET / MSET (MGET k ; MSET k v) route via Stage 1 (co-located: one key,
-    // one owner) and work.
+    // Single-key MGET / MSET (MGET k ; MSET k v) go to the one owner of the key, and work.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -454,7 +451,7 @@ fn single_key_mget_mset_route_via_stage1() {
 #[test]
 fn shards_one_parity_for_the_six_commands() {
     // shards == 1 parity: every key is home-owned -> co-located -> the six commands take the
-    // Stage 1 / home path (never the fan-out) and behave identically.
+    // home path (never the fan-out) and behave identically.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -518,12 +515,8 @@ fn shards_one_parity_for_the_six_commands() {
 
 #[test]
 fn other_spanning_multikey_still_stays_home_unchanged() {
-    // The Stage 2b/2c gap is UNCHANGED: a spanning multi-key command that is NOT one of the
-    // six (e.g. PFCOUNT over keys spanning shards) stays on the home sync fall-through. We
-    // only assert it does NOT panic and returns a WELL-FORMED reply (the home shard's
-    // partial may be partially wrong, exactly as the Stage 1 spanning-DEL test documented
-    // before Stage 2a covered DEL). This guards that we did not accidentally route a
-    // non-six spanning command through the new fan-out.
+    // A PFCOUNT over keys on several shards has a WELL-FORMED reply, and nothing panics.
+    // `coordinator_stage2b.rs` looks at what it says.
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -534,8 +527,7 @@ fn other_spanning_multikey_still_stays_home_unchanged() {
         let mut c = connect_retry(port).await;
         let mut buf = Vec::new();
 
-        // Build several HLLs spanning shards, then PFCOUNT over them (a spanning multi-key
-        // read that STAYS HOME this stage). Just assert a well-formed integer, no panic.
+        // Build several HLLs spanning shards, then PFCOUNT over them.
         for i in 0..16 {
             let r = roundtrip(
                 &mut c,

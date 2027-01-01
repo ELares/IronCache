@@ -298,7 +298,7 @@ fn expire_existing(st: &mut PolicyStore, key: &[u8], deadline: u64) {
 #[test]
 fn volatile_re_eligibility_after_expire_attaches_a_ttl() {
     // The #46 fix: a non-TTL key the volatile-* policy could not evict (because it
-    // lacks a TTL) must become eligible once a later EXPIRE attaches a TTL. The PR-3a bug
+    // lacks a TTL) must become eligible once a later EXPIRE attaches a TTL. The bug
     // dropped such a key for good the first time it was skipped.
     let mut st = store_with_name("volatile-lru");
     assert!(st.policy_volatile_only());
@@ -319,8 +319,8 @@ fn volatile_re_eligibility_after_expire_attaches_a_ttl() {
     assert_eq!(st.used_memory(), before, "nothing was evicted");
     assert_eq!(st.len(), 3, "all keys survive");
 
-    // Phase 2: EXPIRE attaches a TTL to ONE previously-skipped key (the 3b EXPIRE
-    // path: set the deadline without rewriting the value).
+    // Phase 2: EXPIRE attaches a TTL to ONE previously-skipped key, as the command does
+    // (it sets the deadline without rewriting the value).
     expire_existing(&mut st, b"b", 1_000_000);
 
     // Now evict_to_fit CAN free that key (and only that key: a and c still lack a TTL).

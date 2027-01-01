@@ -9,20 +9,14 @@
 //! integration tests under `tests/` can drive the real server; `main.rs` is a
 //! thin entry point over [`run_cli`].
 //!
-//! Scope so far: boot plus wire (a standalone HTTP server with `/livez`,
-//! `/readyz`, and the console's OWN `/metrics` so the monitor can be monitored,
-//! layered config, structured tracing); node acquisition + the single-node
-//! topology view (#355, #366); and now the REST API (#358). The `/api/*` surface
-//! serves stable JSON over the polled topology: `/api/health`, `/api/cluster`,
-//! `/api/nodes`, `/api/nodes/{addr}`, `/api/slowlog`, `/api/clients`,
-//! `/api/keyspace`, and a static `/api/openapi.json`. Node acquisition now also
-//! fetches `SLOWLOG GET` and `CLIENT LIST` per node (each resilient: a per-section
-//! failure or ACL denial records that section's error and yields a degraded
-//! snapshot, never failing the whole acquire). The dashboard SPA (#359) hangs off
-//! the same responder at `/`, `/app.css`, and `/app.js` (static assets embedded
-//! with `include_str!`, served with strict security headers and a CSP that needs
-//! no inline script/style). The aggregation-from-Prometheus layer and TLS
-//! hardening land in later PRs (#356, #369).
+//! It serves `/livez`, `/readyz`, the console's OWN `/metrics` (so the monitor can be
+//! monitored), the REST API at `/api/*` ([`api`], [`manage`]) and the dashboard
+//! ([`assets`]: static files embedded with `include_str!`, served with strict
+//! security headers and a CSP that needs no inline script/style).
+//!
+//! What it shows of a node, it asks that node for every few seconds ([`poll`]), also
+//! `SLOWLOG GET` and `CLIENT LIST`. If a node refuses or fails one of them, only that
+//! part is missing, with the reason.
 //!
 //! # SECURITY POSTURE (#369)
 //!
@@ -78,9 +72,8 @@
 //! ## Exposure requires BOTH a tier and a locked LB
 //!
 //! Serving this beyond loopback requires the auth tier (above) AND a VPN-locked
-//! load balancer. The deployment hardening (the locked LB, #369) and the
-//! least-privilege node ACL user (#367) are the INFRA follow-ups that finish the
-//! posture; this crate implements the CODE-side controls.
+//! load balancer. That one, and a user with few rights on the nodes, are up to whoever
+//! runs the console; this crate implements the CODE-side controls.
 #![forbid(unsafe_code)]
 
 pub mod api;
@@ -331,7 +324,7 @@ fn build_node_access(
 }
 
 /// Emit the one-line boot banner (and a warning if the console has no seed nodes
-/// configured yet, which PR-2 will make a hard requirement).
+/// configured).
 fn log_boot(cfg: &ConsoleConfig) {
     tracing::info!(
         version = cli::BUILD_VERSION,

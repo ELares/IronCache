@@ -38,8 +38,8 @@ pub enum SetOutcome {
     /// reason, surfaced in the caller's `CONFIG SET failed` error.
     InvalidValue(String),
     /// The param is recognized but the underlying feature is NOT SUPPORTED by this build, so a
-    /// `CONFIG SET` is REFUSED with an explicit error rather than silently accepted (the
-    /// false-durability footgun fix for `appendonly`: IronCache has no AOF). The string is the
+    /// `CONFIG SET` is REFUSED with an explicit error rather than silently accepted
+    /// (`appendonly`: IronCache has no AOF). The string is the
     /// operator-facing reason the caller surfaces verbatim.
     Unsupported(String),
 }
@@ -58,8 +58,8 @@ pub enum SetKind {
     /// these under a non-persistence cache build.
     AcceptedNoOp,
     /// Recognized but the underlying feature is NOT SUPPORTED by this build, so turning the
-    /// feature ON via `CONFIG SET` is REFUSED with an explicit error (the false-durability
-    /// footgun fix). VALUE-SENSITIVE: turning the feature OFF is a no-op-OK. Currently ONLY
+    /// feature ON via `CONFIG SET` is REFUSED with an explicit error.
+    /// VALUE-SENSITIVE: turning the feature OFF is a no-op-OK. Currently ONLY
     /// `appendonly`: IronCache persists via SNAPSHOTS (SAVE/BGSAVE + the `save` cadence), it has
     /// no AOF, so `CONFIG SET appendonly yes` must NOT be silently accepted (an operator would
     /// believe AOF durability is on when it is not), but `CONFIG SET appendonly no` replies +OK
@@ -96,12 +96,7 @@ pub struct ParamSpec {
 }
 
 /// The set of registered parameter names (CONFIG.md). Returned in a stable order so
-/// `CONFIG GET *` is deterministic. The list is intentionally small for PR-4b: the
-/// runtime-settable trio (`maxmemory`, `maxmemory-policy`, `requirepass`), the
-/// accepted no-ops (`maxmemory-samples`, `save`, `appendonly`), and the
-/// restart-required read-only-reported ones (`bind`, `port`, `databases`, and the
-/// shard count under the Redis-recognized `io-threads` name plus the native
-/// `shards`). New params are added here as their subsystems land.
+/// `CONFIG GET *` is deterministic.
 #[must_use]
 #[allow(clippy::too_many_lines)] // the registered-parameter table is intentionally long and grows by design as subsystems land.
 pub fn param_specs() -> &'static [ParamSpec] {
@@ -118,14 +113,14 @@ pub fn param_specs() -> &'static [ParamSpec] {
             name: "requirepass",
             kind: SetKind::Runtime,
         },
-        // The simultaneous-connection ceiling (Redis `maxclients`, PROD-SAFETY #3). RUNTIME-
+        // The simultaneous-connection ceiling (Redis `maxclients`). RUNTIME-
         // SETTABLE: `CONFIG SET maxclients <n>` updates the live ceiling the accept path reads,
         // matching Redis (`maxclients` is a MODIFIABLE config). `0` disables the cap.
         ParamSpec {
             name: "maxclients",
             kind: SetKind::Runtime,
         },
-        // The idle client timeout in seconds (Redis `timeout`, PROD-SAFETY #4). RUNTIME-SETTABLE:
+        // The idle client timeout in seconds (Redis `timeout`). RUNTIME-SETTABLE:
         // `CONFIG SET timeout <secs>` updates the live idle timeout the serve loop re-reads each
         // connection-loop iteration (was boot-only -- a change used to require a restart), matching
         // Redis (`timeout` is a MODIFIABLE config). `0` disables idle disconnection.
@@ -189,7 +184,7 @@ pub fn param_specs() -> &'static [ParamSpec] {
             name: "tracking-table-max-keys",
             kind: SetKind::Runtime,
         },
-        // The SLOWLOG knobs (PROD-7). RUNTIME-SETTABLE: `CONFIG SET slowlog-log-slower-than <micros>`
+        // The SLOWLOG knobs. RUNTIME-SETTABLE: `CONFIG SET slowlog-log-slower-than <micros>`
         // (`-1` disables the SLOWLOG; `0` logs everything) and `CONFIG SET slowlog-max-len <n>`
         // update the live SLOWLOG the per-command timing hook + the SLOWLOG command read.
         ParamSpec {
@@ -207,7 +202,7 @@ pub fn param_specs() -> &'static [ParamSpec] {
             name: "save-backpressure-percent",
             kind: SetKind::Runtime,
         },
-        // Keyspace notifications (PROD-8). RUNTIME-SETTABLE: `CONFIG SET notify-keyspace-events
+        // Keyspace notifications. RUNTIME-SETTABLE: `CONFIG SET notify-keyspace-events
         // <flags>` parses the flag string (`KEA...`) into the live overlay the serve loop reads;
         // `CONFIG GET notify-keyspace-events` renders the canonical flag string. The empty string
         // disables notifications (the default).
@@ -215,14 +210,14 @@ pub fn param_specs() -> &'static [ParamSpec] {
             name: "notify-keyspace-events",
             kind: SetKind::Runtime,
         },
-        // `save` is RUNTIME-SETTABLE (#58 durability footgun fix): `CONFIG SET save "<seconds>
+        // `save` is RUNTIME-SETTABLE (#58): `CONFIG SET save "<seconds>
         // <changes>"` ACTUALLY updates the periodic save policy the saver reads, and `CONFIG GET
-        // save` reports the REAL policy -- no longer a silent no-op that lies about durability.
+        // save` reports the REAL policy.
         ParamSpec {
             name: "save",
             kind: SetKind::Runtime,
         },
-        // `appendonly` is UNSUPPORTED (#58 durability footgun fix): IronCache has NO AOF (it
+        // `appendonly` is UNSUPPORTED (#58): IronCache has NO AOF (it
         // persists via snapshots), so `CONFIG SET appendonly yes` is REFUSED with an explicit
         // error instead of silently accepted; `CONFIG GET appendonly` reports `no`.
         ParamSpec {
@@ -339,11 +334,11 @@ pub fn effective_value(name: &str, runtime: &RuntimeConfig, boot: &Config) -> Op
         // client reads here is a hash and is NOT meant to be re-`SET` (CONFIG SET always
         // treats its value as plaintext; the ACL `#<hash>` pre-hashed form is #106).
         "requirepass" => runtime.requirepass().unwrap_or_default(),
-        // The connection / output-buffer safety ceilings (PROD-SAFETY #3/#5): read the overlay so a
+        // The connection / output-buffer safety ceilings: read the overlay so a
         // `CONFIG SET` is reflected. `maxclients` is a plain count; `output-buffer-limit` is a byte
         // count (reported as bytes, the form CONFIG SET accepts back).
         "maxclients" => runtime.maxclients().to_string(),
-        // The idle client timeout in seconds (PROD-SAFETY #4): read the overlay so a `CONFIG SET
+        // The idle client timeout in seconds: read the overlay so a `CONFIG SET
         // timeout` is reflected. `0` means idle disconnection is disabled.
         "timeout" => runtime.timeout_secs().to_string(),
         "output-buffer-limit" => runtime.output_buffer_limit().to_string(),
@@ -360,18 +355,18 @@ pub fn effective_value(name: &str, runtime: &RuntimeConfig, boot: &Config) -> Op
         "proto-max-bulk-len" => runtime.proto_max_bulk_len().to_string(),
         "tcp-keepalive" => runtime.tcp_keepalive_secs().to_string(),
         "tracking-table-max-keys" => runtime.tracking_table_max_keys().to_string(),
-        // The SLOWLOG knobs (PROD-7): read the overlay so a `CONFIG SET slowlog-*` is reflected.
+        // The SLOWLOG knobs: read the overlay so a `CONFIG SET slowlog-*` is reflected.
         "slowlog-log-slower-than" => runtime.slowlog_log_slower_than().to_string(),
         "slowlog-max-len" => runtime.slowlog_max_len().to_string(),
         // The save-backpressure throttle (#577): read the overlay so a `CONFIG SET` is reflected.
         "save-backpressure-percent" => runtime.save_backpressure_percent().to_string(),
-        // Keyspace notifications (PROD-8): render the live overlay flags back to the canonical Redis
+        // Keyspace notifications: render the live overlay flags back to the canonical Redis
         // flag string (the empty string when disabled, the default).
         "notify-keyspace-events" => runtime.notify_flags().render(),
         // Accepted no-ops: fixed Redis-recognized defaults under the cache build.
         // `maxmemory-samples` defaults to 5 in Redis.
         "maxmemory-samples" => "5".to_owned(),
-        // `save` reports the REAL runtime save policy (#58 durability footgun fix): the configured
+        // `save` reports the REAL runtime save policy (#58): the configured
         // interval/min-changes rendered as a Redis `save` point, or the empty string when the
         // periodic save is OFF -- so an operator can see whether durability is actually on.
         "save" => {
@@ -449,9 +444,9 @@ pub fn apply_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOutcome
         // feature OFF is a no-op-OK (the feature is already off / has nothing to disable), so
         // `CONFIG SET appendonly no` MUST reply +OK -- a client / ops tool that defensively sets
         // `appendonly no` at startup expects success (Redis accepts it). Turning the feature ON
-        // (`appendonly yes`) is REFUSED with an explicit error rather than silently accepted (the
-        // false-durability footgun fix #58: IronCache has no AOF, so accepting `yes` would let an
-        // operator believe AOF durability is on when it is not). A non-boolean value is rejected as
+        // (`appendonly yes`) is REFUSED with an explicit error rather than silently accepted
+        // (IronCache has no AOF, so accepting `yes` would let an operator believe AOF durability is
+        // on when it is not). A non-boolean value is rejected as
         // an invalid value (Redis: a bad boolean is "argument must be 'yes' or 'no'").
         SetKind::Unsupported => apply_unsupported_set(spec.name, value),
     }
@@ -467,7 +462,7 @@ fn apply_unsupported_set(name: &str, value: &str) -> SetOutcome {
         "appendonly" => match value.to_ascii_lowercase().as_str() {
             // OFF is a no-op-OK (there is nothing to disable; Redis accepts it).
             "no" | "0" | "false" => SetOutcome::Applied,
-            // ON is refused: this build has no AOF (the #58 durability footgun fix).
+            // ON is refused: there is no AOF (#58).
             "yes" | "1" | "true" => SetOutcome::Unsupported(unsupported_reason(name)),
             // A non-boolean value is a malformed argument (Redis: "argument must be 'yes' or 'no'").
             _ => SetOutcome::InvalidValue("argument must be 'yes' or 'no'".to_owned()),
@@ -524,7 +519,7 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
             runtime.set_requirepass(value.as_bytes());
             SetOutcome::Applied
         }
-        // The simultaneous-connection ceiling (PROD-SAFETY #3): a plain non-negative integer
+        // The simultaneous-connection ceiling: a plain non-negative integer
         // count; `0` disables the cap. A malformed value is an invalid value (never a silent 0).
         "maxclients" => match value.parse::<u64>() {
             Ok(n) => {
@@ -535,7 +530,7 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
                 SetOutcome::InvalidValue(format!("'{value}' is not a valid maxclients count"))
             }
         },
-        // The idle client timeout in seconds (PROD-SAFETY #4): a plain non-negative integer; `0`
+        // The idle client timeout in seconds: a plain non-negative integer; `0`
         // disables idle disconnection (Redis default). A negative / non-numeric / garbage value is
         // an invalid value (never a silent 0), matching the neighboring numeric setters.
         "timeout" => match value.parse::<u64>() {
@@ -584,7 +579,7 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
             Err(e) => SetOutcome::InvalidValue(e.to_string()),
         },
         "save" => {
-            // `CONFIG SET save "<seconds> <changes> [...]"` (#58 durability footgun fix): parse the
+            // `CONFIG SET save "<seconds> <changes> [...]"` (#58): parse the
             // Redis `save` directive into the live periodic-save policy the saver reads each tick.
             // An empty string disables it; a malformed directive is an invalid value (never a
             // silent accept). The periodic saver picks up the new policy on its next tick.
@@ -600,7 +595,7 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
                 Err(reason) => SetOutcome::InvalidValue(reason),
             }
         }
-        // The SLOWLOG threshold (PROD-7): a SIGNED integer microsecond value. `-1` disables the
+        // The SLOWLOG threshold: a SIGNED integer microsecond value. `-1` disables the
         // SLOWLOG; `0` logs everything; a positive value is the minimum micros to log. A non-integer
         // is rejected (never a silent default).
         "slowlog-log-slower-than" => match value.parse::<i64>() {
@@ -612,7 +607,7 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
                 SetOutcome::InvalidValue("argument couldn't be parsed into an integer".to_owned())
             }
         },
-        // The SLOWLOG max length (PROD-7): a non-negative integer entry cap. A non-integer is
+        // The SLOWLOG max length: a non-negative integer entry cap. A non-integer is
         // rejected.
         "slowlog-max-len" => match value.parse::<u64>() {
             Ok(n) => {
@@ -637,7 +632,7 @@ fn apply_runtime_set(name: &str, value: &str, runtime: &RuntimeConfig) -> SetOut
                 "'{value}' is not a valid save-backpressure-percent"
             )),
         },
-        // Keyspace notifications (PROD-8): parse the flag string into the live overlay. An
+        // Keyspace notifications: parse the flag string into the live overlay. An
         // unrecognized flag character is rejected (Redis rejects a bad `notify-keyspace-events`);
         // the empty string DISABLES notifications.
         "notify-keyspace-events" => match crate::NotifyFlags::parse(value) {
@@ -819,9 +814,9 @@ mod tests {
             effective_value("appendonly", &rc, &cfg).as_deref(),
             Some("no")
         );
-        // `save` reports the REAL runtime save policy (#58 footgun fix): empty when off.
+        // `save` reports the REAL runtime save policy (#58): empty when off.
         assert_eq!(effective_value("save", &rc, &cfg).as_deref(), Some(""));
-        // The list/hash collection thresholds echo their pinned defaults (PR-5/6).
+        // The list/hash collection thresholds echo their pinned defaults.
         assert_eq!(
             effective_value("list-max-listpack-size", &rc, &cfg).as_deref(),
             Some("-2")
@@ -838,7 +833,7 @@ mod tests {
         );
         assert!(lookup("hash-max-listpack-entries").is_some());
         assert!(lookup("hash-max-listpack-value").is_some());
-        // The set encoding-ladder thresholds echo their pinned defaults (PR-7):
+        // The set encoding-ladder thresholds echo their pinned defaults:
         // intset 512, listpack 128 entries, 64 bytes per member
         // (redis-set-encodings-thresholds).
         assert_eq!(
@@ -856,7 +851,7 @@ mod tests {
         assert!(lookup("set-max-intset-entries").is_some());
         assert!(lookup("set-max-listpack-entries").is_some());
         assert!(lookup("set-max-listpack-value").is_some());
-        // The zset listpack->skiplist thresholds echo their pinned defaults (PR-8):
+        // The zset listpack->skiplist thresholds echo their pinned defaults:
         // 128 entries, 64 bytes per member (redis-zset-max-listpack-entries-128).
         assert_eq!(
             effective_value("zset-max-listpack-entries", &rc, &cfg).as_deref(),
@@ -930,7 +925,7 @@ mod tests {
         assert_eq!(apply_set("bogus", "1", &rc), SetOutcome::UnknownParam);
     }
 
-    /// #58 durability footgun fix: `save` is RUNTIME-SETTABLE -- `apply_set` parses the Redis save
+    /// #58: `save` is RUNTIME-SETTABLE -- `apply_set` parses the Redis save
     /// directive into the live policy `effective_value("save")` then reports back, and `""` disables
     /// it. A malformed directive is an invalid value (never a silent accept).
     #[test]
@@ -962,7 +957,7 @@ mod tests {
         ));
     }
 
-    /// PROD-SAFETY #4: `timeout` is RUNTIME-SETTABLE (was boot-only). `CONFIG GET timeout` reports
+    /// `timeout` is RUNTIME-SETTABLE (was boot-only). `CONFIG GET timeout` reports
     /// the live value; `CONFIG SET timeout <n>` updates it; `0` is accepted (disables idle close); a
     /// negative / non-numeric value is rejected as an invalid value (never a panic, never a silent
     /// 0).
@@ -1238,7 +1233,7 @@ mod tests {
         assert!(lookup("HASH-MAX-LISTPACK-ENTRIES").is_some());
     }
 
-    /// #58 durability footgun fix: `appendonly` is UNSUPPORTED -- `CONFIG SET appendonly yes` is
+    /// #58: `appendonly` is UNSUPPORTED -- `CONFIG SET appendonly yes` is
     /// refused (no AOF in this build), not silently accepted.
     #[test]
     fn apply_set_appendonly_is_unsupported() {

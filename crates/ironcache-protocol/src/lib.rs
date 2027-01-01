@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! RESP2/RESP3 protocol surface for IronCache (PROTOCOL.md, ERRORS.md, ADR-0019).
 //!
-//! Three freeze-point pieces:
+//! What there is:
 //!
 //! - [`value::Value`] - the reply type spanning the RESP3 type space, plus
 //!   [`value::ProtoVersion`].

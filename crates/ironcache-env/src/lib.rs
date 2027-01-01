@@ -9,11 +9,7 @@
 //! allowed, and only inside [`SystemEnv`]; library crates depend on the trait,
 //! never on the system implementation.
 //!
-//! ## Freeze point
-//!
-//! The trait surface here is a freeze point: downstream crates (runtime, server,
-//! store, eviction, expiration) are generic over `Env` and depend on these exact
-//! signatures. The surface is intentionally minimal:
+//! Many crates are generic over `Env`, so the surface is intentionally minimal:
 //!
 //! - [`Clock::now`] - a monotonic instant as a [`Monotonic`] newtype. Used for
 //!   durations, idle-timeout accounting, and latency. It never goes backwards.

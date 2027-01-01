@@ -16,7 +16,7 @@
 //!   - command permissions.
 //! - `reset` - reset the user to the fresh locked-down baseline.
 //!
-//! DEFERRED (documented follow-up, rejected as unknown so a typo is loud, not silent):
+//! NOT SUPPORTED (rejected as unknown, so a typo is loud, not silent):
 //! `%R~`/`%W~`/`%RW~` read-write key sub-patterns, `(...)` command selectors, `clearselectors`,
 //! `sanitize-payload`/`nosanitize-payload`. A `~pattern` grants full (read+write) key access.
 //!

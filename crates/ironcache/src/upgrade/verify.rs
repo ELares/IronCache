@@ -265,7 +265,7 @@ fn parse_sums_line(line: &str, line_no: usize) -> Result<(&str, &str), VerifyErr
 pub fn probe_binary_version(binary: &Path) -> Result<String, VerifyError> {
     // `std::process::Command` from this short-lived CLI process is NOT a `fork` syscall (no-fork
     // invariant 4 is about the SERVER never forking; the upgrade CLI legitimately spawns helpers).
-    // BOUNDED (review fix #7): the new binary is UNTRUSTED, so a hung `--version` must time out into
+    // BOUNDED: the new binary is UNTRUSTED, so a hung `--version` must time out into
     // a typed error rather than wedging the upgrade forever.
     let mut command = Command::new(binary);
     command.arg("--version");

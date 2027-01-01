@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Administrative command handlers split out of `serve.rs` (#625): SAVE/BGSAVE/LASTSAVE
-//! persistence (#58), the ACL command surface, and the graceful SHUTDOWN path. Behavior-preserving
-//! relocation: the bodies are byte-identical to their former in-`serve.rs` definitions.
+//! Administrative command handlers: SAVE/BGSAVE/LASTSAVE
+//! persistence (#58), the ACL command surface, and the graceful SHUTDOWN path.
 
 use super::{encode_into, shard_env};
 use crate::coordinator;

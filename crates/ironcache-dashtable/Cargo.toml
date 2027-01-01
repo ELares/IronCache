@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "ironcache-dashtable"
-description = "Standalone Dash-style extendible-hashing table (directory + segments + split/doubling + fingerprint probe + cache-mode segment-local eviction), the #285 stage 1+2 algorithm core. Not yet wired into the store."
+description = "Dash-style extendible hashing (directory + segments + split/doubling + fingerprint probe, #285): DashIndex, in which each shard's store finds its keys, and a simpler table that shows the algorithm."
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true

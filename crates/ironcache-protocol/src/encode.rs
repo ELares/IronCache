@@ -23,10 +23,8 @@
 //! - `BulkError` -> simple error line.
 //! - `Encoded` -> as it is, under both.
 //!
-//! ## Freeze point
-//!
-//! `encode` and the degradation rules are a freeze point: the differential
-//! harness pins these bytes against the Valkey oracle in both proto modes.
+//! Clients rely on these bytes. A test compares them with a real server in both
+//! protocols (`crates/ironcache/tests/differential.rs`).
 
 use crate::error::ErrorReply;
 use crate::value::{ProtoVersion, Value};
@@ -315,8 +313,7 @@ fn put_double(out: &mut impl BufMut, d: f64) {
 ///
 /// Note on `nan`: Redis rejects NaN scores before reaching the double encoder
 /// (`ZADD`/`INCRBYFLOAT` validate first), so no command path actually emits
-/// `,nan`. The arm exists for spec-completeness only; PR-2/PR-3 command authors
-/// must NOT assume a NaN score round-trips through this encoder.
+/// `,nan`. The arm exists for spec-completeness only.
 #[must_use]
 pub fn format_double(d: f64) -> String {
     // Redis's `double2ll`.

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! String-type command handlers over the storage waist (COMMANDS.md strings,
-//! ENCODINGS.md, EXPIRATION.md). PR-2a: GET, SET (NX/XX/GET/EX/PX/EXAT/PXAT/
-//! KEEPTTL), SETNX, GETSET, STRLEN. Drop-in compatibility additions: GETRANGE /
+//! ENCODINGS.md, EXPIRATION.md): GET, SET (NX/XX/GET/EX/PX/EXAT/PXAT/
+//! KEEPTTL), SETNX, GETSET, STRLEN, GETRANGE /
 //! SUBSTR (signed-range substring), SETRANGE (zero-pad-extend overwrite), GETDEL
-//! (GET-then-DEL atomically), MSETNX (set all only if none exist, atomic).
+//! (GET-then-DEL atomically), MSETNX (set all only if none exist, atomic), and so on.
 //!
 //! Every handler is a composition of the four storage primitives (STORAGE_API.md):
 //! GET/STRLEN use `read`; plain SET uses `upsert`; conditional SET / SETNX / GETSET
@@ -607,7 +607,7 @@ pub fn cmd_msetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
 // path). INCR/DECR/INCRBY/DECRBY operate on the value parsed as a canonical i64 and
 // store the result INT-encoded; INCRBYFLOAT adds decimal numbers (`decimal.rs`) and
 // stores the result as a STRING (ADR-0019: integer reply for INCR*, bulk-string
-// reply for INCRBYFLOAT). Each is one atomic `rmw` over the frozen waist: the
+// reply for INCRBYFLOAT). Each is one atomic `rmw`: the
 // closure observes the old bytes, validates, computes, and returns the write.
 // ---------------------------------------------------------------------------
 

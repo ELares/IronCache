@@ -146,7 +146,7 @@ fn merge_mset(replies: &[(usize, ShardReply)]) -> Value {
 
 /// The home-core SCATTER-GATHER for a SHARD-SPANNING multi-key command (MSET / DEL / EXISTS /
 /// UNLINK / TOUCH), encoding the reassembled [`Value`] into `out` with the home connection's
-/// `proto` (COORDINATOR.md #107, Stage 2a).
+/// `proto` (COORDINATOR.md #107).
 ///
 /// The home shard's subset runs LOCALLY + SYNCHRONOUSLY via [`coordinator::run_local_keyed`]
 /// (the `local` closure); every other participating shard runs its subset via its drain

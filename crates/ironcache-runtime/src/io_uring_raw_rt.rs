@@ -6,11 +6,9 @@
 //!
 //! `tokio-uring` does not cross-build for the flagship static-musl target (it names libc `statx`
 //! types musl does not expose), and it cannot reach provided-buffer rings / multishot recv (the
-//! #513 fast path). The raw `io-uring` crate builds clean on musl and exposes both. This module is
-//! the migration's foundation (#682, sub-slice 1a): a `Runtime` impl over the raw ring, proven by a
-//! round-trip + a cancel-safety test, cross-building for aarch64-musl. It is ADDITIVE + default-OFF
-//! (`io_uring_raw` feature) + Linux-gated, and it COEXISTS with the `io_uring` (tokio-uring) backend:
-//! it introduces no shared alias, so both features may be enabled together. A server uses it when it is
+//! #513 fast path). The raw `io-uring` crate builds clean on musl and exposes both. This one is
+//! only for Linux, and only in the program if it is built with the feature `io_uring_raw`. It COEXISTS with the
+//! `io_uring` (tokio-uring) backend: both features may be enabled together. A server uses it when it is
 //! started with `runtime = io_uring_raw`.
 //!
 //! ## The async model (musl-clean, no blocking submit_and_wait)
@@ -414,16 +412,14 @@ impl Driver {
 
     /// Transition the slab slot for a landed CQE.
     ///
-    /// P3 PREREQUISITE (multishot, #513): `user_data == slab index`, and slab indices are REUSED
-    /// after `remove`. In P1 every op is single-shot -- exactly one CQE per index, and the slot is
-    /// not freed until that CQE lands -- so an index cannot alias a live op. Multishot recv produces
-    /// MANY CQEs per `user_data`; before wiring it, `user_data` must carry a generation/epoch tag
-    /// (e.g. `idx | (gen << 32)`) so a stale CQE for a freed op is detected and dropped here rather
-    /// than mutating a since-reused slot.
+    /// `user_data == slab index`, and slab indices are REUSED after `remove`. Every op that has one is
+    /// single-shot -- exactly one CQE per index, and the slot is not freed until that CQE lands -- so an
+    /// index cannot alias a live op. Multishot ops have many CQEs each, and numbers of their own that are
+    /// never used again ([`MSHOT_TAG`]).
     fn complete(&mut self, idx: usize, cqe: cqueue::Entry) {
         let Some(slot) = self.ops.get_mut(idx) else {
             return; // a stale/duplicate completion for a freed slot: single-shot ops free on their
-            // one CQE, so this is unreachable in P1, but tolerate it rather than panic.
+            // one CQE, so this is unreachable, but tolerate it rather than panic.
         };
         match core::mem::replace(slot, Lifecycle::Completed(cqe)) {
             Lifecycle::Waiting(waker) => waker.wake(),
@@ -1416,7 +1412,7 @@ mod tests {
 
     /// A connected loopback socket PAIR without a listener/accept: bind a std listener, connect to
     /// it from a helper thread, accept the peer, and return the two ends. Lets the recv/send tests
-    /// exercise the reactor WITHOUT the raw accept/connect op-futures (sub-slice 1b).
+    /// exercise the reactor WITHOUT the raw accept/connect op-futures.
     fn socket_pair() -> (RawUringTcpStream, std::net::TcpStream) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1787,7 +1783,7 @@ mod tests {
         // If control reaches here, teardown cancelled + drained the in-flight op with no hang/abort.
     }
 
-    /// RAW accept + RAW connect end to end (sub-slice 1b): a raw `connect` op-future dials a raw
+    /// RAW accept + RAW connect end to end: a raw `connect` op-future dials a raw
     /// `accept` op-future on a real listener, concurrently on the SAME shard ring; then data
     /// round-trips both directions over the accepted + connected sockets. Proves the kernel-written
     /// peer address parses and both op payloads (sockaddr + owned socket) are handled correctly.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! ACL / pre-auth command gating split out of `dispatch.rs` (#625): the pre-auth allow-list, the
+//! ACL / pre-auth command gating: the pre-auth allow-list, the
 //! stale-ACL refresh, and the per-command ACL enforcement. These are the security boundary the
 //! dispatch engine + the serve-layer router both consult.
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Raft storage seam split out of `lib.rs` (#625): the `RaftStorage` persistence trait, `SnapshotMeta`, and the in-memory `MemStorage` test impl. Behavior-preserving relocation; re-exported from the crate root.
+//! What a node has to remember for good ([`RaftStorage`], [`SnapshotMeta`]), and a storage in memory for tests
+//! ([`MemStorage`]).
 
 use crate::{LogEntry, Members, NodeId};
 
@@ -11,7 +12,7 @@ use crate::{LogEntry, Members, NodeId};
 /// (Figure 2, "Persistent state on all servers": `currentTerm`, `votedFor`,
 /// `log[]`).
 ///
-/// In production this is fsync-backed; in 3a tests it is the in-memory
+/// In production this is a file (`ironcache-raft-net`); in tests it is the in-memory
 /// [`MemStorage`]. The engine writes through this seam DURING a step (e.g. it
 /// persists the new term and self-vote before sending `RequestVote`), matching
 /// the paper's "Persistent state (Updated on stable storage before responding to
@@ -72,7 +73,7 @@ pub trait RaftStorage {
     /// Durably persist a snapshot's metadata + `data`, REPLACING any prior snapshot.
     /// `meta` carries the snapshot's `last_included_index` / `last_included_term` (the
     /// last log entry the snapshot subsumes); `data` is the [`StateMachine`]-serialized
-    /// state at that index, and `members` is who belonged to the cluster then (HA-3d): the live
+    /// state at that index, and `members` is who belonged to the cluster then: the live
     /// configuration is DERIVED FROM THE LOG (a node adopts a new one on appending each
     /// [`EntryPayload::ConfigChange`]), and those entries go away with the log below the snapshot.
     /// All of it is saved in ONE step: after a crash there is either the old snapshot or the
@@ -176,7 +177,7 @@ pub struct MemStorage {
     snap_meta: Option<SnapshotMeta>,
     /// The most recent persisted snapshot's serialized state-machine bytes, if any.
     snap_data: Vec<u8>,
-    /// Who the members were as of the most recent persisted snapshot, if any (HA-3d).
+    /// Who the members were as of the most recent persisted snapshot, if any.
     snap_members: Option<Members>,
     /// The cluster that this node is certain to belong to.
     cluster: Option<u64>,

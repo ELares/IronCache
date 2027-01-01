@@ -149,7 +149,7 @@ impl<A: AccountingHook> ShardStore<Policy, A> {
         if !may_go || !self.remove_object(place, key, Removal::Evicted) {
             return false;
         }
-        // Costs one flag test unless keyspace notifications are on (PROD-8).
+        // Costs one flag test unless keyspace notifications are on.
         notify::record(EventClass::Evicted, "evicted", key, db);
         true
     }

@@ -386,7 +386,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         };
         // The primary of a passive store has counted it, and told those who want to hear of it.
         if !self.passive {
-            // Costs one flag test unless keyspace notifications are on (PROD-8).
+            // Costs one flag test unless keyspace notifications are on.
             notify::record(EventClass::Expired, "expired", entry.key(), place.db as u32);
         }
         self.throw_away(entry, 0);

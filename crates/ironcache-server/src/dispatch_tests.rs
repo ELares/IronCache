@@ -602,7 +602,7 @@ fn info_and_wait_know_the_replicas() {
     assert_eq!(run(&c, &mut s, wait), Value::Integer(1));
 }
 
-// -- Data commands (PR-2a) through dispatch over a real ShardStore. --
+// -- Data commands through dispatch over a real ShardStore. --
 
 fn bulk(b: &[u8]) -> Value {
     Value::BulkString(Some(Bytes::copy_from_slice(b)))
@@ -1085,7 +1085,7 @@ fn arity_errors_on_data_commands() {
         vec![b"STRLEN"],
         vec![b"SETNX", b"k"],
         vec![b"GETSET", b"k"],
-        // PR-2b numeric/append arity.
+        // numeric/append arity.
         vec![b"INCR"],
         vec![b"DECR", b"a", b"b"],
         vec![b"INCRBY", b"k"],
@@ -1100,7 +1100,7 @@ fn arity_errors_on_data_commands() {
     }
 }
 
-// -- Numeric RMW + APPEND (PR-2b). --
+// -- Numeric RMW + APPEND. --
 
 /// The store-level encoding of `key` in db 0 (for int-encoding assertions). The
 /// command layer only ever sees bytes; the test reaches the store directly to
@@ -1445,7 +1445,7 @@ fn append_absent_existing_and_binary_safe() {
     );
 }
 
-// -- maxmemory admission (PR-3a, ADMISSION.md #128, ADR-0007). --
+// -- maxmemory admission (ADMISSION.md #128, ADR-0007). --
 
 /// Run a command against a caller-owned store with the ceiling ON, returning the
 /// reply and the number of keys the admission gate evicted.
@@ -1525,7 +1525,7 @@ fn the_memory_limit_follows_the_configuration_and_the_allocator() {
     assert_eq!(c.memory_limit(), None);
 }
 
-/// PROD-SAFETY #1/#2: what the shard does not count (buffers, for example) is under the limit too.
+/// What the shard does not count (buffers, for example) is under the limit too.
 /// The allocator's figure shows it, and a write is refused although the data alone would fit.
 #[test]
 fn admission_gate_counts_what_only_the_allocator_sees() {
@@ -1859,7 +1859,7 @@ fn ceiling_off_serves_every_write() {
     }
 }
 
-// -- TTL / EXPIRE family (PR-3b). --
+// -- TTL / EXPIRE family. --
 
 fn int(v: Value) -> i64 {
     match v {
@@ -2498,7 +2498,7 @@ fn expire_family_arity_errors() {
     }
 }
 
-// -- Active drain + counters (PR-3b). --
+// -- Active drain + counters. --
 
 #[test]
 fn a_command_first_removes_a_few_keys_that_have_expired() {
@@ -3230,7 +3230,7 @@ fn determinism_replay_drives_identical_expiry_sets() {
     assert_eq!(a.1, 10);
 }
 
-// -- Generic keyspace + introspection commands (PR-4a) through dispatch. --
+// -- Generic keyspace + introspection commands through dispatch. --
 
 /// A test store wired with an LFU policy (for OBJECT FREQ/IDLETIME gating tests).
 fn lfu_store(databases: u32) -> TestStore {
@@ -4116,7 +4116,7 @@ fn keyspace_command_arity_errors() {
     }
 }
 
-// -- CONFIG maxmemory-policy hot-swap through dispatch (PR-4b). --
+// -- CONFIG maxmemory-policy hot-swap through dispatch. --
 
 /// Drive ONE command through dispatch against a caller-owned store + per-shard
 /// generation, with a seeded [`TestEnv`] (so the swap seed is deterministic), and
@@ -4239,7 +4239,7 @@ fn dispatch_swap_seed_is_deterministic() {
     assert_eq!(a.len(), b.len());
 }
 
-// -- List commands (PR-5) through dispatch over a real ShardStore. --
+// -- List commands through dispatch over a real ShardStore. --
 
 /// An integer reply value (named `iv` to avoid colliding with the existing `int`
 /// helper, which EXTRACTS an i64 from a Value).
@@ -4862,7 +4862,7 @@ fn hash_commands_through_dispatch() {
     );
 }
 
-// -- Transactions: MULTI/EXEC/DISCARD queueing (TRANSACTIONS.md, PR-10a). These use
+// -- Transactions: MULTI/EXEC/DISCARD queueing (TRANSACTIONS.md). These use
 // the persistent-store `run_on` helper so the per-connection MULTI state (in_multi /
 // queued / dirty_exec on `s`) and the store both persist across calls. --
 
@@ -5384,7 +5384,7 @@ fn control_commands_are_not_queued_inside_multi() {
     assert_eq!(s.queued.len(), 1, "QUIT was not queued");
 }
 
-// -- WATCH/UNWATCH optimistic-lock dirty-CAS (TRANSACTIONS.md, PR-10b). These drive
+// -- WATCH/UNWATCH optimistic-lock dirty-CAS (TRANSACTIONS.md). These drive
 // dispatch over a PERSISTENT store via run_on; the cross-connection tests drive two
 // ConnStates against the SAME store (the per-key version slots are shared on the one
 // accept shard, single-shard-per-connection). --
@@ -6538,7 +6538,7 @@ fn hotkeys_start_validation() {
     ));
 }
 
-// -- PROD-7 operability: SLOWLOG / MEMORY / LATENCY / CLIENT extensions ---------------------
+// -- Operability: SLOWLOG / MEMORY / LATENCY / CLIENT extensions ---------------------
 
 #[test]
 fn slowlog_get_len_reset() {

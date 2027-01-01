@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Core Raft protocol TYPES split out of `lib.rs` (#625): the node identity + role, the log-entry
-//! payloads + membership-change + `ConfigCmd` control taxonomy, the `LogEntry`, and the `RaftMsg`
-//! wire message set. Pure data types (no engine logic). Behavior-preserving relocation: byte-
-//! identical to their former in-`lib.rs` definitions; re-exported from the crate root so every
-//! `ironcache_raft::X` path resolves unchanged.
+//! The types of the protocol: which node and which role, what an entry of the log can say (also changes of the cluster's
+//! configuration and of its members), and the messages between the nodes. Only data, no logic of the engine.
 
 use core::time::Duration;
 
@@ -58,7 +55,7 @@ pub enum Role {
 /// (Noop/Bytes) is a no-op for the config state machine.
 ///
 /// The payloads the engine DOES read are [`EntryPayload::Members`] and
-/// [`EntryPayload::ConfigChange`] (HA-3d Raft
+/// [`EntryPayload::ConfigChange`] (Raft
 /// section 6 cluster-membership): the voter / learner sets the engine counts quora over
 /// are DERIVED FROM THE LOG, adopted on APPEND (not commit). They still replicate and
 /// commit by the identical path; the difference is only that appending one recomputes
@@ -76,7 +73,7 @@ pub enum EntryPayload {
     /// when the entry is applied. The engine treats this as just another opaque
     /// payload on the replication and commit paths; only the state machine reads it.
     Config(ConfigCmd),
-    /// A RAFT CLUSTER-MEMBERSHIP change (HA-3d, Raft section 6): a single-server
+    /// A RAFT CLUSTER-MEMBERSHIP change (Raft section 6): a single-server
     /// addition or removal of a voter, or a learner add / promotion. UNLIKE every
     /// other payload, the engine itself READS this one: the cluster CONFIGURATION (the
     /// voter set the engine counts votes and commits over, plus the learner set it
@@ -111,7 +108,7 @@ impl From<MembershipChange> for EntryPayload {
     }
 }
 
-/// A SINGLE-SERVER Raft cluster-membership change (HA-3d, Raft section 6).
+/// A SINGLE-SERVER Raft cluster-membership change (Raft section 6).
 ///
 /// Raft section 6 proves that adding or removing exactly ONE server at a time is safe
 /// WITHOUT joint consensus: any majority of the OLD configuration and any majority of
@@ -130,8 +127,7 @@ impl From<MembershipChange> for EntryPayload {
 /// far-behind server stalling commit by being counted toward a quorum it cannot satisfy.
 ///
 /// The engine NEVER interprets the node ids beyond set membership; the production
-/// adapter maps these to real cluster nodes (a follow-up; HA-3d ships the engine + the
-/// deterministic-simulation safety gate).
+/// adapter maps these to real cluster nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MembershipChange {
     /// Add `0` to the VOTER set (a single-server addition). Counted in every majority
@@ -154,7 +150,7 @@ pub enum MembershipChange {
     /// Promote `0` from the LEARNER set to the VOTER set (the catch-up phase is done).
     /// Equivalent to a `RemoveLearner` + `AddVoter` in one committed delta.
     ///
-    /// CATCH-UP IS ADVISORY (HA-3d). The engine ACCEPTS this promotion at ANY lag: a
+    /// CATCH-UP IS ADVISORY. The engine ACCEPTS this promotion at ANY lag: a
     /// promotion is always SAFE (a new voter never violates election safety), and promoting
     /// a far-behind learner only briefly stalls commit until it catches up (the larger
     /// quorum now includes a lagging voter). [`RaftNode::learner_caught_up`] is therefore an
@@ -210,7 +206,7 @@ impl SlotMove {
 /// `SlotMap` to one identical global ownership view.
 ///
 /// These are the Raft analog of the over-the-wire `CLUSTER MEET / SETSLOT /
-/// ADDSLOTS / FORGET / SET-CONFIG-EPOCH` verbs (`ironcache-cluster` slice 3), but
+/// ADDSLOTS / FORGET / SET-CONFIG-EPOCH` verbs (`ironcache-cluster`), but
 /// instead of mutating one node's local view directly they go THROUGH the log:
 /// a leader [`proposes`](RaftNode::propose) the command, Raft commits it, and EVERY
 /// node applies the SAME committed sequence in the SAME order. Because committed
@@ -448,7 +444,7 @@ pub struct LogEntry {
     pub term: u64,
     /// The 1-based position of this entry in the log.
     pub index: u64,
-    /// The entry's payload (only [`EntryPayload::Noop`] in 3a).
+    /// What it says.
     pub payload: EntryPayload,
 }
 
@@ -496,10 +492,9 @@ pub enum ProposeOutcome {
 
 /// A Raft RPC message (the wire surface, modeled as plain values).
 ///
-/// The four messages are the request / response pairs of the two Raft RPCs
-/// (Figure 2). In 3a `AppendEntries` is the leader's heartbeat, so its `entries`
-/// vector is always empty; the field exists so the type is stable across
-/// sub-slices.
+/// Most of them are the requests and responses of the RPCs in the paper: RequestVote (and
+/// the same as a question, before a real election), AppendEntries, and InstallSnapshot.
+/// With the others, a node has the leader write something into the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RaftMsg {
     /// A candidate solicits a vote (Figure 2, RequestVote RPC arguments).
@@ -560,7 +555,7 @@ pub enum RaftMsg {
         vote_granted: bool,
     },
     /// A leader's log-replication / heartbeat RPC (Figure 2, AppendEntries
-    /// arguments). In 3a `entries` is always empty (pure heartbeat).
+    /// arguments).
     AppendEntries {
         /// The leader's term.
         term: u64,
@@ -570,7 +565,7 @@ pub enum RaftMsg {
         prev_log_index: u64,
         /// Term of the `prev_log_index` entry.
         prev_log_term: u64,
-        /// Log entries to store (empty for a heartbeat; always empty in 3a).
+        /// Log entries to store (empty for a heartbeat).
         entries: Vec<LogEntry>,
         /// The leader's `commitIndex`.
         leader_commit: u64,
@@ -594,7 +589,7 @@ pub enum RaftMsg {
         /// The opaque payload to append (the engine never interprets it).
         payload: EntryPayload,
     },
-    /// A FOLLOWER-TO-LEADER proposal FORWARD (HA-9 leader-forwarding). This is NOT a
+    /// A FOLLOWER-TO-LEADER proposal FORWARD (leader-forwarding). This is NOT a
     /// consensus RPC and the pure engine never originates, consumes, or reacts to it:
     /// it is a TRANSPORT-LEVEL request carried on the same cluster bus so a follower
     /// can hand a proposal (a CLUSTER write, or a replica's
@@ -613,7 +608,7 @@ pub enum RaftMsg {
         /// The opaque payload to propose on the leader (the engine never interprets it).
         payload: EntryPayload,
     },
-    /// The LEADER-TO-FOLLOWER reply to a [`RaftMsg::ForwardPropose`] (HA-9). Like its
+    /// The LEADER-TO-FOLLOWER reply to a [`RaftMsg::ForwardPropose`]. Like its
     /// request, this is transport-level and inert to the pure engine. `outcome` is the
     /// same that a local `Propose` reports. A recipient that is NOT the leader says so
     /// (ONE-HOP rule: a non-leader that receives a `ForwardPropose` does not chain it
@@ -629,7 +624,7 @@ pub enum RaftMsg {
     /// ALREADY COMPACTED away (the follower's `next_index` fell below the leader's
     /// `log_start_index`, so an AppendEntries can no longer carry the missing prefix).
     ///
-    /// PROD-9 CHUNKED transfer (Figure 13's `offset` / `done`): the snapshot is sent in
+    /// CHUNKED transfer (Figure 13's `offset` / `done`): the snapshot is sent in
     /// BOUNDED SEQUENTIAL chunks, each well under the cluster-bus max-frame length, rather
     /// than as one giant frame (which risks the frame bound and a memory spike on both
     /// ends). `data` is the chunk at byte `offset` of the snapshot; `offset == 0` is the
@@ -637,8 +632,7 @@ pub enum RaftMsg {
     /// marks the LAST chunk (the only chunk on which the follower validates + installs the
     /// fully-received snapshot). The leader sends chunks one at a time and advances on each
     /// ack (see [`InstallSnapshotResp`](RaftMsg::InstallSnapshotResp)); a SINGLE chunk
-    /// (`offset == 0`, `done == true`) carrying the whole snapshot is byte-equivalent to
-    /// the pre-PROD-9 whole-snapshot install. `last_included_index` /
+    /// (`offset == 0`, `done == true`) can carry the whole snapshot. `last_included_index` /
     /// `last_included_term` / `members` are the snapshot's metadata, repeated
     /// on every chunk (they are tiny and let a fresh receive buffer be keyed by them); the
     /// follower adopts them only when it installs on `done`.
@@ -663,7 +657,7 @@ pub enum RaftMsg {
         /// The term of the snapshot's last included entry (the prev-log-term the entry
         /// FOLLOWING the snapshot is checked against).
         last_included_term: u64,
-        /// PROD-9: the byte OFFSET of this chunk within the full snapshot (Figure 13).
+        /// The byte OFFSET of this chunk within the full snapshot (Figure 13).
         /// `0` is the first chunk and (re)starts the follower's receive buffer; a later
         /// chunk must arrive at exactly the follower's accumulated length or it is rejected.
         offset: u64,
@@ -671,11 +665,11 @@ pub enum RaftMsg {
         /// [`StateMachine`]-serialized state at `[offset, offset + data.len())`. Bounded
         /// by [`RaftConfig::snapshot_chunk_bytes`].
         data: Vec<u8>,
-        /// PROD-9: `true` on the LAST chunk (Figure 13 `done`). The follower validates +
+        /// `true` on the LAST chunk (Figure 13 `done`). The follower validates +
         /// installs the assembled snapshot ONLY on `done`; a non-`done` chunk is buffered
         /// and acked so the leader sends the next one.
         done: bool,
-        /// HA-3d: who the members were at `last_included_index`. The
+        /// Who the members were at `last_included_index`. The
         /// snapshot subsumes the `ConfigChange` entries of the compacted prefix, so the
         /// follower cannot rebuild the configuration from its (now-truncated) log alone;
         /// it adopts these, then applies any surviving
@@ -685,11 +679,11 @@ pub enum RaftMsg {
     /// A follower's reply to a [`RaftMsg::InstallSnapshot`] (Raft Figure 13 results).
     /// Carries the follower's `term` (so the leader can step down on a higher one), the
     /// `last_included_index` of the snapshot being transferred (ECHOED from the request),
-    /// and the PROD-9 CHUNK PROGRESS: `installed` (the final chunk was applied) plus
+    /// and the CHUNK PROGRESS: `installed` (the final chunk was applied) plus
     /// `next_offset` (the byte offset the follower next expects when the transfer is NOT
     /// yet complete).
     ///
-    /// PROD-9 chunked acks (Figure 13):
+    /// Chunked acks (Figure 13):
     /// - On a buffered non-final chunk the follower replies `installed == false` and
     ///   `next_offset == ` its accumulated length, so the leader sends the next chunk from
     ///   there.
@@ -717,12 +711,12 @@ pub enum RaftMsg {
         /// [`RaftMsg::InstallSnapshot`] request. On an `installed` reply the leader advances
         /// this follower's markers from exactly that index (and never past it).
         last_included_index: u64,
-        /// PROD-9: `true` if the follower has everything that the snapshot stands for: this was the
+        /// `true` if the follower has everything that the snapshot stands for: this was the
         /// FINAL (`done`) chunk, or it had all of that before. `false` for a
         /// buffered-but-incomplete chunk or a rejected one (the leader advances no replication
         /// marker then).
         installed: bool,
-        /// PROD-9: the byte offset the follower NEXT expects for this snapshot transfer
+        /// The byte offset the follower NEXT expects for this snapshot transfer
         /// (its accumulated received length), so the leader sends the next chunk from
         /// there. Meaningful only when `installed == false`; ignored on an `installed`
         /// reply (the transfer is complete).

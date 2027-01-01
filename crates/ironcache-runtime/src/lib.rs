@@ -9,8 +9,9 @@
 //!    `timer` / `spawn_on_shard` surface the command core compiles against, with associated
 //!    `Listener` / `Stream` / `Buf` types fixed per backend. The core is generic
 //!    over this trait so it monomorphizes with no `dyn` on the hot path
-//!    (RUNTIME_ABSTRACTION.md). PR-1 ships exactly one backend (tokio+epoll/kqueue);
-//!    monoio/glommio are future Cargo features behind the same trait.
+//!    (RUNTIME_ABSTRACTION.md). The default backend is tokio (epoll or kqueue). On Linux
+//!    there are two for io_uring, each behind a Cargo feature: `io_uring` uses
+//!    `tokio-uring`, and `io_uring_raw` uses the ring directly.
 //!
 //! 2. The [`bootstrap`] layer: spins up one OS thread per shard, each with its own
 //!    current-thread tokio runtime, plus a single acceptor thread that binds the
@@ -21,11 +22,8 @@
 //!    deliberately NOT used: work-stealing forces `Send + Sync` and re-introduces
 //!    cross-core atomics, the opposite of shared-nothing (ADR-0002, RUNTIME.md).
 //!
-//! ## Freeze point
-//!
-//! The [`Runtime`] trait signature is a freeze point. Downstream crates write
-//! their accept/serve loops against it; changing the method set or the owned-buffer
-//! model is a breaking change to every backend.
+//! Whoever changes the methods of [`Runtime`], or who owns the buffers, changes every backend
+//! and everything that is served or connected through it.
 
 #![cfg_attr(not(feature = "tokio"), allow(dead_code))]
 
@@ -38,7 +36,7 @@ use std::net::SocketAddr;
 /// All runtime I/O is owned-buffer, never a borrowed `&mut [u8]`
 /// (RUNTIME_ABSTRACTION.md "owned-buffer model"): io_uring's completion model
 /// requires the buffer to outlive the kernel call, so owned buffers are the only
-/// model every backend (including the future io_uring ones) can satisfy. The
+/// model every backend can satisfy. The
 /// tokio backend pays one copy into this buffer on the readiness path; that copy
 /// is on the portable fallback only.
 pub trait IoBuf: AsRef<[u8]> + AsMut<[u8]> {
@@ -58,7 +56,7 @@ impl IoBuf for Vec<u8> {
 
 /// The maximum byte length any single framed argument (a RESP bulk-string body) on an
 /// intra-cluster link (the Raft cluster-bus `RAFTMSG` control plane OR the replication stream)
-/// may claim, bounding a memory-DoS from a FORGED huge length (PROD-3, HIGH severity).
+/// may claim, bounding a memory-DoS from a FORGED huge length (HIGH severity).
 ///
 /// The bus / repl frame parsers read a per-argument length off the wire and would otherwise accept
 /// any value up to `usize::MAX`, letting a malicious peer drive an unbounded buffer growth /
@@ -166,7 +164,7 @@ pub use tokio_rt::TokioRuntime;
 #[cfg(feature = "tokio")]
 pub use tokio_rt::{addresses, set_keepalive};
 
-// The OPTIONAL Linux io_uring backend (PROD-10 / #28, docs/design/IOURING_DATAPATH.md): a
+// The OPTIONAL Linux io_uring backend (#28, docs/design/IOURING_DATAPATH.md): a
 // SECOND `Runtime` impl behind the default-OFF `io_uring` feature, gated to Linux so the
 // feature is inert on macOS/Windows/BSD (the tokio backend always serves those). The default
 // build (no `io_uring` feature) never compiles this module, never pulls tokio-uring/io-uring,
@@ -205,12 +203,11 @@ pub use io_uring_raw_rt::{
 ))]
 mod uring_tests;
 
-// The embedded rustls CLIENT-listener TLS layer (#105, docs/design/TLS.md): the
-// `ClientStream` enum the serve loop reads/writes (plain TcpStream OR a rustls
-// TlsStream) plus the cert/key acceptor builder. Behind the `tls` feature (default
-// ON); with `tls` off the crate has no rustls dep and exposes only the plaintext
-// path (byte-unchanged). It is part of the I/O seam, NOT the Runtime trait: the
-// trait's `Stream` type is unchanged, so the cluster-bus / repl links are untouched.
+// The embedded rustls TLS layer (#105, docs/design/TLS.md): the `ClientStream` enum the serve
+// loop reads/writes (plain TcpStream OR a rustls TlsStream), the `SecureStream` between two
+// nodes, and the cert/key acceptor builder. Behind the `tls` feature (default ON); with `tls`
+// off the crate has no rustls dep and only the plaintext path. It is part of the I/O seam, NOT
+// the Runtime trait, whose `Stream` is always a plain one.
 #[cfg(feature = "tls")]
 pub mod tls;
 #[cfg(feature = "tls")]
@@ -218,7 +215,7 @@ pub use tls::{
     ClientStream, ClientTls, HANDSHAKE_TIMEOUT, ReloadableAcceptor, TlsConfigError, accept_tls,
     build_acceptor, build_server_config,
 };
-// Intra-cluster transport security (PROD-3): the node-to-node secure stream + the client-side
+// Intra-cluster transport security: the node-to-node secure stream + the client-side
 // handshake + the shared-secret peer auth, reused by the Raft cluster-bus and the replication
 // transports. Behind the same `tls` feature (default ON).
 #[cfg(feature = "tls")]
@@ -267,7 +264,7 @@ pub mod ignored_signal;
 #[cfg(unix)]
 pub mod lock_file;
 
-// The systemd socket-activation (sd_listen_fds) protocol parser (#389 Phase 2a). A PURE
+// The systemd socket-activation (sd_listen_fds) protocol parser (#389). A PURE
 // string->typed-result gate deciding whether to adopt an inherited listening fd vs self-bind; the
 // raw-fd adoption itself is a thin Linux-only layer downstream. Cfg-free so it builds + unit-tests
 // on every host (the dangerous parsing bugs are validated here, not on a live systemd box).

@@ -6,7 +6,7 @@
 //! completing and the old process actually dying at `systemctl restart`, the still-living old process
 //! can ACKNOWLEDGE writes that are NOT in the snapshot, and those writes are lost on restart.
 //!
-//! This module closes that window using the engine primitive `CLIENT PAUSE <ms> WRITE` (PROD-7). The
+//! This module closes that window using the engine primitive `CLIENT PAUSE <ms> WRITE`. The
 //! orchestrator (see [`super::run_with`]) issues the freeze BEFORE the final `SAVE`, in this order:
 //!
 //! 1. `CLIENT PAUSE <ms> WRITE` -- node-wide; the serve loop holds every WRITE command before it is

@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Embedded transport TLS for the CLIENT listener (#105, docs/design/TLS.md).
+//! Embedded transport TLS, for clients and between the nodes of a cluster (#105, docs/design/TLS.md).
 //!
-//! This is the pure-Rust TLS layer that wraps an accepted client connection: rustls
+//! This is the pure-Rust TLS layer that wraps a connection: rustls
 //! (via tokio-rustls) terminates TLS 1.2/1.3 IN-PROCESS, so the single static binary
 //! stays the whole deployment with no OpenSSL, no C TLS library, and no sidecar
 //! (ADR-0017, CLI_BINARY.md #81). The crypto provider is `ring` (pinned at the
 //! workspace level, NOT the aws-lc-rs default that needs cmake), keeping the
 //! musl/aarch64 cross-build reproducible.
 //!
-//! ## Where this plugs in (and what stays byte-unchanged)
+//! ## Where this plugs in
 //!
-//! The [`crate::Runtime`] trait's `Stream` associated type is UNCHANGED (`TcpStream`):
-//! the cluster-bus / replication node-to-node links (REPLICATION.md, HA-7) keep
-//! talking raw `Runtime::Stream`, so this client-TLS layer does NOT touch them (their
-//! TLS is a documented follow-up). Instead, the CLIENT serve loop reads/writes a
+//! The links between the nodes are [`SecureStream`]s, and have settings of their own (`cluster_tls`).
+//! The CLIENT serve loop reads/writes a
 //! [`ClientStream`] -- an enum of either the plain [`tokio::net::TcpStream`] (the
 //! DEFAULT, `tls = off`) or a [`tokio_rustls::server::TlsStream`]. The plain variant's
 //! [`ClientStream::receive`] / [`ClientStream::send`] only pass everything on to the
@@ -116,8 +114,8 @@ impl std::error::Error for TlsConfigError {
 /// Build a [`tokio_rustls::TlsAcceptor`] from the cert-chain and private-key PEM files
 /// at `cert_path` / `key_path` (#105, docs/design/TLS.md "Cert/key config").
 ///
-/// The result is server-auth ONLY (no client-certificate verification; mTLS is a
-/// documented follow-up, docs/design/TLS.md "Optional mutual TLS"). rustls' default
+/// The result is server-auth ONLY (no client-certificate verification: no mTLS, see
+/// docs/design/TLS.md "Optional mutual TLS"). rustls' default
 /// [`ServerConfig`] excludes SSLv3/TLS1.0/TLS1.1 by construction, so the negotiated
 /// floor is TLS 1.2 with TLS 1.3 preferred and the cipher suites are rustls' vetted
 /// defaults (TLS.md version/cipher floor). The acceptor is cheap to clone (an `Arc`
@@ -408,7 +406,7 @@ where
 }
 
 // ===========================================================================
-// Intra-cluster transport security (PROD-3): TLS for the node-to-node links (the Raft
+// Intra-cluster transport security: TLS for the node-to-node links (the Raft
 // cluster-bus RAFTMSG control plane and the replication stream), which are plaintext and
 // unauthenticated by default. Reuses the building blocks above (the `ring` provider
 // pinning, the bounded handshake-timeout pattern, the PEM loaders) and adds the CLIENT
@@ -420,8 +418,8 @@ where
 // keyspace off the replication stream. TLS encrypts + integrity-protects the link, and
 // the nodes prove to each other that they know the shared cluster secret
 // (`crate::peer_auth`), so a party lacking the secret is dropped even if it can reach
-// the port and complete a TLS handshake. mTLS with a cluster CA (client-cert
-// verification) is a documented stronger follow-up.
+// the port and complete a TLS handshake. Nobody asks the side that
+// dials for a certificate (no mTLS).
 // ===========================================================================
 
 /// Compare two byte slices in CONSTANT TIME (no data-dependent early-out), for a secret that somebody
@@ -877,7 +875,7 @@ fn say_who_refuses(e: io::Error) -> io::Error {
 /// keep the enum small for the common plaintext case.
 #[derive(Debug)]
 pub enum SecureStream {
-    /// A plaintext node-to-node connection (the default, byte-identical to the pre-PROD-3 path).
+    /// A plaintext node-to-node connection (the default).
     Plain(TcpStream),
     /// A rustls-terminated TLS connection from the CLIENT (dial) side.
     ClientTls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
@@ -1396,7 +1394,7 @@ mod tests {
         assert!(received.len() < PIECE, "{}", received.len());
     }
 
-    // --- Intra-cluster transport security (PROD-3) ---
+    // --- Intra-cluster transport security ---
 
     /// Each end has a lot to send, and reads at the same time.
     #[test]
@@ -1657,7 +1655,7 @@ mod tests {
 
     #[test]
     fn build_cluster_client_config_requires_ca_unless_insecure() {
-        // SECURITY (PROD-3 MITM fix): the DEFAULT (no CA, verification ON) is REJECTED so an
+        // SECURITY (MITM fix): the DEFAULT (no CA, verification ON) is REJECTED so an
         // unverified dialer is never built silently. With a CA pointing at the test cert -> the
         // webpki-VERIFYING path builds (the RootCertStore is non-empty, accept-any is NOT used). Only
         // the EXPLICIT insecure opt-out builds an accept-any connector.

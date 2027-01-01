@@ -11,7 +11,7 @@
 //! The lower four startup layers fold into a [`Config`] at boot via
 //! [`Config::resolve`] ([`ConfigOverlay`] of optional fields, defaults-first so a
 //! higher layer that sets a key wins). The HIGHEST layer, the runtime `CONFIG SET`
-//! overlay, is the separate [`RuntimeConfig`] cell (PR-4b): it sits ABOVE the
+//! overlay, is the separate [`RuntimeConfig`] cell: it sits ABOVE the
 //! resolved [`Config`] and is the one a `CONFIG SET` mutates, so a future file
 //! reload (which re-folds only the lower layers) can never clobber a runtime
 //! override. The [`registry`] maps Redis parameter names to the getters/setters
@@ -50,7 +50,7 @@ use thiserror::Error;
 pub const DEFAULT_PORT: u16 = 6379;
 
 /// The default list listpack byte budget (`list-max-listpack-size`), expressed as a
-/// BYTE budget (PR-5, ENCODINGS.md / OBJECT_ENCODING_MAPPING.md #40, LIST_LARGE.md
+/// BYTE budget (ENCODINGS.md / OBJECT_ENCODING_MAPPING.md #40, LIST_LARGE.md
 /// "Node sizing ~8 KB"). Redis's default `-2` means "8 KB per listpack node"; we
 /// store the resolved byte budget directly. A LIST whose total element bytes stay at
 /// or below this is `OBJECT ENCODING` -> `listpack`; once it exceeds this it
@@ -68,17 +68,13 @@ pub const DEFAULT_LIST_MAX_LISTPACK_SIZE_BYTES: usize = 8 * 1024;
 /// is under the per-element byte cap. This is the HASH cap SPECIFICALLY: it is NOT the
 /// list cap (lists have no entry cap, only the byte budget above) and NOT the ZSET/SET
 /// cap (those default to 128, see [`DEFAULT_ZSET_MAX_LISTPACK_ENTRIES`]; the older
-/// "128 shared by hash and zset" reading conflated the per-type defaults). Wired into the
-/// hash encoding logic in PR-6; kept here so the collection PRs share the pinned default.
+/// "128 shared by hash and zset" reading conflated the per-type defaults).
 pub const DEFAULT_HASH_MAX_LISTPACK_ENTRIES: usize = 512;
 
 /// The default per-collection element-count cap for a ZSET listpack
-/// (`zset-max-listpack-entries`, default 128). RESERVED for the PR-8 sorted-set encoding
-/// logic; kept here so that PR shares the pinned default. This is DISTINCT from the HASH
+/// (`zset-max-listpack-entries`, default 128). This is DISTINCT from the HASH
 /// cap ([`DEFAULT_HASH_MAX_LISTPACK_ENTRIES`] = 512): Redis's 128 entry default applies to
-/// ZSETs and SETs (`set-max-listpack-entries`), NOT to hashes. SETs get their own constant
-/// in PR-7 (they also have `set-max-intset-entries`, a separate 512 default), so this is
-/// the ZSET constant only.
+/// ZSETs and SETs ([`DEFAULT_SET_MAX_LISTPACK_ENTRIES`]), NOT to hashes.
 pub const DEFAULT_ZSET_MAX_LISTPACK_ENTRIES: usize = 128;
 
 /// The default per-member BYTE cap for a ZSET `listpack` (`zset-max-listpack-value`,
@@ -89,7 +85,7 @@ pub const DEFAULT_ZSET_MAX_LISTPACK_ENTRIES: usize = 128;
 /// `entries <= zset-max-listpack-entries` AND every member byte length `<=
 /// zset-max-listpack-value`. SHARES the 64 value with the HASH/SET per-element byte caps
 /// ([`DEFAULT_HASH_MAX_LISTPACK_VALUE`] / [`DEFAULT_SET_MAX_LISTPACK_VALUE`]) but is a
-/// SEPARATE Redis parameter. Wired into the zset encoding logic in PR-8.
+/// SEPARATE Redis parameter.
 pub const DEFAULT_ZSET_MAX_LISTPACK_VALUE: usize = 64;
 
 /// The default per-field/value BYTE cap for a HASH listpack (`hash-max-listpack-value`,
@@ -98,8 +94,7 @@ pub const DEFAULT_ZSET_MAX_LISTPACK_VALUE: usize = 64;
 /// per-element, not a total). This is the HASH companion to
 /// [`DEFAULT_HASH_MAX_LISTPACK_ENTRIES`] (the entry cap): a hash stays `listpack` while
 /// `entries <= hash-max-listpack-entries` AND every field-and-value byte length `<=
-/// hash-max-listpack-value`. Wired into the hash encoding logic in PR-6; kept here so
-/// PR-6/7 share the pinned default.
+/// hash-max-listpack-value`.
 pub const DEFAULT_HASH_MAX_LISTPACK_VALUE: usize = 64;
 
 /// The default ALL-INTEGER set element-count cap for the `intset` encoding
@@ -112,7 +107,6 @@ pub const DEFAULT_HASH_MAX_LISTPACK_VALUE: usize = 64;
 /// cannot fit the 128-member listpack). This is the SET-specific intset cap, DISTINCT
 /// from the hash 512 entry cap ([`DEFAULT_HASH_MAX_LISTPACK_ENTRIES`], a different param
 /// that happens to share the 512 value) and from the set listpack-entries cap below.
-/// Wired into the set encoding logic in PR-7.
 pub const DEFAULT_SET_MAX_INTSET_ENTRIES: usize = 512;
 
 /// The default per-collection element-count cap for a SET `listpack`
@@ -129,8 +123,7 @@ pub const DEFAULT_SET_MAX_LISTPACK_ENTRIES: usize = 128;
 /// default 64; [redis-set-encodings-thresholds]). A listpack set whose ANY member byte
 /// length exceeds this converts to `hashtable`, EVEN when it has few members (the byte
 /// cap is per-member, not a total). The SET companion to
-/// [`DEFAULT_SET_MAX_LISTPACK_ENTRIES`] (the entry cap). Wired into the set encoding
-/// logic in PR-7.
+/// [`DEFAULT_SET_MAX_LISTPACK_ENTRIES`] (the entry cap).
 pub const DEFAULT_SET_MAX_LISTPACK_VALUE: usize = 64;
 
 /// The Redis `list-max-listpack-size` default SPELLING (`-2` = "8 KB per node"). This
@@ -291,7 +284,7 @@ pub enum ConfigError {
     },
 }
 
-/// One node in the static cluster topology (CLUSTER_CONTRACT.md #70, slice 2). TOML-only
+/// One node in the cluster topology (CLUSTER_CONTRACT.md #70). TOML-only
 /// (a nested array-of-tables); there is no env/CLI form for the structured topology.
 ///
 /// `id` is the stable 40-lowercase-hex node id, `host`/`port` are the ADVERTISED endpoint
@@ -315,25 +308,21 @@ pub struct ClusterNode {
     pub replica_of: Option<String>,
 }
 
-/// The static cluster topology: the full set of nodes and their slot assignments
-/// (CLUSTER_CONTRACT.md #70, slice 2). TOML-only (`[[cluster_topology.nodes]]`). When set
-/// (and `cluster_enabled`), it flips IronCache from the slice-1 single-node-owns-all
-/// behavior to real multi-node routing (MOVED / CROSSSLOT / multi-node projection).
+/// The cluster topology: the full set of nodes and their slot assignments
+/// (CLUSTER_CONTRACT.md #70). TOML-only (`[[cluster_topology.nodes]]`).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq, Default)]
 pub struct ClusterTopology {
     /// The nodes, in declaration order.
     pub nodes: Vec<ClusterNode>,
 }
 
-/// HOW the cluster's slot-ownership map is GOVERNED at runtime (HA-4c). Only meaningful when
-/// `cluster_enabled`; the default ([`ClusterMode::Static`]) keeps the slice-2/slice-3 behavior
-/// BYTE-UNCHANGED.
+/// HOW the cluster's slot-ownership map is GOVERNED at runtime. Only meaningful when
+/// `cluster_enabled`.
 ///
-/// * [`Static`](ClusterMode::Static) (DEFAULT): the slot map is a STATIC config-driven map
-///   (slice 2) OR is mutated DIRECTLY by the local `CLUSTER MEET / ADDSLOTS / SETSLOT / ...`
-///   verbs (slice 3). This is the only path slice 1-3 ever exercised; a node compiled and run
-///   in this mode pays ZERO new cost and behaves exactly as before HA-4c.
-/// * [`Raft`](ClusterMode::Raft) (OPT-IN): the merged, DST-verified Raft control plane GOVERNS
+/// * [`Static`](ClusterMode::Static) (DEFAULT): the slot map comes from the configuration, or each
+///   node is told with `CLUSTER MEET / ADDSLOTS / SETSLOT / ...`. That changes the map of this one
+///   node only.
+/// * [`Raft`](ClusterMode::Raft) (OPT-IN): the Raft control plane GOVERNS
 ///   the cluster. A `CLUSTER ADDSLOTS / SETSLOT / MEET / FORGET / SET-CONFIG-EPOCH` becomes a
 ///   PROPOSAL the leader commits through the replicated log; every node applies the SAME
 ///   committed sequence into its shared `SlotMap`, so all nodes converge to one identical
@@ -341,10 +330,10 @@ pub struct ClusterTopology {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClusterMode {
-    /// The pre-HA-4c behavior: static topology / slice-3 local direct mutation. The DEFAULT.
+    /// Each node has its own slot map, from the configuration or from commands. The DEFAULT.
     #[default]
     Static,
-    /// Opt-in: the Raft control plane governs slot ownership via committed proposals (HA-4c).
+    /// Opt-in: the Raft control plane governs slot ownership via committed proposals.
     Raft,
     /// Opt-in (#517): a SINGLE node exposes its N INTERNAL shards as N hashslot owners, each on its
     /// own port (`shard_base_port + i`), so a cluster-aware client routes each key straight to the
@@ -368,7 +357,7 @@ pub enum ClusterMode {
 ///   [`Config::tls_cert_path`] + [`Config::tls_key_path`] (validated readable at boot).
 ///
 /// A mixed both-ports posture (a separate `tls-port` alongside the plaintext port, the shape
-/// docs/design/TLS.md sketches) is a documented follow-up; v1 is off|on on the one client port.
+/// docs/design/TLS.md sketches) does not exist: TLS is off or on for the one client port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TlsMode {
@@ -393,7 +382,7 @@ pub enum HandoffRole {
     Receiver,
 }
 
-/// WHICH async I/O backend the per-shard runtime uses (PROD-10 / #28,
+/// WHICH async I/O backend the per-shard runtime uses (#28,
 /// docs/design/IOURING_DATAPATH.md). The default ([`RuntimeBackend::Tokio`]) is the portable
 /// epoll/kqueue backend that runs on every platform and is byte-unchanged.
 ///
@@ -461,9 +450,7 @@ pub struct Config {
     /// The default protocol for a new connection before `HELLO 3` (always RESP2
     /// per PROTOCOL.md; exposed for completeness/testing).
     pub default_resp3: bool,
-    /// Memory ceiling in bytes. `0` means unlimited (PR-1 does not enforce it;
-    /// PR-3a enforces it at the dispatch layer via the per-shard budget). The value
-    /// is parsed and surfaced for `config`/INFO.
+    /// The memory limit of the whole node in bytes (ADR-0034). `0` means unlimited.
     pub maxmemory: u64,
     /// The eviction policy: one of the eight Redis `maxmemory-policy` names
     /// (EVICTION.md #50). Defaults to an eviction-ON name (`allkeys-lru`) per
@@ -486,12 +473,12 @@ pub struct Config {
     /// The maximum number of simultaneous client connections (Redis `maxclients`,
     /// default 10000). A new connection accepted while the process is AT this cap is
     /// rejected with `-ERR max number of clients reached` (the error is written, then
-    /// the socket is closed), bounding the connection-exhaustion DoS (PROD-SAFETY #3).
+    /// the socket is closed), bounding the connection-exhaustion DoS.
     /// Tracked against the process-global connected-clients gauge. `0` DISABLES the cap
-    /// (unlimited connections, the pre-fix behavior), but the default is the Redis
+    /// (unlimited connections), but the default is the Redis
     /// 10000 ceiling so an unconfigured node is protected.
     pub maxclients: u64,
-    /// How many bytes of replies there may be for a client that it has not been sent yet (PROD-SAFETY #5). Its
+    /// How many bytes of replies there may be for a client that it has not been sent yet. Its
     /// connection is closed if there are more. 0 is no limit. The default ([`DEFAULT_OUTPUT_BUFFER_LIMIT`]) is far more
     /// than ordinary replies need. In Redis this is the hard limit of the class `normal` of
     /// `client-output-buffer-limit`. For messages there is another one ([`Self::pubsub_output_buffer_limit`]).
@@ -518,7 +505,7 @@ pub struct Config {
     /// rather than allowed to grow unbounded: a client that announces a large multibulk
     /// (`*<huge>\r\n`) and then dribbles the elements slowly forces the server to buffer every
     /// partial byte while the frame never completes. The same goes for one that sends commands
-    /// without reading the replies. `0` DISABLES the cap (the pre-fix unbounded behavior); the
+    /// without reading the replies. `0` DISABLES the cap; the
     /// default is a high ceiling ([`DEFAULT_QUERY_BUFFER_LIMIT`]) so a legitimate large request /
     /// deep pipeline is unaffected while a slow-dribble accumulation is bounded. Whatever is set
     /// here, a client that still has to log in gets no more than 1 MiB.
@@ -579,14 +566,11 @@ pub struct Config {
     /// CLUSTER_CONTRACT.md #70). BOOT-ONLY (immutable at runtime, like Redis): it is
     /// reported by `CLUSTER INFO` (`cluster_enabled:0/1`) and the INFO `# Cluster`
     /// section, and gates the mutating CLUSTER subcommands. Defaults to `false`
-    /// (cluster-disabled), matching a standalone Redis. Slice 1 only ever observes
-    /// `false`: it adds the read-only CLUSTER introspection surface without any routing
-    /// change; turning this on is a later slice.
+    /// (cluster-disabled), matching a standalone Redis.
     pub cluster_enabled: bool,
-    /// The static cluster topology (CLUSTER_CONTRACT.md #70, slice 2). TOML-only. `None`
-    /// keeps the slice-1 single-node-owns-all behavior even when `cluster_enabled` (a
-    /// topology is opt-in); `Some` flips on multi-node routing (MOVED / CROSSSLOT) and the
-    /// multi-node CLUSTER projection. Validated in [`Config::validate`] via
+    /// The nodes of the cluster and their slots (CLUSTER_CONTRACT.md #70). TOML-only. With Raft it
+    /// has to be there; without it and without Raft, a node in cluster mode begins alone and has no
+    /// slots. Validated in [`Config::validate`] via
     /// `ironcache_cluster::SlotMap::build` when `cluster_enabled` is set.
     pub cluster_topology: Option<ClusterTopology>,
     /// THIS node's announce id, used to find self in [`cluster_topology`](Self::cluster_topology).
@@ -596,8 +580,8 @@ pub struct Config {
     /// injection). In cluster-map mode the node id IS this announce id (stable across boots),
     /// so `CLUSTER MYID` / `CLUSTER NODES` self-line / MOVED-target identity all agree.
     pub cluster_announce_id: Option<String>,
-    /// HOW the slot-ownership map is governed (HA-4c). Only meaningful when `cluster_enabled`.
-    /// Defaults to [`ClusterMode::Static`] (the pre-HA-4c behavior, byte-unchanged);
+    /// HOW the slot-ownership map is governed. Only meaningful when `cluster_enabled`.
+    /// Defaults to [`ClusterMode::Static`];
     /// [`ClusterMode::Raft`] opts the node into the Raft-governed control plane. TOML
     /// (`cluster_mode = "raft"`) + the `IRONCACHE_CLUSTER_MODE` env var.
     pub cluster_mode: ClusterMode,
@@ -614,7 +598,7 @@ pub struct Config {
     /// raft-governance mode. TOML (`replica_max_lag = N`) + the `IRONCACHE_REPLICA_MAX_LAG` env var.
     pub replica_max_lag: u64,
     /// How long (in SECONDS) nobody must have heard anything from this node, if it is a primary, before one of its
-    /// replicas takes its place (HA-8). A larger value tolerates longer blips, a smaller one fails over faster; less than
+    /// replicas takes its place. A larger value tolerates longer blips, a smaller one fails over faster; less than
     /// 4 count as 4 ([`Self::failover_timeout`]). If the node itself hears nothing from the majority of the cluster any
     /// more, it stops serving its keys one second before this time is over (ADR-0039). It tells the others its own value,
     /// so the nodes may have different ones. Clients can read from this node as a replica (`READONLY`) as long as its copy
@@ -644,7 +628,7 @@ pub struct Config {
     /// [`DEFAULT_MIN_REPLICAS_MAX_LAG`]. TOML (`min_replicas_max_lag = N`) + the `IRONCACHE_MIN_REPLICAS_MAX_LAG`
     /// env var.
     pub min_replicas_max_lag: u64,
-    /// The HA-3c Raft-log compaction threshold: once the number of committed-and-applied
+    /// The Raft-log compaction threshold: once the number of committed-and-applied
     /// log entries ABOVE the last snapshot exceeds this, the raft control plane snapshots
     /// its state machine and compacts the log to there (Raft section 7), bounding the
     /// on-disk log + the post-restart replay. Passed straight into
@@ -654,7 +638,7 @@ pub struct Config {
     /// mode (the default static path never builds a `RaftConfig`). TOML
     /// (`raft_snapshot_threshold = N`) + the `IRONCACHE_RAFT_SNAPSHOT_THRESHOLD` env var.
     pub raft_snapshot_threshold: u64,
-    /// The PROD-9 chunked-InstallSnapshot chunk size (in BYTES): when a leader catches up a
+    /// The chunked-InstallSnapshot chunk size (in BYTES): when a leader catches up a
     /// lagging follower by shipping its Raft snapshot, it sends the snapshot in bounded
     /// SEQUENTIAL chunks of at most this many bytes (Raft Figure 13) instead of one giant
     /// frame, so no install frame approaches the cluster-bus max-frame length and neither end
@@ -718,7 +702,7 @@ pub struct Config {
     /// REQUIRED + readable when [`Self::tls`] is [`TlsMode::On`]; ignored when off. TOML
     /// (`tls_key_path = "..."`) + the `IRONCACHE_TLS_KEY_PATH` env var.
     pub tls_key_path: Option<PathBuf>,
-    /// WHICH async I/O backend the per-shard runtime uses (PROD-10 / #28). Defaults to
+    /// WHICH async I/O backend the per-shard runtime uses (#28). Defaults to
     /// [`RuntimeBackend::Tokio`] (the portable epoll/kqueue backend, byte-unchanged on every
     /// platform). The io_uring ones are honored ONLY on a Linux build with the Cargo feature of the
     /// same name AND TLS off; otherwise the boot falls back to `Tokio`. TOML
@@ -772,16 +756,16 @@ pub struct Config {
     /// determinism is untouched. A no-op on non-Linux (CPU affinity is a Linux primitive). TOML
     /// (`persist_cpu = "8"`) + the `IRONCACHE_PERSIST_CPU` env var + the `--persist-cpu` CLI flag.
     pub persist_cpu: String,
-    /// The SLOWLOG threshold in MICROSECONDS (Redis `slowlog-log-slower-than`, PROD-7). `-1`
+    /// The SLOWLOG threshold in MICROSECONDS (Redis `slowlog-log-slower-than`). `-1`
     /// DISABLES the SLOWLOG (the per-command hook short-circuits on a single atomic load); `0` logs
     /// every command. Default [`DEFAULT_SLOWLOG_LOG_SLOWER_THAN`] (10ms, the Redis default).
     /// Runtime-settable via `CONFIG SET slowlog-log-slower-than`.
     pub slowlog_log_slower_than: i64,
-    /// The SLOWLOG max length (Redis `slowlog-max-len`, PROD-7): the maximum retained entries (the
+    /// The SLOWLOG max length (Redis `slowlog-max-len`): the maximum retained entries (the
     /// ring drops the oldest past it). Default [`DEFAULT_SLOWLOG_MAX_LEN`] (128). Runtime-settable
     /// via `CONFIG SET slowlog-max-len`.
     pub slowlog_max_len: u64,
-    /// The `notify-keyspace-events` FLAG STRING (PROD-8, keyspace notifications). EMPTY by default
+    /// The `notify-keyspace-events` FLAG STRING (keyspace notifications). EMPTY by default
     /// (notifications DISABLED, the Redis default + a byte-identical hot path). When non-empty it
     /// selects the channels (`K` keyspace / `E` keyevent) + the event classes (`g$lshzxet...`, `A`
     /// = `g$lshzxet`) that publish to `__keyspace@db__:<key>` / `__keyevent@db__:<event>`. Parsed
@@ -789,10 +773,9 @@ pub struct Config {
     /// `CONFIG SET notify-keyspace-events`. TOML (`notify_keyspace_events = "KEA"`) + the
     /// `IRONCACHE_NOTIFY_KEYSPACE_EVENTS` env var.
     pub notify_keyspace_events: String,
-    /// The INTRA-CLUSTER transport-TLS posture (PROD-3): whether the node-to-node links (the Raft
+    /// The INTRA-CLUSTER transport-TLS posture: whether the node-to-node links (the Raft
     /// cluster-bus `RAFTMSG` control plane AND the replication stream) are TLS-encrypted. Defaults
-    /// to [`TlsMode::Off`] (PLAINTEXT, byte-unchanged: no handshake, no secret check, exactly the
-    /// pre-PROD-3 wire). [`TlsMode::On`] makes BOTH the bus + repl listeners perform a rustls SERVER
+    /// to [`TlsMode::Off`] (PLAINTEXT). [`TlsMode::On`] makes BOTH the bus + repl listeners perform a rustls SERVER
     /// handshake on accept and the dials perform a rustls CLIENT handshake, REQUIRING
     /// [`Self::cluster_tls_cert_path`] + [`Self::cluster_tls_key_path`]. SEPARATE from [`Self::tls`]
     /// (the public CLIENT listener): a deployment can run a public TLS client port AND an internal
@@ -800,22 +783,22 @@ pub struct Config {
     /// var. Meaningful only in raft-governance / replication deployments (a standalone node has no
     /// peer links), but the knob is general.
     pub cluster_tls: TlsMode,
-    /// Path to the PEM certificate CHAIN the intra-cluster TLS listener (bus + repl) presents
-    /// (PROD-3). REQUIRED + readable when [`Self::cluster_tls`] is [`TlsMode::On`]; ignored when off.
+    /// Path to the PEM certificate CHAIN the intra-cluster TLS listener (bus + repl) presents.
+    /// REQUIRED + readable when [`Self::cluster_tls`] is [`TlsMode::On`]; ignored when off.
     /// May reuse the public [`Self::tls_cert_path`] cert or be a dedicated cluster cert. TOML
     /// (`cluster_tls_cert_path = "..."`) + the `IRONCACHE_CLUSTER_TLS_CERT_PATH` env var.
     pub cluster_tls_cert_path: Option<PathBuf>,
-    /// Path to the PEM PRIVATE KEY (PKCS#8 / RSA / SEC1) matching [`Self::cluster_tls_cert_path`]
-    /// (PROD-3). REQUIRED + readable when [`Self::cluster_tls`] is [`TlsMode::On`]; ignored when off.
+    /// Path to the PEM PRIVATE KEY (PKCS#8 / RSA / SEC1) matching [`Self::cluster_tls_cert_path`].
+    /// REQUIRED + readable when [`Self::cluster_tls`] is [`TlsMode::On`]; ignored when off.
     /// TOML (`cluster_tls_key_path = "..."`) + the `IRONCACHE_CLUSTER_TLS_KEY_PATH` env var.
     pub cluster_tls_key_path: Option<PathBuf>,
-    /// Path to the PEM cluster CA the intra-cluster DIAL verifies the PEER cert against (PROD-3). A
+    /// Path to the PEM cluster CA the intra-cluster DIAL verifies the PEER cert against. A
     /// dialed peer presenting a cert NOT signed by this CA fails the TLS handshake (standard webpki
     /// verification). REQUIRED when [`Self::cluster_tls`] is on, unless
-    /// [`Self::cluster_tls_insecure_skip_verify`] is. mTLS (client-cert verification) is the documented
-    /// stronger follow-up. TOML (`cluster_ca_path = "..."`) + the `IRONCACHE_CLUSTER_CA_PATH` env var.
+    /// [`Self::cluster_tls_insecure_skip_verify`] is. Nobody asks the node that dials for a
+    /// certificate (no mTLS). TOML (`cluster_ca_path = "..."`) + the `IRONCACHE_CLUSTER_CA_PATH` env var.
     pub cluster_ca_path: Option<PathBuf>,
-    /// The SHARED CLUSTER SECRET (PROD-3): a token every node holds. The two ends of every connection
+    /// The SHARED CLUSTER SECRET: a token every node holds. The two ends of every connection
     /// between nodes, on BOTH the bus and the repl link, prove to each other that they know it, right after
     /// the TLS handshake (or right after the TCP connect when only a secret is configured). None of them
     /// sends it. A peer that does not know the secret is DROPPED, so an attacker who reaches the port cannot
@@ -823,12 +806,12 @@ pub struct Config {
     /// It has to be long and random: whoever a node connects to can try guesses on its proof. REQUIRED when
     /// [`Self::cluster_tls`] is on; MAY also be set WITHOUT TLS to add peer authentication to a
     /// plaintext bus (what comes after the handshake can be read and changed on its way then, so TLS+secret
-    /// is the recommended pairing). `None` (the default) means NO secret check (the pre-PROD-3 behavior).
+    /// is the recommended pairing). `None` (the default) means NO secret check.
     /// TOML (`cluster_secret = "..."`) + the `IRONCACHE_CLUSTER_SECRET` env var. Held in cleartext in the
     /// long-lived `Config` (it is the key for the proofs, so a hash of it would not do).
     pub cluster_secret: Option<String>,
     /// EXPLICIT, NOT-RECOMMENDED opt-in to run the intra-cluster TLS dial WITHOUT verifying the peer
-    /// certificate (PROD-3 security fix). When `cluster_tls = on`, the dial verifies the peer cert
+    /// certificate (security fix). When `cluster_tls = on`, the dial verifies the peer cert
     /// against [`Self::cluster_ca_path`] by default, which DEFEATS an active man-in-the-middle: an
     /// attacker presenting its own cert is not signed by the cluster CA, so the TLS handshake fails.
     /// So a CA is REQUIRED when TLS is on -- UNLESS this flag is `true`, which installs an
@@ -879,12 +862,12 @@ impl Default for Config {
             // The Redis `maxclients` default (10000): an unconfigured node is protected
             // from connection exhaustion without an operator opting in. A huge value (or
             // 0) effectively disables the cap; the default still leaves vast headroom for
-            // a normal workload. (PROD-SAFETY #3.)
+            // a normal workload.
             maxclients: DEFAULT_MAXCLIENTS,
-            // A high per-connection output-buffer ceiling by default (PROD-SAFETY #5): a
+            // A high per-connection output-buffer ceiling by default: a
             // legitimate large reply / deep pipeline is unaffected, but a pathological
             // unbounded accumulation (slow consumer / pub-sub flood) is bounded so it
-            // cannot OOM the host. 0 disables it (unbounded, the pre-fix behavior).
+            // cannot OOM the host. 0 disables it.
             output_buffer_limit: DEFAULT_OUTPUT_BUFFER_LIMIT,
             pubsub_output_buffer_limit: DEFAULT_PUBSUB_OUTPUT_BUFFER_LIMIT,
             // #515: splice a home GET's String value straight from the store at/above the measured
@@ -893,11 +876,10 @@ impl Default for Config {
             // A high per-connection query-buffer ceiling by default (#528): a legitimate large
             // request / deep pipeline is unaffected, but a slow-dribble multibulk that never
             // completes cannot force unbounded inbound buffering (a pre-auth memory-amplification
-            // DoS). 0 disables it (unbounded, the pre-fix behavior).
+            // DoS). 0 disables it.
             query_buffer_limit: DEFAULT_QUERY_BUFFER_LIMIT,
             // The Redis `proto-max-bulk-len` default (512 MB): the inbound bulk-string ceiling and
-            // the string-value growth ceiling. Runtime-settable; the default keeps the decoder
-            // Limits + the string/bitmap ceilings byte-identical to the pre-fix compiled constant.
+            // the string-value growth ceiling. Runtime-settable.
             proto_max_bulk_len: DEFAULT_PROTO_MAX_BULK_LEN,
             // The Redis `tcp-keepalive` default (300 s): SO_KEEPALIVE idle interval on accepted
             // connections so a dead peer is reaped. Runtime-settable; `0` disables keepalive.
@@ -914,19 +896,14 @@ impl Default for Config {
             set_max_listpack_value: DEFAULT_SET_MAX_LISTPACK_VALUE,
             zset_max_listpack_entries: DEFAULT_ZSET_MAX_LISTPACK_ENTRIES,
             zset_max_listpack_value: DEFAULT_ZSET_MAX_LISTPACK_VALUE,
-            // Standalone by default (Redis `cluster-enabled no`). Slice 1 is
-            // cluster-disabled-but-introspectable (CLUSTER_CONTRACT.md #70).
+            // Standalone by default (Redis `cluster-enabled no`).
             cluster_enabled: false,
-            // No static topology by default: an unconfigured (or cluster-enabled but
-            // topology-less) boot stays single-node-owns-all (slice-1 behavior). A topology
-            // is opt-in (CLUSTER_CONTRACT.md #70, slice 2).
             cluster_topology: None,
             cluster_announce_id: None,
             cluster_raft_joining: false,
-            // The slot map is STATICALLY governed by default (HA-4c): the pre-HA-4c
-            // behavior, byte-unchanged. Raft governance is strictly opt-in.
+            // Raft governance is strictly opt-in.
             cluster_mode: ClusterMode::Static,
-            // HA-8 defaults; meaningful only in raft-governance mode (the static path
+            // Defaults; meaningful only in raft-governance mode (the static path
             // never reads them, so they do not perturb the default posture).
             replica_max_lag: DEFAULT_REPLICA_MAX_LAG,
             failover_timeout_secs: DEFAULT_FAILOVER_TIMEOUT_SECS,
@@ -960,7 +937,7 @@ impl Default for Config {
             tls: TlsMode::Off,
             tls_cert_path: None,
             tls_key_path: None,
-            // The runtime backend is the portable TOKIO epoll/kqueue path by default (PROD-10):
+            // The runtime backend is the portable TOKIO epoll/kqueue path by default:
             // byte-unchanged on every platform, the only path in the default (no-feature) build.
             // `io_uring` is opt-in and Linux/feature-gated (and falls back here otherwise).
             runtime: RuntimeBackend::Tokio,
@@ -983,10 +960,10 @@ impl Default for Config {
             persist_cpu: String::new(),
             slowlog_log_slower_than: DEFAULT_SLOWLOG_LOG_SLOWER_THAN,
             slowlog_max_len: DEFAULT_SLOWLOG_MAX_LEN,
-            // Keyspace notifications are OFF by default (PROD-8, the Redis default): the empty flag
+            // Keyspace notifications are OFF by default (the Redis default): the empty flag
             // string disables them and keeps the write hot path byte-identical.
             notify_keyspace_events: String::new(),
-            // INTRA-CLUSTER transport security is OFF by default (PROD-3): the bus + repl links are
+            // INTRA-CLUSTER transport security is OFF by default: the bus + repl links are
             // plaintext and byte-unchanged (no handshake, no secret check). Turning it on is opt-in
             // and requires a cert + key (+ secret). The CA + secret default to None.
             cluster_tls: TlsMode::Off,
@@ -1005,11 +982,11 @@ impl Default for Config {
     }
 }
 
-/// Default `maxclients` (PROD-SAFETY #3): the simultaneous-connection ceiling, matching
+/// Default `maxclients`: the simultaneous-connection ceiling, matching
 /// Redis's 10000 default. A new connection accepted at this cap is rejected with
 /// `-ERR max number of clients reached`, bounding the connection-exhaustion DoS. The
 /// default protects an unconfigured node while leaving ample headroom for a normal
-/// workload; `0` disables the cap (unlimited, the pre-fix behavior).
+/// workload; `0` disables the cap.
 pub const DEFAULT_MAXCLIENTS: u64 = 10_000;
 
 /// The default [`Config::output_buffer_limit`]: 1 GiB. A single value has at most 512 MB unless `proto-max-bulk-len`
@@ -1033,16 +1010,16 @@ pub const DEFAULT_ZERO_COPY_GET_THRESHOLD: u64 = 16 * 1024;
 /// trickles the elements, forcing the server to buffer every partial byte while the
 /// frame never completes). The default is high enough that a legitimate large request or deep
 /// pipeline (an individual bulk string is itself capped at the 512 MB `proto-max-bulk-len`) is
-/// never affected, while a pathological accumulation is bounded; `0` disables the cap (unbounded,
-/// the pre-fix behavior). Mirrors [`DEFAULT_OUTPUT_BUFFER_LIMIT`] on the inbound side.
+/// never affected, while a pathological accumulation is bounded; `0` disables the cap.
+/// Mirrors [`DEFAULT_OUTPUT_BUFFER_LIMIT`] on the inbound side.
 pub const DEFAULT_QUERY_BUFFER_LIMIT: u64 = 1024 * 1024 * 1024;
 
-/// Default `slowlog-log-slower-than` threshold in MICROSECONDS (Redis default 10000us = 10ms,
-/// PROD-7). A command taking at least this long is recorded in the SLOWLOG. `-1` disables the
+/// Default `slowlog-log-slower-than` threshold in MICROSECONDS (Redis default 10000us = 10ms).
+/// A command taking at least this long is recorded in the SLOWLOG. `-1` disables the
 /// SLOWLOG entirely; `0` logs every command.
 pub const DEFAULT_SLOWLOG_LOG_SLOWER_THAN: i64 = 10_000;
 
-/// Default `slowlog-max-len` (Redis default 128, PROD-7): the maximum SLOWLOG entries retained.
+/// Default `slowlog-max-len` (Redis default 128): the maximum SLOWLOG entries retained.
 pub const DEFAULT_SLOWLOG_MAX_LEN: u64 = 128;
 
 /// Default `save-backpressure-percent` (#577): `100`, no throttle. NO value has an effect any more. The
@@ -1063,10 +1040,10 @@ pub const DEFAULT_FAILOVER_MAX_AGE_SECS: u64 = 60;
 /// Default [`Config::min_replicas_max_lag`] (seconds), the same as in Redis.
 pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
 
-/// Default HA-3c Raft-log compaction threshold (entries above the last snapshot). A
+/// Default Raft-log compaction threshold (entries above the last snapshot). A
 /// PRODUCTION default of 1024: a real raft-mode deployment compacts its log once it grows
 /// this far past the last snapshot, bounding the on-disk log and the replay time after a
-/// restart -- the whole point of HA-3c. NON-ZERO so a real node actually compacts, unlike
+/// restart. NON-ZERO so a real node actually compacts, unlike
 /// the pure-engine default ([`ironcache_raft::DEFAULT_SNAPSHOT_THRESHOLD`] = 0, which keeps
 /// the determinism sweep + every direct-`RaftConfig` test byte-identical). The config
 /// snapshot is tiny (the committed `SlotMap` state), so 1024 entries between snapshots is a
@@ -1074,7 +1051,7 @@ pub const DEFAULT_MIN_REPLICAS_MAX_LAG: u64 = 10;
 /// static path never does.
 pub const DEFAULT_RAFT_SNAPSHOT_THRESHOLD: u64 = 1024;
 
-/// The default PROD-9 chunked-InstallSnapshot chunk size in BYTES (64 KiB). Mirrors the
+/// The default chunked-InstallSnapshot chunk size in BYTES (64 KiB). Mirrors the
 /// pure engine's [`ironcache_raft::DEFAULT_SNAPSHOT_CHUNK_BYTES`]: comfortably under the
 /// cluster-bus max-frame length (`ironcache_runtime::MAX_CLUSTER_FRAME_LEN`, 512 MiB) so a
 /// large snapshot is shipped in many small frames rather than one giant one, and small enough
@@ -1162,8 +1139,7 @@ impl Config {
     /// including one this method just set, short-circuits).
     ///
     /// Applied ONCE at boot: a VPA in-place memory resize that changes the limit at runtime would
-    /// leave the derived ceiling stale (a documented follow-up; the runtime `CONFIG SET maxmemory`
-    /// is the manual escape until then).
+    /// leave the derived ceiling stale. `CONFIG SET maxmemory` corrects it by hand.
     pub fn apply_cgroup_memory_guard(&mut self) {
         if self.maxmemory != 0 {
             return; // an explicit ceiling wins (and makes re-application a no-op).
@@ -1310,7 +1286,7 @@ impl Config {
                 ),
             });
         }
-        // KEYSPACE NOTIFICATIONS (PROD-8). The `notify-keyspace-events` flag string must parse to a
+        // KEYSPACE NOTIFICATIONS. The `notify-keyspace-events` flag string must parse to a
         // valid flag set: an unrecognized flag character hard-fails boot (an operator typo must be
         // visible, matching how Redis rejects a bad `notify-keyspace-events`), rather than silently
         // dropping the bad character. The empty default parses to the disabled set (a no-op).
@@ -1348,17 +1324,16 @@ impl Config {
         // into a helper so `validate` stays within the line budget and the TLS pre-flight lives in
         // one place.
         self.validate_tls()?;
-        // INTRA-CLUSTER TRANSPORT SECURITY (PROD-3). A no-op when `cluster_tls = off` AND no secret
+        // INTRA-CLUSTER TRANSPORT SECURITY. A no-op when `cluster_tls = off` AND no secret
         // is set (the default), so the plaintext bus + repl path is byte-unchanged; otherwise it
         // requires a readable cert + key (+ a secret) for a TLS cluster, or just a secret for a
         // plaintext-but-authenticated cluster. Factored into a helper so `validate` stays within the
         // line budget.
         self.validate_cluster_transport()?;
-        // CLUSTER TOPOLOGY (CLUSTER_CONTRACT.md #70, slice 2). When cluster mode is enabled
-        // AND a static topology is configured, it must be a COMPLETE, non-overlapping,
-        // well-formed map that includes THIS node (by announce id). A topology is opt-in: a
-        // cluster-enabled node with no topology stays single-node-owns-all (slice-1), so this
-        // block only runs when both are present. The validation is delegated to
+        // CLUSTER TOPOLOGY (CLUSTER_CONTRACT.md #70). When cluster mode is enabled AND a topology
+        // is configured, it must be a well-formed map that includes THIS node (by announce id), and
+        // without Raft a COMPLETE one. Without Raft, a cluster-enabled node may also have no topology:
+        // it begins alone and has no slots. The validation is delegated to
         // `ironcache_cluster::SlotMap::build` (the single slot-assignment validator), so the
         // router, the projection, and config all agree on what a valid map is.
         if self.cluster_enabled {
@@ -1379,9 +1354,9 @@ impl Config {
                         })?;
                 match self.cluster_mode {
                     // STATIC governance: the topology IS the slot map, so it must be a COMPLETE,
-                    // non-overlapping, self-inclusive static assignment (slice 2 rule).
+                    // non-overlapping, self-inclusive static assignment.
                     ClusterMode::Static => validate_topology(topo, announce)?,
-                    // RAFT governance (HA-4c): the topology supplies the voter set + the peer
+                    // RAFT governance: the topology supplies the voter set + the peer
                     // cluster-bus addresses, and the slots that a NEW cluster begins with (later
                     // changes are decided at runtime, through committed proposals). So it may
                     // leave slots out, but what it says has to make sense.
@@ -1448,8 +1423,8 @@ impl Config {
         ) {
             return Err(ConfigError::Invalid {
                 field: "cluster-mode",
-                reason: "shard-owners mode is not yet supported with the io_uring runtime (its \
-                         per-shard listeners are a follow-up); use the tokio runtime for shard-owners"
+                reason: "shard-owners mode does not work with the io_uring runtime, which has no listener \
+                         for each shard; use the tokio runtime for shard-owners"
                     .to_owned(),
             });
         }
@@ -1519,7 +1494,7 @@ impl Config {
         Ok(())
     }
 
-    /// Validate the intra-cluster transport-security pre-flight (PROD-3). A NO-OP when
+    /// Validate the intra-cluster transport-security pre-flight. A NO-OP when
     /// `cluster_tls = off` AND no `cluster_secret` is set (the default), so the plaintext bus + repl
     /// path is byte-unchanged. The rules when configured:
     ///
@@ -1604,7 +1579,7 @@ impl Config {
                     .to_owned(),
             });
         }
-        // SECURITY (PROD-3 MITM fix): a CA is REQUIRED when cluster_tls = on so the dial VERIFIES the
+        // SECURITY (MITM fix): a CA is REQUIRED when cluster_tls = on so the dial VERIFIES the
         // peer cert. Without it the dial would accept ANY cert, and only the cluster_secret would tell a
         // node from an active man-in-the-middle. The ONLY way to run TLS-on without a CA is the explicit,
         // loudly-warned cluster_tls_insecure_skip_verify opt-out.
@@ -1738,7 +1713,7 @@ fn static_map(
     ironcache_cluster::SlotMap::build(nodes, announce_id)
 }
 
-/// Validate a [`ClusterTopology`] for RAFT governance (HA-4c): the topology supplies the voter set,
+/// Validate a [`ClusterTopology`] for RAFT governance: the topology supplies the voter set,
 /// the peer cluster-bus addresses, and the slots that a new cluster begins with. The rules:
 ///   * at least one node;
 ///   * every id is exactly 40 lowercase hex characters (the Redis node-id shape the SlotMap
@@ -1860,11 +1835,11 @@ pub struct ConfigOverlay {
     pub requirepass: Option<String>,
     /// Idle timeout in seconds.
     pub timeout: Option<u64>,
-    /// The maximum simultaneous client connections (Redis `maxclients`, PROD-SAFETY #3).
+    /// The maximum simultaneous client connections (Redis `maxclients`).
     /// TOML (`maxclients = 10000`) + the `IRONCACHE_MAXCLIENTS` env var. `None` leaves the
     /// lower layer (default [`DEFAULT_MAXCLIENTS`] = 10000); `0` disables the cap.
     pub maxclients: Option<u64>,
-    /// The per-connection output-buffer hard cap in bytes (PROD-SAFETY #5). TOML
+    /// The per-connection output-buffer hard cap in bytes. TOML
     /// (`output_buffer_limit = 1073741824`) + the `IRONCACHE_OUTPUT_BUFFER_LIMIT` env var.
     /// `None` leaves the lower layer (default [`DEFAULT_OUTPUT_BUFFER_LIMIT`]); `0` disables it.
     pub output_buffer_limit: Option<u64>,
@@ -1918,12 +1893,12 @@ pub struct ConfigOverlay {
     /// Whether to run in cluster mode (Redis `cluster-enabled`, CLUSTER_CONTRACT.md #70).
     /// Boot-only; `None` leaves the lower layer (default `false`) showing through.
     pub cluster_enabled: Option<bool>,
-    /// The static cluster topology (CLUSTER_CONTRACT.md #70, slice 2). TOML-only (deserialized
+    /// The cluster topology (CLUSTER_CONTRACT.md #70). TOML-only (deserialized
     /// from `[[cluster_topology.nodes]]`); there is no env/CLI form for the structured map.
     pub cluster_topology: Option<ClusterTopology>,
     /// THIS node's announce id. TOML + the `IRONCACHE_CLUSTER_ANNOUNCE_ID` env var.
     pub cluster_announce_id: Option<String>,
-    /// How the slot map is governed (HA-4c). TOML (`cluster_mode = "raft"`) + the
+    /// How the slot map is governed. TOML (`cluster_mode = "raft"`) + the
     /// `IRONCACHE_CLUSTER_MODE` env var. `None` leaves the lower layer (default `Static`).
     pub cluster_mode: Option<ClusterMode>,
     /// Whether this node never begins a cluster, but waits until one lets it in
@@ -1951,12 +1926,12 @@ pub struct ConfigOverlay {
     /// `IRONCACHE_MIN_REPLICAS_MAX_LAG` env var. `None` leaves the lower layer (default
     /// [`DEFAULT_MIN_REPLICAS_MAX_LAG`]).
     pub min_replicas_max_lag: Option<u64>,
-    /// HA-3c Raft-log compaction threshold (entries above the last snapshot). TOML
+    /// Raft-log compaction threshold (entries above the last snapshot). TOML
     /// (`raft_snapshot_threshold = N`) + the `IRONCACHE_RAFT_SNAPSHOT_THRESHOLD` env var.
     /// `None` leaves the lower layer (default [`DEFAULT_RAFT_SNAPSHOT_THRESHOLD`]); `0`
     /// disables compaction.
     pub raft_snapshot_threshold: Option<u64>,
-    /// PROD-9 chunked-InstallSnapshot chunk size (bytes). TOML (`raft_snapshot_chunk_bytes = N`)
+    /// Chunked-InstallSnapshot chunk size (bytes). TOML (`raft_snapshot_chunk_bytes = N`)
     /// plus the `IRONCACHE_RAFT_SNAPSHOT_CHUNK_BYTES` env var. `None` leaves the lower layer
     /// (default [`DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES`]); `0` sends the whole snapshot in one chunk.
     pub raft_snapshot_chunk_bytes: Option<usize>,
@@ -1990,7 +1965,7 @@ pub struct ConfigOverlay {
     /// Path to the PEM private key for the TLS listener (#105). TOML (`tls_key_path = "..."`) +
     /// the `IRONCACHE_TLS_KEY_PATH` env var. `None` leaves the lower layer (default `None`).
     pub tls_key_path: Option<PathBuf>,
-    /// The per-shard runtime backend (PROD-10 / #28). TOML (`runtime = "io_uring_raw"`) + the
+    /// The per-shard runtime backend (#28). TOML (`runtime = "io_uring_raw"`) + the
     /// `IRONCACHE_RUNTIME` env var + the `--runtime` CLI flag. `None` leaves the lower layer
     /// (default [`RuntimeBackend::Tokio`]). See [`Config::runtime`].
     pub runtime: Option<RuntimeBackend>,
@@ -2017,29 +1992,29 @@ pub struct ConfigOverlay {
     /// (`persist_cpu = "8"`) + the `IRONCACHE_PERSIST_CPU` env var + the `--persist-cpu` CLI flag. A
     /// string (`off`/`auto`/a cpu list); `None` leaves the lower layer (default `""` = no pin).
     pub persist_cpu: Option<String>,
-    /// The `notify-keyspace-events` flag string (PROD-8, keyspace notifications). TOML
+    /// The `notify-keyspace-events` flag string (keyspace notifications). TOML
     /// (`notify_keyspace_events = "KEA"`) + the `IRONCACHE_NOTIFY_KEYSPACE_EVENTS` env var. `None`
     /// leaves the lower layer (default `""` = DISABLED). The flag-string validity is checked in
     /// [`Config::validate`].
     pub notify_keyspace_events: Option<String>,
-    /// The intra-cluster transport-TLS posture (PROD-3). TOML (`cluster_tls = "on"`) + the
+    /// The intra-cluster transport-TLS posture. TOML (`cluster_tls = "on"`) + the
     /// `IRONCACHE_CLUSTER_TLS` env var. `None` leaves the lower layer (default [`TlsMode::Off`],
     /// plaintext byte-unchanged).
     pub cluster_tls: Option<TlsMode>,
-    /// Path to the PEM cert chain the intra-cluster TLS listener presents (PROD-3). TOML
+    /// Path to the PEM cert chain the intra-cluster TLS listener presents. TOML
     /// (`cluster_tls_cert_path = "..."`) + the `IRONCACHE_CLUSTER_TLS_CERT_PATH` env var.
     pub cluster_tls_cert_path: Option<PathBuf>,
-    /// Path to the PEM private key for the intra-cluster TLS listener (PROD-3). TOML
+    /// Path to the PEM private key for the intra-cluster TLS listener. TOML
     /// (`cluster_tls_key_path = "..."`) + the `IRONCACHE_CLUSTER_TLS_KEY_PATH` env var.
     pub cluster_tls_key_path: Option<PathBuf>,
-    /// Path to the PEM cluster CA the dial verifies the peer cert against (PROD-3, optional). TOML
+    /// Path to the PEM cluster CA the dial verifies the peer cert against (optional). TOML
     /// (`cluster_ca_path = "..."`) + the `IRONCACHE_CLUSTER_CA_PATH` env var.
     pub cluster_ca_path: Option<PathBuf>,
-    /// The shared cluster secret for peer authentication (PROD-3). TOML (`cluster_secret = "..."`)
+    /// The shared cluster secret for peer authentication. TOML (`cluster_secret = "..."`)
     /// and the `IRONCACHE_CLUSTER_SECRET` env var. `None` leaves the lower layer (default `None`,
     /// no secret check).
     pub cluster_secret: Option<String>,
-    /// EXPLICIT, NOT-RECOMMENDED opt-in to skip intra-cluster peer-cert verification (PROD-3). TOML
+    /// EXPLICIT, NOT-RECOMMENDED opt-in to skip intra-cluster peer-cert verification. TOML
     /// (`cluster_tls_insecure_skip_verify = true`) + the `IRONCACHE_CLUSTER_TLS_INSECURE_SKIP_VERIFY`
     /// env var. `None` leaves the lower layer (default `false`, peer cert is verified against the CA).
     pub cluster_tls_insecure_skip_verify: Option<bool>,
@@ -2246,7 +2221,7 @@ impl ConfigOverlay {
     /// leave their field `None`. Size/number parse errors are returned.
     ///
     /// `too_many_lines` is allowed: this is a FLAT one-block-per-knob env reader (bind, port,
-    /// shards, maxmemory, policy, requirepass, cluster, the HA-8 knobs, data_dir, and the TLS
+    /// shards, maxmemory, policy, requirepass, cluster, the failover knobs, data_dir, and the TLS
     /// knobs). Each block is a self-contained `if let Ok(v) = env::var(..)`; splitting them into
     /// helpers would scatter the single env-mapping surface for no readability gain. The same
     /// precedent as the `validate` / `run_server` wiring points.
@@ -2289,7 +2264,7 @@ impl ConfigOverlay {
         if let Ok(v) = env_var("IRONCACHE_REQUIREPASS") {
             o.requirepass = Some(v);
         }
-        // Idle timeout (PROD-SAFETY #4): seconds a connection may sit idle before it is
+        // Idle timeout: seconds a connection may sit idle before it is
         // closed; 0 disables it (Redis default). Env-readable for parity with the other
         // connection knobs (previously TOML-only).
         if let Ok(v) = env_var("IRONCACHE_TIMEOUT") {
@@ -2298,7 +2273,7 @@ impl ConfigOverlay {
                 reason: format!("not a number of seconds: {v}"),
             })?);
         }
-        // The simultaneous-connection ceiling (PROD-SAFETY #3, Redis `maxclients`); 0
+        // The simultaneous-connection ceiling (Redis `maxclients`); 0
         // disables the cap.
         if let Ok(v) = env_var("IRONCACHE_MAXCLIENTS") {
             o.maxclients = Some(v.parse().map_err(|_| ConfigError::Invalid {
@@ -2306,7 +2281,7 @@ impl ConfigOverlay {
                 reason: format!("not a number: {v}"),
             })?);
         }
-        // The per-connection output-buffer hard cap in bytes (PROD-SAFETY #5); 0 disables it.
+        // The per-connection output-buffer hard cap in bytes; 0 disables it.
         if let Ok(v) = env_var("IRONCACHE_OUTPUT_BUFFER_LIMIT") {
             o.output_buffer_limit = Some(v.parse().map_err(|_| ConfigError::Invalid {
                 field: "output_buffer_limit",
@@ -2419,7 +2394,7 @@ impl ConfigOverlay {
         if let Ok(v) = env_var("IRONCACHE_CLUSTER_ANNOUNCE_ID") {
             o.cluster_announce_id = Some(v);
         }
-        // The cluster-governance mode (HA-4c): `static` (default) or `raft`. A single scalar,
+        // The cluster-governance mode: `static` (default) or `raft`. A single scalar,
         // so it is env-encodable (per-pod injection alongside the announce id). Mirrors the
         // `cluster_enabled` env handling: an unrecognized token hard-fails rather than
         // silently picking a mode.
@@ -2437,7 +2412,7 @@ impl ConfigOverlay {
                 reason: format!("not a boolean (expected yes/no/true/false/1/0): {v}"),
             })?);
         }
-        // HA-8 knobs (single scalars, so env-encodable for per-pod injection). Both are
+        // The failover knobs (single scalars, so env-encodable for per-pod injection). Both are
         // meaningful only in raft-mode; a malformed value hard-fails boot rather than
         // silently picking a default.
         if let Ok(v) = env_var("IRONCACHE_REPLICA_MAX_LAG") {
@@ -2533,7 +2508,7 @@ impl ConfigOverlay {
         if let Ok(v) = env_var("IRONCACHE_TLS_KEY_PATH") {
             o.tls_key_path = Some(PathBuf::from(v));
         }
-        // The per-shard RUNTIME backend (PROD-10 / #28): a single tokio/io_uring/io_uring_raw token
+        // The per-shard RUNTIME backend (#28): a single tokio/io_uring/io_uring_raw token
         // (case-insensitive), env-encodable for per-pod injection; an unrecognized token hard-fails
         // boot (mirrors the `tls` / `cluster_mode` knobs). Requesting io_uring on a non-Linux /
         // no-feature / TLS build is NOT an error here -- it falls back to tokio at boot.
@@ -2547,7 +2522,7 @@ impl ConfigOverlay {
                 })?,
             );
         }
-        // INTRA-CLUSTER transport-security knobs (PROD-3). The mode is a single off/on token
+        // INTRA-CLUSTER transport-security knobs. The mode is a single off/on token
         // (case-insensitive), env-encodable for per-pod injection; an unrecognized token hard-fails
         // boot (mirrors the public `tls` knob). The cert/key/CA are scalar paths taken verbatim
         // (readability checked in Config::validate when cluster_tls = on); the secret is a scalar
@@ -2894,7 +2869,7 @@ pub fn parse_handoff_role(s: &str) -> Option<HandoffRole> {
     }
 }
 
-/// Parse a cluster-governance mode token (HA-4c), accepting `static` / `raft`
+/// Parse a cluster-governance mode token, accepting `static` / `raft`
 /// case-insensitively with surrounding whitespace trimmed. Returns `None` on any other
 /// token (the caller maps it to a config error). Used by the `IRONCACHE_CLUSTER_MODE` env
 /// var; TOML deserializes [`ClusterMode`] directly (lowercase-renamed serde).
@@ -2910,7 +2885,7 @@ pub fn parse_cluster_mode(s: &str) -> Option<ClusterMode> {
     }
 }
 
-/// Parse a runtime-backend token (PROD-10 / #28), accepting `tokio`, `io_uring` (also
+/// Parse a runtime-backend token (#28), accepting `tokio`, `io_uring` (also
 /// `io-uring` / `iouring` / `uring` as friendly aliases) and `io_uring_raw` (with aliases of the
 /// same kind) case-insensitively with surrounding whitespace trimmed. Returns `None` on any other
 /// token (the caller maps it to a config error). Used by the `IRONCACHE_RUNTIME` env var and the
@@ -3001,8 +2976,8 @@ pub fn parse_bool(s: &str) -> Option<bool> {
 }
 
 /// Parse a Redis `save` directive (`"<seconds> <changes> [<seconds> <changes> ...]"`) into the
-/// `(interval_secs, min_changes)` the periodic saver uses (#58 durability footgun fix). This makes
-/// `CONFIG SET save` ACTUALLY update the save policy instead of silently no-op'ing.
+/// `(interval_secs, min_changes)` the periodic saver uses (#58), so that
+/// `CONFIG SET save` ACTUALLY updates the save policy.
 ///
 /// IronCache collapses Redis's multiple save points to ONE periodic cadence, so when several points
 /// are given this returns the SHORTEST-interval (most aggressive) one -- the point that fires first
@@ -3056,7 +3031,7 @@ pub fn parse_save_points(s: &str) -> Result<Option<(u64, u64)>, String> {
 }
 
 /// Render the runtime save policy `(interval_secs, min_changes)` back to the Redis `save` directive
-/// spelling `CONFIG GET save` reports (#58 durability footgun fix). A non-zero interval renders as
+/// spelling `CONFIG GET save` reports (#58). A non-zero interval renders as
 /// `"<interval_secs> <min_changes>"`; a zero interval (the periodic save disabled) renders as the
 /// EMPTY string, exactly how Redis reports `save` when no save points are configured. This makes
 /// `CONFIG GET save` report the REAL policy instead of a fixed empty stub, so an operator can see
@@ -3176,7 +3151,7 @@ mod tests {
         assert!(c.requirepass.is_none());
         // Cluster mode is OFF by default (standalone, Redis `cluster-enabled no`).
         assert!(!c.cluster_enabled);
-        // HA-8 knobs default to the documented constants (meaningful only in raft-mode).
+        // The failover knobs default to the documented constants (meaningful only in raft-mode).
         assert_eq!(c.replica_max_lag, DEFAULT_REPLICA_MAX_LAG);
         assert_eq!(c.failover_timeout_secs, DEFAULT_FAILOVER_TIMEOUT_SECS);
         assert_eq!(c.failover_max_age_secs, DEFAULT_FAILOVER_MAX_AGE_SECS);
@@ -3184,18 +3159,18 @@ mod tests {
         // path is byte-unchanged. The lag bound carries a sane default (only read when enabled).
         assert_eq!(c.min_replicas_to_write, 0);
         assert_eq!(c.min_replicas_max_lag, DEFAULT_MIN_REPLICAS_MAX_LAG);
-        // HA-3c compaction threshold defaults to the NON-ZERO production cadence so a real
+        // Compaction threshold defaults to the NON-ZERO production cadence so a real
         // raft-mode node actually compacts (the engine's own default is 0 = disabled).
         assert_eq!(c.raft_snapshot_threshold, DEFAULT_RAFT_SNAPSHOT_THRESHOLD);
         assert_ne!(c.raft_snapshot_threshold, 0);
-        // PROD-9 chunked InstallSnapshot: the chunk size defaults to 64 KiB, well under the bus
+        // Chunked InstallSnapshot: the chunk size defaults to 64 KiB, well under the bus
         // frame bound (a pure framing knob; any value installs a byte-identical snapshot).
         assert_eq!(
             c.raft_snapshot_chunk_bytes,
             DEFAULT_RAFT_SNAPSHOT_CHUNK_BYTES
         );
         assert_eq!(c.raft_snapshot_chunk_bytes, 64 * 1024);
-        // CONNECTION SAFETY ceilings (PROD-SAFETY #3/#4/#5): the idle timeout is OFF by default
+        // CONNECTION SAFETY ceilings: the idle timeout is OFF by default
         // (Redis default 0, byte-unchanged), `maxclients` defaults to the Redis 10000 ceiling (an
         // unconfigured node is protected from connection exhaustion), and the output-buffer cap
         // defaults to the high 1 GiB ceiling (a legitimate large reply is unaffected; a pathological
@@ -3218,7 +3193,7 @@ mod tests {
         // posture (only an explicit SAVE/BGSAVE, and only when a data_dir is set).
         assert_eq!(c.save_interval_secs, 0);
         assert_eq!(c.save_min_changes, 0);
-        // INTRA-CLUSTER transport security is OFF by default (PROD-3): plaintext bus + repl,
+        // INTRA-CLUSTER transport security is OFF by default: plaintext bus + repl,
         // byte-unchanged. No cert/key/CA, no secret.
         assert_eq!(c.cluster_tls, TlsMode::Off);
         assert!(c.cluster_tls_cert_path.is_none());
@@ -3286,7 +3261,7 @@ mod tests {
         assert!(format!("{err}").contains("cluster_secret"), "got {err}");
 
         // With a secret but an UNREADABLE cert -> error naming the cert path (the readability
-        // pre-flight). The insecure flag is set so the CA-required check (PROD-3 MITM fix) does not
+        // pre-flight). The insecure flag is set so the CA-required check (MITM fix) does not
         // pre-empt the cert-readability check we are exercising here.
         overlay.cluster_secret = Some("supersecret".to_owned());
         overlay.cluster_tls_insecure_skip_verify = Some(true);
@@ -3373,7 +3348,7 @@ mod tests {
 
     #[test]
     fn cluster_tls_requires_a_ca_unless_insecure_flag_is_set() {
-        // SECURITY (PROD-3 MITM fix): cluster_tls = on must REQUIRE a cluster_ca_path so the dial
+        // SECURITY (MITM fix): cluster_tls = on must REQUIRE a cluster_ca_path so the dial
         // VERIFIES the peer cert (otherwise only the cluster_secret stops an active MITM). The ONLY
         // escape is the explicit cluster_tls_insecure_skip_verify = true.
         let cert = temp_file("cert", "test-cert");
@@ -3438,7 +3413,7 @@ mod tests {
 
     #[test]
     fn runtime_backend_parses_tokens_and_defaults() {
-        // The `--runtime` / IRONCACHE_RUNTIME token (PROD-10 / #28): tokio + io_uring (with the
+        // The `--runtime` / IRONCACHE_RUNTIME token (#28): tokio + io_uring (with the
         // friendly aliases), case-insensitive + trimmed; an unrecognized token is None (the caller
         // maps it to a boot error). Exercised through the parser directly (env reads share global
         // state across tests, so assert the parser, not getenv -- mirrors the cluster-tls test).
@@ -3581,7 +3556,7 @@ mod tests {
 
     #[test]
     fn ha8_knobs_parse_from_overlay_and_toml() {
-        // The overlay sets the HA-8 knobs; an unset overlay leaves the defaults.
+        // The overlay sets the failover knobs; an unset overlay leaves the defaults.
         let c = Config::resolve(&[ConfigOverlay {
             replica_max_lag: Some(1024),
             failover_timeout_secs: Some(12),
@@ -3785,7 +3760,7 @@ mod tests {
 
     #[test]
     fn cluster_mode_defaults_static_and_parses_static_or_raft() {
-        // DEFAULT is Static (the pre-HA-4c, byte-unchanged behavior).
+        // DEFAULT is Static.
         assert_eq!(Config::default().cluster_mode, ClusterMode::Static);
         assert_eq!(ClusterMode::default(), ClusterMode::Static);
 
@@ -3875,8 +3850,8 @@ mod tests {
             "shard-owners + a cluster_topology must be rejected"
         );
 
-        // #517 PR3: shard-owners is rejected with the io_uring runtime (per-shard listeners are a
-        // tokio-only follow-up there); the tokio runtime (the default) is accepted.
+        // #517: shard-owners is rejected with the io_uring runtime, which has no listener for each
+        // shard; the tokio runtime (the default) is accepted.
         let with_uring = Config {
             cluster_mode: ClusterMode::ShardOwners,
             cluster_enabled: true,
@@ -3898,7 +3873,7 @@ mod tests {
             "shard-owners + tokio must be accepted"
         );
 
-        // #517 PR4 review: the per-shard port block `port .. port + shards - 1` must fit u16 -- a
+        // #517: the per-shard port block `port .. port + shards - 1` must fit u16 -- a
         // clean config error, not a boot panic. 65500 + 100 shards overflows; 65500 + 4 fits (top
         // port 65503); the exact boundary base 65535 - (shards-1) also fits.
         let overflow = Config {
@@ -4884,7 +4859,7 @@ mod tests {
         assert_eq!(limit().0, 5_368_709_120);
     }
 
-    /// PROD-SAFETY #3/#4/#5 + #528: the connection-safety knobs (`maxclients`, `timeout`,
+    /// The connection-safety knobs (`maxclients`, `timeout`,
     /// `output_buffer_limit`, `query_buffer_limit`) parse from TOML + the overlay, override the
     /// defaults, and are runtime-settable + readable via the CONFIG registry (`maxclients` /
     /// `output-buffer-limit` / `query-buffer-limit`).

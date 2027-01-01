@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! The systemd socket-activation protocol parser (`sd_listen_fds`, #389 Phase 2a).
+//! The systemd socket-activation protocol parser (`sd_listen_fds`, #389).
 //!
 //! When systemd starts a service through a matching `.socket` unit it opens the listening
 //! socket(s) ITSELF, then passes them into the service process as inherited file descriptors and
@@ -282,8 +282,8 @@ pub fn select_named<'a>(fds: &'a [InheritedFd], name: &str) -> Option<&'a Inheri
 /// FIRST inherited fd (`SD_LISTEN_FDS_START` = 3, the single-socket default). Returns `None` only for
 /// an empty list (not socket-activated). Using the NAME rather than blindly taking fd 3 is what keeps
 /// a future multi-socket unit from binding the RESP listener to the wrong socket (the replication /
-/// cluster-bus fd): that second socket would be a distinct fd named e.g. `repl`, and ADOPTING it is a
-/// deliberate follow-up -- this PR scopes socket activation to the CLIENT listener.
+/// cluster-bus fd): that second socket would be a distinct fd named e.g. `repl`, which nothing
+/// here takes over: socket activation is for the CLIENT listener alone.
 #[must_use]
 pub fn resp_listener_fd(fds: &[InheritedFd]) -> Option<&InheritedFd> {
     select_named(fds, "resp").or_else(|| fds.first())
