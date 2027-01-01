@@ -64,13 +64,12 @@ metadata [dashtable-populate-memory]. Per-key overhead must be designed in.
 
 ### Per-entry metadata
 
-- The usage counter for eviction (7 bits, ADR-0032), the TTL presence/handle
-  (#51), and a version stamp for the forkless snapshot cut (#60) are folded into
-  the kvobj's metadata bits (#111), not stored in separate maps, mirroring how
-  Redis packs LRU/LFU into the 24-bit object field [redis-lru-bits]
-  [redis-lfu-counter-encoding]. `OBJECT ENCODING` reports the Redis-compatible
-  encoding name [valkey-assert-encoding-vocab] regardless of the internal layout
-  (ADR-0009 behavioral equivalence).
+- The usage counter for eviction (7 bits, ADR-0032) and the TTL presence/handle
+  (#51) are folded into the kvobj's metadata bits (#111), not stored in separate
+  maps, mirroring how Redis packs LRU/LFU into the 24-bit object field
+  [redis-lru-bits] [redis-lfu-counter-encoding]. `OBJECT ENCODING` reports the
+  Redis-compatible encoding name [valkey-assert-encoding-vocab] regardless of the
+  internal layout (ADR-0009 behavioral equivalence).
 
 ### Collections
 

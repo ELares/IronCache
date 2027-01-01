@@ -45,8 +45,6 @@ pub struct Header {
     pub eviction_rank: u8,
     /// Whether a TTL deadline is present. Mirrors `expire_at.is_some()`.
     pub ttl_present: bool,
-    /// Always 0. A snapshot does not need it: it reads the tables as they were ([`crate::ShardStore::freeze`]).
-    pub snapshot_version: u32,
 }
 
 impl Header {
@@ -65,7 +63,6 @@ impl Header {
             encoding,
             eviction_rank: 0,
             ttl_present,
-            snapshot_version: 0,
         }
     }
 }
@@ -1061,8 +1058,6 @@ pub struct CollEntry {
     pub eviction_rank: u8,
     /// The number of the timer for its first deadline ([`Entry::timer`]).
     pub timer: u8,
-    /// Always 0, as in [`Header`].
-    pub snapshot_version: u32,
     /// The absolute TTL deadline, if any.
     pub expire_at: Option<UnixMillis>,
     /// The key bytes (stored here so the table eq/hash closures can read them).
@@ -1447,7 +1442,6 @@ impl Entry {
         Entry::coll_from_box(Box::new(CollEntry {
             eviction_rank: 0,
             timer: 0,
-            snapshot_version: 0,
             expire_at,
             key: key.to_vec().into_boxed_slice(),
             value,

@@ -6,7 +6,7 @@
 //! the embedded key). That is how `hashbrown::HashTable` has it as well, and the SHAPE of the API is the same: the store
 //! can be built on either of the two (its feature `hashbrown-index`), and only its imports differ.
 //!
-//! ## Shape (extendible hashing, same mechanics as [`crate::Dashtable`])
+//! ## Shape (extendible hashing)
 //!
 //! A DIRECTORY of `2^global_depth` entries maps the TOP `global_depth` bits of the caller's
 //! hash to a SEGMENT; a full segment SPLITS (one new segment, records repartitioned by one
@@ -78,7 +78,6 @@ use core::mem::MaybeUninit;
 
 pub use crate::parts::Allocations;
 use crate::parts::Parts;
-use crate::{MAX_GLOBAL_DEPTH, bit_from_top, fingerprint};
 
 /// The inline record capacity of a segment; an insert into a full segment forces a SPLIT.
 /// 64 keeps the fingerprint prescan at one `[u8; 64]` sweep (~a cache line of work, and a
@@ -91,6 +90,14 @@ const _: () = assert!(
     SEGMENT_CAP <= 64,
     "match_mask packs one match bit per slot into a u64"
 );
+
+/// The hard cap on the directory depth: splitting a segment already at this global depth is refused
+/// and the record FORCE-PLACED past the segment cap instead (the segment grows linearly -- correct,
+/// just slower to probe). At depth 20 the directory has 2^20 entries, and the table holds more than 40
+/// million records, so with a well-mixed 64-bit hash only one that is larger than that gets there. The
+/// cap exists so hash-crafted (or astronomically unlucky) shared top-bit prefixes cannot drive
+/// unbounded directory doubling.
+const MAX_GLOBAL_DEPTH: u8 = 20;
 
 /// How many of the first bits of a hash make a place ([`DashIndex::visit_from`]). The hashes in two
 /// different segments never differ in later bits only.
@@ -105,6 +112,18 @@ const MERGE_AT: usize = SEGMENT_CAP * 5 / 8;
 /// pathological collisions are [`MAX_GLOBAL_DEPTH`] and the futility fast-path in
 /// [`DashIndex::entry`] (see there); this bound only caps the loop count.
 const MAX_SPLITS: u32 = 64;
+
+/// The 1-byte fingerprint of a hash: the low byte, disjoint from the TOP bits the directory indexes,
+/// so it carries independent entropy.
+#[allow(clippy::cast_possible_truncation)] // masked to one byte, so the cast is exact.
+fn fingerprint(h: u64) -> u8 {
+    (h & 0xFF) as u8
+}
+
+/// Whether the `n`-th bit from the TOP of `h` (1-indexed) is set. `n` is in `1..=64`.
+fn bit_from_top(h: u64, n: u8) -> bool {
+    (h >> (64 - u32::from(n))) & 1 == 1
+}
 
 /// Where a probe found a record: in the segment's inline slots or its overflow spill.
 #[derive(Clone, Copy, Debug)]
@@ -567,8 +586,7 @@ impl<T> DashIndex<T> {
         }
     }
 
-    /// Create the depth-0 single-segment shape on the first mutation (the lazy counterpart
-    /// of [`crate::Dashtable::new`]'s eager one-segment start).
+    /// Create the depth-0 single-segment shape on the first mutation. Until then the table takes no memory.
     fn ensure_init(&mut self) {
         if self.directory.is_empty() {
             self.directory = Box::new([0]);
@@ -874,9 +892,9 @@ impl<T> DashIndex<T> {
     /// `(local_depth + 1)`-th top hash bit (hashes recomputed via `hasher` -- the table
     /// stores only fingerprints), and point the second half of the directory entries that led to
     /// the segment at the buddy. Doubles the directory first if the segment is already at the
-    /// global depth. Mechanics identical to [`crate::Dashtable::split`]; the records move
-    /// through [`Segment::drain_all`] + [`Segment::push`] (which re-fills inline slots
-    /// first, so a split of a force-placed segment shrinks its overflow back inline).
+    /// global depth. The records move through [`Segment::drain_all`] + [`Segment::push`] (which
+    /// re-fills inline slots first, so a split of a force-placed segment shrinks its overflow back
+    /// inline).
     fn split(&mut self, dir_idx: usize, hasher: &impl Fn(&T) -> u64) {
         let seg_idx = self.directory[dir_idx] as usize;
         let local = self.segments[seg_idx].local_depth;
@@ -1255,6 +1273,27 @@ mod tests {
         let mut seen: Vec<u64> = t.iter().map(|r| r.key).collect();
         seen.sort_unstable();
         assert_eq!(seen, (0..n).collect::<Vec<_>>());
+    }
+
+    /// The fingerprint comes from bits in which the records of a segment differ. Otherwise a lookup would have to look at the
+    /// keys of all of them.
+    #[test]
+    fn a_lookup_seldom_looks_at_another_key() {
+        let mut t = DashIndex::new();
+        let n = (SEGMENT_CAP * 200) as u64;
+        for k in 0..n {
+            insert(&mut t, k, k);
+        }
+        let mut looks = 0;
+        for k in 0..n {
+            let found = t.find(hash_of(k), |r| {
+                looks += 1;
+                r.key == k
+            });
+            assert!(found.is_some(), "key {k}");
+        }
+        // At most one in four meets another record with the same fingerprint: it is one of 256, and there are up to 64 records.
+        assert!((n..n * 5 / 4).contains(&looks), "{looks} for {n} keys");
     }
 
     #[test]

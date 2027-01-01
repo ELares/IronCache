@@ -514,9 +514,7 @@ fn shards_one_parity_for_the_six_commands() {
 }
 
 #[test]
-fn other_spanning_multikey_still_stays_home_unchanged() {
-    // A PFCOUNT over keys on several shards has a WELL-FORMED reply, and nothing panics.
-    // `coordinator_stage2b.rs` looks at what it says.
+fn a_pfcount_of_keys_on_all_shards_counts_each_element_once() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -527,15 +525,12 @@ fn other_spanning_multikey_still_stays_home_unchanged() {
         let mut c = connect_retry(port).await;
         let mut buf = Vec::new();
 
-        // Build several HLLs spanning shards, then PFCOUNT over them.
+        // Each key has an element of its own, and one that all of them have.
         for i in 0..16 {
-            let r = roundtrip(
-                &mut c,
-                &mut buf,
-                &[b"PFADD", format!("hll:{i}").as_bytes(), b"x", b"y"],
-            )
-            .await;
-            assert!(matches!(r, Resp::Integer(_)), "PFADD setup ok");
+            let (key, own) = (format!("hll:{i}"), format!("own:{i}"));
+            let add: &[&[u8]] = &[b"PFADD", key.as_bytes(), b"shared", own.as_bytes()];
+            let r = roundtrip(&mut c, &mut buf, add).await;
+            assert!(matches!(r, Resp::Integer(1)), "PFADD setup ok");
         }
         let pfcount_keys: Vec<String> = (0..16).map(|i| format!("hll:{i}")).collect();
         let mut parts: Vec<&[u8]> = vec![b"PFCOUNT"];
@@ -543,10 +538,7 @@ fn other_spanning_multikey_still_stays_home_unchanged() {
             parts.push(k.as_bytes());
         }
         let r = roundtrip(&mut c, &mut buf, &parts).await;
-        assert!(
-            matches!(r, Resp::Integer(_)),
-            "spanning PFCOUNT must stay home and return a well-formed integer (Stage 2b gap), got {r:?}"
-        );
+        assert!(matches!(r, Resp::Integer(17)), "got {r:?}");
 
         drop(c);
         // A clean join proves no shard thread panicked.

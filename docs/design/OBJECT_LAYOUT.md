@@ -40,7 +40,6 @@ The header folds, in a few bytes:
 - the usage counter that eviction goes by (7 bits, ADR-0032), packed like Redis's
   24-bit LRU/LFU field [redis-lru-bits],
 - a TTL-present bit, and the number of the timer for the deadline (1 byte, #51),
-- a version stamp for the forkless-snapshot cut (#60),
 - the key length and the inline-value length.
 
 Folding these into the header (rather than side maps) is what keeps per-key
@@ -48,14 +47,14 @@ overhead low and is the reason the index needs no parallel metadata structures
 (#35).
 
 Budget: the fixed header (type+encoding, the 7-bit usage counter, the
-TTL-present bit, the number of the timer, the version stamp, the key
-length, the inline-value length) targets at most 8 bytes excluding the variable
-key/value length encodings. The object holds no place in the timing wheel (#51),
-which would have to be kept in step with it: one byte is enough to tell the
-current timer from older ones (EXPIRATION.md). A snapshot version wide enough not
-to wrap during a cut (#60) takes up to about 4 bytes. So type/encoding, eviction
-rank, TTL-present, and version are always in-header with no side lookup. Exact
-widths are tuned in #8/#60.
+TTL-present bit, the number of the timer, the key length, the inline-value
+length) targets at most 8 bytes excluding the variable key/value length
+encodings. The object holds no place in the timing wheel (#51), which would have
+to be kept in step with it: one byte is enough to tell the current timer from
+older ones (EXPIRATION.md). It needs no version stamp for a snapshot either,
+which reads the tables as they were (PERSISTENCE.md). So type/encoding, eviction
+rank and TTL-present are always in-header with no side lookup. Exact widths are
+tuned in #8.
 
 ### Inline-key / SSO threshold
 
@@ -89,15 +88,13 @@ moved less than 70 times. What that rounding costs is counted (ADR-0034).
 
 - The exact inline-key and inline-value thresholds (bytes), and whether they are
   fixed or size-class-aligned to the allocator (ADR-0006), tuned in #8.
-- Header bit budget: whether the version stamp shares bits with the eviction rank
-  or gets its own word (interacts with #60's cut granularity).
 
 ## Acceptance and test hooks
 
 - A small key/value (for example 16 B key, 16 B value) occupies one allocation
   with a measured fixed overhead below the committed target (memory harness #8).
-- `OBJECT ENCODING`, TTL, eviction rank, and snapshot version are all readable
-  from the single kvobj with no side lookup (a layout test).
+- `OBJECT ENCODING`, TTL and eviction rank are all readable from the single kvobj
+  with no side lookup (a layout test).
 - A grow-in-place then grow-past-inline sequence updates the index pointer with
   no dangling reference (property test #98).
 

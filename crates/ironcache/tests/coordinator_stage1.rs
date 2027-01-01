@@ -435,9 +435,7 @@ fn multi_key_single_key_route_is_the_regression_fix() {
 }
 
 #[test]
-fn shard_spanning_multi_key_del_stays_home_well_formed_no_panic() {
-    // Here only that a DEL of two keys on different shards has a WELL-FORMED RESP integer reply
-    // `:N\r\n`, and that nothing panics. `coordinator_stage2.rs` looks at what it does.
+fn a_del_of_two_keys_removes_both_wherever_they_are() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -447,9 +445,7 @@ fn shard_spanning_multi_key_del_stays_home_well_formed_no_panic() {
         let (server, port) = boot(4);
         let mut c = connect_retry(port).await;
 
-        // Try many key PAIRS until we find one that spans shards (different owners), then
-        // DEL both in one command. We do not know the mapping here, so we just exercise
-        // a spread of pairs; every reply must be a well-formed integer (`:`-prefixed CRLF).
+        // Of so many pairs, most are on different shards.
         for i in 0..64 {
             let k1 = format!("span:a:{i}");
             let k2 = format!("span:b:{i}");
@@ -463,21 +459,9 @@ fn shard_spanning_multi_key_del_stays_home_well_formed_no_panic() {
                 k2
             );
             c.write_all(frame.as_bytes()).await.unwrap();
-            let mut buf = [0u8; 64];
-            let n = c.read(&mut buf).await.unwrap();
-            let reply = &buf[..n];
-            // Well-formed integer reply: `:` <digits> `\r\n`. No panic reached here.
-            assert!(
-                reply.first() == Some(&b':') && reply.ends_with(b"\r\n"),
-                "DEL k1 k2 must return a well-formed integer reply this stage; got {:?}",
-                String::from_utf8_lossy(reply)
-            );
-            let body = &reply[1..reply.len() - 2];
-            assert!(
-                !body.is_empty() && body.iter().all(u8::is_ascii_digit),
-                "DEL reply integer body must be ascii digits; got {:?}",
-                String::from_utf8_lossy(reply)
-            );
+            let mut reply = [0; 4];
+            c.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b":2\r\n", "DEL {k1} {k2}");
         }
 
         drop(c);

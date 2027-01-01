@@ -11,17 +11,11 @@
 //! and an unknown sub-encoding, a truncated entry, a count mismatch, or trailing garbage is a clean
 //! [`RestoreParseError::BadData`] rather than a panic or an over-read on a hostile blob.
 
-// PR1 (#612) is the substrate ONLY: the aggregate RDB type bytes and the container iterators
-// (`listpack_iter` / `intset_iter`) are exercised by the tests below but are not yet wired into a
-// command path, so they read as dead code until the per-type PRs call them. Allow it module-wide
-// rather than sprinkle the substrate with per-item attributes; the extracted STRING primitives stay
-// proven-used by `cmd_dump` and its tests.
-#![allow(dead_code)]
-
 use ironcache_protocol::ErrorReply;
 
 // ---------------------------------------------------------------------------
-// RDB value type bytes. Values are the on-disk RDB opcodes, confirmed against `redis/src/rdb.h`.
+// RDB value type bytes. Values are the on-disk RDB opcodes, confirmed against `redis/src/rdb.h`. There, 9 is a zipmap, the
+// form that hashes had before Redis 2.6: nothing here can read it.
 // ---------------------------------------------------------------------------
 
 /// The RDB opcode for a plain string value (`RDB_TYPE_STRING`).
@@ -36,8 +30,6 @@ pub(crate) const RDB_TYPE_ZSET: u8 = 3;
 pub(crate) const RDB_TYPE_HASH: u8 = 4;
 /// A sorted set with binary-`double` scores (`RDB_TYPE_ZSET_2`).
 pub(crate) const RDB_TYPE_ZSET_2: u8 = 5;
-/// A hash stored as a zipmap (`RDB_TYPE_HASH_ZIPMAP`, very old, decode-only compat).
-pub(crate) const RDB_TYPE_HASH_ZIPMAP: u8 = 9;
 /// A list stored as a single ziplist (`RDB_TYPE_LIST_ZIPLIST`, legacy).
 pub(crate) const RDB_TYPE_LIST_ZIPLIST: u8 = 10;
 /// A set stored as an intset (`RDB_TYPE_SET_INTSET`); the body is decoded by [`intset_iter`].

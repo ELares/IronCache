@@ -6,6 +6,7 @@
 //! This exercises the actual decode -> dispatch -> encode path against a live
 //! socket, which is the integration coverage the gate asks for.
 
+use ironcache_cluster::{NodeEntry, SlotMap};
 use ironcache_env::{Clock, SystemEnv};
 use ironcache_eviction::Policy;
 use ironcache_observe::{CounterSnapshot, MemoryInfo, ServerInfo};
@@ -28,11 +29,21 @@ fn ctx(port: u16, pass: Option<&str>) -> ServerContext {
     ctx_cfg(port, pass, false)
 }
 
-/// Build a server context on `port`, optionally requiring `pass`, with cluster mode set by
-/// `cluster_enabled`. The cluster e2e test boots BOTH a disabled node (the default,
-/// `cluster-enabled no`) and an enabled single-node cluster (`cluster-enabled yes`) to
-/// exercise the gate in `cmd_cluster` over a real socket (CLUSTER_CONTRACT.md #70).
+/// A fixed 40-hex node id (the real binary draws one at boot from the SystemEnv RNG).
+const NODE_ID: &str = "abcdef0123456789abcdef0123456789abcdef01";
+
+/// Build a server context on `port`, optionally requiring `pass`. With `cluster_enabled` it is the only
+/// node of a cluster, and has all slots (CLUSTER_CONTRACT.md #70).
 fn ctx_cfg(port: u16, pass: Option<&str>, cluster_enabled: bool) -> ServerContext {
+    let map = cluster_enabled.then(|| {
+        let me = NodeEntry {
+            id: NODE_ID.into(),
+            host: "127.0.0.1".into(),
+            port,
+        };
+        let map = SlotMap::build(vec![(me, vec![[0, 16383]])], NODE_ID);
+        std::sync::Arc::new(map.unwrap())
+    });
     let boot = ironcache_config::Config {
         port,
         databases: 16,
@@ -56,16 +67,13 @@ fn ctx_cfg(port: u16, pass: Option<&str>, cluster_enabled: bool) -> ServerContex
             maxmemory: 0,
             maxmemory_policy: "allkeys-lru",
             mem_allocator: "jemalloc",
-            // A fixed 40-hex node id for the test harness (the real binary draws one at
-            // boot from the SystemEnv RNG); cluster mode per `cluster_enabled`
-            // (CLUSTER_CONTRACT.md #70).
-            cluster_node_id: "abcdef0123456789abcdef0123456789abcdef01",
-            run_id: "abcdef0123456789abcdef0123456789abcdef01",
+            cluster_node_id: NODE_ID,
+            run_id: NODE_ID,
             cluster_enabled,
             replication_protocol: 1,
             live_upgrade_enabled: false,
         },
-        cluster: None,
+        cluster: map,
         raft: None,
         replication: None,
         metrics_registry: None,
@@ -1628,8 +1636,8 @@ fn cluster_disabled_over_real_socket() {
     });
 }
 
-/// CLUSTER command surface with cluster mode ENABLED over a real socket, without a map (a
-/// single-node cluster owning all 16384 slots, CLUSTER_CONTRACT.md #70). The
+/// CLUSTER command surface with cluster mode ENABLED over a real socket, in a cluster of this one
+/// node, which has all 16384 slots (CLUSTER_CONTRACT.md #70). The
 /// introspection subcommands reply: KEYSLOT computes the slot, INFO reports
 /// `cluster_enabled:1` + `cluster_slots_assigned:16384`, and SLOTS renders one `0-16383`
 /// range owned by self.
