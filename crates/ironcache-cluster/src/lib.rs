@@ -182,6 +182,8 @@ pub struct Role {
 /// (MEET / FORGET), its epoch and its primary are mutated together atomically.
 #[derive(Debug, Clone, Default)]
 struct NodeTable {
+    /// The id of THIS node.
+    me: Box<str>,
     /// The nodes, deduplicated by id. Index into this by the values in `owner`. The order is
     /// append-on-MEET (config order at boot), so the projection is stable between mutations.
     nodes: Vec<NodeEntry>,
@@ -241,16 +243,37 @@ impl NodeTable {
     ///
     /// Two nodes that have told their own ids are never the same. If they come back after a restart with the address of
     /// each other, or a new node gets that of a lost one, each would take the slots of the other one for its own.
-    fn is_same(&self, a: usize, b: usize) -> bool {
+    pub(crate) fn is_same(&self, a: usize, b: usize) -> bool {
         let (one, other) = (self.as_agreed(a), self.as_agreed(b));
         a == b || (one.is_where(other) && (one.has_made_up_id() || other.has_made_up_id()))
     }
 
-    /// Everything the table has about the server of the entry `node`.
+    /// Whether all nodes have this entry. Each of them always has its own one, also if the others have not let it in yet, or
+    /// have forgotten it. Nothing is noted about that one then, only its id and its address.
+    pub(crate) fn is_known(&self, node: usize) -> bool {
+        self.agreed.is_some() || self.nodes[node].id != self.me
+    }
+
+    /// All entries of the server that has the entry `node`, in the same order on all nodes. So THIS node is only among them if
+    /// the others know it, or if this is about itself.
     fn entries_of(&self, node: usize) -> Vec<usize> {
-        (0..self.nodes.len())
-            .filter(|&other| self.is_same(other, node))
-            .collect()
+        let is_its =
+            |&other: &usize| other == node || (self.is_known(other) && self.is_same(other, node));
+        let mut its: Vec<usize> = (0..self.nodes.len()).filter(is_its).collect();
+        // First comes what the server has said itself.
+        its.sort_by_key(|&entry| {
+            (
+                self.as_agreed(entry).has_made_up_id(),
+                &self.nodes[entry].id,
+            )
+        });
+        its
+    }
+
+    /// Another entry of the same server, if there is one that all nodes have.
+    pub(crate) fn other_entry(&self, node: usize) -> Option<usize> {
+        let mut entries = self.entries_of(node).into_iter();
+        entries.find(|&entry| entry != node)
     }
 
     /// All ids of the server of the entry `node`.
@@ -275,12 +298,12 @@ impl NodeTable {
 
     /// `node` copies `primary` from now on, and so do the nodes that copied `node`.
     fn copy_from(&mut self, node: usize, primary: usize) {
-        let copies: Vec<usize> = (0..self.nodes.len())
-            .filter(|&other| {
-                let its = self.primary_of(other);
-                self.is_same(other, node) || its.is_some_and(|its| self.is_same(its, node))
-            })
-            .collect();
+        let (entries, names) = (self.entries_of(node), self.names_of(node));
+        let copies = |entry: &usize| {
+            let its = self.primaries[*entry].as_deref();
+            entries.contains(entry) || its.is_some_and(|its| names.contains(&its))
+        };
+        let copies: Vec<usize> = (0..self.nodes.len()).filter(copies).collect();
         for copy in copies {
             self.primaries[copy] = Some(self.nodes[primary].id.clone());
         }
@@ -946,6 +969,7 @@ impl SlotMap {
         let patience = vec![None; entries.len()];
         Ok(SlotMap {
             table: Mutex::new(NodeTable {
+                me: self_id.into(),
                 nodes: entries,
                 agreed: None,
                 config_epochs,
@@ -987,6 +1011,7 @@ impl SlotMap {
     pub fn empty_self(id: &str, host: &str, port: u16) -> SlotMap {
         SlotMap {
             table: Mutex::new(NodeTable {
+                me: id.into(),
                 nodes: vec![NodeEntry {
                     id: id.into(),
                     host: host.into(),
@@ -1492,7 +1517,7 @@ impl SlotMap {
     /// `empty_self` identity (it stays node-relative), exactly as replaying the
     /// committed log entry-by-entry would.
     ///
-    /// Self is part of the node list if the nodes have agreed on its address, and then with that one: what its own
+    /// Self is part of it if the nodes have agreed on its address, and then with that one: what its own
     /// configuration says may be of no use for anybody else ([`Self::address_of`]). The committed epoch carried is the
     /// log-driven `current_epoch`. Reads the whole state under the node lock so the
     /// node table, owner array, and the parallel arrays are a consistent snapshot.
@@ -1509,12 +1534,10 @@ impl SlotMap {
         };
 
         // Nodes, SORTED BY ID for a node-independent byte order.
-        let me = self.self_idx.load(Ordering::Acquire) as usize;
-        let mut nodes: Vec<&NodeEntry> = (0..table.nodes.len())
-            .filter(|&node| node != me || table.agreed.is_some())
-            .map(|node| table.as_agreed(node))
-            .collect();
-        nodes.sort_by(|a, b| a.id.cmp(&b.id));
+        let known = 0..table.nodes.len();
+        let mut known: Vec<usize> = known.filter(|&node| table.is_known(node)).collect();
+        known.sort_by_key(|&node| &table.nodes[node].id);
+        let nodes: Vec<&NodeEntry> = known.iter().map(|&node| table.as_agreed(node)).collect();
 
         let mut out = Vec::with_capacity(256);
         // The committed cluster epoch (the log-driven counter the ConfigSm publishes).
@@ -1544,35 +1567,29 @@ impl SlotMap {
         ser_u64(&mut out, 0);
         // The primary of each replica, as (replica_id, primary_id), SORTED BY the first. Older versions
         // do not read this far.
-        let mut primaries: Vec<(&str, &str)> = Vec::new();
-        for (node, primary) in table.nodes.iter().zip(&table.primaries) {
-            if let Some(primary) = primary {
-                primaries.push((&node.id, primary));
-            }
-        }
-        primaries.sort_unstable();
+        let id = |node: usize| &*table.nodes[node].id;
+        let primaries = known.iter().map(|&node| (id(node), &table.primaries[node]));
+        let primaries: Vec<(&str, &str)> = primaries
+            .filter_map(|(node, primary)| Some((node, primary.as_deref()?)))
+            .collect();
         ser_u64(&mut out, primaries.len() as u64);
         for (replica, primary) in &primaries {
             ser_str(&mut out, replica);
             ser_str(&mut out, primary);
         }
         // The runs with which nodes serve their replicas, as (node_id, run), SORTED BY the id.
-        let runs = table.nodes.iter().zip(&table.runs);
-        let mut runs: Vec<(&str, u64)> = runs
-            .filter_map(|(node, run)| Some((node.id.as_ref(), (*run)?)))
-            .collect();
-        runs.sort_unstable();
+        let runs = known.iter().map(|&node| (id(node), table.runs[node]));
+        let runs: Vec<(&str, u64)> = runs.filter_map(|(node, run)| Some((node, run?))).collect();
         ser_u64(&mut out, runs.len() as u64);
         for (node, run) in runs {
             ser_str(&mut out, node);
             ser_u64(&mut out, run);
         }
         // The patience of each node that has ever said it, as (node_id, run, milliseconds), SORTED BY the id.
-        let patience = table.nodes.iter().zip(&table.patience);
-        let mut patience: Vec<(&str, Patience)> = patience
-            .filter_map(|(node, patience)| Some((node.id.as_ref(), (*patience)?)))
+        let patience = known.iter().map(|&node| (id(node), table.patience[node]));
+        let patience: Vec<(&str, Patience)> = patience
+            .filter_map(|(node, patience)| Some((node, patience?)))
             .collect();
-        patience.sort_unstable_by_key(|&(node, _)| node);
         ser_u64(&mut out, patience.len() as u64);
         for (node, Patience { run, millis }) in patience {
             ser_str(&mut out, node);
@@ -2254,23 +2271,33 @@ impl SlotMap {
     /// be the first time that the others hear of it.
     pub fn meet(&self, entry: NodeEntry) {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
-        if let Some(node) = table.position(&entry.id) {
-            if node == self.self_idx.load(Ordering::Acquire) as usize && table.agreed.is_none() {
+        let me = self.self_idx.load(Ordering::Acquire) as usize;
+        let added = match table.position(&entry.id) {
+            Some(node) if table.is_known(node) => return,
+            Some(_) => {
                 table.agreed = Some(entry);
-                self.note_addresses(&mut table);
+                me
             }
-            return;
-        }
-        table.nodes.push(entry);
-        table.config_epochs.push(0);
-        table.primaries.push(None);
-        table.runs.push(None);
-        table.patience.push(None);
-        // A second id of a server that is known already copies what the server copies.
-        let added = table.nodes.len() - 1;
+            None => {
+                table.nodes.push(entry);
+                table.config_epochs.push(0);
+                table.primaries.push(None);
+                table.runs.push(None);
+                table.patience.push(None);
+                table.nodes.len() - 1
+            }
+        };
+        // A second id of a server that is known already has the same role. All others begin without one, also this node.
         let primary = table.primary_of(added);
         table.primaries[added] = primary.map(|its| table.nodes[its].id.clone());
+        table.runs[added] = table.run_of(added);
         table.patience[added] = table.patience_of(added);
+        if added == me {
+            self.note_addresses(&mut table);
+            // Maybe the others know it by a second id. If its configuration does not say where it is, it only sees now that
+            // this one is its own, too.
+            self.note_leftovers(&table);
+        }
     }
 
     /// Whether [`forget`](Self::forget) would remove this node.
@@ -2297,6 +2324,38 @@ impl SlotMap {
         Ok(node)
     }
 
+    /// What becomes of everything about the entry `node`, which has no slots, when all forget it. If they know its server by
+    /// the id of the entry `other` as well, all of that goes on with this one. If not, it is over: what was about to move there
+    /// stays where it is, and nobody copies it any more. For whoever holds the lock.
+    fn cut_ties(&self, table: &mut NodeTable, node: usize, other: Option<usize>) {
+        let id = table.nodes[node].id.clone();
+        let left = table.leftovers.remove(&id).unwrap_or_default();
+        if let Some(other) = other {
+            let other_id = table.nodes[other].id.clone();
+            for (&slot, its) in &mut table.moves {
+                let owner = self.owner[slot as usize].load(Ordering::Acquire);
+                if its.to == id && usize::from(owner) != other {
+                    its.to = other_id.clone();
+                }
+            }
+            for primary in table.primaries.iter_mut().flatten() {
+                if *primary == id {
+                    primary.clone_from(&other_id);
+                }
+            }
+            table.add_leftovers(other, left);
+        }
+        table.moves.retain(|_, its| its.to != id);
+        for primary in &mut table.primaries {
+            if primary.as_ref() == Some(&id) {
+                *primary = None;
+            }
+        }
+        table.primaries[node] = None;
+        table.runs[node] = None;
+        table.patience[node] = None;
+    }
+
     /// Whether some slot belongs to this entry of the table. For whoever holds the lock.
     fn has_slots(&self, node: usize) -> bool {
         let mut owners = self.owner.iter().map(|owner| owner.load(Ordering::Acquire));
@@ -2308,6 +2367,9 @@ impl SlotMap {
     /// `> removed`). Its replicas, if it has any, are replicas no more (unless the same server is in the table
     /// under another id too).
     ///
+    /// A node does not remove itself. But if it has no slots, so that the others can forget it, this is the end of its role
+    /// here as well: it does not copy anything any more, and is a new node for all when it comes back ([`Self::meet`]).
+    ///
     /// # Errors
     ///
     /// [`SlotMutError::ForgetSelf`] if `node_id` is this node; [`SlotMutError::UnknownNode`] if it
@@ -2318,9 +2380,17 @@ impl SlotMap {
         let me = self.self_idx.load(Ordering::Acquire) as usize;
         let removed = self.to_remove(&table, node_id);
         let is_gone = removed == Err(SlotMutError::ForgetSelf) && !self.has_slots(me);
-        if is_gone && table.agreed.take().is_some() {
-            // The others do not know it any more.
+        if is_gone && table.agreed.is_some() {
+            // The others forget all of this with it.
+            let other = table.other_entry(me);
+            self.cut_ties(&mut table, me, other);
+            table.agreed = None;
+            self.forget_runs(&mut table);
             self.note_addresses(&mut table);
+            if table.other_entry(me).is_some() {
+                // By its own configuration it is this one. So from now on it goes by that.
+                self.note_leftovers(&table);
+            }
         }
         let removed = removed?;
         let removed_u16 = removed as u16;
@@ -2328,28 +2398,18 @@ impl SlotMap {
         // above `removed` shifts down by one. UNASSIGNED (u16::MAX) is far above any real index,
         // so it is never `> removed` in the meaningful sense; guard it explicitly anyway.
         //
-        // NOTE: `mine[]` and `copied[]` do not CHANGE here. The guard above proved the removed node
+        // NOTE: `mine[]` does not CHANGE here. The guard above proved the removed node
         // owns ZERO slots, so no slot's ownership flips; and `mine[slot]` records "is this slot
         // self's", which is invariant under the owner/self_idx renumber (self's slots stay self's,
         // whatever index self lands on). This is also WHY `owns()` (which reads only `mine`) does
         // not race this renumber: the renumber it would otherwise race no longer feeds `owns()`.
-        let mut entries = table.entries_of(removed).into_iter();
-        let other_id = entries
-            .find(|&entry| entry != removed)
-            .map(|entry| table.nodes[entry].id.clone());
+        let other = table.other_entry(removed);
+        self.cut_ties(&mut table, removed, other);
         table.nodes.remove(removed);
         table.config_epochs.remove(removed);
         table.primaries.remove(removed);
         table.runs.remove(removed);
         table.patience.remove(removed);
-        // What was about to move there stays where it is.
-        table.moves.retain(|_, its| *its.to != *node_id);
-        table.leftovers.remove(node_id);
-        for primary in &mut table.primaries {
-            if primary.as_deref() == Some(node_id) {
-                primary.clone_from(&other_id);
-            }
-        }
         for o in self.owner.iter() {
             let idx = o.load(Ordering::Acquire);
             if idx != UNASSIGNED && idx > removed_u16 {
@@ -2375,12 +2435,7 @@ impl SlotMap {
             self.self_idx.store((me - 1) as u16, Ordering::Release);
         }
         self.forget_runs(&mut table);
-        let has_new_role = self.note_role(&mut table);
-        self.note_moves(&table, 0..CLUSTER_SLOTS);
-        self.note_copies(&table);
-        if has_new_role {
-            self.note_leftovers(&table);
-        }
+        self.note_addresses(&mut table);
         Ok(())
     }
 

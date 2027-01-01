@@ -186,6 +186,9 @@ these three:
   what it had decided. Now a node does not start if another server with its id runs, and `CLUSTER MEET`
   does not let in a copy. If the two do not see each other, the other nodes notice, and say so in their
   logs.
+- A replica that was told to leave the cluster (`CLUSTER FORGET`) never heard of that itself. It went on
+  copying its old primary, also after it was let in again, when all others took it for a new node
+  without slots. Now that ends on all nodes at once, and a node that comes back begins like a new one.
 - **A full disk does not end a node any more.** One of the next elections or changes of the cluster
   ended it, and what it had not saved was lost. Now each node keeps 1 MB free for the cluster's log. If
   that is used up as well, the node waits for room, and the others treat it like one that is down.

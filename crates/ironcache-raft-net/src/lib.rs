@@ -1353,6 +1353,8 @@ impl StateMachine for RecordingSm {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod config_sm_tests;
+#[cfg(test)]
 mod trouble_tests;
 
 #[cfg(test)]

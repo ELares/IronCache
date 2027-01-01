@@ -171,6 +171,8 @@ pub(crate) fn one_of_two_at(
         (node(REPLICA, "10.0.0.5", 7005), vec![]),
     ];
     let map = SlotMap::build(nodes, me).unwrap();
+    // The other one knows it.
+    map.meet(map.me());
     map.set_primary(REPLICA, PRIMARY).unwrap();
     let mut ctx = context_of(Config {
         shards: 1,

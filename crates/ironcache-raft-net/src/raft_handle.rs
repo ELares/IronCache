@@ -348,6 +348,7 @@ mod tests {
         rt.block_on(async {
             let me = "0".repeat(40);
             let map = Arc::new(SlotMap::empty_self(&me, "", 1));
+            map.meet(map.me());
             let its = Arc::clone(&map);
             let raft = RaftHandle::with_a_log(NodeId(1), map, move |log, what| {
                 let done = log.append(what);
