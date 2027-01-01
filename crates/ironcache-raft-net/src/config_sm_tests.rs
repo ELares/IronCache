@@ -69,7 +69,7 @@ fn a_decision(random: &mut SplitMix64, nodes: &[(String, u16)]) -> ConfigCmd {
         0 | 1 => ConfigCmd::AddNode {
             id: id(one),
             host: HOST.to_owned(),
-            port: nodes[one].1,
+            port: nodes[if run == 0 { other } else { one }].1,
         },
         2 | 3 => ConfigCmd::RemoveNode { id: id(one) },
         4 => ConfigCmd::AssignSlots {
@@ -116,7 +116,7 @@ fn a_decision(random: &mut SplitMix64, nodes: &[(String, u16)]) -> ConfigCmd {
         14 => ConfigCmd::SetAddress {
             id: id(one),
             host: HOST.to_owned(),
-            port: nodes[one].1 + 100 * run as u16,
+            port: nodes[other].1 + 100 * run as u16,
         },
         _ => ConfigCmd::SetSlotOwner {
             slot: slots[0],
@@ -125,18 +125,59 @@ fn a_decision(random: &mut SplitMix64, nodes: &[(String, u16)]) -> ConfigCmd {
     }
 }
 
+/// How the nodes of a history are known to each other.
+#[derive(Clone, Copy, PartialEq)]
+enum Ids {
+    /// Each by its own id.
+    Own,
+    /// The server of the first node is in the cluster under a second id as well, which was made up from its address. It also
+    /// stands for another node if that one comes to this address.
+    OneMadeUp,
+    /// The same, and there may be two nodes at once at this address. Then nobody can know which of the two it is.
+    OneForTwo,
+}
+
+/// Whether `cmd` lets in a node at an address for which there is a made-up id and another node, or an id for two nodes.
+fn is_for_two(cmd: &ConfigCmd, map: &SlotMap) -> bool {
+    let ConfigCmd::AddNode { id, host, port } = cmd else {
+        return false;
+    };
+    let made_up = made_up_id(host, *port);
+    let is_there = |its: &str| map.address_of(its) == Some((host.clone(), *port));
+    let mut there: BTreeSet<String> = nodes().map(|(id, _)| id).into();
+    there.retain(|its| is_there(its) || its == id);
+    (is_there(&made_up) || *id == made_up) && there.len() > 1
+}
+
+/// Whether the node `id` can be what it is for the node with this map. If it is a replica, its primary is another node, and no
+/// replica. And it has no slots then, and gets none.
+fn can_be(map: &SlotMap, id: &str) -> bool {
+    let names = map.names_of(id);
+    let is_its = |node: Option<Box<str>>| node.is_some_and(|node| names.contains(&node));
+    let has_or_gets = |slot| is_its(map.owner_id(slot)) || is_its(map.destination_of(slot));
+    map.primary_of(id).is_none_or(|primary| {
+        let is_another = !names.contains(&primary) && map.primary_of(&primary).is_none();
+        is_another && !(0..9).any(has_or_gets)
+    })
+}
+
+/// Whether `slot` is about to move to the node that has it.
+fn stays(map: &SlotMap, slot: u16) -> bool {
+    let (owner, to) = (map.owner_id(slot), map.destination_of(slot));
+    to.is_some_and(|to| owner.is_some_and(|owner| map.names_of(&owner).contains(&to)))
+}
+
 /// Lets all nodes apply random decisions. Now and then one of them gets the state of another one instead.
-///
-/// With `has_twin`, the server of the first node is in the cluster under a second id as well, which was made up from its
-/// address. The configuration of a node may not say where it is (`host`), so that only the others know that.
-fn decide(seed: u64, has_twin: bool, host: &str) {
+fn decide(seed: u64, ids: Ids) {
     let nodes = nodes();
+    // The configuration of a node may not say where it is. Then only the others know that.
+    let host = ["", HOST][seed as usize % 2];
     let new = |(id, port): &(String, u16)| {
         // It has nothing but itself yet.
         ConfigSm::new(Arc::new(SlotMap::empty_self(id, host, *port)))
     };
     let mut members = nodes[..4].to_vec();
-    if has_twin {
+    if ids != Ids::Own {
         members.push((made_up_id(HOST, nodes[0].1), nodes[0].1));
     }
     let mut random = SplitMix64::new(seed);
@@ -144,6 +185,9 @@ fn decide(seed: u64, has_twin: bool, host: &str) {
     let mut log = Vec::new();
     for index in 1..=300 {
         let cmd = a_decision(&mut random, &members);
+        if ids == Ids::OneMadeUp && is_for_two(&cmd, machines[4].map()) {
+            continue;
+        }
         log.push(cmd.clone());
         let entry = LogEntry {
             term: 1,
@@ -170,25 +214,36 @@ fn decide(seed: u64, has_twin: bool, host: &str) {
                 machine.snapshot() == state,
                 "seed {seed}, change {index}: {id} has another state than the others after {last:#?}"
             );
+            assert!(
+                ids == Ids::OneForTwo || can_be(machine.map(), id),
+                "seed {seed}, change {index}: {id} is {:?} after {last:#?}",
+                Role::of(machine)
+            );
         }
+        let map = machines[4].map();
+        for (id, _) in members.iter().filter(|_| ids != Ids::OneForTwo) {
+            let primary = map.primary_of(id);
+            assert!(
+                can_be(map, id),
+                "seed {seed}, change {index}: {id} copies {primary:?} after {last:#?}"
+            );
+        }
+        let stay: Vec<u16> = (0..9).filter(|&slot| stays(map, slot)).collect();
+        assert!(
+            stay.is_empty(),
+            "seed {seed}, change {index}: {stay:?} move to where they are after {last:#?}"
+        );
         if random.gen_below(10) == 0 {
-            let goes_on = random.gen_below(5) as usize;
+            let starts = random.gen_below(5) as usize;
             for (number, node) in nodes.iter().enumerate() {
                 let mut begins = new(node);
                 begins.restore(&state);
-                assert!(begins.snapshot() == state, "seed {seed}, {index}");
-                let (is, would_be) = (Role::of(&machines[number]), Role::of(&begins));
-                assert_eq!(is, would_be, "seed {seed}, {index}: {number}, {last:#?}");
-                // One that was forgotten may still know more about what it has to remove.
-                let [knows, has_to_know] = [&machines[number], &begins].map(|its| {
-                    let slots = its.map().leftovers(0..9).into_iter();
-                    slots.map(|(slot, _)| slot).collect::<BTreeSet<u16>>()
-                });
-                assert!(
-                    knows.is_superset(&has_to_know),
-                    "seed {seed}, {index}: {number}, {knows:?} {has_to_know:?} {last:#?}"
-                );
-                if number == goes_on {
+                let why = format!("seed {seed}, change {index}: {number} after {last:#?}");
+                assert!(begins.snapshot() == state, "{why}");
+                if ids != Ids::OneForTwo {
+                    is_like(&machines[number], &begins, &why);
+                }
+                if number == starts {
                     machines[number] = begins;
                 }
             }
@@ -196,17 +251,32 @@ fn decide(seed: u64, has_twin: bool, host: &str) {
     }
 }
 
+/// Whether `node` takes itself for what it would be if it had begun with this state. But one that was forgotten may still know
+/// more about what it has to remove.
+fn is_like(node: &ConfigSm, begins: &ConfigSm, why: &str) {
+    assert_eq!(Role::of(node), Role::of(begins), "{why}");
+    let [knows, has_to_know] = [node, begins].map(|its| {
+        let slots = its.map().leftovers(0..9).into_iter();
+        slots.map(|(slot, _)| slot).collect::<BTreeSet<u16>>()
+    });
+    let knows_it = knows.is_superset(&has_to_know);
+    assert!(knows_it, "{knows:?} {has_to_know:?} {why}");
+}
+
 #[test]
 fn all_nodes_have_the_same_state_after_any_decisions() {
     for seed in 0..200 {
-        decide(seed, false, ["", HOST][seed as usize % 2]);
+        decide(seed, Ids::Own);
     }
 }
 
-/// The same if the server of one node is in the cluster twice, once under an id that was made up from its address.
+/// The same if there is an id that was made up from an address.
 #[test]
 fn all_nodes_have_the_same_state_if_one_is_known_by_two_ids() {
     for seed in 0..200 {
-        decide(seed, true, ["", HOST][seed as usize % 2]);
+        decide(seed, Ids::OneMadeUp);
+    }
+    for seed in 0..50 {
+        decide(seed, Ids::OneForTwo);
     }
 }

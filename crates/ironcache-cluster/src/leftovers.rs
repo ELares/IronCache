@@ -24,19 +24,28 @@ pub(crate) const NEVER: u64 = u64::MAX;
 impl NodeTable {
     /// These slots belong to the node at `node` now. So the keys that it has of them count.
     pub(crate) fn forget_leftovers(&mut self, node: usize, slots: &[u16]) {
-        let mut its = self.take_leftovers(node);
-        for slot in slots {
-            its.remove(slot);
+        for name in self.own_names_of(node) {
+            if let Some(its) = self.leftovers.get_mut(&name) {
+                for slot in slots {
+                    its.remove(slot);
+                }
+                if its.is_empty() {
+                    self.leftovers.remove(&name);
+                }
+            }
         }
-        self.add_leftovers(node, its);
     }
 
     /// What was left over at the node at `node`. Nothing is any more.
     pub(crate) fn take_leftovers(&mut self, node: usize) -> BTreeSet<u16> {
-        let names = self.names_of(node).into_iter().map(Box::from);
-        let names: Vec<Box<str>> = names.collect();
-        let its = names.iter().filter_map(|name| self.leftovers.remove(name));
+        let names = self.own_names_of(node).into_iter();
+        let its = names.filter_map(|name| self.leftovers.remove(&name));
         its.flatten().collect()
+    }
+
+    /// All ids of the server of the entry `node`.
+    fn own_names_of(&self, node: usize) -> Vec<Box<str>> {
+        self.names_of(node).into_iter().map(Box::from).collect()
     }
 
     /// Whatever the node at `node` still has of these slots is somewhere else as well.
@@ -179,6 +188,12 @@ mod tests {
         cluster.change(9, |map| map.keep_slots(&[5]));
         assert_eq!(left(&cluster), [vec![6, 9], vec![5], vec![], vec![]]);
         assert!(zero.owns(5));
+
+        // When nothing is left over at a node any more, the state says nothing about it.
+        cluster.change(10, |map| map.give_slots(&[6, 9], ID0).unwrap());
+        assert_eq!(left(&cluster), [vec![], vec![5], vec![], vec![]]);
+        let table = zero.table.lock().unwrap();
+        assert!(table.leftovers.keys().map(|id| &**id).eq([ID1]));
     }
 
     #[test]

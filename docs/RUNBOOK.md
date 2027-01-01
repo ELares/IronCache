@@ -635,6 +635,8 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `ironcache: a node is not at the address that the cluster knows, and at the one that is in its own configuration, it does
   not answer either` (fields `node`, `known_at`, `says_at`) -> clients are sent to `known_at`, and don't find the node there:
   [A node has another address](#a-node-has-another-address).
+- WARN `ironcache: a node has another address now, but that can't be changed in the cluster: ...` (the same fields) -> clients
+  are sent to `known_at`, until the id that it names is forgotten: [A node has another address](#a-node-has-another-address).
 - INFO `ironcache: an older version told the cluster that this node was at ... Now clients are sent to ...` -> once after an
   upgrade from 0.1.0.
 - ERROR `raft: two servers run with the id of this node. ...` (fields `node`, `one`, `other`) -> the cluster is in danger. Stop
@@ -924,7 +926,10 @@ If the old address does not go away:
    + 10000).
 2. If its configuration names an address like `127.0.0.1`, `localhost` or `0.0.0.0`, the others leave it at the old one, because
    each of them would look for the node on its own machine.
-3. `CLUSTER MEET <host> <port>` at any node tells all of them another address. The node that gets the command asks there who it
+3. `ironcache: a node has another address now, but that can't be changed in the cluster: ...` names a second id. Version 0.1.0
+   made one up if nobody answered at the address that `CLUSTER MEET` named. Send `CLUSTER FORGET <that id>` to any node. The
+   new address counts within 10 seconds after that.
+4. `CLUSTER MEET <host> <port>` at any node tells all of them another address. The node that gets the command asks there who it
    is. The address stays as long as the node can be found there, whatever its own configuration says.
 
 A node always shows its own address as its own configuration names it. If the configurations have names for the nodes, and a name

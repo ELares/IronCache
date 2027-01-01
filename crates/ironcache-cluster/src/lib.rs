@@ -148,6 +148,15 @@ impl NodeEntry {
         self.host == other.host && self.port == other.port
     }
 
+    /// Whether these two entries are one server, because the id of one of them is made up for the address of both
+    /// ([`made_up_id`]).
+    ///
+    /// Two nodes that have told their own ids are never the same. If they come back after a restart with the address of
+    /// each other, or a new node gets that of a lost one, each would take the slots of the other one for its own.
+    fn is_same(&self, other: &NodeEntry) -> bool {
+        self.is_where(other) && (self.has_made_up_id() || other.has_made_up_id())
+    }
+
     /// Whether the id stands for whatever server is at the address ([`made_up_id`]).
     fn has_made_up_id(&self) -> bool {
         *self.id == *made_up_id(&self.host, self.port)
@@ -239,13 +248,9 @@ impl NodeTable {
             .ok_or_else(|| SlotMutError::UnknownNode(id.to_owned()))
     }
 
-    /// Whether two entries are the same server. There may be two for one if one of the ids is made up ([`made_up_id`]).
-    ///
-    /// Two nodes that have told their own ids are never the same. If they come back after a restart with the address of
-    /// each other, or a new node gets that of a lost one, each would take the slots of the other one for its own.
+    /// Whether two entries are the same server ([`NodeEntry::is_same`]).
     pub(crate) fn is_same(&self, a: usize, b: usize) -> bool {
-        let (one, other) = (self.as_agreed(a), self.as_agreed(b));
-        a == b || (one.is_where(other) && (one.has_made_up_id() || other.has_made_up_id()))
+        a == b || self.as_agreed(a).is_same(self.as_agreed(b))
     }
 
     /// Whether all nodes have this entry. Each of them always has its own one, also if the others have not let it in yet, or
@@ -254,26 +259,27 @@ impl NodeTable {
         self.agreed.is_some() || self.nodes[node].id != self.me
     }
 
-    /// All entries of the server that has the entry `node`, in the same order on all nodes. So THIS node is only among them if
-    /// the others know it, or if this is about itself.
+    /// All entries of the server that has the entry `node`. THIS node is only among them if the others know it, or if this is
+    /// about itself.
     fn entries_of(&self, node: usize) -> Vec<usize> {
         let is_its =
             |&other: &usize| other == node || (self.is_known(other) && self.is_same(other, node));
-        let mut its: Vec<usize> = (0..self.nodes.len()).filter(is_its).collect();
-        // First comes what the server has said itself.
-        its.sort_by_key(|&entry| {
-            (
-                self.as_agreed(entry).has_made_up_id(),
-                &self.nodes[entry].id,
-            )
-        });
-        its
+        (0..self.nodes.len()).filter(is_its).collect()
     }
 
-    /// Another entry of the same server, if there is one that all nodes have.
+    /// Another entry of the same server, the same one on all nodes, if there is one.
     pub(crate) fn other_entry(&self, node: usize) -> Option<usize> {
-        let mut entries = self.entries_of(node).into_iter();
-        entries.find(|&entry| entry != node)
+        let entries = self.entries_of(node).into_iter();
+        let others = entries.filter(|&entry| entry != node);
+        others.min_by_key(|&entry| &self.nodes[entry].id)
+    }
+
+    /// The entry that says what the server of the entry `node` is. That is this one: if the server has another one, that says the
+    /// same. But if the others do not know THIS node, nothing is noted about it. Then it is what they know by the made-up
+    /// id for its address, if there is one.
+    fn told_by(&self, node: usize) -> usize {
+        let other = || self.other_entry(node).unwrap_or(node);
+        if self.is_known(node) { node } else { other() }
     }
 
     /// All ids of the server of the entry `node`.
@@ -284,9 +290,8 @@ impl NodeTable {
 
     /// The primary of `node`, if it is a replica.
     fn primary_of(&self, node: usize) -> Option<usize> {
-        self.entries_of(node)
-            .into_iter()
-            .find_map(|entry| self.position(self.primaries[entry].as_deref()?))
+        let primary = self.primaries[self.told_by(node)].as_deref();
+        self.position(primary?)
     }
 
     /// `node` is no replica any more.
@@ -311,8 +316,7 @@ impl NodeTable {
 
     /// The run with which `node` serves, if it has said so since another one copies something from it.
     fn run_of(&self, node: usize) -> Option<u64> {
-        let mut entries = self.entries_of(node).into_iter();
-        entries.find_map(|entry| self.runs[entry])
+        self.runs[self.told_by(node)]
     }
 
     fn set_run(&mut self, node: usize, run: Option<u64>) {
@@ -323,9 +327,14 @@ impl NodeTable {
 
     /// What `node` has said last about its patience.
     fn patience_of(&self, node: usize) -> Option<Patience> {
-        let entries = self.entries_of(node).into_iter();
-        let said = entries.filter_map(|entry| self.patience[entry]);
-        said.max_by_key(|patience| patience.run)
+        self.patience[self.told_by(node)]
+    }
+
+    /// The server of the entry `node` has the entry `other` as well from now on. That says the same about it.
+    pub(crate) fn note_second_id(&mut self, node: usize, other: usize) {
+        self.primaries[other] = self.primaries[node].clone();
+        self.runs[other] = self.runs[node];
+        self.patience[other] = self.patience[node];
     }
 
     /// What an earlier run of the node has said may arrive late, and does not count any more.
@@ -527,6 +536,9 @@ pub enum SlotMutError {
     UnknownNode(String),
     /// Another address for a server that is in the table twice ([`made_up_id`]). Carries both ids.
     HasTwoIds(String, String),
+    /// An address at which a node would be the same server as another entry ([`made_up_id`]), which is something else. Carries
+    /// both ids.
+    SomebodyIsThere(String, String),
     /// FORGET on this node itself.
     /// Redis: `addReplyError(c,"I tried hard but I can't forget myself...")`.
     ForgetSelf,
@@ -579,6 +591,10 @@ impl core::fmt::Display for SlotMutError {
             SlotMutError::HasTwoIds(id, other) => write!(
                 f,
                 "Node {id} is known as {other}, too. Forget that one first, then it can get another address"
+            ),
+            SlotMutError::SomebodyIsThere(id, other) => write!(
+                f,
+                "The cluster knows node {other} at this address. Forget that one first, then node {id} can get it"
             ),
             SlotMutError::ForgetSelf => {
                 write!(f, "I tried hard but I can't forget myself...")
@@ -2078,10 +2094,7 @@ impl SlotMap {
     pub fn release_slots(&self, node_id: &str, slots: &[u16]) -> Result<(), SlotMutError> {
         let mut table = self.table.lock().expect("slot-map node lock poisoned");
         let node = table.find(node_id)?;
-        let is_its = |slot: &u16| {
-            let owner = self.owner[*slot as usize].load(Ordering::Acquire);
-            owner != UNASSIGNED && table.is_same(owner as usize, node)
-        };
+        let is_its = |&slot: &u16| self.is_at(&table, slot, node);
         let slots: Vec<u16> = slots.iter().copied().filter(is_its).collect();
         self.release(&mut table, &slots);
         Ok(())
@@ -2122,19 +2135,24 @@ impl SlotMap {
         if table.primary_of(primary).is_some() {
             return Err(SlotMutError::ReplicateReplica);
         }
-        let entries: Vec<u16> = (table.entries_of(node).into_iter())
-            .map(|entry| entry as u16)
-            .collect();
-        let mut owners = self.owner.iter().map(|owner| owner.load(Ordering::Acquire));
-        // It has slots, or gets some.
-        let names = table.names_of(node);
-        let mut moves = table.moves.values();
-        if owners.any(|owner| entries.contains(&owner))
-            || moves.any(|its| names.contains(&&*its.to))
-        {
+        if self.has_or_gets_slots(table, node) {
             return Err(SlotMutError::ReplicaNotEmpty);
         }
         Ok((node, primary))
+    }
+
+    /// Whether the server of the entry `node` has slots, or some are about to move there. For whoever holds the lock.
+    pub(crate) fn has_or_gets_slots(&self, table: &NodeTable, node: usize) -> bool {
+        let names = table.names_of(node);
+        let mut moves = table.moves.values();
+        moves.any(|its| names.contains(&&*its.to))
+            || (0..CLUSTER_SLOTS).any(|slot| self.is_at(table, slot, node))
+    }
+
+    /// Whether the server of the entry `node` has `slot`. For whoever holds the lock.
+    pub(crate) fn is_at(&self, table: &NodeTable, slot: u16, node: usize) -> bool {
+        let owner = self.owner[slot as usize].load(Ordering::Acquire);
+        owner != UNASSIGNED && table.is_same(owner.into(), node)
     }
 
     /// `CLUSTER REPLICATE`: from now on the node `node_id` is a replica of `primary_id`. It has a copy of
@@ -2287,11 +2305,10 @@ impl SlotMap {
                 table.nodes.len() - 1
             }
         };
-        // A second id of a server that is known already has the same role. All others begin without one, also this node.
-        let primary = table.primary_of(added);
-        table.primaries[added] = primary.map(|its| table.nodes[its].id.clone());
-        table.runs[added] = table.run_of(added);
-        table.patience[added] = table.patience_of(added);
+        // All begin without a role, also this node, unless it is the second id of a server that is known already.
+        if let Some(known) = table.other_entry(added) {
+            table.note_second_id(known, added);
+        }
         if added == me {
             self.note_addresses(&mut table);
             // Maybe the others know it by a second id. If its configuration does not say where it is, it only sees now that
@@ -2332,12 +2349,14 @@ impl SlotMap {
         let left = table.leftovers.remove(&id).unwrap_or_default();
         if let Some(other) = other {
             let other_id = table.nodes[other].id.clone();
-            for (&slot, its) in &mut table.moves {
-                let owner = self.owner[slot as usize].load(Ordering::Acquire);
-                if its.to == id && usize::from(owner) != other {
+            let mut moves = std::mem::take(&mut table.moves);
+            for (&slot, its) in &mut moves {
+                // The slot may be there already.
+                if its.to == id && !self.is_at(table, slot, other) {
                     its.to = other_id.clone();
                 }
             }
+            table.moves = moves;
             for primary in table.primaries.iter_mut().flatten() {
                 if *primary == id {
                     primary.clone_from(&other_id);

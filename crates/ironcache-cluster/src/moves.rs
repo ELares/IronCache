@@ -168,8 +168,7 @@ impl SlotMap {
             if let Some(its) = table.moves.get(slot) {
                 return its_names.contains(&&*its.to);
             }
-            let owner = self.owner[*slot as usize].load(Ordering::Acquire);
-            owner != UNASSIGNED && table.is_same(owner as usize, to)
+            self.is_at(&table, *slot, to)
         })
     }
 
@@ -269,10 +268,9 @@ impl SlotMap {
         }
         let its_names = table.names_of(to);
         let still_moves = |slot: &u16| {
-            let owner = self.owner[*slot as usize].load(Ordering::Acquire);
-            let is_its = owner != UNASSIGNED && table.is_same(owner as usize, from);
             let its = table.moves.get(slot);
-            is_its && its.is_some_and(|its| its_names.contains(&&*its.to) && its.since <= as_of)
+            self.is_at(&table, *slot, from)
+                && its.is_some_and(|its| its_names.contains(&&*its.to) && its.since <= as_of)
         };
         let slots: Vec<u16> = slots.iter().copied().filter(still_moves).collect();
         let shares = self.shares(&table);
@@ -305,9 +303,8 @@ impl SlotMap {
 
     /// `slot` is not about to move to the node `to` any more. Unless it is there now, that one has got a part of it at most.
     fn has_not_arrived(&self, table: &mut NodeTable, slot: u16, to: &str) {
-        let owner = self.owner[slot as usize].load(Ordering::Acquire);
         if let Some(to) = table.position(to) {
-            if owner == UNASSIGNED || !table.is_same(owner as usize, to) {
+            if !self.is_at(table, slot, to) {
                 self.note_leftover(table, to, slot);
             }
         }
