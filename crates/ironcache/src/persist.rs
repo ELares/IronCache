@@ -1184,7 +1184,17 @@ mod tests {
                     async move { do_save_all(&persist, &inbox, &ctx, home, 0, 1_700_000_000).await }
                 };
                 let saving = tokio::task::spawn_local(save);
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let store = coordinator::this_shards_store(&ctx);
+                let has_begun = || store.borrow().is_lending() || saving.is_finished();
+                if node == PRIMARY {
+                    // It does not wait for this turn, and does not get what comes later.
+                    while !has_begun() {
+                        tokio::task::yield_now().await;
+                    }
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    assert!(!has_begun());
+                }
                 put(&ctx, "b");
                 drop(turn);
                 saving.await.unwrap().unwrap();
