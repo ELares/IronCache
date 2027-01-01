@@ -271,6 +271,8 @@ fn a_command_that_takes_long_is_in_the_slow_log() {
         client
             .ask_well("CONFIG SET slowlog-log-slower-than 1000000")
             .await;
+        // The old limit went for this command itself, and on a busy machine it may have taken longer than that.
+        client.ask_well("SLOWLOG RESET").await;
         client.ask_well("CONFIG RESETSTAT").await;
         for key in &keys {
             client.ask_well(format!("SET {key} 1")).await;
