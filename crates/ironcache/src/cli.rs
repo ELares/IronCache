@@ -28,6 +28,9 @@ pub const BUILD_VERSION: &str = match option_env!("IRONCACHE_BUILD_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+/// The heading in the help of the options that `upgrade` and `cli` do not use.
+const SETTINGS: &str = "Settings of the server (for `server`, `check` and `config`)";
+
 /// Top-level CLI. The default subcommand (none given) is `server`, matching
 /// `ironcache server` zero-config boot (CLI_BINARY.md).
 #[derive(Debug, Parser)]
@@ -38,57 +41,63 @@ pub const BUILD_VERSION: &str = match option_env!("IRONCACHE_BUILD_VERSION") {
     propagate_version = true
 )]
 pub struct Cli {
-    /// Path to a TOML config file, which has to exist. Without this option the file is
-    /// `/etc/ironcache/ironcache.toml`, if there is one.
-    #[arg(long, global = true, value_name = "PATH")]
+    /// The configuration file (TOML). Without this option it is `/etc/ironcache/ironcache.toml`, if there is one.
+    ///
+    /// What is set in the environment (such as `IRONCACHE_PORT`) counts more than what is in the file, and an option on the
+    /// command line counts more than both.
+    #[arg(long, global = true, value_name = "PATH", help_heading = SETTINGS)]
     pub config: Option<PathBuf>,
 
-    /// Bind address override (root flag, highest non-runtime precedence).
-    #[arg(long, global = true, value_name = "IP")]
+    /// The IP address to listen on (default: 127.0.0.1, which only this machine can reach).
+    ///
+    /// `0.0.0.0` stands for all addresses of the machine. Before you use that, set a password (`requirepass`), or keep
+    /// strangers away from the port in another way.
+    #[arg(long, global = true, value_name = "IP", help_heading = SETTINGS)]
     pub bind: Option<IpAddr>,
 
-    /// Port override.
-    #[arg(long, global = true, value_name = "PORT")]
+    /// The port for clients (default: 6379).
+    #[arg(long, global = true, value_name = "PORT", help_heading = SETTINGS)]
     pub port: Option<u16>,
 
-    /// Log level (reserved; structured logging lands with observability).
+    /// How much goes to the log: `error`, `warn`, `info`, `debug` or `trace`.
     #[arg(long, global = true, value_name = "LEVEL", default_value = "info")]
     pub log_level: String,
 
-    /// Metrics / health endpoint bind (serves `/metrics`, `/livez`, `/readyz`). Absent means the
-    /// DEFAULT localhost bind [`DEFAULT_METRICS_ADDR`] (`127.0.0.1:9091`), so a Prometheus scrape and
-    /// the k8s probes work out of the box WITHOUT exposing the ops port publicly (#555, the
-    /// tunability principle: env-dependent tradeoffs default SAFE, not off). Override with any
-    /// `host:port` (e.g. `0.0.0.0:9121` to expose it behind a network policy), or DISABLE the
-    /// endpoint with `off` (also `none` / `disabled` / an empty value). Resolution lives in
-    /// [`effective_metrics_addr`].
-    #[arg(long, global = true, value_name = "ADDR")]
+    /// Where to answer `/metrics`, `/livez` and `/readyz` by HTTP, or `off` (default: 127.0.0.1:9091).
+    ///
+    /// Only this machine can reach the default. For Prometheus or the probes of Kubernetes, take an address such as
+    /// `0.0.0.0:9121`, and keep strangers away from it, because it asks nobody for a password.
+    #[arg(long, global = true, value_name = "ADDR", help_heading = SETTINGS)]
     pub metrics_addr: Option<String>,
 
-    /// Shard count override (defaults to available parallelism).
-    #[arg(long, global = true, value_name = "N")]
+    /// How many shards share the keys, each with a thread of its own (default: the number of processors).
+    ///
+    /// Only those processors count that the server may use, so in a container with a limit it can be less than the machine
+    /// has. There can be at most 256 shards.
+    #[arg(long, global = true, value_name = "N", help_heading = SETTINGS)]
     pub shards: Option<usize>,
 
-    /// Per-shard async I/O backend: `tokio` (default, portable), or on Linux `io_uring_raw` (in the
-    /// published binaries) or `io_uring`. Each of these requires the build feature of its name and
-    /// TLS off, and falls back to tokio otherwise.
-    #[arg(long, global = true, value_name = "BACKEND")]
+    /// How to talk to the network: `tokio`, or on Linux also `io_uring_raw` or `io_uring` (default: `tokio`).
+    ///
+    /// The published programs have `io_uring_raw`. For `io_uring` the program has to be built with the feature of this
+    /// name. Both only work without TLS. If the chosen one does not work, the server takes `tokio`; `ironcache check` says
+    /// which one it is going to be.
+    #[arg(long, global = true, value_name = "BACKEND", help_heading = SETTINGS)]
     pub runtime: Option<String>,
 
-    /// Dedicated persist core (#589): which CPU core(s) the off-datapath `ic-persist` thread pins to
-    /// during a save, so its encode stops stealing a serving core. `off` (default, no pin), `auto`
-    /// (reserve the highest core of the process cpuset), or an explicit cpu list (`8`, `6-7`,
-    /// `6-7,10`). Linux-only (a no-op elsewhere). Env `IRONCACHE_PERSIST_CPU`; TOML `persist_cpu`.
-    #[arg(long, global = true, value_name = "off|auto|LIST")]
+    /// On which processors a save does its work, so that it can leave the others to the clients (only on Linux; default:
+    /// `off`).
+    ///
+    /// `auto` is the last one of those that the server may use. A list looks like `8`, `6-7` or `6-7,10`. With `off` the
+    /// system decides.
+    #[arg(long, global = true, value_name = "off|auto|LIST", help_heading = SETTINGS)]
     pub persist_cpu: Option<String>,
 
-    /// #527 config-rollback ESCAPE HATCH: boot past an UNKNOWN config-file key with a loud warning
-    /// (one line per key, naming it) instead of hard-failing. OFF by default (strict, so a typo is
-    /// caught in normal ops); turn it ON only for a DOWNGRADE, where an old binary must start past a
-    /// forward-incompatible key a newer build wrote into the config file rather than bricking the
-    /// rollback. Env `IRONCACHE_IGNORE_UNKNOWN_CONFIG_KEYS`; TOML `ignore_unknown_config_keys`. It
-    /// relaxes unknown KEYS only -- a malformed file or a bad VALUE still fails boot.
-    #[arg(long, global = true)]
+    /// Start even if the configuration file has settings that this version does not know.
+    ///
+    /// This is for the way back to an older version. The log has a warning for each of these settings. Without this option
+    /// they are an error, because mostly it is a typing mistake. A wrong value is an error in any case.
+    #[arg(long, global = true, help_heading = SETTINGS)]
     pub ignore_unknown_config_keys: bool,
 
     /// The subcommand. Absent means `server`.
@@ -103,43 +112,44 @@ pub struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the cache server (the daemon). This is the default mode.
+    /// Run the server. That is also what happens without a command.
     Server,
-    /// Send one command to a server, and print the answer as `redis-cli` does: `ironcache cli CLUSTER NODES`. If the answer
-    /// is an error, this ends with one.
+    /// Send one command to a server, and print the answer as `redis-cli` does: `ironcache cli CLUSTER NODES`.
     ///
-    /// Without a command, or with only `PING`, it asks whether the server answers, for the health checks of containers. There
-    /// an error is an answer, too: the server may want a login.
+    /// If the answer is an error, this ends with one. Without a command, or with only `PING`, it asks whether the server
+    /// answers, for the health checks of containers. There an error is an answer, too: the server may want a login.
     ///
     /// It has no prompt, and does not read commands from its standard input. Under the name `redis-cli` it is the same
     /// program.
     // Without the short help, because `-h` is the host, as in redis-cli.
     #[command(disable_help_flag = true)]
     Cli(CliArgs),
-    /// Benchmark harness. It is not built yet (#8), and this ends with an error.
+    /// Not built yet, so this ends with an error. To measure a server, use `redis-benchmark`.
     Bench,
-    /// Validate config and run a self-check.
+    /// Check the configuration, and say what the server would make of it. It starts nothing.
     Check,
-    /// Print the effective configuration.
+    /// Print the most important settings as they would be in effect.
     Config,
-    /// Self-update: swap the on-disk binary to a new version and restart the systemd-managed
-    /// server onto it, DATA-SAFELY (SAVE-first + lossless write-freeze) and SAFELY (sha256 INTEGRITY,
-    /// minisign AUTHENTICITY once a public key is pinned #386, health-gate, auto-rollback).
-    /// Operator-run + privileged; NOT a RESP surface. Ctrl-C calls it off until the binaries are
-    /// swapped; then it goes on until one of them runs as it should.
+    /// Replace the server on this machine with another version, or with `--cluster` those of a whole cluster, one by one.
+    ///
+    /// It checks the checksum and the signature of the new version, has all data saved while writes wait, replaces the
+    /// program, and restarts the server with systemd. If the new version does not become ready in time, it puts the old one
+    /// back. It needs the rights to do all that (root). Ctrl-C calls it off until the programs are swapped. After that it
+    /// goes on until one of them runs as it should.
     Upgrade(UpgradeArgs),
 }
 
 /// How to recognize a server that has `tls = "on"`.
 #[derive(Debug, clap::Args)]
 pub struct TlsArgs {
-    /// For a server with `tls = "on"`: connect with TLS, and make sure that it is the right server. In this PEM file is
-    /// the certificate of the server itself, or that of the authority which has signed it.
+    /// For a server with `tls = "on"`: connect with TLS, and make sure with this certificate (PEM) that it is the right
+    /// one.
+    ///
+    /// It is the certificate of the server itself, or that of the authority which has signed it.
     #[arg(id = "tls_ca", long = "tls-ca", value_name = "FILE")]
     pub ca: Option<PathBuf>,
 
-    /// With `--tls-ca`: the name or the IP address that the certificate is for, if that is not the host in the address of
-    /// the server.
+    /// With `--tls-ca`: the name or the IP address that the certificate is for, if that is not the address of the server.
     #[arg(
         id = "tls_name",
         long = "tls-name",
@@ -148,8 +158,9 @@ pub struct TlsArgs {
     )]
     pub name: Option<String>,
 
-    /// Instead of `--tls-ca`: connect with TLS, and take any certificate. Whoever gets in between can read everything,
-    /// also a password.
+    /// Instead of `--tls-ca`: connect with TLS, and take any certificate.
+    ///
+    /// Whoever gets in between can read everything, also a password.
     #[arg(id = "tls_insecure_skip_verify", long = "tls-insecure-skip-verify")]
     pub insecure_skip_verify: bool,
 }
@@ -181,8 +192,10 @@ pub struct CliArgs {
     /// The user to log in as, if that is not `default`.
     #[arg(long, value_name = "NAME")]
     pub user: Option<String>,
-    /// A file with the password. Without this option it is taken from the environment: `REDISCLI_AUTH`, or in the container
-    /// of a server its own `IRONCACHE_REQUIREPASS`.
+    /// A file with the password.
+    ///
+    /// Without this option it is taken from the environment: `REDISCLI_AUTH`, or in the container of a server its own
+    /// `IRONCACHE_REQUIREPASS`.
     #[arg(long, value_name = "PATH")]
     pub auth_file: Option<PathBuf>,
 
@@ -207,130 +220,131 @@ pub struct CliArgs {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, clap::Args)]
 pub struct UpgradeArgs {
-    /// Path to the release archive to install, as it was published
-    /// (`ironcache-<version>-linux-<arch>-<libc>.tar.gz`; the LOCAL source). Its sha256 must match its
-    /// entry in `--sha256sums`. A bare binary works too, but the published `SHA256SUMS` only lists the
-    /// archives. The new binary must run + report a version. Mutually exclusive with the remote
-    /// `--from-url` fetch (#394); exactly one source must be given.
+    /// The new version: the archive of a release, `ironcache-<version>-linux-<arch>-<libc>.tar.gz`. It needs
+    /// `--sha256sums`.
+    ///
+    /// It has to keep the name that it was published with, because the checksums are listed by name. To fetch a release
+    /// from the network, use `--to` or `--from-url` instead. It can also be the program itself, if `SHA256SUMS` lists that.
     #[arg(long, value_name = "PATH")]
     pub binary: Option<PathBuf>,
 
-    /// Path to the release `SHA256SUMS` to verify `--binary` against (its sha256 must equal the
-    /// entry whose file name matches `--binary`'s basename). Its signature, `SHA256SUMS.minisig`, has
-    /// to be next to it. Required with `--binary`.
+    /// With `--binary`: the file `SHA256SUMS` of the release. Its signature, `SHA256SUMS.minisig`, has to be next to it.
     #[arg(long, value_name = "PATH")]
     pub sha256sums: Option<PathBuf>,
 
-    /// REMOTE source (#394): fetch the release TARBALL from this HTTPS URL instead of a local
-    /// `--binary`. The tarball is downloaded (bounded), verified against the `--sums-url`
-    /// `SHA256SUMS`, and its `ironcache` binary extracted, then installed through the SAME verified /
-    /// SAVE-first / health-gated / auto-rollback flow as the local path. Requires `--sums-url`;
-    /// mutually exclusive with `--binary`.
+    /// Fetch the archive of a release from this address (only `https`). It needs `--sums-url`.
     #[arg(long, value_name = "URL")]
     pub from_url: Option<String>,
 
-    /// The HTTPS URL of the release `SHA256SUMS` that vouches for the `--from-url` tarball. Required
-    /// when `--from-url` is given.
+    /// With `--from-url`: the address of the file `SHA256SUMS` of the release.
+    ///
+    /// Its signature has to be at the same address with `.minisig` at the end.
     #[arg(long, value_name = "URL")]
     pub sums_url: Option<String>,
 
-    /// REMOTE source (#394): fetch a specific release TAG or `latest` from GitHub Releases. The value
-    /// is the git TAG: a rolling build is tagged by its calendar version (e.g. `2026.0701.1`), while a
-    /// formal release is tagged `vX.Y.Z` (INCLUDE the leading `v` -- `--to v1.2.3`, NOT `--to 1.2.3`,
-    /// even though `ironcache --version` prints the bare `1.2.3`). Resolves this platform's asset URL
-    /// (+ the `SHA256SUMS`), then downloads / verifies / extracts / installs it exactly like
-    /// `--from-url`. `latest` follows the `releases/latest` redirect to the newest rolling build.
-    /// Mutually exclusive with `--binary` and `--from-url`.
+    /// Fetch this release from GitHub: its tag, such as `v1.2.3` or `2026.0701.1`, or `latest` for the newest one.
+    ///
+    /// The tag of a version like 1.2.3 begins with a `v`, which `ironcache --version` does not print. Those with a date
+    /// have none. With `--cluster` this is the version that the nodes will have, and the inventory says where each of them
+    /// gets it.
     #[arg(long, value_name = "TAG|latest")]
     pub to: Option<String>,
 
-    /// The `owner/repo` to fetch `--to` from (default `ELares/IronCache`).
+    /// With `--to`: the repository on GitHub, if it is not `ELares/IronCache`.
     #[arg(long, value_name = "OWNER/REPO")]
     pub repo: Option<String>,
 
-    /// The program to replace, which has to be the one that the unit runs (`ExecStart`). The old one
-    /// is kept next to it, with `.old` at the end of its name.
+    /// The program to replace. It has to be the one that the unit runs (`ExecStart`).
+    ///
+    /// The old one is kept next to it, with `.old` at the end of its name.
     #[arg(long, value_name = "PATH", default_value = "/usr/local/bin/ironcache")]
     pub target: PathBuf,
 
-    /// The systemd unit to restart onto the new binary.
+    /// The systemd unit of the server.
     #[arg(long, value_name = "NAME", default_value = "ironcache")]
     pub unit: String,
 
-    /// The ops endpoint serving `/readyz` to health-probe after the restart.
+    /// Where the server answers `/readyz`, which is its `--metrics-addr`.
+    ///
+    /// This is how the upgrade sees whether the new version is ready.
     #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:9121")]
     pub readyz_addr: String,
 
-    /// Where the server serves its clients (`host:port`), for the SAVE, and to ask which version runs.
+    /// Where the server answers its clients. This is how the upgrade asks for a save, and which version runs.
     #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:6379")]
     pub resp_addr: String,
 
-    /// The user to log in as, if that is not `default`. It needs `+ping +info +save +lastsave +client|pause
-    /// +client|unpause +config|get +config|set`.
+    /// The user to log in as, if that is not `default`.
+    ///
+    /// It needs `+ping +info +save +lastsave +client|pause +client|unpause +config|get +config|set`.
     #[arg(long, value_name = "NAME")]
     pub user: Option<String>,
 
-    /// Path to a file holding the password of this user (kept out of argv/logs; the password is read
-    /// from this FILE, never passed on the command line).
+    /// A file with the password of this user. On the command line everybody on the machine could read it.
     #[arg(long, value_name = "PATH")]
     pub auth_file: Option<PathBuf>,
 
     #[command(flatten)]
     pub tls: TlsArgs,
 
-    /// How long (seconds) the new server may take until it is ready. Then it has to stay up for five
-    /// seconds more. If it does not, the old version is put back. The time in which it loads its data
-    /// does not count, up to ten times the `--save-timeout`.
+    /// How many seconds the new server may take until it is ready.
+    ///
+    /// After that it has to stay up for five seconds more. If it does not, the old version is put back. The time in which
+    /// it loads its data does not count, up to ten times the `--save-timeout`.
     #[arg(long, value_name = "SECS", default_value_t = 30)]
     pub health_timeout: u64,
 
-    /// How long (seconds) the running server may take for its SAVE before the upgrade is called off.
-    /// Writes wait meanwhile. A large data set on a slow disk needs more. The new server may take ten
-    /// times as long to load it.
+    /// How many seconds the server that runs may take to save its data before the upgrade is called off.
+    ///
+    /// Writes wait meanwhile. A large data set on a slow disk needs more. The new server may take ten times as long to load
+    /// it.
     #[arg(long, value_name = "SECS", default_value_t = 60)]
     pub save_timeout: u64,
 
-    /// Skip auto-rollback on a failed health gate: leave the new binary in place and report failure
-    /// (for an operator who wants to debug the new binary in situ).
+    /// Do not put the old version back if the new one does not become ready, for example to find out why.
     #[arg(long)]
     pub no_rollback: bool,
 
-    /// Skip the confirm prompt. ALSO permits proceeding when persistence is not configured
-    /// (accepting the in-memory data loss across the restart) and with a same-version target.
+    /// Do not ask whether to go on.
+    ///
+    /// This also agrees to lose all data if the server has no `data_dir` to save it in, and to install the version that is
+    /// there already.
     #[arg(long)]
     pub yes: bool,
 
-    /// Permit upgrading to the SAME version already installed (a re-install / repair) without
-    /// `--yes`. Off by default, since a same-version upgrade is usually a mistake.
+    /// Go on even if this version is installed already, for example to repair it.
     #[arg(long)]
     pub allow_same: bool,
 
-    /// Opt OUT of the lossless write-freeze (#388). By default `ironcache upgrade` issues a node-wide
-    /// `CLIENT PAUSE WRITE` before the final SAVE so NO acknowledged write is lost across the upgrade.
-    /// `--no-freeze` skips that (SAVE-first only). A server from a release that does not have
-    /// `shutdown_save_timeout_secs` then loses the writes that it still acknowledges after the SAVE,
-    /// which it can do for up to 5 seconds; a newer one saves them when it is stopped. For a
-    /// read-mostly or rebuildable cache where availability matters more than that.
+    /// Let clients go on writing during the save and until the server is stopped.
+    ///
+    /// Without this option their writes wait from before the save until the new version is there, so none of them is lost.
+    /// With it, a server of a release without the setting `shutdown_save_timeout_secs` loses what it takes after the save,
+    /// for up to five seconds. A newer one saves that, too, when it is stopped. This is for a cache that can be filled
+    /// again.
     #[arg(long)]
     pub no_freeze: bool,
 
-    /// Restart the server even if it has a `handoff_socket`. Without this the upgrade ends before anything
-    /// has changed then, because such a server can be upgraded without a restart (live upgrade, SIGUSR1).
-    /// This command cannot do that.
+    /// Restart the server even if it has a `handoff_socket`.
+    ///
+    /// Such a server can get a new version without a restart (live upgrade, SIGUSR1), which this command cannot do. So
+    /// without this option it ends before anything has changed.
     #[arg(long)]
     pub restart: bool,
 
-    /// Upgrade all nodes of a cluster (`cluster_mode = "raft"`), one after the other, while clients go on
-    /// reading and writing. Needs `--inventory` and `--to`. Every primary must have a replica, which takes its
-    /// place before it is stopped. The command can be broken off at any time: run again, it goes on where it was.
-    /// None of the options above matter then, because they are about the server on this machine. How to log in at the
-    /// nodes is in the inventory.
+    /// Upgrade all nodes of a cluster (`cluster_mode = "raft"`), one by one. It needs `--inventory` and `--to`.
+    ///
+    /// Clients go on reading and writing. Every primary must have a replica, which takes its place before it is stopped.
+    /// The command can be broken off at any time: run again, it goes on where it was. The options above don't matter then,
+    /// except for `--to`, because they are about the server on this machine. How to log in at the nodes is in the
+    /// inventory.
     #[arg(long, conflicts_with_all = ["user", "auth_file", "tls_ca", "tls_insecure_skip_verify"])]
     pub cluster: bool,
 
-    /// With `--cluster`: a TOML file with all nodes of the cluster, also those without data. Each `[[node]]` has an
-    /// `id`, a `resp_addr`, an `ssh_target` and an `upgrade_source`, a `user` and an `auth` (the password) if it needs a
-    /// login, and a `tls_ca` and a `tls_name` like the options above if it has `tls = "on"`.
+    /// With `--cluster`: a file (TOML) with all nodes of the cluster, also those without data.
+    ///
+    /// Each `[[node]]` has an `id`, a `resp_addr`, an `ssh_target` and an `upgrade_source`, a `user` and an `auth` (the
+    /// password) if it needs a login, and a `tls_ca` and a `tls_name` like the options above if it has `tls = "on"`.
     #[arg(long, value_name = "FILE")]
     pub inventory: Option<PathBuf>,
 
@@ -338,25 +352,28 @@ pub struct UpgradeArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// With `--cluster`: how a node gets its new version, if not with
-    /// `ssh <ssh_target> ironcache upgrade <upgrade_source> --yes`. In the words of this command `{id}`,
-    /// `{source}` and `{target}` stand for the `id`, the `upgrade_source` and the `ssh_target` of the node. It
-    /// must end with 0 only when the node runs with the new version, such as
-    /// `docker compose up -d --force-recreate --wait {id}`.
+    /// With `--cluster`: how a node gets its new version, if not with `ssh <ssh_target> ironcache upgrade <upgrade_source>
+    /// --yes`.
+    ///
+    /// In the words of this command `{id}`, `{source}` and `{target}` stand for the `id`, the `upgrade_source` and the
+    /// `ssh_target` of the node. It must end with 0 only when the node runs with the new version, such as `docker compose
+    /// up -d --force-recreate --wait {id}`.
     #[arg(long, value_name = "COMMAND")]
     pub actuator_command: Option<String>,
 
-    /// With `--cluster`: go on only while no replica lacks more changes than this. With 0 it is enough that each of
-    /// them is connected and has a complete copy.
+    /// With `--cluster`: go on only while no replica lacks more changes than this.
+    ///
+    /// With 0 it is enough that each of them is connected and has a complete copy.
     #[arg(long, value_name = "N", default_value_t = 0)]
     pub max_lag: u64,
 
-    /// With `--cluster`: how long (in seconds) a node may take for an answer.
+    /// With `--cluster`: how many seconds a node may take for an answer.
     #[arg(long, value_name = "SECS", default_value_t = 30)]
     pub per_node_timeout: u64,
 
-    /// With `--cluster`: how many times to look at the cluster, twice in a second, while there is nothing to do but
-    /// wait, for example until a replica has a complete copy. Then the upgrade stops. (7200: an hour.)
+    /// With `--cluster`: how many times to look at the cluster, twice in a second, while there is nothing to do but wait.
+    ///
+    /// That is so for example until a replica has a complete copy. Then the upgrade stops. 7200 is an hour.
     #[arg(long, value_name = "N", default_value_t = 7200)]
     pub max_ticks: usize,
 }
@@ -428,6 +445,39 @@ mod tests {
     fn cli_definition_is_valid() {
         // Catches arg-conflict / id-collision bugs at test time.
         Cli::command().debug_assert();
+    }
+
+    /// The help is for people who have never seen the source code.
+    #[test]
+    fn the_help_says_what_things_do_and_names_nothing_internal() {
+        fn check(command: &clap::Command, path: &str) {
+            let of_options = command.get_arguments().map(|option| {
+                let (short, long) = (option.get_help(), option.get_long_help());
+                (option.get_id().to_string(), short, long)
+            });
+            let own = (String::new(), command.get_about(), command.get_long_about());
+            for (name, short, long) in of_options.chain([own]) {
+                let short = short.unwrap_or_else(|| panic!("{path} {name} has no help"));
+                let short = short.to_string();
+                assert!(short.len() <= 130, "the first part is for `-h`: {short}");
+                let long = long.map(ToString::to_string).unwrap_or_default();
+                for text in [&short, &long] {
+                    // Numbers of issues, links of the documentation of the code, names of its documents.
+                    let is_number = |part: &str| part.starts_with(|c: char| c.is_ascii_digit());
+                    let names_an_issue = text.split('#').skip(1).any(is_number);
+                    let internal = ["[`", ".md", "ADR-", "PROD-", "HA-", "RESP"];
+                    let internal = internal.iter().find(|word| text.contains(**word));
+                    assert!(
+                        !names_an_issue && internal.is_none(),
+                        "{path} {name}: {text}"
+                    );
+                }
+            }
+            for command in command.get_subcommands() {
+                check(command, &format!("{path} {}", command.get_name()));
+            }
+        }
+        check(&Cli::command(), "ironcache");
     }
 
     #[test]

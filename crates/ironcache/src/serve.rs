@@ -1091,7 +1091,7 @@ pub fn run_server_observed(
         #[cfg(all(target_os = "linux", feature = "io_uring_raw"))]
         {
             tracing::info!(
-                "runtime = io_uring_raw: using the Linux RAW io_uring datapath (plaintext, #682)"
+                "runtime = io_uring_raw: using the Linux RAW io_uring datapath (plaintext)"
             );
             ironcache_runtime::run_shards_raw_uring(
                 &shard_cfg,
@@ -1111,8 +1111,8 @@ pub fn run_server_observed(
         // Tokio fallback: the default + non-Linux + no-feature + TLS-on + kernel-incapable path.
         if (want_io_uring || want_raw_uring) && config.tls == ironcache_config::TlsMode::On {
             tracing::warn!(
-                "runtime = io_uring[_raw] requested with TLS on; the io_uring datapath does not \
-                 support TLS in v1 -- falling back to the tokio backend for this node"
+                "runtime = io_uring[_raw] requested with TLS on, and that does not work together; \
+                 falling back to the tokio backend for this node"
             );
         } else if want_io_uring || want_raw_uring {
             // Requested but this build/target/kernel cannot provide it (a compiled-in probe already

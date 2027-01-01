@@ -167,9 +167,7 @@ fn parse_url(url: &str) -> Result<ParsedUrl, HttpError> {
     let Some(rest) = url.strip_prefix("http://") else {
         if url.starts_with("https://") {
             return Err(HttpError::InvalidUrl(
-                "https is not supported (HTTP only for v1; the in-VPC Prometheus is reached over \
-                 plaintext, see the module docs)"
-                    .to_owned(),
+                "https is not supported, so the address has to begin with http://".to_owned(),
             ));
         }
         return Err(HttpError::InvalidUrl(format!(

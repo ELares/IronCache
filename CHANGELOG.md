@@ -554,6 +554,8 @@ these three:
 - `ironcache bench`, which is not built yet, ends with an error, and so does `ironcache cli` if it
   gets no answer. Under the name `redis-cli` the program sent a `PING` instead of the command that it
   was given. Now it sends that.
+- The help of `ironcache` and `ironcache-console` says in plain words what each command and each
+  option does: `-h` in one line, and `--help` with all that matters for it.
 - The server goes on after a `SIGHUP`, so one that was started in a terminal goes on when that is
   closed.
 - `terminationGracePeriodSeconds` in the chart and the manifests is 75 instead of 60, for a primary
