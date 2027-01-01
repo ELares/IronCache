@@ -64,6 +64,7 @@ mod rows;
 mod scan;
 mod set;
 mod touched;
+mod waste;
 mod zset;
 
 /// A key with its value as it is in a table, and the same on its own ([`ShardStore::insert_object`]).
@@ -85,6 +86,7 @@ use ironcache_config::{EventClass, notify};
 use kvobj::{CollVal, StoredString};
 use set::SetVal;
 use touched::{Observed, Touched};
+use waste::Waste;
 use zset::ZSetVal;
 
 // THE INDEX BACKEND SEAM (#285). The per-slot INDEX table is the ONLY thing that these
@@ -317,14 +319,18 @@ pub struct ShardStore<E: EvictionHook = NullEviction, A: AccountingHook = Counti
     /// A few things are left out, because evicting keys would not free them: the arrays of
     /// [`Self::dbs`], a fixed 22 KB or so for a database that was ever written to, and the state
     /// for WATCH, for those who follow this store ([`Self::followers`]) and for what is lent
-    /// ([`Self::lent`]).
+    /// ([`Self::lent`]) or thrown away ([`Self::waste`]).
     used: u64,
+    /// The part of it that is for each table in [`Self::dbs`] and its entries.
+    used_by: Vec<Vec<usize>>,
     /// How many keys have a deadline, and in which databases they are.
     deadlines: expire::Deadlines,
     /// The timers for these deadlines ([`expire`]).
     timers: expire::Timers,
     /// The tables that other threads read at the moment ([`freeze`]).
     lent: freeze::Lent,
+    /// What was removed and is not freed yet ([`waste`]).
+    waste: Waste,
     /// The count of keys reaped by the LAZY expiry-on-read backstop since the last
     /// drain (PR-3b INFO `expired_keys`, the lazy-path signal). The serve loop drains
     /// it with [`Self::take_lazy_expired`] after each command and folds it into the
@@ -481,6 +487,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             victims: Vec::new(),
             // Filled in step with `dbs`, on each DB's first write.
             may_expire: vec![Vec::new(); n],
+            used_by: vec![Vec::new(); n],
+            waste: Waste::default(),
             followers: Vec::new(),
             elements_are_wanted: false,
             touched: Touched::default(),
@@ -660,6 +668,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         #[allow(clippy::arc_with_non_send_sync)]
         self.dbs[db_idx].resize_with(self.slots, || Arc::new(HashTable::new()));
         self.may_expire[db_idx].resize(self.slots, false);
+        self.used_by[db_idx].resize(self.slots, 0);
     }
 
     /// Give this shard its own copy of a table that someone else is reading, a thread that it was lent to
@@ -669,16 +678,15 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// pointee allocation -- see its impl), so the two tables share NO pointee.
     #[cold]
     fn fork_table(&mut self, db_idx: usize, slot: usize) {
-        let shared = &self.dbs[db_idx][slot];
-        let own = HashTable::clone(shared);
+        let own = HashTable::clone(&self.dbs[db_idx][slot]);
         // They need not cost the same: a copied container has no room to spare.
-        let (was, is) = (full_table_bytes(shared), full_table_bytes(&own));
+        let (was, is) = (self.used_by[db_idx][slot], full_table_bytes(&own));
         // See `create_tables` for the lint.
         #[allow(clippy::arc_with_non_send_sync)]
         let own = Arc::new(own);
         let shared = std::mem::replace(&mut self.dbs[db_idx][slot], own);
-        self.account_change(was, is);
-        self.let_go(shared, was);
+        self.account_change(db_idx, slot, was, is);
+        self.let_go([(shared, was)]);
     }
 
     /// Edit the table `slot` of `db_idx` and count the change in the space that the table itself
@@ -696,7 +704,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let after = table_allocations(table);
         // Few edits make the table grow or shrink.
         if after != before {
-            self.account_change(cost_of(before), cost_of(after));
+            self.account_change(db_idx, slot, cost_of(before), cost_of(after));
         }
         result
     }
@@ -704,8 +712,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Take the entry at this place that `is_it` is true for out of its table and off the count, if there
     /// is one.
     ///
-    /// The caller drops it. That can take a millisecond for a large collection, and the other
-    /// shards should not make room for the same bytes meanwhile, so the count comes first.
+    /// The caller drops it, or has to [throw it away](Self::throw_away) if it may be a large collection.
     fn take_entry(&mut self, place: Place, is_it: impl FnMut(&Entry) -> bool) -> Option<Entry> {
         #[cfg(feature = "hashbrown-index")]
         let hasher = self.hasher.clone();
@@ -715,7 +722,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             shrink_table(table, &hasher);
             Some(entry)
         })?;
-        self.account_sub(entry.accounted_bytes());
+        self.account_change(place.db, place.table, entry.accounted_bytes(), 0);
         let times = Times::of(&entry);
         self.deadlines.change(place.db, times, Times::default());
         Some(entry)
@@ -801,28 +808,30 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
     }
 
-    /// Charge `bytes` to both the accounting hook and the running total.
+    /// Something in this table that cost `was` bytes now costs `is`.
     #[inline]
-    fn account_add(&mut self, bytes: usize) {
-        self.accounting.add(bytes);
-        self.used += bytes as u64;
+    fn account_change(&mut self, db_idx: usize, slot: usize, was: usize, is: usize) {
+        if is != was {
+            let used = &mut self.used_by[db_idx][slot];
+            *used = (*used + is).saturating_sub(was);
+            self.account_any_change(was, is);
+        }
     }
 
-    /// Credit `bytes` from both the accounting hook and the running total.
+    /// The same for something that is in none of them.
     #[inline]
-    fn account_sub(&mut self, bytes: usize) {
-        debug_assert!(self.used >= bytes as u64, "more leaves than was counted");
-        self.accounting.sub(bytes);
-        self.used = self.used.saturating_sub(bytes as u64);
-    }
-
-    /// Something that cost `was` bytes now costs `is`.
-    #[inline]
-    fn account_change(&mut self, was: usize, is: usize) {
+    fn account_any_change(&mut self, was: usize, is: usize) {
         if is > was {
-            self.account_add(is - was);
+            self.accounting.add(is - was);
+            self.used += (is - was) as u64;
+            if self.waste.bytes() > 0 {
+                self.keep_up();
+            }
         } else if is < was {
-            self.account_sub(was - is);
+            let less = was - is;
+            debug_assert!(self.used >= less as u64, "more leaves than was counted");
+            self.accounting.sub(less);
+            self.used = self.used.saturating_sub(less as u64);
         }
     }
 
@@ -831,11 +840,13 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     #[doc(hidden)]
     #[must_use]
     pub fn recounted_memory(&self) -> u64 {
-        let tables = self.dbs.iter().flatten();
-        let bytes: usize = tables
-            .map(|t| table_bytes(t) + t.iter().map(Entry::recounted_bytes).sum::<usize>())
-            .sum();
-        (bytes + self.timers.bytes()) as u64
+        let count = |t: &Arc<HashTable<Entry>>| {
+            table_bytes(t) + t.iter().map(Entry::recounted_bytes).sum::<usize>()
+        };
+        let used_by = self.dbs.iter().map(|db| db.iter().map(count).collect());
+        let used_by: Vec<Vec<usize>> = used_by.collect();
+        assert_eq!(self.used_by, used_by, "what each table costs");
+        (used_by.iter().flatten().sum::<usize>() + self.timers.bytes()) as u64
     }
 
     /// The number of logical databases.
@@ -886,19 +897,20 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         if let Some(at) = self.find_alive(place, key, now) {
             self.use_entry(place, at);
         }
-        self.put_object(place, key, Entry::from_kvobj(object));
+        self.put_object(place, key, Entry::from_kvobj(object), true);
     }
 
     /// Insert or replace `key`'s object, adjusting the accounting hook for
     /// the byte delta. Returns whether a live entry existed before (overwrite vs
-    /// create). Caller guarantees any due expiry already ran.
+    /// create). Caller guarantees any due expiry already ran. `is_new` is whether the
+    /// object was not in this store before, under another key.
     ///
     /// This (with [`Self::remove_object`] and the [`Store::rmw`] body) is the
     /// store-internal WRITE FUNNEL. The Wave-3 forkless-snapshot OnWrite pre-image
     /// hook (#60) attaches HERE, capturing the old object before it is overwritten;
     /// because this funnel is store-internal and not part of the frozen `Store`
     /// trait, adding it does NOT reopen the storage waist (STORAGE_API.md).
-    fn put_object(&mut self, place: Place, key: &[u8], mut obj: Entry) -> bool {
+    fn put_object(&mut self, place: Place, key: &[u8], mut obj: Entry, is_new: bool) -> bool {
         // WATCH notify (PR-10b): a create or overwrite of a watched key bumps its
         // version (gated behind the watched_count fast path inside touch_watch). This
         // fires for a create on a watched-ABSENT key too (a watched-absent key now
@@ -939,9 +951,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 }
             }
         });
-        // The old entry is dropped at the end, after it was taken off the count, as in `take_entry`.
         let old_bytes = old.as_ref().map_or(0, Entry::accounted_bytes);
-        self.account_change(old_bytes, new_bytes);
+        self.account_change(place.db, place.table, old_bytes, new_bytes);
         let old_times = old.as_ref().map(Times::of).unwrap_or_default();
         self.deadlines.change(place.db, old_times, times);
         if times.key.is_some() {
@@ -958,7 +969,11 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         {
             ready::tell(ready::Created::Key(place.db as u32, key, data_type));
         }
-        old.is_some()
+        let was_there = old.is_some();
+        if let Some(old) = old {
+            self.throw_away(old, if is_new { new_bytes } else { 0 });
+        }
+        was_there
     }
 
     /// Remove `key`'s object, crediting the hooks (the store-internal REMOVE FUNNEL).
@@ -968,11 +983,12 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// and the removal of due keys ([`ActiveExpiry::expire_due`]) route the actual removal through
     /// here, so account_sub + the WATCH notify fire on every removal path.
     fn remove_object(&mut self, place: Place, key: &[u8], why: Removal) -> bool {
-        self.remove_entry(place, |e| e.key() == key, why).is_some()
+        let entry = self.remove_entry(place, |e| e.key() == key, why);
+        entry.map(|entry| self.throw_away(entry, 0)).is_some()
     }
 
     /// [`Self::remove_object`] for the key at this place that `is_it` is true for. Returns what was
-    /// removed.
+    /// removed, and the caller has to [throw it away](Self::throw_away).
     fn remove_entry(
         &mut self,
         place: Place,
@@ -1001,28 +1017,17 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     /// Remove all keys of a database, and return how many those were. The clients that track keys are not
     /// told about it.
     ///
-    /// They go together with their tables, and new ones take the place of those. So a table that was lent
-    /// is not copied for that, and nothing has to be looked up for each key.
+    /// They go together with their tables, and then the database is like one that was never used. So a table that
+    /// was lent is not copied for that, and nothing has to be looked up for each key.
     fn remove_all_of(&mut self, db: u32) -> u64 {
         let db_idx = self.db_index(db);
         self.touch_watches_where(|store, of, key| of == db && store.peek(db, key).is_some());
         self.tell_followers_of_flush(db_idx);
-        let mut removed = 0;
-        for slot in 0..self.dbs[db_idx].len() {
-            let bytes = full_table_bytes(&self.dbs[db_idx][slot]);
-            if bytes == 0 {
-                continue;
-            }
-            // See `create_tables` for the lint.
-            #[allow(clippy::arc_with_non_send_sync)]
-            let new = Arc::new(HashTable::new());
-            let old = std::mem::replace(&mut self.dbs[db_idx][slot], new);
-            removed += old.len() as u64;
-            // The count comes first, as in `take_entry`.
-            self.account_sub(bytes);
-            self.let_go(old, bytes);
-        }
-        self.may_expire[db_idx].fill(false);
+        let (tables, bytes) = (take(&mut self.dbs[db_idx]), take(&mut self.used_by[db_idx]));
+        let removed = tables.iter().map(|table| table.len() as u64).sum();
+        self.account_any_change(bytes.iter().sum(), 0);
+        self.let_go(tables.into_iter().zip(bytes));
+        self.may_expire[db_idx].clear();
         self.deadlines.clear(db_idx);
         // Often there are no deadlines left now, and then this frees all timers.
         self.trim_timers(0);
@@ -1091,7 +1096,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
                 obj.set_timer(number);
             }
             let is = obj.accounted_bytes();
-            self.account_change(was, is);
+            self.account_change(place.db, place.table, was, is);
             self.deadlines.change(place.db, old, new);
             if deadline.is_some() {
                 self.may_expire[place.db][place.table] = true;
@@ -1241,7 +1246,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
             NewValue::Bytes(b) => Entry::str_from_bytes(key, b, new_deadline),
             NewValue::Int(n) => Entry::str_from_int(key, n, new_deadline),
         };
-        self.put_object(place, key, obj);
+        self.put_object(place, key, obj, true);
         at.is_some()
     }
 
@@ -1292,7 +1297,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                 // it. NOT a reconstruction (that path goes through KvObj::from_new_owned with the
                 // unlimited thresholds + a forced encoding), so the live thresholds are correct here.
                 let obj = Entry::from_new_owned(key, v, new_deadline, &self.encoding_thresholds);
-                self.put_object(place, key, obj);
+                self.put_object(place, key, obj, true);
             }
             RmwAction::Delete => {
                 if live.is_some() {
@@ -1411,7 +1416,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                 edited = follow::passed_on_in_parts(obj);
             }
             let is_first_the_same = obj.first_field_deadline() == times.field;
-            self.account_change(was, is);
+            self.account_change(place.db, place.table, was, is);
             if !is_first_the_same {
                 self.change_first_field(place, at, times);
             }
@@ -1437,7 +1442,7 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                 // it. NOT a reconstruction (that path goes through KvObj::from_new_owned with the
                 // unlimited thresholds + a forced encoding), so the live thresholds are correct here.
                 let obj = Entry::from_new_owned(key, v, new_deadline, &self.encoding_thresholds);
-                self.put_object(place, key, obj);
+                self.put_object(place, key, obj, true);
             }
             RmwAction::Delete => {
                 if live.is_some() {
@@ -1629,7 +1634,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             return MoveOutcome::NoSource;
         };
         entry.rekey(dst);
-        self.put_object(to, dst, entry);
+        self.put_object(to, dst, entry, mode == MoveMode::Copy);
         outcome
     }
 
@@ -1641,6 +1646,7 @@ impl<E: EvictionHook, A: AccountingHook> Keyspace for ShardStore<E, A> {
             // entry is created or destroyed, so no hook fires and the accounting total is
             // unchanged (the same entries are still resident, just under different db ids).
             self.dbs.swap(ai, bi);
+            self.used_by.swap(ai, bi);
             self.may_expire.swap(ai, bi);
             self.timers.swap_dbs(ai, bi);
             self.deadlines.swap_dbs(ai, bi);
@@ -1851,7 +1857,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         // fields directly); convert it to the single-allocation table `Entry` at the
         // funnel boundary.
         let entry = Entry::from_kvobj(obj);
-        self.put_object(place, &key, entry);
+        self.put_object(place, &key, entry, true);
     }
 
     /// Do to the collection at `key` what was done to it at another node, of which this is a copy: `change` it, and give it
@@ -1877,7 +1883,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let is_same = change(value);
         let (is, is_empty) = (entry.accounted_bytes(), entry.is_empty_collection());
         let is_first_the_same = entry.first_field_deadline() == times.field;
-        self.account_change(was, is);
+        self.account_change(place.db, place.table, was, is);
         if !is_first_the_same {
             self.change_first_field(place, at, times);
         }

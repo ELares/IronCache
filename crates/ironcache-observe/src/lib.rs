@@ -2100,7 +2100,8 @@ impl ConnectionGate {
 /// the save. What the save holds on to like this is real memory, but it is neither counted nor part
 /// of the overhead: no eviction frees it before the save is done with it, and evicting from a table that
 /// the save still needs would even make another copy. Room for it has to be left outside `maxmemory`,
-/// as for the copy-on-write pages of a forked Redis. The same goes for a live upgrade.
+/// as for the copy-on-write pages of a forked Redis. The same goes for a live upgrade, and for what a shard
+/// has removed and not freed yet, because it frees very much only little by little.
 ///
 /// ## Cost
 ///
@@ -2292,7 +2293,7 @@ impl ProcessMemoryGauge {
         let is_first = self.used_memory.swap(used_memory, Ordering::Relaxed) == 0;
         self.used_memory_rss
             .store(used_memory_rss, Ordering::Relaxed);
-        // A save frees what it holds before the shards learn that it has ended. Until then, a part of
+        // A save frees what it has before the shards learn that it has ended. Until then, a part of
         // `held` is not there any more, and nobody knows how much. If the overhead can still be what it was
         // before, it is.
         let most = used_memory.saturating_sub(counted);
@@ -2353,7 +2354,8 @@ impl ProcessMemoryGauge {
         self.counted.fetch_sub(bytes, Ordering::Relaxed);
     }
 
-    /// What a save holds on to in the tables of one shard has changed from `was` to `is` bytes.
+    /// What one shard does not count any more, and what is still there, has changed from `was` to `is` bytes: a save holds
+    /// on to it, or the shard has not come to freeing it yet.
     pub fn hold(&self, was: u64, is: u64) {
         self.held.fetch_add(is.wrapping_sub(was), Ordering::Relaxed);
     }

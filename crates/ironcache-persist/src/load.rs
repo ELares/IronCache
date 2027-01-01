@@ -42,6 +42,7 @@ pub fn load_shard<E: EvictionHook, A: AccountingHook>(
     let mut problems = Vec::new();
     while let Err((at, what)) = load_files(store, dir, &files, now, is_here) {
         store.flush_all();
+        free_all(store);
         let bad = files.remove(at);
         problems.push(bad.problem(what));
         if let DataFile::Delta(bad) = bad {
@@ -62,6 +63,12 @@ pub fn load_shard<E: EvictionHook, A: AccountingHook>(
     }
 }
 
+/// Free what was removed. Mostly a shard does that between its commands, but nobody waits for it yet, and the start would
+/// need room for the old value of a key as well as for the new one.
+fn free_all<E: EvictionHook, A: AccountingHook>(store: &mut ShardStore<E, A>) {
+    while store.free_some() {}
+}
+
 /// Load `files` one after the other. If there is a problem with one of them, returns which one it is. Then it
 /// is not known what is in the store.
 fn load_files<E: EvictionHook, A: AccountingHook>(
@@ -78,6 +85,10 @@ fn load_files<E: EvictionHook, A: AccountingHook>(
             if db as usize >= databases {
                 return;
             }
+            let remove = |store: &mut ShardStore<E, A>, key: &[u8]| {
+                store.delete(db, key, now);
+                free_all(store);
+            };
             match change {
                 Change::Put(mut record) => {
                     let Some(head) = RecordHead::read(&mut record) else {
@@ -88,7 +99,7 @@ fn load_files<E: EvictionHook, A: AccountingHook>(
                     }
                     if is_delta {
                         // What the key had before may be large, so it goes first.
-                        store.delete(db, &head.key, now);
+                        remove(store, &head.key);
                     }
                     if head.expire_at.is_some_and(|deadline| now > deadline) {
                         return;
@@ -99,7 +110,7 @@ fn load_files<E: EvictionHook, A: AccountingHook>(
                 }
                 Change::Gone(key) => {
                     if is_here(key) {
-                        store.delete(db, key, now);
+                        remove(store, key);
                     }
                 }
             }

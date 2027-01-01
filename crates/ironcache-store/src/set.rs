@@ -15,9 +15,11 @@ use crate::kvobj::format_i64;
 use crate::members::{array_bytes, give_back, make_room, remove_places};
 use crate::name::{self, Name};
 use crate::rows::Rows;
+use crate::waste::Pieces;
 use ironcache_storage::{Encoding, EncodingThresholds, ScanCursor, SetValue};
 use std::borrow::Cow;
 use std::convert::Infallible;
+use std::iter;
 use std::ops::ControlFlow;
 
 #[derive(Debug, Clone)]
@@ -51,6 +53,15 @@ impl SetVal {
             form: Form::Numbers(Vec::new()),
             is_large: false,
             names: 0,
+        }
+    }
+
+    /// Free all of it, piece by piece ([`crate::waste`]).
+    pub(crate) fn into_pieces(self) -> Pieces {
+        match self.form {
+            // They are all in one allocation.
+            Form::Numbers(_) => Box::new(iter::empty()),
+            Form::Names(rows) => rows.into_pieces(Name::cost),
         }
     }
 

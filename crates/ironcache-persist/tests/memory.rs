@@ -106,16 +106,27 @@ fn a_save_and_a_start_need_no_copy_of_the_data() {
             (2 * keys, &[][..])
         );
         assert!(most < 2 * MIB, "{kind}: the check needs {most} bytes");
-        let mut store: ShardStore = ShardStore::new(1);
-        let (loaded, most, data) = needs(|| load_shard(&mut store, &dir, &snapshot, 0, NOW, |_| 0));
-        assert_eq!((loaded.keys, loaded.problems.as_slice()), (keys, &[][..]));
-        assert!(data > 22 * MIB, "{kind}: {data} bytes are loaded");
         // That goes for the delta, too. It has all keys again, with values as large as before.
-        let extra = most - data;
-        assert!(
-            extra < 4 * MIB,
-            "{kind}: loading {data} bytes needs {extra} more"
-        );
+        for is_damaged in [false, true] {
+            if is_damaged {
+                // This comes out at its end. So everything that is there by then has to go, and the start begins again.
+                let delta = dir.join("dump-shard-0-1-delta-1.icsd");
+                let mut bytes = std::fs::read(&delta).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                std::fs::write(&delta, bytes).unwrap();
+            }
+            let mut store: ShardStore = ShardStore::new(1);
+            let (loaded, most, data) =
+                needs(|| load_shard(&mut store, &dir, &snapshot, 0, NOW, |_| 0));
+            let problems = usize::from(is_damaged);
+            assert_eq!((loaded.keys, loaded.problems.len()), (keys, problems));
+            assert!(data > 22 * MIB, "{kind}: {data} bytes are loaded");
+            let extra = most - data;
+            assert!(
+                extra < 4 * MIB,
+                "{kind}: loading {data} bytes needs {extra} more, damaged: {is_damaged}"
+            );
+        }
     }
     std::fs::remove_dir_all(&dir).ok();
 }

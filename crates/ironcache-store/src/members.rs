@@ -31,7 +31,7 @@
 
 use crate::hash::TableHash;
 use crate::name::Name;
-use ironcache_dashtable::index::{Allocations, DashIndex, Entry};
+use ironcache_dashtable::index::{Allocations, DashIndex, Entry, Segment};
 use ironcache_storage::{ScanCursor, allocated_size};
 use std::hash::BuildHasher;
 use std::mem;
@@ -180,6 +180,16 @@ impl<T: Named> Members<T> {
     pub(crate) fn take_all(&mut self) -> Vec<T> {
         let all = mem::replace(self, Members::new());
         all.parts.into_iter().flatten().collect()
+    }
+
+    /// Free all of it, piece by piece ([`crate::waste`]). `cost` is what a member has allocated for itself.
+    pub(crate) fn into_pieces(self, cost: impl Fn(&T) -> usize) -> impl Iterator<Item = usize> {
+        let members = self.parts.into_iter().map(move |part| {
+            let members = part.iter().map(&cost).sum::<usize>();
+            array_bytes::<T>(part.capacity()) + members
+        });
+        let places = self.places.into_segments();
+        members.chain(places.map(|some| array_bytes::<Segment<u32>>(some.capacity())))
     }
 
     /// The member at a place.

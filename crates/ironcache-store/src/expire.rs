@@ -381,14 +381,16 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         }
         let hasher = self.hasher.clone();
         let is_it = |entry: &Entry| is_for(timer, entry, &hasher);
-        let entry = self.remove_entry(place, is_it, Removal::Due);
-        // The primary of a passive store has counted it, and told those who want to hear of it.
-        let Some(entry) = entry.filter(|_| !self.passive) else {
+        let Some(entry) = self.remove_entry(place, is_it, Removal::Due) else {
             return 0;
         };
-        // Costs one flag test unless keyspace notifications are on (PROD-8).
-        notify::record(EventClass::Expired, "expired", entry.key(), place.db as u32);
-        1
+        // The primary of a passive store has counted it, and told those who want to hear of it.
+        if !self.passive {
+            // Costs one flag test unless keyspace notifications are on (PROD-8).
+            notify::record(EventClass::Expired, "expired", entry.key(), place.db as u32);
+        }
+        self.throw_away(entry, 0);
+        u64::from(!self.passive)
     }
 
     /// Remove fields with a deadline before `now` from the hash that `timer` is for, at most so many, and the hash as well
@@ -416,7 +418,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         let is_empty = hash.is_empty();
         let (new, is) = (Times::of(entry), entry.accounted_bytes());
         let key: Box<[u8]> = entry.key().into();
-        self.account_change(was, is);
+        self.account_change(place.db, place.table, was, is);
         self.deadlines.change(place.db, old, new);
         let (db, is_primary) = (place.db as u32, !self.passive);
         if is_primary {
@@ -444,7 +446,7 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
     fn count_timers(&mut self) {
         let (was, is) = (self.timers.counted, self.timers.wheel.bytes());
         if is != was {
-            self.account_change(was, is);
+            self.account_any_change(was, is);
             self.timers.counted = is;
         }
     }

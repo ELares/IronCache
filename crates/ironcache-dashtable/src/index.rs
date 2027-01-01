@@ -144,7 +144,7 @@ pub struct Bucket {
 /// alignment pads the segment 592 -> 640 bytes (+48 per segment, ~+1 byte/key at organic
 /// load), a deliberate probe-latency-for-memory trade the organic sweep still clears.
 #[repr(C, align(64))]
-struct Segment<T> {
+pub struct Segment<T> {
     /// `fps[i]` is the fingerprint of `items[i]` for `i < len`; bytes at `len..` are
     /// stale/meaningless (the branchless [`Self::match_mask`] scans them, then provably
     /// masks their bits off). FIRST field, line-0-aligned: see the layout note above.
@@ -341,6 +341,15 @@ impl<T> Segment<T> {
             out.extend(*ov);
         }
         out
+    }
+
+    /// Call `visit` with each of its records.
+    pub fn for_each_mut(&mut self, mut visit: impl FnMut(&mut T)) {
+        let spilled = self.overflow.as_ref().map_or(0, |ov| ov.len());
+        let inline = (0..usize::from(self.len)).map(Loc::Inline);
+        for loc in inline.chain((0..spilled).map(Loc::Overflow)) {
+            visit(self.get_mut(loc));
+        }
     }
 
     /// Iterate every live record (inline prefix, then the overflow spill).
@@ -797,6 +806,12 @@ impl<T> DashIndex<T> {
         }
     }
 
+    /// Take the table apart, for whoever frees a very large one little by little. These are all of its segments, in
+    /// arrays with at most 512 of them.
+    pub fn into_segments(self) -> impl Iterator<Item = Vec<Segment<T>>> {
+        self.segments.into_arrays()
+    }
+
     /// Iterate every live record. Walks [`Self::segments`] directly (each owned once), so
     /// an aliased segment is visited exactly once. Order is UNSPECIFIED, matching
     /// hashbrown.
@@ -1062,6 +1077,7 @@ pub struct Absent;
 #[cfg(test)]
 mod tests {
     use super::{Bucket, DashIndex, Entry, PLACE_BITS, SEGMENT_CAP, Segment};
+    use std::rc::Rc;
 
     /// The test record: key-in-object, like the store's `Entry` (key + payload in one
     /// object; the table stores only the object).
@@ -1517,6 +1533,40 @@ mod tests {
             .remove();
         assert_eq!(rec.key, 3);
         assert_eq!(t.len(), n as usize - 1);
+    }
+
+    #[test]
+    fn a_table_that_is_taken_apart_has_each_record_once() {
+        let counter = Rc::new(());
+        let mut table: DashIndex<(u64, Rc<()>)> = DashIndex::new();
+        // Many of them have the same hash, more than a segment can take.
+        let hash = |key: u64| if key < 100 { 7 } else { hash_of(key) };
+        let total = if cfg!(miri) { 400 } else { 20_000 };
+        for key in 0..total {
+            let entry = table.entry(hash(key), |r| r.0 == key, |r| hash(r.0));
+            let Entry::Vacant(entry) = entry else {
+                panic!("{key} is there")
+            };
+            entry.insert((key, Rc::clone(&counter)));
+        }
+        let copy = table.clone();
+        assert_eq!(Rc::strong_count(&counter), 1 + 2 * total as usize);
+
+        let mut seen = vec![0; total as usize];
+        for mut segment in table.into_segments().flatten() {
+            segment.for_each_mut(|record| {
+                seen[record.0 as usize] += 1;
+                record.0 = u64::MAX;
+            });
+            segment.for_each_mut(|record| assert_eq!(record.0, u64::MAX));
+        }
+        assert!(seen.iter().all(|&times| times == 1));
+        // Whoever stops half way drops the rest as well.
+        assert_eq!(Rc::strong_count(&counter), 1 + total as usize);
+        let mut arrays = copy.into_segments();
+        assert!(arrays.next().is_some_and(|array| !array.is_empty()));
+        drop(arrays);
+        assert_eq!(Rc::strong_count(&counter), 1);
     }
 
     #[test]

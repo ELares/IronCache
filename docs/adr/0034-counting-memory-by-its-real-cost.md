@@ -205,3 +205,19 @@ no room for both, it evicted keys. In an experiment that happened in 4 of 20 rou
 
 After that, none of 20 rounds cost a key. Redis does not evict anything for what a command needs
 either, because it does nothing else meanwhile.
+
+## Amendment (2027-01-01): what is about to go does not count
+
+The decision stands. But a shard no longer frees everything at once that it removes. What is very
+large, or very much, goes bit by bit between its commands (`docs/design/KEYSPACE.md`). Until then it
+is memory that the node has in use, and that no shard counts.
+
+- **It is no overhead either**, as what a save still holds. Otherwise the other shards would evict
+  keys to make room for something that is about to go.
+- **The shard does not need more memory because of this.** As long as something waits to be freed, it may
+  take, together with what the shard has by now, an eighth more than the shard had before, and 4 MB
+  more at most. Whoever wants to add something beyond that first frees as much. So a full node with 8
+  shards that is emptied and filled again at once takes up to 32 MB more than its limit for a moment.
+- **For the other shards, the room is there at once.** If one of them removes something very large, and the
+  others add as much before it is freed, the node is above its limit by that much, mostly for less than
+  a second.

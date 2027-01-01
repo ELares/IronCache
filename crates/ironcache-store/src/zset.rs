@@ -19,6 +19,7 @@
 use crate::members::{FEW, array_bytes, give_back, make_room};
 use crate::name::{self, Name, Sought};
 use crate::ranked::Ranked;
+use crate::waste::{Pieces, in_pieces};
 use ironcache_storage::{
     Encoding, EncodingThresholds, IncrOutcome, LexBound, ScanCursor, ScoreBound, ZAddFlags,
     ZAddOutcome, ZSetValue, allocated_size,
@@ -95,6 +96,14 @@ impl ZSetVal {
             form: Form::List(Vec::new()),
             is_large: false,
             names: 0,
+        }
+    }
+
+    /// Free all of it, piece by piece ([`crate::waste`]).
+    pub(crate) fn into_pieces(self) -> Pieces {
+        match self.form {
+            Form::List(list) => Box::new(in_pieces(list, |(name, _)| name.cost())),
+            Form::Ranked(ranked) => Box::new(ranked.into_pieces()),
         }
     }
 

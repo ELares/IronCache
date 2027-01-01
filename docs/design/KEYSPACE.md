@@ -17,13 +17,51 @@ behavior, which is why it is owned here separately from #128.
 
 ### Generic commands
 
-`DEL`/`UNLINK` (multi-key delete; both free the memory right away), `EXISTS`
-(counts), `TYPE`, `TOUCH`, `RANDOMKEY`, `RENAME`/`RENAMENX`, and `COPY` are
-compositions of the storage primitives (#34); cross-shard forms (a
-`RENAME`/`COPY` whose two keys differ in shard) go through the coordinator
-(#29). `KEYS` is supported but documented as O(N) and discouraged, exactly as in
-Redis: every shard goes through all of its keys once, and does nothing else
-meanwhile.
+`DEL`/`UNLINK` (multi-key delete; the two do the same, see "What is removed is
+freed in turns"), `EXISTS` (counts), `TYPE`, `TOUCH`, `RANDOMKEY`,
+`RENAME`/`RENAMENX`, and `COPY` are compositions of the storage primitives (#34);
+cross-shard forms (a `RENAME`/`COPY` whose two keys differ in shard) go through the
+coordinator (#29). `KEYS` is supported but documented as O(N) and discouraged,
+exactly as in Redis: every shard goes through all of its keys once, and does nothing
+else meanwhile.
+
+### What is removed is freed in turns
+
+To free a list with a million elements, or all keys of a shard, takes many
+milliseconds, because each of them has an allocation of its own. Nobody else would
+have a turn meanwhile. So no command does that, whatever it is that removes the
+data: `DEL` and `UNLINK`, `FLUSHALL` and `FLUSHDB` with and without `ASYNC`, a new
+value for the key, `RENAME`, a deadline, an eviction, or a replica that begins from
+scratch.
+
+- **The key is gone at once.** If its value has more than 1,000 elements, they go
+  into a queue of the shard, and so do the tables of a database with more than 1,000
+  keys. Less than that is freed on the spot, which takes 10 to 100 microseconds.
+- **The shard frees what is in the queue between its commands**, like the keys whose
+  time is up (EXPIRATION.md): a quarter of a millisecond at a time, and then it makes
+  a pause of a millisecond. So that takes a fifth of its time at most.
+- **It does not need more memory because of this.** New data could come quicker than
+  the old data goes, for example when a cache is filled again after a `FLUSHALL`. So
+  while something is in the queue, the old and the new data of a shard together may
+  take only an eighth more than it had before, and 4 MB more at most. Whoever wants to
+  add something beyond that has to free as much first.
+- **What is in the queue counts for nobody** (ADR-0034): no key is evicted to make room
+  for something that is about to go. But it is still there, so `used_memory` in `INFO`
+  falls only as the shard goes on.
+- **This is about whole values.** What a command takes out of a collection that stays, it
+  frees itself: an `LTRIM` that removes 200,000 elements takes about 3 milliseconds.
+
+What is left are pauses of the allocator. It joins the free blocks and gives them back to
+the system, partly in the shard's own thread, and partly in a thread of its own that
+holds a lock which the shard needs as well. With 500 MB in one shard (Linux), other
+clients still waited up to 13 ms for that while a single large value went, and up to 50
+ms once in the five seconds after a `FLUSHALL`. Before, when a command freed everything
+itself, they waited 14 to 50 ms for a large value, and 190 for five million keys.
+
+Redis has a thread of its own for this. It uses it for `UNLINK`, `FLUSHALL` and
+`FLUSHDB`, and for everything else only with the `lazyfree-lazy-*` settings. Here each
+shard does it itself: there may be no core to spare for such a thread, and it would
+have to share the locks of the allocator with the shards.
 
 ### SCAN cursor-stability contract
 
