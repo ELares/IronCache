@@ -2,10 +2,14 @@
 //! What a client has sent and what has not run yet ([`Input`]).
 
 use bytes::{Buf, Bytes};
-use ironcache_server::{DecodeOutcome, Limits, Partial, decode_shared};
+use ironcache_server::{DecodeOutcome, Limits, Partial, Request, decode_shared};
 
 /// A connection may keep a buffer of this size while it waits. There can be very many that do.
 pub(crate) const SMALL: usize = 16 * 1024;
+
+/// A command with more words than this is read again if it had to wait ([`Input::keep`]). Nobody counts the memory that they
+/// need, and the client may take its time with the replies before it.
+const MOST_WORDS_KEPT: usize = 16;
 
 /// What a client has sent, beginning with the command that runs next.
 ///
@@ -29,6 +33,17 @@ pub(crate) struct Input {
     /// How far that has got, if `more` begins with a command that is not complete yet.
     partial: Option<Partial>,
     limits: Limits,
+    /// The command that had to wait for those before it, if it is short.
+    kept: Option<Kept>,
+}
+
+/// A command that has been read already.
+struct Kept {
+    request: Request,
+    consumed: usize,
+    /// How much there was from this command on. So this says where in the batch it is.
+    left: usize,
+    is_logged_out: bool,
 }
 
 impl Input {
@@ -41,6 +56,7 @@ impl Input {
             known: 0,
             partial: None,
             limits,
+            kept: None,
         }
     }
 
@@ -76,6 +92,14 @@ impl Input {
     /// A batch is at its end when there is no complete command left, and none that is not answered yet. What is left then
     /// belongs to the next one.
     pub(crate) fn next(&mut self, is_logged_out: bool) -> DecodeOutcome {
+        if let Some(kept) = self.kept.take() {
+            if kept.left == self.next.len() && kept.is_logged_out == is_logged_out {
+                return DecodeOutcome::Complete {
+                    request: kept.request,
+                    consumed: kept.consumed,
+                };
+            }
+        }
         self.limits.logged_out = is_logged_out;
         let outcome = decode_shared(&self.next, &self.limits);
         if let DecodeOutcome::Incomplete { skipped } = outcome {
@@ -85,6 +109,18 @@ impl Input {
             }
         }
         outcome
+    }
+
+    /// The next command has to wait for those before it. If it is the next one then, too, nobody has to read it again.
+    pub(crate) fn keep(&mut self, request: Request, consumed: usize) {
+        if request.args.len() <= MOST_WORDS_KEPT {
+            self.kept = Some(Kept {
+                request,
+                consumed,
+                left: self.next.len(),
+                is_logged_out: self.limits.logged_out,
+            });
+        }
     }
 
     fn end(&mut self) {
@@ -131,6 +167,8 @@ impl Input {
         debug_assert_eq!(self.taken(), 0, "their words are in the old buffer");
         // Every time half of it has gone at least, so all copies together are no longer than the batch.
         if self.batch_room > 2 * self.batch.len() + SMALL {
+            // Its words are in the old buffer.
+            self.kept = None;
             self.batch = Bytes::copy_from_slice(&self.batch);
             self.next = self.batch.clone();
             self.batch_room = self.batch.len();
@@ -284,6 +322,83 @@ mod tests {
         assert_eq!((input.batch.len(), input.more.len()), (0, 10));
         input.more.extend_from_slice(b"NG\r\n");
         assert_eq!(run(&mut input), [["PING"]]);
+    }
+
+    #[test]
+    fn a_command_that_had_to_wait_is_not_read_twice() {
+        let long = format!("*17\r\n{}", "$1\r\nx\r\n".repeat(17));
+        let mut input = input();
+        for command in [
+            "GET a\r\n",
+            "\r\nGET b\r\n",
+            "GET c\r\n",
+            &long,
+            "GET d\r\n",
+        ] {
+            input.more.extend_from_slice(command.as_bytes());
+        }
+        input.begin();
+        // Look at the next command, and mark it. So if it comes again, this says whether it was read again. Returns how long it
+        // is.
+        let keep_marked = |input: &mut Input, is_logged_out: bool| {
+            let DecodeOutcome::Complete {
+                mut request,
+                consumed,
+            } = input.next(is_logged_out)
+            else {
+                panic!("there is no command");
+            };
+            request.args[0] = Bytes::from_static(b"kept");
+            input.keep(request, consumed);
+            consumed
+        };
+        let next = |input: &mut Input, is_logged_out: bool| {
+            let DecodeOutcome::Complete { request, consumed } = input.next(is_logged_out) else {
+                panic!("there is no command");
+            };
+            (request.args, consumed)
+        };
+        input.take(7);
+        assert_eq!(keep_marked(&mut input, false), 9);
+        input.are_answered(7);
+        assert_eq!(
+            next(&mut input, false),
+            (vec!["kept".into(), "b".into()], 9)
+        );
+        // Only once.
+        assert_eq!(next(&mut input, false).0, ["GET", "b"]);
+
+        // It is not the next one if the one before it has to run again.
+        input.take(9);
+        assert_eq!(keep_marked(&mut input, false), 7);
+        input.are_answered(0);
+        assert_eq!(next(&mut input, false).0, ["GET", "b"]);
+        input.advance(9);
+        assert_eq!(next(&mut input, false).0, ["GET", "c"]);
+
+        // A client that has to log in may not send as much as another one.
+        keep_marked(&mut input, false);
+        assert_eq!(next(&mut input, true).0, ["GET", "c"]);
+        keep_marked(&mut input, true);
+        assert_eq!(next(&mut input, true).0, ["kept", "c"]);
+        input.advance(7);
+
+        // A long one is not kept.
+        let consumed = keep_marked(&mut input, false);
+        assert_eq!(next(&mut input, false), (vec!["x".into(); 17], consumed));
+        input.advance(consumed);
+
+        // Neither is an old buffer.
+        keep_marked(&mut input, false);
+        input.shrink();
+        assert!(input.kept.is_some());
+        input.batch_room = 2 * SMALL;
+        input.shrink();
+        assert!(input.kept.is_none());
+        assert_eq!(next(&mut input, false).0, ["GET", "d"]);
+        input.advance(7);
+        let next = input.next(false);
+        assert!(matches!(next, DecodeOutcome::Incomplete { .. }));
     }
 
     #[test]

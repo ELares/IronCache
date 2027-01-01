@@ -284,6 +284,7 @@ pub(crate) async fn serve_connection<C: Connection>(
                     let plan = RoutePlan::new(&ctx, &conn, &request, home);
                     // A long run is not allowed to grow any further either.
                     if hops.is_one_before() && (hops.are_enough() || !plan.joins_hop_run(&conn)) {
+                        input.keep(request, consumed);
                         drain_hops!();
                         continue;
                     }

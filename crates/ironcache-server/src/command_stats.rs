@@ -11,6 +11,7 @@ use crate::dispatch::ServerContext;
 use crate::replies::{Allowance, length_of_reply};
 use crate::subcommands::{everything, full_name, subcommands_of};
 use core::fmt::Write;
+use core::hash::{BuildHasherDefault, Hasher};
 use ironcache_observe::CmdStat;
 use ironcache_protocol::{ErrorCode, ProtoVersion, Request, Value, encode_to_vec};
 use std::collections::HashMap;
@@ -21,14 +22,39 @@ struct Numbers {
     /// The name for each number. The first one stands for no command.
     names: Vec<String>,
     /// The number of each command. Those of its subcommands follow, in the order of their table.
-    commands: HashMap<&'static [u8], usize>,
+    commands: HashMap<&'static [u8], usize, BuildHasherDefault<NameHasher>>,
+}
+
+/// A quick hash for the names of commands (FNV-1a), since every command that runs is looked up. The names are always the same
+/// ones, so nobody can slow this down by choosing them.
+struct NameHasher(u64);
+
+impl Default for NameHasher {
+    fn default() -> Self {
+        NameHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for NameHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    /// How long the name is. It makes no difference.
+    fn write_usize(&mut self, _: usize) {}
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 fn numbers() -> &'static Numbers {
     static NUMBERS: OnceLock<Numbers> = OnceLock::new();
     NUMBERS.get_or_init(|| {
         let mut names = vec!["NULL".to_owned()];
-        let mut commands = HashMap::new();
+        let mut commands = HashMap::default();
         for (command, sub) in everything() {
             if sub.is_none() {
                 commands.insert(command, names.len());

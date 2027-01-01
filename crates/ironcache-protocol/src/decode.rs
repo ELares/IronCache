@@ -222,14 +222,14 @@ impl Strings {
     /// All strings of the frame at the beginning of `input`.
     #[inline]
     fn of(input: &[u8], limits: &Limits) -> Arrived<Strings> {
-        let Some(end) = line_end(input, 1, limits, "mbulk")? else {
+        let Some((count, at)) = number_at(input, 1, limits, "mbulk")? else {
             return Ok(None);
         };
         let is_attribute = input[0] == b'|';
         // `*0` and `*-1` are empty/null multibulks. Redis treats these as a no-op request.
         let least = if is_attribute { 0 } else { i64::MIN };
         // The cap also keeps the doubling below from overflowing. Found by the parser fuzz gate (#534).
-        let count = parse_i64(&input[1..end])
+        let count = count
             .filter(|count| (least..=limits.max_multibulk).contains(count))
             .ok_or_else(|| {
                 ErrorReply::protocol(if is_attribute {
@@ -243,7 +243,7 @@ impl Strings {
         }
         let count = usize::try_from(count).unwrap_or(0);
         Ok(Some(Strings {
-            at: end + 2,
+            at,
             // An attribute has pairs.
             left: if is_attribute { count * 2 } else { count },
         }))
@@ -255,27 +255,17 @@ impl Strings {
         match input.get(self.at) {
             None => return Ok(None),
             Some(b'$') => {}
-            Some(_) if input[0] == b'|' => {
-                return Err(ErrorReply::protocol("invalid attribute element"));
-            }
-            Some(&other) => {
-                return Err(ErrorReply::protocol(&format!(
-                    "expected '$', got '{}'",
-                    other as char
-                )));
-            }
+            Some(&other) => return Err(no_string(input[0], other)),
         }
-        let number = self.at + 1;
-        let Some(line) = line_end(input, number, limits, "bulk")? else {
+        let Some((len, start)) = number_at(input, self.at + 1, limits, "bulk")? else {
             return Ok(None);
         };
-        let len = parse_i64(&input[number..line])
+        let len = len
             .filter(|len| (0..=limits.max_bulk_len).contains(len))
             .ok_or_else(|| ErrorReply::protocol("invalid bulk length"))?;
         if limits.logged_out && len > LOGGED_OUT_WORD_LEN {
             return Err(ErrorReply::protocol("unauthenticated bulk length"));
         }
-        let start = line + 2;
         let end = start + len as usize;
         // Need the payload plus its trailing CRLF.
         let Some(after) = input.get(end..end + 2) else {
@@ -288,6 +278,53 @@ impl Strings {
         self.left -= 1;
         Ok(Some((start, end)))
     }
+}
+
+/// What is wrong with a frame of the kind `frame` if there is this byte where one of its strings has to begin.
+#[cold]
+fn no_string(frame: u8, found: u8) -> ErrorReply {
+    if frame == b'|' {
+        return ErrorReply::protocol("invalid attribute element");
+    }
+    ErrorReply::protocol(&format!("expected '$', got '{}'", found as char))
+}
+
+/// What the line that begins at `from` says, which has to be a number, and where the next line begins. If it is something
+/// else, the number is `None`.
+#[inline]
+fn number_at(
+    input: &[u8],
+    from: usize,
+    limits: &Limits,
+    what: &str,
+) -> Arrived<(Option<i64>, usize)> {
+    if let Some((number, next)) = short_number_at(input, from) {
+        return Ok(Some((Some(number), next)));
+    }
+    let end = line_end(input, from, limits, what)?;
+    Ok(end.map(|end| (parse_i64(&input[from..end]), end + 2)))
+}
+
+/// The same for a number with up to seven digits, if its line is all there and as it should be. Every word of a command has
+/// such a line, and mostly this is a digit or two. So the quickest way is to look at one byte after the other.
+///
+/// `None` only says that it is not that simple.
+#[inline]
+fn short_number_at(input: &[u8], from: usize) -> Option<(i64, usize)> {
+    let line = input.get(from..)?;
+    let mut number = 0;
+    for (place, &byte) in line.iter().take(8).enumerate() {
+        match byte {
+            b'0'..=b'9' => number = number * 10 + i64::from(byte - b'0'),
+            b'\r' if place > 0 && line.get(place + 1) == Some(&b'\n') => {
+                // `0` is a number, but `07` is not.
+                let is_number = place == 1 || line[0] != b'0';
+                return is_number.then_some((number, from + place + 2));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Where the line that begins at `from` ends. The next one begins 2 bytes behind that.
@@ -530,6 +567,41 @@ mod tests {
         ] {
             assert_eq!(parse_i64(text.as_bytes()), None, "{text:?}");
         }
+    }
+
+    /// The quick way never says anything else than the thorough one.
+    #[test]
+    fn a_short_number_is_read_like_any_other() {
+        let limits = Limits::default();
+        let letters = b"019-\r\nx";
+        let mut simple = 0;
+        for length in 0..=6 {
+            for mut which in 0..letters.len().pow(length) {
+                let mut line = Vec::new();
+                for _ in 0..length {
+                    line.push(letters[which % letters.len()]);
+                    which /= letters.len();
+                }
+                let Some((number, next)) = short_number_at(&line, 0) else {
+                    continue;
+                };
+                simple += 1;
+                let end = line_end(&line, 0, &limits, "").unwrap().unwrap();
+                assert_eq!(parse_i64(&line[..end]), Some(number), "{line:?}");
+                assert_eq!(next, end + 2, "{line:?}");
+            }
+        }
+        // `0`, `1` and `9` with up to 3 of any letters behind the line, `10` and so on with up to 2, ...
+        assert_eq!(simple, 3 * 400 + 6 * 57 + 18 * 8 + 54);
+        for number in [0, 9, 10, 99, 100, 9_999_999] {
+            let line = format!("${number}\r\n");
+            let found = short_number_at(line.as_bytes(), 1);
+            assert_eq!(found, Some((number, line.len())));
+        }
+        for line in ["10000000\r\n", "", "\r\n", "1", "12\r"] {
+            assert_eq!(short_number_at(line.as_bytes(), 0), None, "{line:?}");
+        }
+        assert_eq!(short_number_at(b"1\r\n", 4), None);
     }
 
     #[test]
