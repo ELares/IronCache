@@ -135,6 +135,53 @@ fn a_node_of_a_cluster_does_not_start_without_its_port_or_its_log() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// It would do less than its configuration says. If nothing works without that, it does not start, and otherwise it says so.
+#[test]
+fn a_node_of_a_cluster_needs_all_that_belongs_to_it() {
+    let dir = std::env::temp_dir().join(format!("ironcache-lacks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("node.toml");
+    let command = |name: &str, settings: &str| {
+        std::fs::write(&config, settings).unwrap();
+        let mut command = Command::new(PROGRAM);
+        command.args([name, "--config"]).arg(&config);
+        command
+    };
+    for name in ["check", "server"] {
+        let alone = "cluster_enabled = true\ncluster_mode = 'raft'\n";
+        let said = error_of(&mut command(name, alone));
+        let expected = "invalid config value for cluster_topology: it is missing";
+        assert!(said.contains(expected), "{name}: {said}");
+    }
+
+    let nodes = ["a", "b"].map(|digit| {
+        let id = digit.repeat(40);
+        format!("[[cluster_topology.nodes]]\nid = '{id}'\nhost = 'node-{digit}'\nport = 7000\nslots = []\n")
+    });
+    let settings = format!(
+        "cluster_mode = 'raft'\ncluster_announce_id = '{}'\n{}",
+        "a".repeat(40),
+        nodes.concat()
+    );
+    let odd = |settings: &str| {
+        let output = command("check", settings).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        [
+            "cluster_enabled is not true",
+            "there is no data_dir",
+            "cluster_topology only names two nodes",
+        ]
+        .map(|doubt| said.contains(doubt))
+    };
+    assert_eq!(odd(&settings), [true, false, false]);
+    assert_eq!(
+        odd(&format!("cluster_enabled = true\n{settings}")),
+        [false, true, true]
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The other nodes would refuse this certificate. The node would wait for them for ever, and `check` says so before.
 #[test]
 fn a_node_with_a_certificate_that_is_no_good_does_not_start() {

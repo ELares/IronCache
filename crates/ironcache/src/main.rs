@@ -10,6 +10,7 @@
 mod cli;
 mod cluster_bus;
 mod cmd_cli;
+mod doubts;
 mod fd_budget;
 mod sockact_log;
 #[cfg(test)]
@@ -291,6 +292,7 @@ fn cmd_server(cli: &Cli) -> anyhow::Result<()> {
     // keyspace. Emit a LOUD boot warning naming the exposure + how to secure it (a no-op for the
     // default standalone node and for any authenticated posture). Boot / OS-seam, outside ADR-0003.
     cluster_bus::warn_if_unauthenticated(&cfg);
+    say_doubts(&cfg);
     tracing::info!(
         version = cli::BUILD_VERSION,
         bind = %cfg.bind,
@@ -446,6 +448,7 @@ fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
     // boot with (an auto-derived cap under a cgroup memory limit), not the pre-derivation `0`.
     cfg.apply_cgroup_memory_guard();
     check_certificates(&cfg)?;
+    say_doubts(&cfg);
     println!("ironcache check: configuration OK");
     println!("  bind        = {}:{}", cfg.bind, cfg.port);
     println!("  shards      = {}", cfg.shards);
@@ -547,6 +550,13 @@ fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
     }
     print_allocator_check();
     Ok(())
+}
+
+/// The server can run with this configuration, but maybe not as somebody expects.
+fn say_doubts(cfg: &Config) {
+    for doubt in doubts::doubts(cfg) {
+        tracing::warn!("ironcache: {doubt}");
+    }
 }
 
 /// The server reads these files when it starts, and does not start if they are no good. A certificate that the other nodes

@@ -87,7 +87,7 @@ pass `--metrics-addr off`.
 | `handoff_socket` | `IRONCACHE_HANDOFF_SOCKET` | the path of a unix socket for live upgrades (unset by default, then there are none); see `docs/UPGRADE.md`, "Live upgrade" |
 | `refuse_empty_start_on_version_mismatch` | `IRONCACHE_REFUSE_EMPTY_START_ON_VERSION_MISMATCH` | refuse to boot if nothing of the snapshot can be loaded (too new, damaged), instead of a loud empty start |
 | `cluster_enabled` | `IRONCACHE_CLUSTER_ENABLED` | turn on cluster mode (boot-only) |
-| `cluster_mode` | `IRONCACHE_CLUSTER_MODE` | `static` (default), `raft`, or `shard-owners` (see note below) |
+| `cluster_mode` | `IRONCACHE_CLUSTER_MODE` | `static` (default), `raft`, or `shard-owners` (see note below). With `raft` there has to be a `cluster_topology` |
 | `cluster_announce_id` | `IRONCACHE_CLUSTER_ANNOUNCE_ID` | this node's stable 40-hex id; no other server may have the same |
 | `cluster_topology.nodes` | (TOML only) | the peer list + slot ownership |
 | `failover_timeout_secs` | `IRONCACHE_FAILOVER_TIMEOUT_SECS` | if this node is a primary and says nothing for so many seconds, one of its replicas takes its place (default 5; less than 4 count as 4). If it hears nothing from the majority of the nodes, it stops one second earlier. As a replica it serves reads until its copy is twice as old. The nodes may have different values: that of the primary counts |

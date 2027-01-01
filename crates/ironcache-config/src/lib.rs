@@ -1400,7 +1400,23 @@ impl Config {
                 }
             }
         }
+        self.check_raft_has_nodes()?;
         self.validate_shard_owners()?;
+        Ok(())
+    }
+
+    /// With `cluster_mode = "raft"` the nodes decide together, and the topology says which ones those are. Without it, this node
+    /// would be alone, and nobody might notice that before they need the others.
+    fn check_raft_has_nodes(&self) -> Result<(), ConfigError> {
+        let is_raft = self.cluster_enabled && self.cluster_mode == ClusterMode::Raft;
+        if is_raft && self.cluster_topology.is_none() {
+            return Err(ConfigError::Invalid {
+                field: "cluster_topology",
+                reason: "it is missing. With cluster_mode = \"raft\" it has to name the nodes of the cluster, this one among \
+                         them, even if there is no other"
+                    .to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -4018,6 +4034,25 @@ mod tests {
             check(ClusterMode::Static, [None, None, Some(a)], all),
             "cluster_topology: only a cluster with cluster_mode = \"raft\" can have replicas (replica_of)"
         );
+    }
+
+    /// Otherwise it would be a cluster of its own, in which nobody decides anything together.
+    #[test]
+    fn a_node_with_raft_has_to_know_the_nodes_of_its_cluster() {
+        let without = |cluster_enabled, cluster_mode| Config {
+            cluster_enabled,
+            cluster_mode,
+            ..Config::default()
+        };
+        let why = without(true, ClusterMode::Raft).validate().unwrap_err();
+        assert_eq!(
+            why.to_string(),
+            "invalid config value for cluster_topology: it is missing. With cluster_mode = \"raft\" it has to name the nodes \
+             of the cluster, this one among them, even if there is no other"
+        );
+        // These begin alone, and somebody tells them about the others, or they do not belong to a cluster at all.
+        without(true, ClusterMode::Static).validate().unwrap();
+        without(false, ClusterMode::Raft).validate().unwrap();
     }
 
     #[test]

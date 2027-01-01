@@ -210,6 +210,10 @@ these three:
   others still know a node at that address after an upgrade, it tells them where it is. A node behind
   a name with several addresses was only tried at the first one. A node that joined later could not
   be reached after a change of the leader.
+- A server with `cluster_mode = "raft"` but without a `cluster_topology` ran without Raft and did not
+  say so. Now it does not start. There is a warning if `cluster_enabled` is missing, if there is no
+  `data_dir` for the cluster's log, and if the cluster only has two nodes, because then no replica
+  can take over from a primary that is down.
 - A cluster with `cluster_tls` that was set up as docs/TLS.md said never came together. The guide is
   right now, and a node whose certificate no other one would accept does not start and says why.
 
