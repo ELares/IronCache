@@ -61,6 +61,10 @@ const SILENT: u32 = 10;
 const SHORTEST_PAUSE: Duration = Duration::from_millis(100);
 pub(super) const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
+/// As long as this the log does not say that there is no connection. At first that is normal: if slots are about to move here,
+/// the other node may hear of it a moment later than this one, and of nodes that start at the same time one is the first.
+const QUIET: Duration = Duration::from_secs(1);
+
 /// The same if this node had no room for what it wants to copy. Most likely it has none the next time either, and both nodes
 /// go through all of that again.
 const SHORTEST_PAUSE_WHEN_FULL: Duration = Duration::from_secs(1);
@@ -267,6 +271,8 @@ impl Stream {
     async fn run(mut self) -> Option<u32> {
         let mut pause = SHORTEST_PAUSE;
         let mut trouble = Trouble::default();
+        // When it began to try this in vain.
+        let mut in_vain_since = None;
         loop {
             let mut stop = self.stop.clone();
             let agreement = tokio::select! {
@@ -278,9 +284,13 @@ impl Stream {
                 Ok(agreement) => {
                     pause = SHORTEST_PAUSE;
                     trouble.end();
+                    in_vain_since = None;
                     self.copy_from(agreement).await
                 }
-                Err(end) => end,
+                Err(end) => {
+                    let _ = in_vain_since.get_or_insert(self.shard.replication.now());
+                    end
+                }
             };
             let (shard, node) = (self.shard.index, self.what.node());
             let how_long = match end {
@@ -288,7 +298,10 @@ impl Stream {
                 End::OtherCount(count) => return Some(count),
                 End::Broken(why) => {
                     let why = why.to_string();
-                    if trouble.note(&why, self.shard.replication.now()) {
+                    let now = self.shard.replication.now();
+                    let is_early = in_vain_since
+                        .is_some_and(|since| now.saturating_duration_since(since) < QUIET);
+                    if !is_early && trouble.note(&why, now) {
                         tracing::warn!(shard, node, %why, "ironcache: this shard can't copy from the other node now, and tries again");
                     }
                     let twice = LONGEST_PAUSE.min(2 * pause);
@@ -1842,26 +1855,34 @@ mod tests {
     }
 
     #[test]
-    fn the_log_names_each_reason_once() {
+    fn the_log_names_each_reason_once_and_none_at_first() {
         with_a_primary(|shard, primary| async move {
             let (_guard, log) = begin_log();
             let (_stop, _copying) = begin(&shard);
-            for why in ["not now", "not here", "not now", "not here"] {
-                primary.accept().await.refuse(1, why).await;
+            let count = |what: &str| log.text().matches(what).count();
+            primary.accept().await.refuse(1, "too early").await;
+            let reasons = ["not now", "not here"];
+            while reasons.iter().any(|why| count(why) == 0) {
+                for why in reasons {
+                    primary.accept().await.refuse(1, why).await;
+                }
             }
+            primary.accept().await.refuse(1, "not now").await;
             let mut source = primary.accept().await;
-            let text = log.text();
-            for why in ["not now", "not here"] {
-                assert_eq!(text.matches(why).count(), 1, "{why}: {text}");
-            }
+            assert_eq!(["too early", "not now", "not here"].map(count), [0, 1, 1]);
 
-            // In between it has worked.
+            // If a copy comes to an end that had begun, the log says so at once.
             source.welcome(1, 7, false).await;
             source.send(&[complete(5)]).await;
             source.arrives(5).await;
             drop(source);
-            primary.accept().await.refuse(1, "not now").await;
-            until(|| log.text().matches("not now").count() == 2).await;
+            let _next = primary.accept().await;
+            assert_eq!(
+                count("can't copy from the other node now"),
+                3,
+                "{}",
+                log.text()
+            );
         });
     }
 
