@@ -105,6 +105,8 @@ expiries exactly per shard instead.
 - If there are no other fields in the hash, its key goes with the next command, and all of it
   at once. If the fields are short, that is about 30 times as fast as to take out one after
   the other.
+- When a key expires whose value is very large, it is only the key that goes. What was in it is
+  freed in turns, as after a `DEL` (KEYSPACE.md).
 - The same goes for the timers that move down a level. The clock of the wheel stands
   still until all of them have arrived. With 5 million keys that have the same TTL, the
   longest single step took 7 ms. It was 428 ms when a slot moved down in one go.
@@ -138,10 +140,6 @@ expiries exactly per shard instead.
 
 ## Not built
 
-- A large value is freed at once when its key expires, as in Redis without
-  `lazyfree-lazy-expire`, and other commands wait for that. The idea is a bounded queue
-  for each shard that the owning core works off between commands, never `fork()`
-  (invariant 4, ADR-0014).
 - If a command goes through all fields of a hash, and very many have expired that the shard
   has not come to yet, other commands wait until these are gone. `HRANDFIELD` could look for
   a field that is still valid instead.

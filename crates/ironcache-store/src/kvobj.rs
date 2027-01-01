@@ -28,6 +28,7 @@ use crate::encoding::{Classified, classify, without_number};
 pub use crate::fields::HashVal;
 use crate::members::array_bytes;
 pub use crate::set::SetVal;
+use crate::waste::{Pieces, in_pieces};
 pub use crate::zset::ZSetVal;
 use bytes::Bytes;
 // The compiled Redis default thresholds are now sourced through `EncodingThresholds` (the live
@@ -1048,6 +1049,18 @@ impl CollVal {
             CollVal::Hash(h) => h.recounted_bytes(),
             CollVal::Set(s) => s.recounted_bytes(),
             CollVal::ZSet(z) => z.recounted_bytes(),
+        }
+    }
+
+    /// Free all of it, piece by piece ([`crate::waste`]).
+    pub(crate) fn into_pieces(self) -> Pieces {
+        match self {
+            CollVal::List(list) => Box::new(in_pieces(list.elems, |element| {
+                allocated_size(element.len())
+            })),
+            CollVal::Hash(hash) => hash.into_pieces(),
+            CollVal::Set(set) => set.into_pieces(),
+            CollVal::ZSet(zset) => zset.into_pieces(),
         }
     }
 

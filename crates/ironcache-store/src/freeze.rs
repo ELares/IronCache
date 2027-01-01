@@ -42,6 +42,13 @@ pub(crate) struct Lent {
     bytes: usize,
 }
 
+impl Lent {
+    /// What the tables cost that only others still have.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// Whether the usage counters of the entries in `table` may be written now.
 ///
 /// SOUNDNESS (#576): they are written through a SHARED `&Entry` ([`Entry::set_freq`]), and while
@@ -228,19 +235,32 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             lent.held = Vec::new();
         }
         if lent.bytes != before {
-            self.accounting.set_held(lent.bytes);
+            self.tell_what_is_held();
         }
     }
 
-    /// The shard has no more use for `table`, which costs `bytes`. They are off its count already. If the
-    /// table was lent, it stays until whoever has it is done.
-    pub(crate) fn let_go(&mut self, table: Arc<HashTable<Entry>>, bytes: usize) {
-        if self.lent.any && Arc::strong_count(&table) > 1 {
-            self.lent.held.push((Arc::downgrade(&table), bytes));
-            self.lent.bytes += bytes;
-            self.accounting.set_held(self.lent.bytes);
+    /// The shard has no more use for these tables, each with what it has cost. They are off its count already.
+    /// Those that are lent stay until whoever has them is done.
+    pub(crate) fn let_go(
+        &mut self,
+        tables: impl IntoIterator<Item = (Arc<HashTable<Entry>>, usize)>,
+    ) {
+        let (mut own, mut own_bytes) = (Vec::new(), 0);
+        for (table, bytes) in tables {
+            match Arc::try_unwrap(table) {
+                Ok(table) => {
+                    own.push(table);
+                    own_bytes += bytes;
+                }
+                Err(table) if self.lent.any => {
+                    self.lent.held.push((Arc::downgrade(&table), bytes));
+                    self.lent.bytes += bytes;
+                }
+                Err(_) => {}
+            }
         }
-        drop(table);
+        self.tell_what_is_held();
+        self.throw_away_tables(own, own_bytes);
     }
 
     /// Whether something may be lent at the moment, as far as the shard has noticed ([`Self::settle`]). For

@@ -4,6 +4,7 @@
 
 use crate::members::{FEW, Members, Named, array_bytes, give_back, make_room, remove_places};
 use crate::name::Sought;
+use crate::waste::{Pieces, in_pieces};
 use ironcache_storage::{ScanCursor, allocated_size};
 use std::mem;
 use std::slice;
@@ -154,6 +155,17 @@ impl<T: Named> Rows<T> {
                 *self = Rows::List(table.take_all());
             }
             _ => {}
+        }
+    }
+
+    /// Free all of it, piece by piece ([`crate::waste`]). `cost` is what a member has allocated for itself.
+    pub(crate) fn into_pieces(self, cost: impl Fn(&T) -> usize + 'static) -> Pieces
+    where
+        T: 'static,
+    {
+        match self {
+            Rows::List(list) => Box::new(in_pieces(list, cost)),
+            Rows::Table(table) => Box::new(table.into_pieces(cost)),
         }
     }
 

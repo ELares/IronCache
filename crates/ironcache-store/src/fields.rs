@@ -11,6 +11,7 @@
 
 use crate::name::Name;
 use crate::rows::Rows;
+use crate::waste::Pieces;
 use crate::zset::ZSetVal;
 use ironcache_storage::{
     Encoding, EncodingThresholds, HashValue, LATEST_FIELD_DEADLINE, ScanCursor, ScoreBound,
@@ -61,6 +62,17 @@ impl HashVal {
             is_large: false,
             deadlines: None,
             boxes: 0,
+        }
+    }
+
+    /// Free all of it, piece by piece ([`crate::waste`]).
+    pub(crate) fn into_pieces(self) -> Pieces {
+        let fields = self
+            .rows
+            .into_pieces(|(name, value)| name.cost() + value.cost());
+        match self.deadlines {
+            Some(deadlines) => Box::new(fields.chain(deadlines.of.into_pieces())),
+            None => fields,
         }
     }
 

@@ -27,13 +27,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// How long a shard that has more keys to expire or to evict waits before it goes on. The clients of
+/// How long a shard that has more keys to expire, to evict or to free waits before it goes on. The clients of
 /// the shard get their turn in between.
 const SHORT_PAUSE: Duration = Duration::from_millis(1);
 
-/// So long a shard goes on with keys and fields whose time is up before it makes such a pause. Its clients wait for that, so
-/// it should be less than they notice. With the pauses, it is about a fifth of the shard's time at most.
-pub(crate) const EXPIRE_TURN: Duration = Duration::from_micros(250);
+/// So long a shard goes on with keys and fields whose time is up, or with what it has to free, before it makes such a pause.
+/// Its clients wait for that, so it should be less than they notice. With the pauses, it is about a fifth of the shard's time
+/// at most.
+pub(crate) const BACKGROUND_TURN: Duration = Duration::from_micros(250);
 
 /// If the node would be over its limit with all that it uses, the shard that has found this out looks again after
 /// so long whether it still does.
@@ -184,10 +185,10 @@ pub(crate) fn ensure_shard_started(ctx: &ServerContext, inbox: &Inbox, shard: us
 
 /// Spawn the task that does what a shard has to do also when no command comes (PR-3c, ADR-0034): it
 /// removes expired keys, it evicts keys when the node is over `maxmemory`, it tells those who listen
-/// for that, and it keeps the figures up to date that others go by. It also serves the clients that wait
-/// for an element and could not get it when it came, because writes were stopped at that moment, and tells
-/// clients that another node has their slots. Only the first call on a shard does anything
-/// ([`EXPIRE_TASK_SPAWNED`]).
+/// for that, it frees what was removed, and it keeps the figures up to date that others go by. It also
+/// serves the clients that wait for an element and could not get it when it came, because writes were
+/// stopped at that moment, and tells clients that another node has their slots. Only the first call on a
+/// shard does anything ([`EXPIRE_TASK_SPAWNED`]).
 ///
 /// The task sleeps for [`EXPIRE_CYCLE_INTERVAL`], or for [`SHORT_PAUSE`] while there is more to
 /// remove, or until it is time to [`LOOK_AGAIN`], through the Runtime timer SEAM (NOT `tokio::time` directly,
@@ -238,10 +239,16 @@ pub(crate) fn spawn_expire_task(
             let looks_again = look_at_memory(&ctx, &env, shard);
             // The keyspace events that are wanted (PROD-8). A shard without commands has not looked.
             ironcache_config::notify::set_command_flags(ctx.runtime.notify_flags());
-            let has_more_to_do = make_way_tick(&ctx, &env, &store_rc, &state_rc);
+            let more_to_remove = make_way_tick(&ctx, &env, &store_rc, &state_rc);
             // Otherwise this would wait for the next command on this shard.
             crate::coordinator::follow_up(&ctx, &inbox, shard, None);
-            let next = if has_more_to_do {
+            if more_to_remove && store_rc.borrow().has_waste() {
+                // That has a turn of its own. So neither of the two has to wait until nothing is left of the other.
+                rt.timer(SHORT_PAUSE).await;
+                waited += SHORT_PAUSE;
+            }
+            let more_to_free = free_tick(&env, &store_rc);
+            let next = if more_to_remove || more_to_free {
                 SHORT_PAUSE
             } else if looks_again {
                 LOOK_AGAIN
@@ -339,6 +346,29 @@ pub(crate) fn make_way_tick(
     more_to_expire || more_to_evict
 }
 
+/// Free what the store has thrown away. Returns whether there may be more of it.
+///
+/// Nobody can see that, so it always goes on: also at a replica, while a `CLIENT PAUSE` is on, and while the shard is handed
+/// over.
+pub(crate) fn free_tick(
+    env: &Rc<RefCell<SystemEnv>>,
+    store_rc: &Rc<RefCell<ShardStoreImpl>>,
+) -> bool {
+    free_for_a_turn(&mut store_rc.borrow_mut(), || env.borrow().now())
+}
+
+/// Free what this store has thrown away until a [`BACKGROUND_TURN`] is over by this `clock`. Returns whether there may be
+/// more.
+pub(crate) fn free_for_a_turn(store: &mut ShardStoreImpl, clock: impl Fn() -> Monotonic) -> bool {
+    let began = clock();
+    while store.free_some() {
+        if clock().saturating_duration_since(began) >= BACKGROUND_TURN {
+            return true;
+        }
+    }
+    false
+}
+
 /// Evict this shard's part when the node is over `maxmemory`. The write gate does the same before
 /// every write, but a shard without writes has to give way too: when another shard needs the room,
 /// and after a `CONFIG SET maxmemory` to a lower value. Returns whether there is more to evict, so
@@ -413,7 +443,7 @@ pub(crate) fn expire_cycle_tick(
     more
 }
 
-/// Remove what is due at `now` until an [`EXPIRE_TURN`] is over by this `clock`. Returns how many keys that were, and
+/// Remove what is due at `now` until a [`BACKGROUND_TURN`] is over by this `clock`. Returns how many keys that were, and
 /// whether there is more to do.
 pub(crate) fn expire_for_a_turn(
     store: &mut impl ActiveExpiry,
@@ -424,7 +454,7 @@ pub(crate) fn expire_for_a_turn(
     loop {
         expired += store.expire_due(now, MAX_RECLAIM_AT_ONCE);
         let more = store.has_overdue(now);
-        if !more || clock().saturating_duration_since(began) >= EXPIRE_TURN {
+        if !more || clock().saturating_duration_since(began) >= BACKGROUND_TURN {
             return (expired, more);
         }
     }

@@ -397,6 +397,10 @@ these three:
   `listpack` again, as in Redis.
 - Large sets, hashes and sorted sets take 40 to 55 % less memory, and no longer stop their shard for
   25 to 40 ms when their table grows (ADR-0048).
+- To delete a very large value, or all keys, took as long as it takes to free all of it, and nobody else
+  had a turn meanwhile: 400 ms for a `FLUSHALL` with five million keys in one shard. `UNLINK` and the
+  `ASYNC` forms were no better, and it was the same when such a key expired, was evicted or got a new
+  value. Now the shards free it little by little between their commands.
 - After very many fields of a hash had expired, the next command on it removed all of them first. With
   100,000 of them an `HGET` took 32 ms, and now takes one. The others go in the background.
 - Once the first deadline of a hash field was over, each further one cost a look at all fields that have

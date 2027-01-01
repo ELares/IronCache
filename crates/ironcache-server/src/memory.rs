@@ -37,7 +37,7 @@ pub struct ShardAccounting {
     reported: u64,
     /// By how much the shard's count differs from that part.
     unreported: i64,
-    /// What a running save holds on to in the tables of this shard.
+    /// What this shard has removed and is still there ([`AccountingHook::set_held`]).
     held: u64,
 }
 

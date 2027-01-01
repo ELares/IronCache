@@ -102,11 +102,8 @@ pub fn cmd_touch<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     Value::Integer(count)
 }
 
-/// `UNLINK key [key ...]` -> the number of keys removed. SEMANTICALLY IDENTICAL to
-/// DEL today: there is NO async background free yet (#51 reclamation queue is
-/// deferred), so UNLINK removes synchronously and counts the same live keys. When the
-/// background free lands, UNLINK enqueues large-value frees; the wire result (the
-/// removed count) is unchanged, so this is forward-compatible.
+/// `UNLINK key [key ...]` -> the number of keys removed. This does the same as DEL: the store frees what is
+/// large little by little, whichever command removes it.
 pub fn cmd_unlink<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request) -> Value {
     del_generic(store, db, now, req, "unlink")
 }
@@ -526,7 +523,7 @@ pub fn parse_swapdb(ctx: &ServerContext, req: &Request) -> Result<(u32, u32), Er
 }
 
 /// `FLUSHDB [ASYNC|SYNC]` -> `+OK`. Empties the current DB. ASYNC/SYNC are accepted
-/// and treated as SYNC (there is no background free yet, #51); an unknown trailing
+/// and make no difference (the store never frees very much at once); an unknown trailing
 /// option is a syntax error.
 pub fn cmd_flushdb<S: Store + Keyspace>(
     store: &mut S,
@@ -544,7 +541,7 @@ pub fn cmd_flushdb<S: Store + Keyspace>(
     Value::ok()
 }
 
-/// `FLUSHALL [ASYNC|SYNC]` -> `+OK`. Empties EVERY DB. ASYNC/SYNC accepted as SYNC.
+/// `FLUSHALL [ASYNC|SYNC]` -> `+OK`. Empties EVERY DB. ASYNC/SYNC make no difference.
 pub fn cmd_flushall<S: Store + Keyspace>(
     store: &mut S,
     ctx: &ServerContext,
@@ -572,7 +569,7 @@ fn slots_that_stay(ctx: &ServerContext) -> Option<BTreeSet<u16>> {
 }
 
 /// Validate the optional FLUSHDB/FLUSHALL mode arg: nothing, or a single ASYNC/SYNC
-/// token (both treated as SYNC). Anything else is a syntax error.
+/// token, which makes no difference. Anything else is a syntax error.
 fn flush_mode_ok(req: &Request) -> bool {
     match req.args.len() {
         1 => true,

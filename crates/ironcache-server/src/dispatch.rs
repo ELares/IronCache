@@ -955,8 +955,6 @@ fn dispatch_keyed_data<E: Env, S: Store + Admit + ActiveExpiry + Keyspace>(
         b"MOVE" => cmd_keyspace::cmd_move(store, ctx, db, now, req),
         b"SWAPDB" => cmd_keyspace::cmd_swapdb(store, ctx, req),
         b"TOUCH" => cmd_keyspace::cmd_touch(store, db, now, req),
-        // UNLINK is DEL today: there is no async background free yet (#51), so it
-        // removes synchronously and counts the same keys. Documented in the handler.
         b"UNLINK" => cmd_keyspace::cmd_unlink(store, db, now, req),
         b"FLUSHDB" => cmd_keyspace::cmd_flushdb(store, ctx, db, req),
         b"FLUSHALL" => cmd_keyspace::cmd_flushall(store, ctx, req),

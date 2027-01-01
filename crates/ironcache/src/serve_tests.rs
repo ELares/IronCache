@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::coordinator::{ShardReply, ShardWork};
-use crate::test_shard::{Client, connect_to, is_writing, on_a_shard, run, until};
+use crate::test_shard::{Client, LONG, connect_to, is_writing, on_a_shard, run, until};
 use crate::test_support::{
     PRIMARY, REPLICA, context_of, link_to_primary, one_of_two, one_of_two_at, one_of_two_with_raft,
 };
@@ -13,7 +13,9 @@ use ironcache_repl::status::{Link, Replication};
 use ironcache_runtime::{ShardId, TokioRuntime};
 use ironcache_server::dispatch::Fate;
 use ironcache_server::{CounterDeltas, Value};
-use ironcache_storage::{Admit, ExpireWrite, NewValue, Store};
+use ironcache_storage::{
+    Admit, ExpireWrite, Keyspace, NewValue, NewValueOwned, RmwAction, RmwStep, Store,
+};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
@@ -163,10 +165,10 @@ fn a_shard_removes_expired_keys_in_short_turns() {
     for (step, turns) in [
         // So long it takes to remove a hundred keys, and so many turns it has to come back for.
         (Duration::ZERO, 1),
-        (EXPIRE_TURN / 4, 3),
-        (EXPIRE_TURN / 2, 5),
-        (EXPIRE_TURN, 10),
-        (EXPIRE_TURN * 9, 10),
+        (BACKGROUND_TURN / 4, 3),
+        (BACKGROUND_TURN / 2, 5),
+        (BACKGROUND_TURN, 10),
+        (BACKGROUND_TURN * 9, 10),
     ] {
         let (env, store, _) = timer_fixtures();
         // That takes ten steps. After a full one, it would have to look whether there are more.
@@ -184,6 +186,186 @@ fn a_shard_removes_expired_keys_in_short_turns() {
         assert_eq!((expired, taken), (999, turns), "{step:?}");
         assert_eq!(store.borrow().len(), 0);
     }
+}
+
+/// Put a list with so many elements at `key`.
+fn plant_list(store: &Rc<RefCell<ShardStoreImpl>>, key: &[u8], count: usize) {
+    let value = NewValueOwned::list(vec![b"element".to_vec(); count]);
+    let now = UnixMillis(0);
+    store.borrow_mut().rmw(0, key, now, |_| RmwStep {
+        action: RmwAction::Insert(value),
+        expire: ExpireWrite::Clear,
+        reply: (),
+    });
+}
+
+/// It is the same with what has to be freed.
+#[test]
+fn a_shard_frees_what_is_removed_in_short_turns() {
+    for (step, turns) in [
+        // So long a piece takes. There are 20, and then what they were in.
+        (Duration::ZERO, 1),
+        (BACKGROUND_TURN / 4, 6),
+        (BACKGROUND_TURN / 2, 11),
+        // After a full turn it always looks once more.
+        (BACKGROUND_TURN, 22),
+        (BACKGROUND_TURN * 9, 22),
+    ] {
+        let (_, store, _) = timer_fixtures();
+        plant_list(&store, b"list", 20 * 64);
+        store.borrow_mut().delete(0, b"list", UnixMillis(0));
+        assert!(store.borrow().has_waste());
+        let time = Cell::new(Monotonic::ZERO);
+        let clock = || time.replace(time.get().saturating_add(step));
+        let mut taken = 1;
+        while free_for_a_turn(&mut store.borrow_mut(), clock) {
+            taken += 1;
+        }
+        assert_eq!(taken, turns, "{step:?}");
+        assert!(!store.borrow().has_waste());
+    }
+}
+
+/// Run the background task of a shard with this store and this context, and `test` beside it.
+fn with_expire_task<F: Future<Output = ()>>(
+    (env, store, state): TimerFixtures,
+    ctx: &ServerContext,
+    test: impl FnOnce() -> F,
+) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tokio::task::LocalSet::new().block_on(&rt, async {
+        let (to_itself, _inbox) = tokio::sync::mpsc::channel(1);
+        let inbox = coordinator::Inbox::from(vec![to_itself]);
+        // There is one for each thread, so a test can only do this once.
+        spawn_expire_task(
+            TokioRuntime::new(),
+            env,
+            store,
+            state,
+            ctx.clone(),
+            inbox,
+            0,
+        );
+        test().await;
+    });
+}
+
+/// Nobody can see that something is freed, so nothing stops a shard from doing it.
+#[test]
+fn a_shard_always_frees_what_is_removed() {
+    let fixtures = timer_fixtures();
+    let (env, store) = (Rc::clone(&fixtures.0), Rc::clone(&fixtures.1));
+    let ctx = guardrail_ctx(0, 0);
+    let change = |situation: usize, is_on: bool| match situation {
+        1 if is_on => {
+            let now = env.borrow().now().as_millis();
+            ctx.clients.pause(now, 3_600_000, true);
+        }
+        1 => ctx.clients.unpause(),
+        // DEBUG SET-ACTIVE-EXPIRE 0 (#411).
+        2 => ctx.runtime.set_active_expire(!is_on),
+        // A replica, and a shard that is handed over.
+        3 => store.borrow_mut().set_passive(is_on),
+        4 => set_shard_loading(is_on),
+        _ => {}
+    };
+    with_expire_task(fixtures, &ctx, || async {
+        for situation in 0..5 {
+            change(situation, true);
+            plant_list(&store, b"list", 20_000);
+            store.borrow_mut().flush_all();
+            assert!(store.borrow().has_waste());
+            until(|| !store.borrow().has_waste()).await;
+            change(situation, false);
+        }
+    });
+}
+
+/// Wait until this is so. Unlike [`until`], this looks after each step of the shard's tasks, as a client can come then.
+async fn step_by_step(mut is_so: impl FnMut() -> bool) {
+    let looking = async {
+        while !is_so() {
+            tokio::task::yield_now().await;
+        }
+    };
+    let in_time = tokio::time::timeout(LONG, looking).await;
+    in_time.expect("it does not get any further");
+}
+
+/// Plant so many expired keys, and throw away a list with so many elements.
+fn plant_both(store: &Rc<RefCell<ShardStoreImpl>>, keys: usize, elements: usize) {
+    (0..keys).for_each(|i| plant_expired(store, format!("k{i}").as_bytes()));
+    plant_list(store, b"list", elements);
+    store.borrow_mut().delete(0, b"list", UnixMillis(0));
+    assert!(store.borrow().has_waste());
+}
+
+/// Give a new shard so many expired keys, and a list with so many elements to free. Returns how many keys and bytes are
+/// left when it is done with one of the two.
+fn left_when_one_is_done(keys: usize, elements: usize) -> (usize, usize) {
+    let test = move || {
+        let fixtures = timer_fixtures();
+        let store = Rc::clone(&fixtures.1);
+        let left = || (store.borrow().len(), store.borrow().waste_bytes());
+        let then = Cell::new((0, 0));
+        with_expire_task(fixtures, &guardrail_ctx(0, 0), || async {
+            plant_both(&store, keys, elements);
+            step_by_step(|| left().0 == 0 || left().1 == 0).await;
+            then.set(left());
+            step_by_step(|| left() == (0, 0)).await;
+        });
+        then.get()
+    };
+    std::thread::spawn(test).join().unwrap()
+}
+
+#[test]
+fn neither_expired_keys_nor_what_has_to_be_freed_wait_for_the_other() {
+    let (keys, bytes) = left_when_one_is_done(20_000, 2_000);
+    assert!(keys > 1_000 && bytes == 0, "{keys} keys, {bytes} bytes");
+    let (keys, bytes) = left_when_one_is_done(300, 300_000);
+    assert!(keys == 0 && bytes > 1_000, "{keys} keys, {bytes} bytes");
+}
+
+/// The clients of the shard wait for only one of the two at a time, and it goes on after a short pause.
+#[test]
+fn expired_keys_and_what_has_to_be_freed_have_turns_of_their_own() {
+    let fixtures = timer_fixtures();
+    let (env, store) = (Rc::clone(&fixtures.0), Rc::clone(&fixtures.1));
+    let left = || (store.borrow().len(), store.borrow().waste_bytes());
+    with_expire_task(fixtures, &guardrail_ctx(0, 0), || async {
+        plant_both(&store, 2_000, 300_000);
+        let mut before = left();
+        step_by_step(|| {
+            let now = left();
+            let is_one = now.0 == before.0 || now.1 == before.1;
+            // Once no more keys are there, it goes on with the other at once.
+            assert!(is_one || now.0 == 0, "{before:?} {now:?}");
+            before = now;
+            now.0 == 0
+        })
+        .await;
+
+        plant_both(&store, 0, 300_000);
+        let (mut before, mut turns) = (left(), Vec::new());
+        step_by_step(|| {
+            let now = left();
+            if now != before {
+                turns.push(env.borrow().now());
+            }
+            before = now;
+            now.1 == 0
+        })
+        .await;
+        // Without anything to do, the task only comes by every 100 ms.
+        let pauses = turns.windows(2);
+        let pauses = pauses.map(|two| two[1].saturating_duration_since(two[0]));
+        let (short, long): (Vec<_>, Vec<_>) = pauses.partition(|pause| pause.as_millis() < 50);
+        assert!(short.len() > long.len(), "{short:?} {long:?}");
+    });
 }
 
 #[test]
@@ -1002,7 +1184,6 @@ async fn a_shard_keeps_no_more_replies_than_the_client_may_have() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_shard_says_how_long_each_command_of_a_transaction_took() {
     use crate::coordinator::{Transacted, run_transaction};
-    use crate::test_shard::LONG;
     use ironcache_protocol::ErrorCode;
     use ironcache_server::{Allowance, Outcome, command_number};
     use std::sync::Arc;

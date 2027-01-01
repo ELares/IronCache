@@ -92,6 +92,12 @@ impl<T> Parts<T> {
         })
     }
 
+    /// All elements, in the arrays that they are in: first the one that grows, and then the parts.
+    pub(crate) fn into_arrays(self) -> impl Iterator<Item = Vec<T>> {
+        let others = self.others.map_or_else(Vec::new, |others| *others);
+        iter::once(self.first).chain(others)
+    }
+
     /// Make room for so many elements in a list without any.
     pub(crate) fn reserve(&mut self, count: usize) {
         self.first.reserve_exact(count.min(FIRST));
@@ -238,6 +244,18 @@ mod tests {
         let of_others = others.len() * (PART * 8 + 1_000) + others.len() * 24 + 1_000 + 24 + 1_000;
         let cost = Parts::<u64>::cost(parts.allocations(5), |size| size + 1_000);
         assert_eq!(cost, room * 8 + 1_000 + of_others);
+    }
+
+    #[test]
+    fn all_of_them_can_be_taken_out_in_the_arrays_they_are_in() {
+        for count in [0, 1, FIRST, FIRST + 1, FIRST + 3 * PART] {
+            let mut parts = Parts::new();
+            (0..count as u64).for_each(|number| parts.push(number));
+            let arrays: Vec<Vec<u64>> = parts.into_arrays().collect();
+            assert!(arrays.iter().flatten().copied().eq(0..count as u64));
+            assert_eq!(arrays[0].len(), count.min(FIRST));
+            assert!(arrays[1..].iter().all(|part| part.len() <= PART));
+        }
     }
 
     #[test]

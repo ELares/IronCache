@@ -12,6 +12,7 @@
 //! compared with all of them at once. That takes less time than a search, which a processor has to
 //! guess the way of.
 
+use crate::waste::in_pieces;
 use ironcache_storage::allocated_size;
 use std::array;
 use std::iter;
@@ -551,6 +552,21 @@ impl Order {
             Some(slots.rev().map(|at| leaf.get(at)))
         });
         leaves.flatten()
+    }
+
+    /// Free all of it, piece by piece ([`crate::waste`]).
+    pub(crate) fn into_pieces(self) -> impl Iterator<Item = usize> {
+        let mut nodes = vec![self.root];
+        let costs = iter::from_fn(move || match nodes.pop()? {
+            Node::Leaf(_) => Some(allocated_size(size_of::<Leaf>())),
+            Node::Inner(inner) => {
+                let children = inner.below.into_iter().map(|child| child.node);
+                nodes.extend(children.filter(|node| !matches!(node, Node::Nothing)));
+                Some(allocated_size(size_of::<Inner>()))
+            }
+            Node::Nothing => Some(0),
+        });
+        in_pieces(costs, |&cost| cost)
     }
 
     /// What the nodes cost. This takes the same time for a tree of any size.

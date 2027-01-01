@@ -253,6 +253,12 @@ impl Ranked {
         self.members.remove(hash, place)
     }
 
+    /// Free all of it, piece by piece ([`crate::waste`]).
+    pub(crate) fn into_pieces(self) -> impl Iterator<Item = usize> {
+        let members = self.members.into_pieces(|(name, _)| name.cost());
+        members.chain(self.order.into_pieces())
+    }
+
     /// What those names cost that have an allocation of their own.
     pub(crate) fn cost_of_names(&self) -> usize {
         self.members.iter().map(|(name, _)| name.cost()).sum()

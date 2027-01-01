@@ -131,16 +131,45 @@ impl Bench {
             store.expire_due(UnixMillis(30_000), 1);
         }
         now.0 = 30_000;
-        store.flush_all();
-        assert_eq!(store.used_memory(), 0);
-        Bench {
+        let mut bench = Bench {
             store,
             told,
-            empty: live(),
+            empty: 0,
             save: Vec::new(),
             now,
             rng: Rng(seed),
+        };
+        bench.remove_all();
+        assert_eq!(bench.store.used_memory(), 0);
+        bench.empty = live();
+        bench
+    }
+
+    /// FLUSHALL, and free everything.
+    fn remove_all(&mut self) {
+        self.store.flush_all();
+        self.free_all();
+        for db in 0..DATABASES {
+            self.make_tables(db);
         }
+    }
+
+    /// A flush takes the tables away, and the next write makes new ones. They are not in the count, so they always have to be
+    /// there when something is compared with it.
+    fn make_tables(&mut self, db: u32) {
+        self.store.reserve(db, 0);
+    }
+
+    /// Free everything that the store has thrown away. Returns how many pieces that were.
+    fn free_all(&mut self) -> usize {
+        let pieces = std::iter::from_fn(|| self.store.free_some().then_some(1)).sum();
+        assert!(!self.store.has_waste());
+        pieces
+    }
+
+    /// What there is besides what the store counts.
+    fn others(&self) -> u64 {
+        live() - self.empty - self.store.used_memory()
     }
 
     /// A key out of 200, most of them short.
@@ -222,7 +251,7 @@ impl Bench {
             83..=86 => {
                 if self.store.policy_evicts() {
                     let used = self.store.used_memory();
-                    self.store.evict_to_fit(used - used / 50, now);
+                    self.store.evict_to_fit(used - (used / 50).min(500), now);
                 }
                 "eviction"
             }
@@ -252,6 +281,7 @@ impl Bench {
             97 => {
                 if self.rng.below(4) == 0 {
                     self.store.flush_db(db);
+                    self.make_tables(db);
                 }
                 "FLUSHDB"
             }
@@ -259,6 +289,9 @@ impl Bench {
                 let some = self.rng.below(30) as usize;
                 self.store.expire_due(now, some);
                 self.store.trim_timers(some);
+                for _ in 0..some {
+                    self.store.free_some();
+                }
                 "what a shard does without being asked"
             }
             _ => {
@@ -386,9 +419,19 @@ impl Bench {
     }
 }
 
-/// A new collection of 1 to 20 elements, or a string.
+/// So many different elements, some of them longer than others.
+fn elements(count: usize) -> Vec<Vec<u8>> {
+    let element = |i| format!("{i:0width$}", width = 1 + i % 50).into_bytes();
+    (0..count).map(element).collect()
+}
+
+/// A new collection of 1 to 20 elements, seldom of some thousands, or a string.
 fn new_value(kind: u64, rng: &mut Rng, deadline: UnixMillis) -> NewValueOwned {
-    let elements: Vec<Vec<u8>> = (0..=rng.below(20)).map(|_| rng.element()).collect();
+    let elements: Vec<Vec<u8>> = if rng.below(50) == 0 {
+        elements(rng.below(3_000) as usize)
+    } else {
+        (0..=rng.below(20)).map(|_| rng.element()).collect()
+    };
     match kind {
         0 => NewValueOwned::List(elements),
         1 => {
@@ -563,7 +606,7 @@ fn the_count_is_what_a_recount_says_after_every_kind_of_write() {
             }
         }
         assert!(with_deadline > 900, "{with_deadline}");
-        bench.store.flush_all();
+        bench.remove_all();
         bench.check("FLUSHALL");
         assert_eq!(bench.check_deadlines(), 0);
     }
@@ -600,26 +643,33 @@ fn the_same_seeds_lead_to_the_same_count_and_the_same_evictions() {
 fn the_count_is_what_the_allocator_has_handed_out() {
     // Under `noeviction`, because the store keeps a list of the keys to evict next.
     let mut bench = Bench::new("noeviction", 4);
+    let mut seen = [0; 2];
     for i in 0..20_000 {
         bench.write();
         if i % 100 == 0 {
             bench.toggle_save();
         }
-        let real = live() - bench.empty;
-        let used = bench.store.used_memory();
+        // What is waiting to be freed is in a queue, and a few hundred bytes say how far it is.
+        let (others, held) = (bench.others(), bench.told.held.get());
+        let waste = if bench.store.has_waste() { 4_000 } else { 0 };
+        seen[usize::from(bench.store.has_waste())] += 1;
         if bench.save.is_empty() {
-            assert_eq!(used, real, "after {i} writes");
+            assert!(others <= held + waste, "after {i} writes: {others}, {held}");
+            assert!(waste > 0 || held == 0, "after {i} writes: {held}");
         } else {
             // The save keeps the tables that were replaced, its list of tables, and for each of
             // these a header of the size class for two counters and a table. The store has a list of
             // the tables that were replaced, with at most twice the room it needs.
-            let list = bench.save.capacity() * size_of::<FrozenSlot>();
-            let known = used + bench.told.held.get() + allocated_size(list) as u64;
-            let others = real - known;
+            let list = allocated_size(bench.save.capacity() * size_of::<FrozenSlot>()) as u64;
             let tables = bench.save.len() as u64;
-            assert!(others <= 80 * tables + 32 * tables.max(2), "{others}");
+            let save = list + 80 * tables + 32 * tables.max(2);
+            assert!(
+                others <= held + waste + save,
+                "after {i} writes: {others}, {held}"
+            );
         }
     }
+    assert!(seen.iter().all(|&count| count > 2_000), "{seen:?}");
 }
 
 /// What the collection that `new` and `edit` make costs really, and what the store counts for it.
@@ -772,6 +822,294 @@ fn many_keys_are_counted_exactly_as_the_tables_grow_and_shrink() {
     let left = bench.store.used_memory();
     assert!(left < full / 5, "{left} bytes for a tenth of {full}");
     bench.check("emptying");
-    bench.store.flush_all();
+    bench.remove_all();
     assert_eq!((bench.store.used_memory(), live()), (0, bench.empty));
+}
+
+/// What it is, and what makes the values of its keys.
+type Large = (&'static str, fn() -> Vec<NewValueOwned>);
+
+/// What takes long to free: one key with a large collection, or many keys.
+const LARGE: [Large; 7] = [
+    ("a list", || vec![NewValueOwned::list(elements(20_000))]),
+    ("a hash", || vec![NewValueOwned::hash(fields(20_000))]),
+    ("a hash with deadlines", || {
+        let all = elements(20_000).into_iter();
+        let deadlines = all.map(|field| (field, UnixMillis(1_000_000)));
+        let deadlines = deadlines.collect();
+        vec![NewValueOwned::hash_ex(fields(20_000), deadlines)]
+    }),
+    ("a set", || vec![NewValueOwned::set(elements(20_000))]),
+    ("a sorted set", || {
+        let all = elements(40_000).into_iter().enumerate();
+        vec![NewValueOwned::zset(
+            all.map(|(i, m)| (m, i as f64)).collect(),
+        )]
+    }),
+    ("many keys", || {
+        let values = elements(20_000).into_iter();
+        values.map(|v| NewValueOwned::Bytes(v.into())).collect()
+    }),
+    ("many keys with large ones among them", || {
+        let value = |i: usize| match i % 300 {
+            7 => NewValueOwned::list(elements(5_000)),
+            8 => NewValueOwned::hash(fields(5_000)),
+            _ => NewValueOwned::set(elements(i % 9 + 1)),
+        };
+        (0..2_000).map(value).collect()
+    }),
+];
+
+fn fields(count: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let all = elements(count).into_iter();
+    all.map(|field| (field.clone(), field)).collect()
+}
+
+#[test]
+fn what_is_removed_is_off_the_count_at_once_and_goes_piece_by_piece() {
+    let ways = ["DEL", "SET", "EXPIRE", "FLUSHALL"];
+    for (way, (what, values)) in ways.iter().flat_map(|way| LARGE.map(|what| (way, what))) {
+        // First this, because it notes what is there without the values.
+        let mut bench = Bench::new("noeviction", 8);
+        let values = values();
+        // Only a flush removes many keys with one command.
+        let is_one_key = values.len() == 1;
+        if !is_one_key && *way != "FLUSHALL" {
+            continue;
+        }
+        for (i, value) in values.into_iter().enumerate() {
+            bench.insert(format!("key {i}").as_bytes(), value);
+        }
+        let (now, before) = (bench.now, bench.store.used_memory());
+        assert_eq!((bench.others(), bench.told.held.get()), (0, 0), "{what}");
+        let keep = ExpireWrite::Unchanged;
+        match *way {
+            "DEL" => assert!(bench.store.delete(0, b"key 0", now)),
+            "SET" => {
+                bench.store.upsert(0, b"key 0", NewValue::Int(1), keep, now);
+            }
+            "FLUSHALL" => assert!(bench.store.flush_all() > 0),
+            _ => {
+                bench.store.rmw(0, b"key 0", now, |_| RmwStep {
+                    action: RmwAction::Keep,
+                    expire: ExpireWrite::Set(UnixMillis(now.0 + 50)),
+                    reply: (),
+                });
+                let later = UnixMillis(now.0 + 1_000);
+                assert_eq!(bench.store.expire_due(later, 10), 1);
+            }
+        }
+        if *way == "FLUSHALL" {
+            (0..DATABASES).for_each(|db| bench.make_tables(db));
+        }
+        bench.check(way);
+
+        // Hardly anything is freed yet, and the hook knows.
+        let (left, mut held) = (bench.store.used_memory(), bench.told.held.get());
+        assert!(left < 2_000, "{way} {what}: {left}");
+        assert!(held + 1_000 > before, "{way} {what}: {held} of {before}");
+        let (mut others, mut pieces) = (bench.others(), 0);
+        // What says where the segments of a large table are goes at once. That is one allocation of some KB.
+        assert!(
+            others + 40_000 > before,
+            "{way} {what}: {others} of {before}"
+        );
+        while bench.store.free_some() {
+            let freed = others - bench.others();
+            // The array of the list is one allocation, and so is the first part of a large table.
+            let most = if what == "a list" { 530_000 } else { 350_000 };
+            assert!(freed < most, "{way} {what}: {freed} bytes at once");
+            (others, held) = (others - freed, bench.told.held.get());
+            // The array of a table goes when its last key has gone, and is only then off the count.
+            assert!(
+                others < held + 4_000,
+                "{way} {what}: {others}, {held} are held"
+            );
+            assert!(
+                held <= others + before / 4 + 5_000,
+                "{way} {what}: {others}, {held} are held"
+            );
+            pieces += 1;
+        }
+        assert!(pieces > 30, "{way} {what}: {pieces} pieces");
+        assert_eq!(
+            (bench.others(), bench.told.held.get()),
+            (0, 0),
+            "{way} {what}"
+        );
+        assert!(!bench.store.has_waste());
+    }
+}
+
+/// That so much is waiting already is no reason to free something at once: the shard has no more than before.
+#[test]
+fn many_large_things_can_go_one_after_the_other() {
+    for way in ["DEL", "FLUSHALL"] {
+        let mut bench = Bench::new("noeviction", 14);
+        for key in 0..20 {
+            bench.insert(&[key], NewValueOwned::set(elements(5_000)));
+        }
+        let before = bench.store.used_memory();
+        if way == "DEL" {
+            for key in 0..20 {
+                assert!(bench.store.delete(0, &[key], bench.now));
+            }
+        } else {
+            assert_eq!(bench.store.flush_all(), 20);
+            (0..DATABASES).for_each(|db| bench.make_tables(db));
+        }
+        let (left, held) = (bench.store.used_memory(), bench.told.held.get());
+        // The tables have got smaller, too.
+        assert!(left < 2_000, "{way}: {left}");
+        assert!(held + 5_000 > before, "{way}: {held} of {before}");
+        bench.check(way);
+        assert!(bench.free_all() > 20 * 10);
+        assert_eq!((bench.others(), bench.told.held.get()), (0, 0));
+    }
+}
+
+#[test]
+fn what_is_small_is_freed_at_once() {
+    for (count, is_small) in [(1_000, true), (1_001, false)] {
+        for kind in 0..3 {
+            let mut bench = Bench::new("noeviction", 9);
+            match kind {
+                0 => bench.insert(b"list", NewValueOwned::list(elements(count))),
+                1 => bench.insert(b"set", NewValueOwned::set(elements(count))),
+                _ => {
+                    for key in elements(count) {
+                        bench.insert(&key, NewValueOwned::list(vec![vec![1; 99]]));
+                    }
+                }
+            }
+            bench.store.flush_all();
+            (0..DATABASES).for_each(|db| bench.make_tables(db));
+            assert_eq!(bench.store.has_waste(), !is_small, "{count}, {kind}");
+            assert_eq!(bench.others() == 0, is_small, "{count}, {kind}");
+        }
+    }
+}
+
+/// So much more than before may a shard take that had so many bytes.
+fn may_be_more(before: u64) -> u64 {
+    (before / 8).min(4 << 20)
+}
+
+#[test]
+fn old_and_new_data_together_take_hardly_more_than_the_old_data_did() {
+    let mut bench = Bench::new("noeviction", 10);
+    // What was there once does not matter later.
+    for (keys, more) in [
+        (200_000, 4 << 20..(4 << 20) + 1),
+        (20_000, 300_000..1 << 20),
+    ] {
+        let set = |bench: &mut Bench, i: u64| {
+            let value = vec![7; 100 + i as usize % 100];
+            let (value, keep) = (NewValue::Bytes(&value), ExpireWrite::Unchanged);
+            let store = &mut bench.store;
+            store.upsert(0, &i.to_be_bytes(), value, keep, bench.now);
+        };
+        (0..keys).for_each(|i| set(&mut bench, i));
+        let before = bench.store.used_memory();
+        let limit = before + may_be_more(before);
+        assert!(more.contains(&(limit - before)), "{before}");
+
+        // Nobody frees anything between these commands.
+        bench.store.flush_all();
+        (0..DATABASES).for_each(|db| bench.make_tables(db));
+        let (mut most, mut freed, mut last) = (0, 0, live());
+        let mut new = 0;
+        while bench.told.held.get() > 0 {
+            set(&mut bench, new);
+            new += 1;
+            most = most.max(live() - bench.empty);
+            freed = freed.max(last.saturating_sub(live()));
+            last = live();
+            assert!(new < 2 * keys, "the old data does not go");
+        }
+        // All of the old data has gone when there is as much of the new data. No command had to free much.
+        assert!((keys..keys * 3 / 2).contains(&new), "{new} of {keys}");
+        assert!(
+            (limit - 100_000..limit + 10_000).contains(&most),
+            "{most}, {before}"
+        );
+        // The first part of a large table is one allocation of 320 KB. The other kind of table has only one.
+        let array = if cfg!(feature = "hashbrown-index") {
+            655_360
+        } else {
+            327_680
+        };
+        assert!(freed < array + 20_000, "{freed} bytes at once");
+        bench.check("new data");
+        assert_eq!(bench.free_all(), 0);
+        assert_eq!(bench.others(), 0);
+        bench.remove_all();
+    }
+}
+
+#[test]
+fn a_collection_that_is_made_anew_all_the_time_is_not_there_many_times() {
+    let mut bench = Bench::new("noeviction", 12);
+    let mut most = [0; 2];
+    for round in 0..30 {
+        let mut set = TestStore::new_set();
+        for member in elements(50_000) {
+            set.add(&member, &bench.store.encoding_thresholds());
+        }
+        // For a moment there are always two of them.
+        let most = &mut most[usize::from(round > 1)];
+        *most = (*most).max(live() - bench.empty);
+        bench.store.put_set(0, b"set", set, bench.now);
+        *most = (*most).max(live() - bench.empty);
+    }
+    let ([two, many], more) = (most, may_be_more(bench.store.used_memory()));
+    assert!(more > 200_000, "{more}");
+    assert!(
+        many > two + more / 2 && many < two + more + 10_000,
+        "{many}, {two}, {more}"
+    );
+    bench.free_all();
+    assert_eq!((bench.others(), bench.told.held.get()), (0, 0));
+}
+
+/// It brings nothing new, so nothing has to go for it.
+#[test]
+fn a_key_that_gets_another_name_does_not_wait_for_what_was_there() {
+    let mut bench = Bench::new("noeviction", 13);
+    let members = (0..200_000u64).map(|i| i.to_be_bytes().to_vec());
+    bench.insert(b"new", NewValueOwned::set(members.collect()));
+    let now = bench.now;
+    let store = &mut bench.store;
+    for key in [b"a", b"b"] {
+        store.move_object(0, b"new", 0, key, MoveMode::Copy, true, now);
+    }
+    let before = store.used_memory();
+    store.move_object(0, b"a", 0, b"b", MoveMode::Rename, true, now);
+    let (left, held) = (store.used_memory(), bench.told.held.get());
+    assert!(held > 2 * may_be_more(before), "{held}, {before}");
+    assert_eq!(left + held, before);
+}
+
+#[test]
+fn what_is_lent_and_what_waits_to_be_freed_are_told_together() {
+    let mut bench = Bench::new("noeviction", 11);
+    for key in elements(5_000) {
+        bench.insert(&key, NewValueOwned::list(vec![vec![1; 99]]));
+    }
+    bench.insert(b"large", NewValueOwned::set(elements(20_000)));
+    let used = bench.store.used_memory();
+    bench.toggle_save();
+    // This gives the store a table of its own, which has the large set if it is the same one.
+    bench.insert(b"new", NewValueOwned::list(vec![vec![1; 99]]));
+    let is_held = bench.told.held.get();
+    assert!(is_held > 0);
+    let own = bench.store.used_memory();
+    bench.store.flush_all();
+    (0..DATABASES).for_each(|db| bench.make_tables(db));
+    assert_eq!(bench.told.held.get(), is_held + own);
+    bench.free_all();
+    // Only what the save has is left: all that was there when it began.
+    assert_eq!(bench.told.held.get(), used);
+    bench.toggle_save();
+    assert_eq!((bench.others(), bench.told.held.get()), (0, 0));
 }
