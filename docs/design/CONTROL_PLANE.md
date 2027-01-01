@@ -292,7 +292,13 @@ mechanics (#75).
   `ironcache-raft-net`).
 - Silence changes nothing by itself. Who has which slots only changes with an entry of the log. For a failover a
   replica proposes one, and the leader only agrees when the old primary has certainly stopped (ADR-0039,
-  REPLICATION.md). So what `CLUSTER SLOTS` says never goes back and forth because a message was late.
+  REPLICATION.md). So who has which slots in `CLUSTER SLOTS` never goes back and forth because a message was late.
+- For people, and for clients that read from replicas, the leader also says which members have not answered it for three
+  seconds. Those are down: `CLUSTER NODES`, `SHARDS`, `SLOTS` and `INFO` show it, and every node shows the same.
+  Nothing is decided by it. After an election, those that were down before stay so until they answer, and each of the others
+  has three seconds for its first answer. So has a node that has just joined. A node that is no member (any more) is down
+  as well: after `CLUSTER RECOVER`, the one that goes on alone still knows the others and their slots. A node that has not
+  heard the leader for three seconds itself does not know who is down.
 
 ### Correctness bar
 
@@ -317,7 +323,8 @@ mechanics (#75).
 - No gossip-propagated slot bitmap exists; internal node count is not bitmap-capped.
 - Failover and promotion run in-binary with no Sentinel process
   [redis-sentinel-quorum-vs-majority]; promotion respects the lag gate.
-- CLUSTER SLOTS/SHARDS render from the committed map, whoever is silent for a moment.
+- CLUSTER SLOTS/SHARDS render from the committed map, whoever is silent for a moment. Only a replica that is down is not in
+  CLUSTER SLOTS.
 
 ## References
 

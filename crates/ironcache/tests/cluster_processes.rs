@@ -300,6 +300,71 @@ async fn let_in(cluster: &Processes, leader: usize, node: usize) {
     until_it_counts(cluster, leader, node + 1).await;
 }
 
+/// What `node` says about `other` in `CLUSTER NODES`, without its id.
+async fn line_about(cluster: &Processes, node: usize, other: usize) -> String {
+    let nodes = cluster.nodes[node]
+        .client()
+        .await
+        .ask("CLUSTER NODES")
+        .await;
+    let mut lines = nodes.trim_start_matches('$').split(r"\n");
+    let line = lines.find_map(|line| line.strip_prefix(&id(other)));
+    line.unwrap_or_else(|| panic!("{nodes}")).to_owned()
+}
+
+/// What `node` says about all nodes and their slots, without what each of them only says of itself.
+async fn states(cluster: &Processes, node: usize) -> String {
+    let mut said = String::new();
+    for other in 0..cluster.nodes.len() {
+        let line = line_about(cluster, node, other).await;
+        let line = line.replace("myself,", "").replace(",leader", "");
+        let (_address, state) = line.trim_start().split_once(' ').unwrap();
+        let _ = write!(said, "{other}: {state}, ");
+    }
+    let info = cluster.nodes[node].client().await.ask("CLUSTER INFO").await;
+    let lines = info.split(r"\r\n");
+    let names = ["cluster_state:", "cluster_slots_ok:", "cluster_slots_fail:"];
+    let [state, ok, failed] = names.map(|name| {
+        let value = lines.clone().find_map(|line| line.strip_prefix(name));
+        value.unwrap_or_else(|| panic!("{info}"))
+    });
+    let _ = write!(said, "all: {state}, slots: {ok} ok, {failed} failed");
+    said
+}
+
+/// This is where people look first if something does not work.
+#[test]
+fn all_nodes_say_which_one_is_down() {
+    run(async {
+        let nodes: &[(usize, &[[u16; 2]])] = &[(1, LOW), (1, HIGH), (1, &[])];
+        let mut cluster = Processes::new("down", "", nodes);
+        cluster.start().await;
+        let until_they_say = async |cluster: &Processes, nodes: &[usize], expected: &str| {
+            for &node in nodes {
+                let mut said = String::new();
+                let looking = async {
+                    while said != expected {
+                        sleep(Duration::from_millis(50)).await;
+                        said = states(cluster, node).await;
+                    }
+                };
+                let in_time = timeout(AGREEMENT, looking).await;
+                in_time.unwrap_or_else(|_| panic!("node {node}: {said}"));
+            }
+        };
+        let all = "0: master - 0 0 0 connected 0-8191, 1: master - 0 0 0 connected 8192-16383, \
+                   2: master - 0 0 0 connected, all: ok, slots: 16384 ok, 0 failed";
+        until_they_say(&cluster, &[0, 1, 2], all).await;
+        cluster.nodes[1].kill();
+        let one_is_down = "0: master - 0 0 0 connected 0-8191, \
+                           1: master,fail - 0 0 0 disconnected 8192-16383, \
+                           2: master - 0 0 0 connected, all: ok, slots: 8192 ok, 8192 failed";
+        until_they_say(&cluster, &[0, 2], one_is_down).await;
+        cluster.nodes[1].start();
+        until_they_say(&cluster, &[0, 1, 2], all).await;
+    });
+}
+
 /// Otherwise nodes with different configurations would count different majorities, and two of them could decide at the
 /// same time.
 #[test]
@@ -477,12 +542,20 @@ fn a_node_goes_on_alone_and_lets_the_others_in_again() {
         assert_eq!(goes_on, "+OK");
         let now = number_of(&cluster, 0).await;
         assert_ne!(now, before);
+        // It still knows the others, but they are not there any more, not even the one that is running.
+        let all = "0 has 0-8191, 1 has 8192-16383, 2 has nothing";
+        assert_eq!(view(&mut client).await, all);
+        for node in [1, 2] {
+            let line = line_about(&cluster, 0, node).await;
+            assert!(line.contains(" master,fail - 0 0 0 disconnected"), "{line}");
+        }
 
         cluster.nodes[2].start();
         for node in [1, 2] {
             let_in(&cluster, 0, node).await;
+            let line = line_about(&cluster, 0, node).await;
+            assert!(line.contains(" master - 0 0 0 connected"), "{line}");
         }
-        let all = "0 has 0-8191, 1 has 8192-16383, 2 has nothing";
         cluster.until(all).await;
         for node in [1, 2] {
             assert_eq!(number_of(&cluster, node).await, now);

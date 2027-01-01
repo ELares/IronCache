@@ -210,6 +210,7 @@ where
             to: Some(to),
             address: self.address.clone(),
             silent: self.silent_with(msg, times.as_ref(), now),
+            down: self.down_with(msg),
             times,
             cluster: cluster_of(&self.raft, msg, self.asked),
             life: Some(self.life),

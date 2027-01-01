@@ -20,6 +20,7 @@ use bytes::Bytes;
 use ironcache_cluster::{BumpEpoch, Member, NodeEntry, OwnMove, SlotMap, SlotMutError};
 use ironcache_observe::ReplicationInfo;
 use ironcache_protocol::{CLUSTER_SLOTS, ErrorReply, Request, Value, key_slot};
+use ironcache_raft_net::Presence;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -48,7 +49,7 @@ pub fn cmd_cluster(ctx: &ServerContext, req: &Request) -> Value {
         (b"KEYSLOT", [key]) => Value::Integer(i64::from(key_slot(key))),
         (b"MYID", []) => Value::bulk(map.me().id.as_bytes().to_vec()),
         (b"INFO", []) => cluster_info(ctx, map),
-        (b"SLOTS", []) => cluster_slots(map),
+        (b"SLOTS", []) => cluster_slots(ctx, map),
         (b"SHARDS", []) => cluster_shards(ctx, map),
         (b"NODES", []) => cluster_nodes(ctx, map),
         (b"COUNTKEYSINSLOT", [slot]) => cluster_countkeysinslot(slot),
@@ -169,6 +170,17 @@ fn leader_announce_id(ctx: &ServerContext, map: &SlotMap) -> Option<String> {
         .into_iter()
         .find(|n| ironcache_raft_net::node_id_from_announce(&n.id) == leader)
         .map(|n| n.id.to_string())
+}
+
+/// Whether `member` is there, as far as this node knows. Without Raft the nodes do not hear of each other, so none is ever
+/// missed.
+fn presence_of(ctx: &ServerContext, map: &SlotMap, member: &Member) -> Presence {
+    match &ctx.raft {
+        Some(raft) if !map.is_self(&member.node.id) => {
+            raft.presence_of(&map.names_of(&member.node.id))
+        }
+        _ => Presence::Here,
+    }
 }
 
 /// Wrap a [`SlotMutError`] into the `-ERR <message>` reply.
@@ -473,9 +485,11 @@ pub fn parse_slot_moves(words: &[Bytes]) -> Result<Vec<(Vec<u16>, String)>, Erro
 /// `cluster_slots_assigned` / `cluster_known_nodes` / `cluster_size` from the map, `cluster_state`
 /// is `ok` iff every slot is owned (a fresh / mid-formation node is `fail`) and, in raft mode, this
 /// node has contact with the majority of the cluster, and the epochs from
-/// `current_epoch()` / `my_epoch()`. Message counters are zero (there is no gossip). Redis replies
-/// CLUSTER INFO via `addReplyVerbatim(..., "txt")`, so this is a `VerbatimString` (it degrades to a
-/// bulk string under RESP2 automatically).
+/// `current_epoch()` / `my_epoch()`. `cluster_slots_fail` are the slots whose owner is down, and
+/// `cluster_slots_pfail` those of which this node can't tell. It serves its own slots nevertheless, as Redis
+/// does without `cluster-require-full-coverage`, so they have nothing to do with the state. Message counters
+/// are zero (there is no gossip). Redis replies CLUSTER INFO via `addReplyVerbatim(..., "txt")`, so this is a
+/// `VerbatimString` (it degrades to a bulk string under RESP2 automatically).
 ///
 /// In RAFT mode an EXTRA `cluster_raft_leader:<announce-id>` line is appended naming the node
 /// THIS node recognizes as the raft leader (or `cluster_raft_leader:none` while an election is in
@@ -490,7 +504,7 @@ fn cluster_info(ctx: &ServerContext, map: &SlotMap) -> Value {
     // (matches real Redis, which is `fail` until all 16384 slots are assigned, and also
     // on the side of a partition that has no majority).
     let is_ok = map.is_fully_assigned() && !is_cut_off;
-    let mut body = cluster_info_body(map, is_ok);
+    let mut body = cluster_info_body(ctx, map, is_ok);
     // Raft-leader indicator: only in raft mode (a raft handle is present). The leader's
     // announce id is resolved from the committed slot map; when the leader is recognized by raft but
     // not yet in the table (or no leader is elected) the value degrades to `none`.
@@ -512,9 +526,22 @@ fn cluster_info(ctx: &ServerContext, map: &SlotMap) -> Value {
 /// The lines of `CLUSTER INFO` that Redis has too, each `\r\n`-terminated. The message counters are zero (there
 /// is no gossip). The lines that only raft mode has (`cluster_raft_leader`, `cluster_raft_id`) come after this,
 /// so this stays byte-exact to Redis.
-fn cluster_info_body(map: &SlotMap, is_ok: bool) -> String {
+fn cluster_info_body(ctx: &ServerContext, map: &SlotMap, is_ok: bool) -> String {
     let state = if is_ok { "ok" } else { "fail" };
     let slots_assigned = map.slots_assigned();
+    let (mut down, mut unknown) = (0, 0);
+    for member in map.members() {
+        let slots = member.slots.iter();
+        let slots: u32 = slots
+            .map(|&(first, last)| u32::from(last - first) + 1)
+            .sum();
+        match presence_of(ctx, map, &member) {
+            Presence::Here => {}
+            Presence::Down => down += slots,
+            Presence::Unknown => unknown += slots,
+        }
+    }
+    let slots_ok = slots_assigned.saturating_sub(down + unknown);
     let known_nodes = map.known_nodes();
     let cluster_size = map.cluster_size();
     let current_epoch = map.current_epoch();
@@ -523,9 +550,9 @@ fn cluster_info_body(map: &SlotMap, is_ok: bool) -> String {
         "cluster_enabled:1\r\n\
          cluster_state:{state}\r\n\
          cluster_slots_assigned:{slots_assigned}\r\n\
-         cluster_slots_ok:{slots_assigned}\r\n\
-         cluster_slots_pfail:0\r\n\
-         cluster_slots_fail:0\r\n\
+         cluster_slots_ok:{slots_ok}\r\n\
+         cluster_slots_pfail:{unknown}\r\n\
+         cluster_slots_fail:{down}\r\n\
          cluster_known_nodes:{known_nodes}\r\n\
          cluster_size:{cluster_size}\r\n\
          cluster_current_epoch:{current_epoch}\r\n\
@@ -583,8 +610,8 @@ fn rebalance_target_map(node_id: &str, current: u32, target: u32) -> Value {
 }
 
 /// `CLUSTER SLOTS` -> for each run of slots `[start, end, [host, port, node_id], ...]` as in Redis: the
-/// node that owns them comes first, then its replicas.
-fn cluster_slots(map: &SlotMap) -> Value {
+/// node that owns them comes first, then its replicas. One that is down is left out, so that no client reads there.
+fn cluster_slots(ctx: &ServerContext, map: &SlotMap) -> Value {
     let members = map.members();
     let mut runs: Vec<((u16, u16), &Member)> = members
         .iter()
@@ -597,7 +624,9 @@ fn cluster_slots(map: &SlotMap) -> Value {
             Value::Integer(i64::from(last)),
             served_by(primary),
         ];
-        range.extend(replicas_of(&members, primary).map(served_by));
+        let replicas = replicas_of(&members, primary);
+        let is_down = |replica: &Member| presence_of(ctx, map, replica) == Presence::Down;
+        range.extend(replicas.filter(|replica| !is_down(replica)).map(served_by));
         Value::Array(Some(range))
     });
     Value::Array(Some(ranges.collect()))
@@ -629,7 +658,11 @@ fn cluster_shards(ctx: &ServerContext, map: &SlotMap) -> Value {
     let info = replication_info(Some(map), ctx.replication.as_deref());
     let my_id = map.me().id;
     let entry = |member: &Member, role| {
-        shard_node_entry(&member.node, role, state_of(member, &my_id, &info))
+        let mut state = state_of(member, &my_id, &info);
+        if presence_of(ctx, map, member) == Presence::Down {
+            state.health = "fail";
+        }
+        shard_node_entry(&member.node, role, state)
     };
     let primaries = members.iter().filter(|member| member.primary.is_none());
     let shards = primaries.map(|primary| {
@@ -653,9 +686,9 @@ fn cluster_shards(ctx: &ServerContext, map: &SlotMap) -> Value {
 struct NodeState {
     /// How many changes the node has made, or has got from its primary.
     offset: u64,
-    /// Whether it has a complete copy of the data, and a connection for the changes. A node that has the data itself
-    /// has all that.
-    is_up: bool,
+    /// `online` if it has a complete copy of the data, and a connection for the changes. A node that has the data itself
+    /// has all that. If not, it is `loading`.
+    health: &'static str,
 }
 
 /// How `member` is, as far as the node `my_id` knows that: it knows itself and its own replicas (`info`). The others are
@@ -679,7 +712,8 @@ fn state_of(member: &Member, my_id: &str, info: &ReplicationInfo) -> NodeState {
         }
         _ => (0, true),
     };
-    NodeState { offset, is_up }
+    let health = if is_up { "online" } else { "loading" };
+    NodeState { offset, health }
 }
 
 /// What `CLUSTER SHARDS` shows of a node, with the fields of Redis (`addNodeDetailsToShardReply`) in their order. There is
@@ -708,10 +742,7 @@ fn shard_node_entry(node: &NodeEntry, role: &str, state: NodeState) -> Value {
             Value::bulk_str("replication-offset"),
             Value::Integer(i64::try_from(state.offset).unwrap_or(i64::MAX)),
         ),
-        (
-            Value::bulk_str("health"),
-            Value::bulk_str(if state.is_up { "online" } else { "loading" }),
-        ),
+        (Value::bulk_str("health"), Value::bulk_str(state.health)),
     ])
 }
 
@@ -719,6 +750,9 @@ fn shard_node_entry(node: &NodeEntry, role: &str, state: NodeState) -> Value {
 /// format, such as
 /// `<id> <ip>:<port>@<cport> myself,master - 0 0 0 connected 0-5460 6000\n` or
 /// `<id> <ip>:<port>@<cport> slave <id of its primary> 0 0 0 connected\n`, where `cport = port + 10000`.
+///
+/// A node that is down has the flag `fail`, and `disconnected` in the place of `connected`. It is `fail?` if this node
+/// has no connection with the others itself, and so can't tell.
 ///
 /// The line of this node itself also says which slots are about to leave it, `[<slot>->-<id of the other node>]`, and
 /// which ones are about to come, `[<slot>-<-<id>]`.
@@ -746,24 +780,35 @@ fn cluster_nodes(ctx: &ServerContext, map: &SlotMap) -> Value {
         } else {
             "master"
         });
+        let presence = presence_of(ctx, map, &member);
+        match presence {
+            Presence::Here => {}
+            Presence::Down => flags.push("fail"),
+            Presence::Unknown => flags.push("fail?"),
+        }
         if leader_id.as_deref() == Some(&*member.node.id) {
             flags.push("leader");
         }
-        text.push_str(&node_line(&member, &flags.join(","), &moves));
+        let state = if presence == Presence::Here {
+            "connected"
+        } else {
+            "disconnected"
+        };
+        text.push_str(&node_line(&member, &flags.join(","), state, &moves));
     }
     Value::text(text)
 }
 
 /// One line of `CLUSTER NODES`, as in Redis:
-/// `<id> <host>:<port>@<cport> <flags> <primary or -> 0 0 0 connected[ <slots>...][ <moves>...]\n`.
+/// `<id> <host>:<port>@<cport> <flags> <primary or -> 0 0 0 <state>[ <slots>...][ <moves>...]\n`.
 ///
 /// The cluster bus port is the listen port + 10000 (Redis's fixed offset). The trailing `\n` (NOT `\r\n`)
 /// terminates each line in the Redis NODES text format.
-fn node_line(member: &Member, flags: &str, moves: &[OwnMove]) -> String {
+fn node_line(member: &Member, flags: &str, state: &str, moves: &[OwnMove]) -> String {
     let NodeEntry { id, host, port } = &member.node;
     let cport = u32::from(*port) + 10_000;
     let primary = member.primary.as_deref().unwrap_or("-");
-    let mut line = format!("{id} {host}:{port}@{cport} {flags} {primary} 0 0 0 connected");
+    let mut line = format!("{id} {host}:{port}@{cport} {flags} {primary} 0 0 0 {state}");
     for (first, last) in &member.slots {
         if first == last {
             let _ = write!(line, " {first}");
@@ -2513,6 +2558,115 @@ mod tests {
             let body = text_body(&run(&ctx, &[b"CLUSTER", b"INFO"]));
             let line = format!("cluster_state:{state}\r\n");
             assert!(body.contains(&line), "{state}: {body}");
+        }
+    }
+
+    /// This node is ID1, and ID2 copies ID0, which has all other slots.
+    #[test]
+    fn the_replies_say_which_nodes_are_down() {
+        let ctx = ctx_map_with_raft(Some(NODE_ID1));
+        let (map, raft) = (ctx.cluster.as_ref().unwrap(), ctx.raft.as_ref().unwrap());
+        map.give_slots(&(10923..CLUSTER_SLOTS).collect::<Vec<_>>(), MAP_ID0)
+            .unwrap();
+        map.set_primary(MAP_ID2, MAP_ID0).unwrap();
+        // The state of each of the three in `NODES` and `SHARDS`, the numbers in `INFO`, and who is in `SLOTS`.
+        let check = |flags: [&str; 2], health: [&str; 2], counts: [u32; 3], in_slots: &[&str]| {
+            let nodes = text_body(&run(&ctx, &[b"CLUSTER", b"NODES"]));
+            let [first, second] = flags.map(|flag| {
+                let link = if flag.is_empty() {
+                    "connected"
+                } else {
+                    "disconnected"
+                };
+                (flag, link)
+            });
+            let expected = format!(
+                "{MAP_ID0} 10.0.0.10:7000@17000 master{} - 0 0 0 {} 0-5460 10923-16383\n\
+                 {MAP_ID1} 10.0.0.11:7001@17001 myself,master,leader - 0 0 0 connected 5461-10922\n\
+                 {MAP_ID2} 10.0.0.12:7002@17002 slave{} {MAP_ID0} 0 0 0 {}\n",
+                first.0, first.1, second.0, second.1
+            );
+            assert_eq!(nodes, expected);
+
+            let [first, second] = health;
+            let shards = [
+                format!("0 master 0 {first}"),
+                format!("2 replica 0 {second}"),
+                "1 master 0 online".to_owned(),
+            ];
+            assert_eq!(nodes_in_shards(&ctx), shards);
+
+            let info = text_body(&run(&ctx, &[b"CLUSTER", b"INFO"]));
+            let [ok, maybe, down] = counts;
+            let counts = format!(
+                "cluster_slots_assigned:16384\r\ncluster_slots_ok:{ok}\r\n\
+                 cluster_slots_pfail:{maybe}\r\ncluster_slots_fail:{down}\r\n"
+            );
+            assert!(info.contains(&counts), "{info}");
+
+            let Value::Array(Some(runs)) = run(&ctx, &[b"CLUSTER", b"SLOTS"]) else {
+                panic!("a list of slots");
+            };
+            let Value::Array(Some(run)) = &runs[0] else {
+                panic!("a run of slots");
+            };
+            let ids = run[2..].iter().map(|node| match node {
+                Value::Array(Some(node)) => node[2].clone(),
+                other => panic!("{other:?}"),
+            });
+            let expected = in_slots
+                .iter()
+                .map(|id| Value::bulk(id.as_bytes().to_vec()));
+            assert_eq!(ids.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+        };
+        let both: &[&str] = &[MAP_ID0, MAP_ID2];
+        check(["", ""], ["online"; 2], [16384, 0, 0], both);
+
+        // Without contact, this node can't tell. What it has is fine.
+        raft.cut_off_for_test(true);
+        check([",fail?"; 2], ["online"; 2], [5462, 10922, 0], both);
+        raft.cut_off_for_test(false);
+
+        // No client should read from a replica that is down.
+        raft.are_members_for_test(&[(MAP_ID0, true), (MAP_ID1, true), (MAP_ID2, false)]);
+        check(["", ",fail"], ["online", "fail"], [16384, 0, 0], &[MAP_ID0]);
+
+        // But the slots of a node that is down are still its own. So they are if it is no member any more, because this one
+        // goes on without the others.
+        for others in [&[(MAP_ID0, false), (MAP_ID2, false)][..], &[]] {
+            raft.are_members_for_test(&[&[(MAP_ID1, true)], others].concat());
+            check([",fail"; 2], ["fail"; 2], [5462, 0, 10922], &[MAP_ID0]);
+        }
+
+        // The flag that Redis does not have comes last.
+        let ctx = ctx_map_with_raft(Some(NODE_ID0));
+        ctx.raft.as_ref().unwrap().cut_off_for_test(true);
+        let nodes = text_body(&run(&ctx, &[b"CLUSTER", b"NODES"]));
+        assert!(
+            nodes.contains(" master,fail?,leader - 0 0 0 disconnected"),
+            "{nodes}"
+        );
+    }
+
+    /// A cluster of version 0.1.0 may know a node by an id that is made up for its address. Only its own one is that of a
+    /// member.
+    #[test]
+    fn a_node_is_as_well_under_both_of_its_ids() {
+        let ctx = ctx_map_with_raft(Some(NODE_ID1));
+        let (map, raft) = (ctx.cluster.as_ref().unwrap(), ctx.raft.as_ref().unwrap());
+        let made_up = ironcache_cluster::made_up_id("10.0.0.12", 7002);
+        map.meet(NodeEntry {
+            id: made_up.clone().into(),
+            host: "10.0.0.12".into(),
+            port: 7002,
+        });
+        for (is_there, link) in [(true, "connected"), (false, "disconnected")] {
+            raft.are_members_for_test(&[(MAP_ID1, true), (MAP_ID2, is_there)]);
+            let nodes = text_body(&run(&ctx, &[b"CLUSTER", b"NODES"]));
+            for id in [MAP_ID2, &made_up] {
+                let line = nodes.lines().find(|line| line.starts_with(id)).unwrap();
+                assert!(line.contains(&format!(" {link}")), "{line}");
+            }
         }
     }
 

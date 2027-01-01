@@ -230,6 +230,36 @@ impl Made {
         Some(self.now.saturating_sub(silence))
     }
 
+    /// What `node` says about `other` now.
+    fn presence(&self, node: usize, other: usize) -> Presence {
+        let contact = &self.nodes[node].raft.contact;
+        contact.presence_at(&[id(other)], self.time_of(node))
+    }
+
+    /// Whether all of these `nodes` say `expected` about `other`.
+    fn all_say(&self, nodes: &[usize], other: usize, expected: Presence) -> bool {
+        let others = nodes.iter().filter(|&&node| node != other);
+        others
+            .copied()
+            .all(|node| self.presence(node, other) == expected)
+    }
+
+    /// Go on for this `time`. None of these `nodes` may ever say that another one of them is down.
+    fn nobody_is_down_for(&mut self, time: Duration, nodes: &[usize]) {
+        let end = self.now + time;
+        while self.now < end {
+            self.step();
+            for &node in nodes {
+                let others = nodes.iter().copied().filter(|&other| other != node);
+                for other in others {
+                    if self.presence(node, other) == Presence::Down {
+                        self.fail(&format!("node {node} says that node {other} is down"));
+                    }
+                }
+            }
+        }
+    }
+
     /// Nobody may serve the slot but the one that has it, and nobody may know more of another node than that one does.
     fn check(&mut self) {
         for node in 0..self.nodes.len() {
@@ -899,13 +929,285 @@ fn without_replicas_nobody_says_what_time_it_is() {
     });
 }
 
+/// The leader says it with its log, whether there are replicas or not.
+#[test]
+fn everybody_knows_which_nodes_are_down() {
+    for (has_replicas, leader) in [(true, 0), (true, 1), (false, 0), (false, 1)] {
+        on_a_local_set(|| {
+            let mut made = Made::new(14, leader, 5, &[60; 5]);
+            made.has_replicas = has_replicas;
+            let all = [0, 1, 2, 3, 4];
+            assert!(
+                all.iter()
+                    .all(|&node| made.all_say(&all, node, Presence::Unknown))
+            );
+            made.until("the cluster begins", |made| made.serves(0));
+            made.nobody_is_down_for(SECOND * 10, &all);
+            assert!(
+                all.iter()
+                    .all(|&node| made.all_say(&all, node, Presence::Here))
+            );
+
+            // Nothing gets to one of them any more, or nothing comes from it.
+            for (is_cut, nodes) in [(4, [0, 1, 2, 3]), (3, [0, 1, 2, 4])] {
+                let others = nodes.iter().copied();
+                let cuts = others.map(|other| if is_cut == 4 { (other, 4) } else { (3, other) });
+                cuts.for_each(|(from, to)| made.cut(from, to, true));
+                let time = made.until("the others notice", |made| {
+                    made.all_say(&nodes, is_cut, Presence::Down)
+                });
+                assert!(time > SECOND * 5 / 2 && time < SECOND * 4, "{time:?}");
+                made.nobody_is_down_for(SECOND * 5, &nodes);
+                assert!(made.all_say(&nodes, is_cut, Presence::Down));
+                if is_cut == 4 {
+                    // It knows nothing of the others then.
+                    assert!(
+                        nodes
+                            .iter()
+                            .all(|&node| made.all_say(&[4], node, Presence::Unknown))
+                    );
+                }
+                made.repair();
+                made.until("everybody is there again", |made| {
+                    all.iter()
+                        .all(|&node| made.all_say(&all, node, Presence::Here))
+                });
+            }
+
+            // The next leader has to wait for the answers as well. So it does not say at once that somebody is down, not
+            // even of the one before it.
+            made.cut_off(leader, true);
+            let others: Vec<_> = all.iter().copied().filter(|&node| node != leader).collect();
+            made.until("another one leads them", |made| {
+                others.iter().any(|&node| made.leads(node))
+            });
+            made.nobody_is_down_for(SECOND * 5 / 2, &all);
+            made.nobody_is_down_for(SECOND, &others);
+            assert!(made.all_say(&others, leader, Presence::Down));
+            assert!(
+                others
+                    .iter()
+                    .all(|&node| made.all_say(&[leader], node, Presence::Unknown))
+            );
+        });
+    }
+}
+
+/// The next leader goes on with what the one before it has said.
+#[test]
+fn a_node_that_is_down_stays_so_when_another_one_leads() {
+    made_up(17, 0, 5, &[60; 5], |made| {
+        made.go_on_for(SECOND * 5);
+        made.cut_off(4, true);
+        made.until("the others notice", |made| {
+            made.all_say(&[0, 1, 2, 3], 4, Presence::Down)
+        });
+        made.cut_off(0, true);
+        let others = [1, 2, 3];
+        let end = made.now + SECOND * 10;
+        while made.now < end {
+            made.step();
+            let is_there = |&node: &usize| made.presence(node, 4) == Presence::Here;
+            assert!(
+                !others.iter().any(is_there),
+                "node 4 is there after {:?}",
+                made.now
+            );
+        }
+        assert!(others.iter().any(|&node| made.leads(node)));
+        assert!(made.all_say(&others, 4, Presence::Down));
+
+        made.repair();
+        let time = made.until("it is there again", |made| {
+            made.all_say(&others, 4, Presence::Here)
+        });
+        assert!(time < SECOND * 2, "{time:?}");
+    });
+}
+
+/// The one that was down may be back by then.
+#[test]
+fn nobody_goes_on_with_what_a_leader_has_said_long_ago() {
+    for seed in 0..10 {
+        made_up(seed, 0, 3, &[60; 3], |made| {
+            made.go_on_for(SECOND * 5);
+            made.cut_off(2, true);
+            made.until("the others notice", |made| {
+                made.all_say(&[0, 1], 2, Presence::Down)
+            });
+            made.cut_off(0, true);
+            made.go_on_for(SECOND * 10);
+            assert!(made.all_say(&[0, 1], 2, Presence::Unknown));
+            made.repair();
+            made.nobody_is_down_for(SECOND * 5, &[0, 1, 2]);
+            assert!([0, 1, 2].iter().any(|&node| made.leads(node)));
+        });
+    }
+}
+
+/// What an earlier one has sent may arrive late.
+#[test]
+fn only_the_present_leader_says_which_nodes_are_down() {
+    made_up(19, 0, 3, &[60; 3], |made| {
+        made.go_on_for(SECOND * 5);
+        made.cut_off(2, true);
+        made.until("the others notice", |made| {
+            made.all_say(&[0, 1], 2, Presence::Down)
+        });
+        made.cut(0, 1, false);
+        made.cut(1, 0, true);
+        made.go_on_for(SECOND / 2);
+
+        for way in [(1, 2), (2, 1)] {
+            made.broken.remove(&way);
+        }
+        for (node, wait) in [(1, 20), (2, 2)] {
+            let timers = &mut made.nodes[node].timers;
+            timers.insert(ELECTION_TIMEOUT, made.now + SECOND * wait);
+        }
+        made.until("node 2 leads", |made| made.leads(2));
+        made.until("node 1 follows it", |made| {
+            made.presence(1, 2) == Presence::Here
+        });
+        made.repair();
+        made.nobody_is_down_for(SECOND * 2, &[1, 2]);
+        assert!(made.leads(2));
+    });
+}
+
+#[test]
+fn a_leader_waits_for_the_first_answer_of_each_node() {
+    let at = |seconds: u32| Monotonic::from_since_origin(SECOND * (100 + seconds));
+    let mut heard = Heard::new(id(0), 0);
+    heard.note_role(Some(1), at(0));
+    let check = |heard: &mut Heard, others: &[usize], now: u32, down: &[usize]| {
+        let set = |nodes: &[usize]| nodes.iter().copied().map(id).collect::<BTreeSet<_>>();
+        // Number 2 was down before.
+        let found = heard.who_is_down(set(others), |node| node == id(2), at(now));
+        assert_eq!(found, set(down), "after {now} seconds");
+    };
+    check(&mut heard, &[1, 2], 0, &[2]);
+    check(&mut heard, &[1, 2], 2, &[2]);
+    // Number 3 has just joined.
+    check(&mut heard, &[1, 2, 3], 3, &[1, 2]);
+    heard.note_follower(id(2), at(3));
+    check(&mut heard, &[1, 2, 3], 5, &[1]);
+    check(&mut heard, &[1, 2, 3], 6, &[1, 2, 3]);
+    // It leaves, and joins again.
+    heard.note_follower(id(3), at(6));
+    check(&mut heard, &[1, 2], 9, &[1, 2]);
+    check(&mut heard, &[1, 2, 3], 10, &[1, 2]);
+    check(&mut heard, &[1, 2, 3], 12, &[1, 2]);
+    check(&mut heard, &[1, 2, 3], 13, &[1, 2, 3]);
+    // This node loses the lead, and gets it back.
+    heard.note_role(None, at(13));
+    heard.note_role(Some(3), at(14));
+    check(&mut heard, &[1, 2, 3], 14, &[2]);
+    check(&mut heard, &[1, 2, 3], 17, &[1, 2, 3]);
+}
+
+/// None of the two can lead the other one then.
+#[test]
+fn one_of_two_voters_can_not_say_whether_the_other_one_is_down() {
+    for leader in 0..2 {
+        made_up(15, leader, 2, &[60; 2], |made| {
+            made.go_on_for(SECOND * 5);
+            assert_eq!(made.presence(0, 1), Presence::Here);
+            made.freeze(1);
+            made.nobody_is_down_for(SECOND * 10, &[0, 1]);
+            assert_eq!(made.presence(0, 1), Presence::Unknown);
+            made.thaw(1);
+            made.until("it is there again", |made| {
+                made.presence(0, 1) == Presence::Here
+            });
+        });
+    }
+}
+
+#[test]
+fn a_node_that_joins_is_only_down_if_it_does_not_answer() {
+    for is_there in [true, false] {
+        made_up(16, 0, 2, &[60; 3], |made| {
+            made.go_on_for(SECOND * 5);
+            assert!(
+                made.all_say(&[0, 1], 2, Presence::Down),
+                "it is not a member"
+            );
+            assert!(made.all_say(&[2], 0, Presence::Unknown));
+            if !is_there {
+                made.freeze(2);
+            }
+            made.may_join = true;
+            let is_member = |made: &Made| {
+                let mut members = [0, 1].map(|node| made.nodes[node].raft.raft.members().all());
+                members
+                    .iter_mut()
+                    .all(|members| members.any(|node| node == id(2)))
+            };
+            made.until("it joins", is_member);
+            made.nobody_is_down_for(SECOND * 5 / 2, &[0, 1, 2]);
+            made.go_on_for(SECOND);
+            let expected = if is_there {
+                Presence::Here
+            } else {
+                Presence::Down
+            };
+            assert!(made.all_say(&[0, 1], 2, expected));
+        });
+    }
+}
+
+/// On a slow link that takes a while, and the leader sends nothing else meanwhile.
+#[test]
+fn a_node_that_gets_a_snapshot_knows_which_nodes_are_down() {
+    made_up(18, 0, 3, &[60; 3], |made| {
+        made.go_on_for(SECOND * 5);
+        made.cut_off(2, true);
+        made.cut(0, 1, true);
+        for _ in 0..50 {
+            made.go_on_for(SECOND / 5);
+            assert!(made.leads(0));
+            let msg = RaftMsg::InstallSnapshot {
+                term: made.nodes[0].raft.raft.current_term(),
+                leader_id: id(0),
+                last_included_index: 1,
+                last_included_term: 1,
+                offset: 0,
+                data: Vec::new(),
+                done: false,
+                members: made.nodes[0].raft.raft.members().clone(),
+            };
+            let now = made.time_of(0);
+            let envelope = made.nodes[0].raft.envelope_for(id(1), &msg, now);
+            let from = id(0);
+            made.give(
+                1,
+                Event::Inbound {
+                    from,
+                    msg,
+                    envelope,
+                },
+            );
+            assert_eq!(made.presence(1, 0), Presence::Here);
+        }
+        assert!(made.all_say(&[0, 1], 2, Presence::Down));
+    });
+}
+
 #[test]
 fn a_node_that_has_just_begun_is_not_in_contact() {
     let contact = Contact::for_ever();
-    let is_there = || [contact.is_recent(contact.now()), !contact.is_lost()];
-    assert_eq!(is_there(), [true; 2]);
+    let is_there = || {
+        let presence = contact.presence_of(&[id(1)]) == Presence::Here;
+        [
+            contact.is_recent(contact.now()),
+            !contact.is_lost(),
+            presence,
+        ]
+    };
+    assert_eq!(is_there(), [true; 3]);
     contact.begin();
-    assert_eq!(is_there(), [false; 2]);
+    assert_eq!(is_there(), [false; 3]);
 }
 
 /// Others leave nothing to it then.

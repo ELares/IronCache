@@ -144,6 +144,12 @@ The hash-field TTL family (`HEXPIRE` and friends) are the standard Redis 7.4 com
 - **Commands that change a cluster with Raft** are sent to one node, and all nodes hear of it. If the reply is
   `-CLUSTERDOWN`, it is not certain whether it has happened. Then the same command can be sent again: a
   `CLUSTER ADDSLOTS`, for example, may name slots that the node has already, unlike in Redis.
+- **Nodes that are down.** With Raft, a node that has not answered the leader for three seconds has the flag `fail`
+  and is `disconnected` in `CLUSTER NODES`, as in Redis, whichever node is asked. Its `health` in `CLUSTER SHARDS` is
+  `fail`, `CLUSTER INFO` counts its slots in `cluster_slots_fail`, and `CLUSTER SLOTS` leaves it out if it is a
+  replica, so that no client reads there. A node that has not heard the leader for so long itself can't tell. It says
+  `fail?` of all others, and counts their slots in `cluster_slots_pfail`. Without Raft the nodes do not hear of each
+  other, so each one always calls all of them `connected`.
 - **Keyspace notifications.** `notify-keyspace-events` drives keyspace / keyevent Pub/Sub messages
   (including `expired` / `evicted`); disabled by default so the write hot path pays nothing. Every
   command makes the events that it makes in Redis 7.4, also the `del` of a key whose last element is
