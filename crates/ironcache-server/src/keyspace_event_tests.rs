@@ -478,6 +478,41 @@ fn fields_that_nobody_asks_for_are_told_too() {
     assert_eq!(server.ask(&mut client, "EXISTS fields"), Value::Integer(0));
 }
 
+/// There is one event for all fields that go with one command, and if nothing else is left, the hash goes with them.
+#[test]
+fn a_command_tells_once_that_fields_are_gone() {
+    let mut server = Server::new();
+    let mut client = server.client();
+    let names = (0..50).map(|n| n.to_string()).collect::<Vec<_>>();
+    server.ask(
+        &mut client,
+        &format!("HSET fields stays 1 {} 1", names.join(" 1 ")),
+    );
+    server.ask(
+        &mut client,
+        &format!("HPEXPIRE fields 1 FIELDS 50 {}", names.join(" ")),
+    );
+    server.now.0 += 1;
+    told();
+    for (command, events) in [
+        // Twenty at a time.
+        ("HGET fields stays", "hexpired fields"),
+        ("HSET fields 49 1", "hexpired fields, hset fields"),
+        (
+            "HPEXPIRE fields 1 FIELDS 1 49",
+            "hexpired fields, hexpire fields",
+        ),
+        ("HGET fields stays", ""),
+        ("HDEL fields stays", "hdel fields"),
+    ] {
+        server.ask(&mut client, command);
+        assert_eq!(told(), events, "{command}");
+    }
+    server.now.0 += 1;
+    server.ask(&mut client, "HLEN fields");
+    assert_eq!(told(), "hexpired fields, del fields");
+}
+
 /// Whatever happens to a key in another database, that database is named.
 #[test]
 fn an_event_names_the_database() {

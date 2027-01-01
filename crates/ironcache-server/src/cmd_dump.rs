@@ -77,7 +77,7 @@ use ironcache_storage::{
     UnixMillis,
 };
 
-use crate::cmd_hash::{HashView, read_hash};
+use crate::cmd_hash::{HashView, read_whole_hash};
 use crate::cmd_util::ascii_upper;
 use crate::rdb::{
     DECODE_PREALLOC_CAP, DUMP_RDB_VERSION, HASH_METADATA_RDB_VERSION, LpElem,
@@ -883,7 +883,7 @@ pub fn cmd_dump<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
         // From the head to the tail, which is how they are in the blob too.
         serialize_list(&list.range(0, -1))
     } else if value.as_hash().is_some() {
-        return read_hash(store, db, now, key, dump_hash);
+        return read_whole_hash(store, db, now, key, dump_hash);
     } else {
         serialize_string(value.as_bytes())
     };

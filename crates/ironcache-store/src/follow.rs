@@ -1659,7 +1659,7 @@ mod tests {
         let before = count.load(Ordering::Relaxed);
         // A command comes across the first of them, and the store finds the others.
         edit_fields(&mut store, "large", |hash| {
-            assert_eq!(hash.reap_expired_fields(UnixMillis(100)), 1);
+            assert_eq!(hash.reap_expired_fields(UnixMillis(100), usize::MAX), 1);
             RmwAction::Tidied
         });
         for id in [id, other] {
@@ -1676,7 +1676,7 @@ mod tests {
         // If a command does something else, too, only that is news.
         edit_fields(&mut store, "large", |hash| {
             hash.set_field_ttl(b"7", NOW);
-            assert_eq!(hash.reap_expired_fields(NOW), 1);
+            assert_eq!(hash.reap_expired_fields(NOW, usize::MAX), 1);
             hash.set(b"8", b"new", &EncodingThresholds::defaults());
             RmwAction::Mutated
         });
@@ -1780,9 +1780,16 @@ mod tests {
                 }
             }
             8 | 9 => {
-                let field = name(below(60));
-                has_changed = hash.contains(&field);
-                hash.set_field_ttl(&field, UnixMillis(now.0 + below(100)));
+                // Now and then, the time of many is up at once.
+                let (count, at) = (
+                    [1, 1, 40][below(3) as usize],
+                    UnixMillis(now.0 + below(100)),
+                );
+                for _ in 0..count {
+                    let field = name(below(60));
+                    has_changed |= hash.contains(&field);
+                    hash.set_field_ttl(&field, at);
+                }
             }
             10 => {
                 let with_deadline = |field: &Vec<u8>| hash.field_ttl(field).is_some();
@@ -1790,8 +1797,14 @@ mod tests {
                     has_changed = hash.persist_field(&field);
                 }
             }
-            _ if hash.reap_expired_fields(now) > 0 => return RmwAction::Tidied,
-            _ => {}
+            _ => {
+                let most = below(9) as usize;
+                let removed = hash.reap_expired_fields(now, most);
+                assert!(removed <= most);
+                if removed > 0 {
+                    return RmwAction::Tidied;
+                }
+            }
         }
         if has_changed {
             RmwAction::Mutated

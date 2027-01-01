@@ -281,17 +281,19 @@ fn set_in(hash: &mut dyn HashValue, field: &[u8], deadline: Option<UnixMillis>) 
     }
 }
 
-/// Set a field as a command does: first, those go whose time is up. The replica only hears of what the command has done.
+/// Set a field as a command does: first, at most so many go whose time is up. The replica only hears of what the command has
+/// done.
 fn set_field(
     [primary, replica]: [&mut ShardStore; 2],
     key: &[u8],
     (field, deadline): (&[u8], Option<UnixMillis>),
     now: UnixMillis,
+    most: usize,
 ) {
     primary.rmw_mut(0, key, now, |entry| {
         let action = if let RmwEntry::OccupiedMut(mut entry) = entry {
             let hash = entry.as_hash_mut().expect("it is a hash");
-            hash.reap_expired_fields(now);
+            hash.reap_expired_fields(now, most);
             set_in(hash, field, deadline);
             RmwAction::Mutated
         } else {
@@ -344,7 +346,8 @@ fn passive_replica_ends_up_with_the_same_keys_as_its_primary() {
                 let (hash, field) = (format!("h{}", number(5)), format!("f{}", number(20)));
                 let field = (field.as_bytes(), deadline);
                 let stores = [&mut primary, &mut replica];
-                set_field(stores, hash.as_bytes(), field, UnixMillis(now));
+                let most = number(4) as usize;
+                set_field(stores, hash.as_bytes(), field, UnixMillis(now), most);
             } else {
                 let key = format!("k{}", number(50));
                 let expire = deadline.map_or(ExpireWrite::Clear, ExpireWrite::Set);

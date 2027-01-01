@@ -627,7 +627,7 @@ mod tests {
         /// A client of this node does something to a field of a large hash, or only reads it.
         fn write_field(&mut self, node: usize) {
             let [key, field] = [6, 20].map(|limit| self.below(limit).to_string().into_bytes());
-            let (what, life) = (self.below(8), self.below(5_000));
+            let (what, life, most) = (self.below(8), self.below(5_000), self.below(3));
             // With twenty of these, it is large.
             let value = format!("{:060}", self.number());
             let now = time(self.now);
@@ -635,7 +635,11 @@ mod tests {
             store.rmw_mut(0, &key, NOW, |entry| {
                 let action = if let RmwEntry::OccupiedMut(mut entry) = entry {
                     entry.as_hash_mut().map_or(RmwAction::Delete, |hash| {
-                        let expired = hash.reap_expired_fields(now);
+                        let mut expired = hash.reap_expired_fields(now, most);
+                        if hash.field_ttl(&field).is_some_and(|at| at <= now) {
+                            hash.del(&field);
+                            expired += 1;
+                        }
                         let has_changed = match what {
                             0..2 => hash.del(&field),
                             2..4 => false,

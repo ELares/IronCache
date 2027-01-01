@@ -459,7 +459,7 @@ fn edit(
                     }
                     7 => drop(hash.persist_field(&field)),
                     _ => {
-                        hash.reap_expired_fields(now);
+                        hash.reap_expired_fields(now, rng.below(6) as usize);
                     }
                 }
             }

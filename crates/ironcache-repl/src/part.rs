@@ -683,7 +683,7 @@ mod tests {
             edit(store, |hash| hash.set_field_ttl(b"name 1", UnixMillis(100)));
         }
         edit(&mut reaped, |hash| {
-            assert_eq!(hash.reap_expired_fields(UnixMillis(100)), 1);
+            assert_eq!(hash.reap_expired_fields(UnixMillis(100), usize::MAX), 1);
         });
         for (from, to) in [(&full, &reaped), (&reaped, &full)] {
             for (now, fits) in [(99, false), (100, true)] {
