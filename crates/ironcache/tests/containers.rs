@@ -41,7 +41,8 @@ fn docker_well(words: &[&str]) -> String {
     said
 }
 
-/// Whether this is a machine for these tests, and this command can fetch the images that they need.
+/// Whether this is a machine for these tests, and this command can fetch the images that they need. It can't if the
+/// registry does not answer, for example. But if there is no such image, something here has the wrong name for it.
 fn can_fetch(images: &[&str]) -> bool {
     if std::env::var_os("GITHUB_ACTIONS").is_none() {
         eprintln!("skipped: this is not one of GitHub's machines");
@@ -49,6 +50,9 @@ fn can_fetch(images: &[&str]) -> bool {
     }
     let (are_here, said) = docker(images);
     if !are_here {
+        let is_wrong = ["not found", "manifest unknown", "denied"];
+        let is_wrong = is_wrong.iter().any(|words| said.contains(words));
+        assert!(!is_wrong, "docker {images:?}: {said}");
         eprintln!("skipped: the images can't be fetched: {said}");
     }
     are_here
