@@ -6,7 +6,6 @@
 use ironcache::serve::run_server;
 use ironcache::test_support::run_server_for_test;
 use ironcache_config::Config;
-use ironcache_env::{Clock as _, SystemEnv};
 use ironcache_runtime::test_ports::free_port;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -15,6 +14,14 @@ use std::time::Duration;
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+/// Here the allocator keeps what is free for ever, unless the server asks it to give that back. With its own timer, what
+/// these tests see would depend on how fast the machine is.
+#[cfg(not(target_env = "msvc"))]
+#[allow(non_upper_case_globals)]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+pub static malloc_conf: Option<&'static libc::c_char> =
+    Some(unsafe { &*c"dirty_decay_ms:-1".as_ptr().cast::<libc::c_char>() });
 
 const SHARDS: usize = 4;
 const CLIENTS: usize = 4;
@@ -233,14 +240,14 @@ fn a_node_without_traffic_shrinks_to_a_lower_limit() {
 /// So many values of 10,000 bytes are about 50 MB in each shard.
 const MANY: usize = 20_000;
 
-/// Let a server have that many, until `end`. Returns how much memory it has then.
-fn add_many(client: &mut Client, end: u64) -> u64 {
+/// Let a server have that many, with these options of `SET`. Returns how much memory it has then.
+fn add_many(client: &mut Client, options: &[&[u8]]) -> u64 {
     for first in (0..MANY).step_by(100) {
         let mut batch = Vec::new();
         for i in first..first + 100 {
-            let (key, end) = (format!("key:{i}"), end.to_string());
-            let (key, end) = (key.as_bytes(), end.as_bytes());
-            add(&mut batch, &[b"SET", key, &[b'v'; 10_000], b"PXAT", end]);
+            let key = format!("key:{i}");
+            let command: [&[u8]; 3] = [b"SET", key.as_bytes(), &[b'v'; 10_000]];
+            add(&mut batch, &[&command, options].concat());
         }
         client.run(100, &batch);
     }
@@ -249,21 +256,26 @@ fn add_many(client: &mut Client, end: u64) -> u64 {
     most
 }
 
-/// The allocator of this test would keep free memory for ten seconds, and for ever on a shard without anything to do.
 #[test]
 fn what_is_removed_at_once_goes_back_to_the_system_soon() {
     let (_node, mut clients) = node(0);
     let client = &mut clients[0];
-    // The first does nothing, but all keys expire at the same moment.
-    for (command, time) in [("PING", 3_000), ("FLUSHALL", 3_600_000)] {
-        add_many(client, SystemEnv::new().now_unix_millis() + time);
-        client.run(1, format!("{command}\r\n").as_bytes());
+    for what in ["all keys expire at the same moment", "FLUSHALL"] {
+        if what == "FLUSHALL" {
+            add_many(client, &[]);
+            client.run(1, b"FLUSHALL\r\n");
+        } else {
+            // However long it takes to add them, none of them goes before all are there.
+            client.run(1, b"DEBUG SET-ACTIVE-EXPIRE 0\r\n");
+            add_many(client, &[b"PX", b"1"]);
+            client.run(1, b"DEBUG SET-ACTIVE-EXPIRE 1\r\n");
+        }
         for look in 0.. {
             let left = client.info("used_memory_rss:");
             if left < 70 * MIB {
                 break;
             }
-            assert!(look < 800, "{command}: {} MB", left / MIB);
+            assert!(look < 800, "{what}: {} MB", left / MIB);
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -274,7 +286,7 @@ fn what_is_removed_at_once_goes_back_to_the_system_soon() {
 fn what_is_removed_slowly_stays_for_what_comes_next() {
     let (_node, mut clients) = node(0);
     let client = &mut clients[0];
-    let most = add_many(client, SystemEnv::new().now_unix_millis() + 3_600_000);
+    let most = add_many(client, &[]);
     // That is 2.5 MB of each shard in each of its cycles.
     for first in (0..MANY).step_by(1_000) {
         let mut batch = Vec::new();
@@ -286,7 +298,7 @@ fn what_is_removed_slowly_stays_for_what_comes_next() {
     }
     assert_eq!(client.keys(), 0);
     let left = client.info("used_memory_rss:");
-    assert!(left > most * 3 / 4, "{} of {} MB", left / MIB, most / MIB);
+    assert!(left > most * 9 / 10, "{} of {} MB", left / MIB, most / MIB);
 }
 
 /// The commands that make a sorted set of so many members, a thousand with each. About 60 bytes for each member.
