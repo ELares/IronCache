@@ -204,6 +204,10 @@ mechanics (#75).
   seconds without a leader (a primary without replicas for as long as it likes), and a `CLUSTER` command that changes
   something waits for the next one. In return, a node that has to wait for the processor or the disk for a moment
   stays the leader.
+- Such a command also waits if the node that it was sent to still takes the old leader for it, or if the new one has not
+  heard from all the others yet and can't tell who is there. As long as it is certain that nothing was done, the node asks
+  again ten times a second, for 4 seconds at most. If the leader is lost once it has begun with the change, nobody knows
+  what has become of it, and the answer says so (`-CLUSTERDOWN`).
 - As soon as something is decided, the leader tells all others. So whoever has asked for it has to wait for the disks of a
   majority and for two round trips, and all nodes change at nearly the same moment.
 - A leader stays the leader as long as a majority answers it, whatever the answers are. Somebody who wants to be elected
@@ -235,6 +239,10 @@ mechanics (#75).
 - A node that is being removed takes part until that is decided: it can still ask for votes and lead, although its own vote does
   not count any more. If it was the leader, it may be the only one that has heard of its removal so far. Then it has the
   newest log, and to the others it is a voter, so none of them could be elected without it.
+- If the leader itself is removed, the last thing that it says is that this is decided. So the others know at once that nobody
+  leads them any more. The next election begins within a quarter of a second then, and not after 1 to 2 seconds. Each node
+  waits for another, random time, so that they do not all ask for the votes at the same moment. If two of them do, there is
+  a second election after the usual time.
 - If there are replicas, every message also says when it was sent, and the last such time that has come from the
   other node. The leader only sends that back together with everything that the other one lacks in its log. So a
   node knows up to which moment it has heard of everything that was decided (ADR-0039,
