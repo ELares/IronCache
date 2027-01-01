@@ -433,8 +433,8 @@ fn cmd_bench() -> anyhow::Result<()> {
     // CLI_BINARY.md: the benchmark harness is #8. Until then a script must not take this for a run
     // that went well.
     anyhow::bail!(
-        "`ironcache bench` is not built yet (#8); to measure a running server, use `redis-benchmark`, \
-         or `loadgen` from the `ironcache-bench` package in the source code"
+        "`ironcache bench` is not built yet; to measure a running server, use `redis-benchmark`, or \
+         `loadgen` from the `ironcache-bench` package in the source code"
     )
 }
 
@@ -457,8 +457,7 @@ fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
     let runtime_desc: String = match cfg.runtime {
         ironcache_config::RuntimeBackend::Tokio => "tokio".to_owned(),
         ironcache_config::RuntimeBackend::IoUring if cfg.tls == ironcache_config::TlsMode::On => {
-            "io_uring requested -> tokio (TLS is on; the io_uring datapath is plaintext-only in v1)"
-                .to_owned()
+            "io_uring requested -> tokio (TLS is on, and io_uring does not work with it)".to_owned()
         }
         ironcache_config::RuntimeBackend::IoUring => {
             #[cfg(all(target_os = "linux", feature = "io_uring"))]
@@ -482,8 +481,7 @@ fn cmd_check(cli: &Cli) -> anyhow::Result<()> {
         ironcache_config::RuntimeBackend::IoUringRaw
             if cfg.tls == ironcache_config::TlsMode::On =>
         {
-            "io_uring_raw requested -> tokio (TLS is on; the io_uring datapath is plaintext-only \
-             in v1)"
+            "io_uring_raw requested -> tokio (TLS is on, and io_uring does not work with it)"
                 .to_owned()
         }
         ironcache_config::RuntimeBackend::IoUringRaw => {
@@ -791,7 +789,7 @@ fn resolve_upgrade_source(
     if n_sources == 0 {
         anyhow::bail!(
             "a binary source is required: `--binary <path> --sha256sums <path>` (local), \
-             `--from-url <url> --sums-url <url>` (remote), or `--to <version|latest>` (GitHub, #394)"
+             `--from-url <url> --sums-url <url>` (remote), or `--to <tag|latest>` (GitHub)"
         );
     }
     if n_sources > 1 {

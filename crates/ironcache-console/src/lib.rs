@@ -349,17 +349,16 @@ fn log_boot(cfg: &ConsoleConfig) {
     if embedded_history_is_ha_inconsistent(cfg) {
         tracing::warn!(
             addr = %cfg.http_addr,
-            "console: EMBEDDED history (history_embedded_hours) on a non-loopback bind is PER-REPLICA \
-             and not shared; behind a load balancer (the #363 HA topology) each replica shows a \
-             different /api/timeseries window and a replica loss drops its window. Point every \
-             replica at a shared `prometheus_url` for HA-consistent history."
+            "console: it keeps the history for itself (history_embedded_hours). If there are several \
+             consoles behind a load balancer, each of them shows another one, and it is gone when \
+             that console ends. Then set prometheus_url, to the same Prometheus for all of them"
         );
     }
     if binds_all_interfaces(&cfg.http_addr) {
         tracing::warn!(
             addr = %cfg.http_addr,
-            "console: bound to a wildcard address (all interfaces); keep it behind a \
-             VPN-locked load balancer (see #369), not world-reachable"
+            "console: it can be reached at every address of this machine. See to it that strangers \
+             can't get there, for example with a VPN"
         );
     }
     log_auth_posture(cfg);
@@ -376,23 +375,21 @@ fn log_boot(cfg: &ConsoleConfig) {
 fn log_auth_posture(cfg: &ConsoleConfig) {
     if has_token(cfg) {
         tracing::info!(
-            "console: API auth ENFORCED (#360); privileged routes require an Authorization: \
-             Bearer token. The UI login flow that sends the token from the browser is a \
-             follow-up; on the loopback dev default the dashboard works unauthenticated"
+            "console: to see addresses, names of keys and clients, one has to log in with a token, \
+             and with the admin_token to change something"
         );
     } else if binds_loopback(&cfg.http_addr) {
         tracing::warn!(
             addr = %cfg.http_addr,
-            "console: API is UNAUTHENTICATED (#360); no read_token/admin_token configured and the \
-             bind is loopback, so all tiers are served (loopback-trusted dev mode). Configure a \
-             token before exposing the console"
+            "console: it has no token, so whoever can reach it can see and change everything. That \
+             is only this machine, unless a proxy on it lets others in. Set read_token and \
+             admin_token before you do that"
         );
     } else {
         tracing::warn!(
             addr = %cfg.http_addr,
-            "console: API auth is UNCONFIGURED on a NON-loopback bind (#360); only the OPEN tier \
-             is served and privileged routes (node addresses, slowlog key names, client IPs) \
-             return 401. Configure read_token or admin_token to enable them"
+            "console: it has no token, and other machines can reach it, so it only shows its health \
+             and a summary. Set read_token or admin_token for addresses, names of keys and clients"
         );
     }
 }

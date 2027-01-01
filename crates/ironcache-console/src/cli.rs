@@ -33,18 +33,18 @@ pub const BUILD_VERSION: &str = match option_env!("IRONCACHE_BUILD_VERSION") {
     propagate_version = true
 )]
 pub struct Cli {
-    /// Path to a TOML config file, which has to exist. Without this option the file is
-    /// `/etc/ironcache/console.toml`, if there is one.
+    /// The configuration file (TOML). Without this option it is `/etc/ironcache/console.toml`, if there is one.
+    ///
+    /// What is set in the environment (such as `IRONCACHE_CONSOLE_HTTP_ADDR`) counts more than what is in the file, and an
+    /// option on the command line counts more than both.
     #[arg(long, global = true, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
-    /// HTTP listen address override (`host:port`), highest-precedence.
+    /// Where to serve the console, as `host:port` (default: 127.0.0.1:9180, which only this machine can reach).
     #[arg(long, global = true, value_name = "ADDR")]
     pub http_addr: Option<String>,
 
-    /// Log level: error | warn | info | debug | trace. Absent here lets the TOML
-    /// file / `IRONCACHE_CONSOLE_LOG_LEVEL` show through (CLI is highest); the
-    /// effective default when nothing sets it is `info`.
+    /// How much goes to the log: `error`, `warn`, `info`, `debug` or `trace` (default: `info`).
     #[arg(long, global = true, value_name = "LEVEL")]
     pub log_level: Option<String>,
 
@@ -56,11 +56,11 @@ pub struct Cli {
 /// The three console modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
 pub enum Command {
-    /// Serve the console (the default mode).
+    /// Serve the console. That is also what happens without a command.
     Run,
-    /// Validate the effective config and exit.
+    /// Check the configuration. It starts nothing.
     Check,
-    /// Print the effective config and exit.
+    /// Print the configuration as it would be in effect, without the secrets.
     Config,
 }
 

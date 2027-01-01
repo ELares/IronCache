@@ -482,7 +482,7 @@ impl core::fmt::Display for SlotMapError {
             }
             SlotMapError::Gap(slot) => write!(
                 f,
-                "slot {slot} is unassigned; slice 2 requires a complete static map (every slot owned)"
+                "slot {slot} has no node: in a static cluster, `cluster_topology` has to give every slot to one"
             ),
             SlotMapError::SelfNotPresent(id) => write!(
                 f,

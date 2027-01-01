@@ -78,10 +78,7 @@ pub fn apply_persist_pin(spec_raw: &str) -> Vec<usize> {
     match ironcache_runtime::pin_thread_to_cpus(&cpus) {
         Ok(()) => {
             announce_once(|| {
-                tracing::info!(
-                    "persist thread pinned to cpu(s) {cpus:?} (#589 dedicated persist core; encode \
-                     runs off the datapath cores)"
-                );
+                tracing::info!("persist thread pinned to cpu(s) {cpus:?}");
             });
             cpus
         }
