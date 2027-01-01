@@ -206,6 +206,10 @@ these three:
   is still its own.
 - The reply to a cluster command says what has come of it. It could be an error although the change
   was made, or `OK` before the asked node knew about it.
+- `CLUSTER SHARDS` left out nodes without slots. As in Redis, they are there with an empty list now.
+- `CLUSTER BUMPEPOCH` in a raft cluster made one node count a change that the others did not know. If
+  that node was about to give a new cluster its slots, it never did. Now it replies `+STILL <epoch>`
+  and changes nothing.
 - Nodes that listen on all addresses told clients and other nodes `0.0.0.0` as their own one. If the
   others still know a node at that address after an upgrade, it tells them where it is. A node behind
   a name with several addresses was only tried at the first one. A node that joined later could not
