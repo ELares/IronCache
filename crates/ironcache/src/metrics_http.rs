@@ -7,11 +7,11 @@
 //!     raft-mode the control-plane role/term/commit/voters),
 //!   * `GET /livez`   -> `200 OK` once the process is up (a Kubernetes liveness probe), and
 //!   * `GET /readyz`  -> `200 OK` when load-on-boot has finished AND (in raft-mode) a leader is
-//!     recognized and this node knows the state of the cluster AND, if it is a replica, it has a
-//!     complete copy of its primary AND the node is not draining, else `503` with a short reason (a
-//!     readiness probe; a draining node fails readiness so k8s deprograms its endpoint before
-//!     shutdown). `GET /readyz?exclude=copy` does not ask for the copy. That is for whoever wants
-//!     to know whether the server has started.
+//!     recognized, this node knows the state of the cluster, and a new cluster has its slots AND,
+//!     if it is a replica, it has a complete copy of its primary AND the node is not draining, else
+//!     `503` with a short reason (a readiness probe; a draining node fails readiness so k8s
+//!     deprograms its endpoint before shutdown). `GET /readyz?exclude=copy` does not ask for the
+//!     copy. That is for whoever wants to know whether the server has started.
 //!
 //! ## Why hand-rolled instead of a web framework
 //!
@@ -332,6 +332,11 @@ impl MetricsState {
                 View::Unknown => return Err("raft: the state of the cluster is not known yet"),
                 View::Held => return Err("replication: asking the replicas for newer data"),
                 View::Shown => {}
+            }
+            // The same goes for all nodes of a new cluster. The leader is about to give them the slots.
+            let map = self.topology.cluster.as_ref();
+            if self.topology.gives_out_slots && map.is_some_and(|map| map.current_epoch() == 0) {
+                return Err("raft: the new cluster has no slots yet");
             }
         }
         match self.replication() {
@@ -917,6 +922,26 @@ mod tests {
         assert!(get().ends_with(why), "{}", get());
         raft.cut_off_for_test(false);
         assert!(get().starts_with("HTTP/1.1 200 "));
+    }
+
+    #[test]
+    fn a_new_cluster_is_not_ready_before_it_has_its_slots() {
+        let (ctx, _raft) = one_of_two_with_raft(PRIMARY);
+        let mut state = state_of(&ctx);
+        state.raft.clone_from(&ctx.raft);
+        let map = ctx.cluster.as_ref().unwrap();
+        map.set_committed_epoch(0);
+        // If the configuration does not say who gets them, that is up to the operator, who needs the nodes for it.
+        for (gives_out_slots, is_ready) in [(false, true), (true, false)] {
+            state.topology.gives_out_slots = gives_out_slots;
+            let answer = String::from_utf8(state.respond("GET", "/readyz")).unwrap();
+            assert_eq!(answer.starts_with("HTTP/1.1 200 "), is_ready, "{answer}");
+            let why = "\r\n\r\nnot ready: raft: the new cluster has no slots yet\n";
+            assert_eq!(answer.ends_with(why), !is_ready, "{answer}");
+        }
+        map.set_committed_epoch(1);
+        let answer = String::from_utf8(state.respond("GET", "/readyz")).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
     }
 
     #[test]

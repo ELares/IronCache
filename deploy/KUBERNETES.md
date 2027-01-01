@@ -37,8 +37,8 @@ kubectl exec ic-ironcache-0 -c ironcache -- ironcache cli CLUSTER NODES
   tools can't look it up, so they need `clusterSecret.value` or `clusterSecret.existingSecret`.
 
 **Starting**
-- `/readyz` says 503 until a node has loaded its data, knows its leader, and, if it is a replica, has a complete copy of its
-  primary. `/livez` only says whether the process is there.
+- `/readyz` says 503 until a node has loaded its data, knows its leader and its slots, and, if it is a replica, has a
+  complete copy of its primary. `/livez` only says whether the process is there.
 - The startup probe gives a node 10 minutes to load its data (`startupProbe.failureThreshold`), and asks for
   `/readyz?exclude=copy`: a replica that is still copying must not be started again because of that.
 

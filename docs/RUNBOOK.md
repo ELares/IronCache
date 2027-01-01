@@ -67,11 +67,12 @@ three fixed routes. Semantics are in `crates/ironcache/src/metrics_http.rs`.
 |-------|-------------|---------|
 | `GET /livez` | `200` `OK` | Process is up and serving, with all its shards. Set once at end of boot; never flips back. |
 | `GET /livez` | `503` `starting` | Process is still booting (has not reached "ready" in `main`). |
-| `GET /readyz` | `200` `OK` | Load-on-boot is complete for EVERY shard AND (raft mode) a leader is recognized, the node knows the state of the cluster, and has a complete copy of its primary if it is a replica. |
+| `GET /readyz` | `200` `OK` | Load-on-boot is complete for EVERY shard AND (raft mode) a leader is recognized, the node knows the state of the cluster, a new cluster has its slots, and a replica has a complete copy of its primary. |
 | `GET /readyz` | `503` `not ready: load-on-boot incomplete` | At least one shard has not finished restoring its snapshot. |
 | `GET /readyz` | `503` `not ready: raft: no leader recognized` | Raft mode: the node has not yet joined a formed cluster / an election is unresolved. |
 | `GET /readyz` | `503` `not ready: raft: no contact with the majority of the cluster` | Raft mode: it still knows of a leader, but has heard from nobody for seconds. Mostly the disk with the cluster's log is full: see [below](#full-disk-save-failure). |
 | `GET /readyz` | `503` `not ready: raft: the state of the cluster is not known yet` | Raft mode: there is a leader, but this node has not heard from it yet which slots it has. Until then it refuses every key. This only takes a moment after a start. |
+| `GET /readyz` | `503` `not ready: raft: the new cluster has no slots yet` | Raft mode, when a cluster starts for the first time: it has a leader, which is about to give the nodes the slots that the configuration names. |
 | `GET /readyz` | `503` `not ready: replication: asking the replicas for newer data` | Raft mode: this primary was started again, and one of its replicas may have more than it has loaded. It refuses every key until that is clear. This only takes a moment if all its replicas answer. If one does not, it takes `failover_timeout_secs`, but 10 seconds at most. |
 | `GET /readyz` | `503` `not ready: replication: this replica does not have everything from its primary yet` | Raft mode: until then it can neither serve anybody nor take the place of its primary. See [below](#a-readyz-stuck-at-not-ready-replication-this-replica-does-not-have-everything-from-its-primary-yet). |
 | `GET /readyz?exclude=copy` | as above | The same without the last one: whether the server has started. This is for a **startup** probe, and `ironcache upgrade` asks for it. |

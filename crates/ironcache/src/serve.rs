@@ -1139,6 +1139,8 @@ pub fn run_server_observed(
         shards: config.shards,
         cluster: cluster.clone(),
         replication,
+        gives_out_slots: (config.cluster_topology.as_ref())
+            .is_some_and(crate::turnkey_bootstrap::gives_out_slots),
     };
 
     Ok(BootHandles {
