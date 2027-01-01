@@ -14,10 +14,10 @@
 //! comes, the table has the key as it is then. The names of changed keys mostly wait for the last table,
 //! because a key that is written to all the time would be passed on with every table otherwise.
 //!
-//! **Large collections.** If a command changes a few elements of a [`LARGE`] hash, set or sorted set, a
-//! follower may only want to know which ones those are ([`ShardStore::follow_elements`]). It has to have
-//! the rest of the collection already, and exactly as it is here. For everything else that happens to a
-//! key, it still has to look up all of it.
+//! **Large collections.** If a command changes a few elements of a [`LARGE`] collection, a follower may
+//! only want to know which ones those are ([`ShardStore::follow_elements`]). It has to have the rest of
+//! the collection already, and exactly as it is here. For everything else that happens to a key, it still
+//! has to look up all of it.
 //!
 //! **Many changes at once.** `FLUSHDB` and `FLUSHALL` are one mark for each database, not a name for each
 //! key, unless there are only [a few](A_FEW). After a `SWAPDB`, the two databases are passed on from
@@ -36,6 +36,7 @@
 //! nobody may write, although clients that read still come across such keys.
 
 use crate::freeze::FrozenSlot;
+use crate::kept::Kept;
 use crate::key_set::{Elements, KeySet};
 use crate::kvobj::Entry;
 use crate::touched::most_elements;
@@ -211,18 +212,19 @@ impl Follower {
         if !self.wants_elements {
             return self.note(at, key, most);
         }
-        let Edit { kind, names, few } = edit;
-        self.note_in(at, key, most, |changed| {
-            changed.insert_elements(key, kind, names, few);
+        self.note_in(at, key, most, |changed| match edit {
+            Edit::Named { kind, names, few } => changed.insert_elements(key, kind, names, few),
+            Edit::List(kept) => changed.insert_list(key, kept, false),
         });
     }
 
-    /// This follower did not get what these news say about a key.
+    /// This follower did not get what these news say about a key, or nobody knows whether it did.
     fn note_again(&mut self, at: (usize, usize), changed: &ChangedKey<'_>, most: usize) {
-        let Some(elements) = changed.elements else {
+        let Some(Elements::Named(elements)) = changed.elements else {
+            // What is left of a list is of no use without the list as it was before.
             return self.note(at, changed.key, most);
         };
-        let edit = Edit {
+        let edit = Edit::Named {
             kind: elements.kind(),
             names: elements.names(),
             few: usize::MAX,
@@ -304,12 +306,16 @@ impl Follower {
 }
 
 /// What a command has done to a collection that is still the same one.
-struct Edit<N> {
-    kind: DataType,
-    /// The names of the elements that it has changed.
-    names: N,
-    /// If there are more of them, it is better to pass on everything.
-    few: usize,
+enum Edit<N> {
+    /// It has changed the elements with these names in a collection of this kind. If there are more than a few of them, it
+    /// is better to pass on everything.
+    Named {
+        kind: DataType,
+        names: N,
+        few: usize,
+    },
+    /// It has left this of a list.
+    List(Kept),
 }
 
 /// A collection that takes less memory than this is always passed on as a whole. The shard would have
@@ -318,10 +324,8 @@ const LARGE: usize = 1024;
 
 /// The kind of a collection whose elements can be passed on alone, and how many it has.
 pub(crate) fn passed_on_in_parts(entry: &Entry) -> Option<(DataType, usize)> {
-    let kind = entry.data_type();
-    let is_one = matches!(kind, DataType::Hash | DataType::Set | DataType::ZSet);
-    let len = entry.collection_len().filter(|_| is_one)?;
-    (entry.accounted_bytes() >= LARGE).then_some((kind, len))
+    let len = entry.collection_len()?;
+    (entry.accounted_bytes() >= LARGE).then_some((entry.data_type(), len))
 }
 
 /// If a database has less than this part of all keys of the shard, one more or less that is emptied does not
@@ -436,8 +440,8 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         frozen
     }
 
-    /// This follower did not get news that it has taken, so they are new for it again: these databases were
-    /// emptied, and then these keys have changed. (A table can't be put back.)
+    /// This follower did not get news that it has taken, or nobody knows whether it did. So they are new for it
+    /// again: these databases were emptied, and then these keys have changed. (A table can't be put back.)
     pub fn put_back(&mut self, id: FollowerId, emptied: &[u32], changed: &ChangedKeys) {
         let (slots, most) = (self.slots, most_names(self.used));
         let Some(at) = self.position(id) else { return };
@@ -465,8 +469,14 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             return true;
         }
         let is_it = progress.changed.has(changed.key);
-        if is_it {
-            follower.note_again((db, slot), changed, most);
+        match changed.elements {
+            _ if !is_it => {}
+            Some(Elements::List(kept)) => {
+                follower.note_in((db, slot), changed.key, most, |news| {
+                    news.insert_list(changed.key, kept, true);
+                });
+            }
+            _ => follower.note_again((db, slot), changed, most),
         }
         is_it
     }
@@ -571,9 +581,9 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         if !self.elements_are_wanted {
             return self.tell_followers(place, key);
         }
-        self.touched.clear();
         let entry = self.dbs[place.db][place.table].find(place.hash, |entry| entry.key() == key);
         let edited = entry.and_then(passed_on_in_parts);
+        self.touched.begin(edited.map_or(0, |(_, len)| len), 0);
         self.tell_followers_of_edit(place, key, edited, true);
     }
 
@@ -593,13 +603,23 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
             self.count_change();
         }
         let (at, most) = ((place.db, place.table), most_names(self.used));
+        let touched = &self.touched;
+        let edit = || match edited? {
+            (DataType::List, len) => {
+                let kept = touched.kept;
+                debug_assert!(kept.count == 0 || kept.after() == len, "{kept:?} of {len}");
+                (kept.count > 0).then_some(Edit::List(kept))
+            }
+            (kind, len) => Some(Edit::Named {
+                kind,
+                names: touched.names()?,
+                few: most_elements(len),
+            }),
+        };
         for follower in &mut self.followers {
-            match edited.zip(self.touched.names()) {
+            match edit() {
                 _ if !is_news && !follower.wants_elements => {}
-                Some(((kind, len), names)) => {
-                    let few = most_elements(len);
-                    follower.note_edit(at, key, Edit { kind, names, few }, most);
-                }
+                Some(edit) => follower.note_edit(at, key, edit, most),
                 None => follower.note(at, key, most),
             }
         }
@@ -773,10 +793,13 @@ mod tests {
 
         /// Pass on what these elements of the collection at `key` are now.
         fn pass_on_elements(&mut self, entry: &Entry, db: u32, elements: Elements) {
-            let names = elements.names();
             self.passed_on[0] += 1;
             let limits = &EncodingThresholds::unlimited();
             let deadline = entry.expire_at();
+            let names = match elements {
+                Elements::Named(named) => named.names(),
+                Elements::List(kept) => return self.pass_on_ends(entry, db, kept),
+            };
             let is_same = self.copy.change_object(db, entry.key(), deadline, |copy| {
                 match (copy, entry.as_coll_val()) {
                     (CollVal::Hash(copy), Some(CollVal::Hash(hash))) => {
@@ -829,6 +852,33 @@ mod tests {
             assert!(is_same, "{:?}", entry.key().escape_ascii().to_string());
         }
 
+        /// Pass on what has gone and come at the ends of this list.
+        fn pass_on_ends(&mut self, entry: &Entry, db: u32, kept: Kept) {
+            let limits = &EncodingThresholds::unlimited();
+            let Some(CollVal::List(list)) = entry.as_coll_val() else {
+                panic!("{:?} is no list", entry.data_type());
+            };
+            let deadline = entry.expire_at();
+            let is_same = self.copy.change_object(db, entry.key(), deadline, |copy| {
+                let CollVal::List(copy) = copy else {
+                    return false;
+                };
+                let ([front, back], [new_front, new_back]) = (kept.gone, kept.new);
+                assert_eq!(copy.len(), kept.before());
+                (0..front).for_each(|_| drop(copy.pop_front(limits)));
+                (0..back).for_each(|_| drop(copy.pop_back(limits)));
+                for element in list.elements(0..new_front).rev() {
+                    copy.push_front(element, limits);
+                }
+                for element in list.elements(list.len() - new_back..list.len()) {
+                    copy.push_back(element, limits);
+                }
+                copy.set_quicklist(entry.encoding() == ironcache_storage::Encoding::QuickList);
+                true
+            });
+            assert!(is_same, "{:?}", entry.key().escape_ascii().to_string());
+        }
+
         /// Pass on what it has asked for, except for what is new again. Returns whether it has got all tables with that.
         fn pass_on(&mut self, store: &mut TestStore) -> bool {
             let news = self.news.take().unwrap();
@@ -842,7 +892,13 @@ mod tests {
                     self.copy.insert_object(table.db(), entry.to_kvobj());
                 }
             }
-            for changed in news.changed.with_elements() {
+            self.pass_on_keys(store, &news.changed, usize::MAX);
+            is_last
+        }
+
+        /// Pass on so many of these keys.
+        fn pass_on_keys(&mut self, store: &mut TestStore, changed: &ChangedKeys, most: usize) {
+            for changed in changed.with_elements().take(most) {
                 let ChangedKey { db, key, elements } = changed;
                 if store.is_new_again(self.id, &changed) {
                     self.passed_on[1] += 1;
@@ -851,7 +907,8 @@ mod tests {
                 assert!(self.wanted.as_ref().is_none_or(|wanted| wanted.has(key)));
                 assert!(self.wants_elements || elements.is_none());
                 match (store.peek(db, key), elements) {
-                    (Some(entry), Some(elements)) if entry.data_type() == elements.kind() => {
+                    (Some(entry), Some(elements)) => {
+                        assert!(elements.are_of(entry));
                         self.pass_on_elements(entry, db, elements);
                     }
                     (Some(entry), _) => self.copy.insert_object(db, entry.to_kvobj()),
@@ -864,13 +921,19 @@ mod tests {
                 });
                 assert_eq!(there, here, "{}", key.escape_ascii());
             }
-            is_last
         }
 
-        /// It cannot pass on what it has asked for, so it has to ask again. Tables are not among it.
-        fn put_back(&mut self, store: &mut TestStore) {
+        /// It does not know how much of what it has asked for it could pass on, so it has to ask again. Tables are not among
+        /// it. So many keys have arrived.
+        fn put_back(&mut self, store: &mut TestStore, arrived: usize) {
             let news = self.news.take().unwrap();
             assert!(news.table.is_none());
+            if arrived > 0 {
+                for &db in &news.emptied {
+                    self.copy.flush_db(db);
+                }
+                self.pass_on_keys(store, &news.changed, arrived);
+            }
             store.put_back(self.id, &news.emptied, &news.changed);
         }
 
@@ -1375,10 +1438,89 @@ mod tests {
     fn changed(store: &mut TestStore, id: FollowerId) -> Vec<(String, Option<usize>)> {
         let changed = store.take_news(id).unwrap().changed;
         let changed = changed.with_elements().map(|changed| {
-            let elements = changed.elements.map(|elements| elements.names().count());
+            let elements = changed.elements.map(|elements| match elements {
+                Elements::Named(named) => named.names().count(),
+                Elements::List(kept) => kept.new.iter().sum(),
+            });
             (String::from_utf8_lossy(changed.key).into_owned(), elements)
         });
         changed.collect()
+    }
+
+    /// Do something to a list.
+    fn edit_it(store: &mut TestStore, key: &str, edit: impl FnOnce(&mut dyn ListValue)) {
+        store.rmw_mut(0, key.as_bytes(), NOW, |entry| {
+            let RmwEntry::OccupiedMut(mut entry) = entry else {
+                panic!("the list is there");
+            };
+            edit(entry.as_list_mut().unwrap());
+            RmwStep {
+                action: RmwAction::Mutated,
+                expire: ExpireWrite::Unchanged,
+                reply: (),
+            }
+        });
+    }
+
+    #[test]
+    fn of_a_large_list_only_what_is_new_is_passed_on() {
+        let mut store = test_store(1, 16);
+        let limits = &EncodingThresholds::defaults();
+        for (key, len) in [("small", 5), ("large", 1_000)] {
+            let elements = (0..len).map(|i| format!("element {i}").into_bytes());
+            let list = NewValueOwned::list(elements.collect());
+            store.rmw(0, key.as_bytes(), NOW, |_| RmwStep {
+                action: RmwAction::Insert(list),
+                expire: ExpireWrite::Unchanged,
+                reply: (),
+            });
+        }
+        let [id, other] = [(); 2].map(|()| store.follow(BeginsWith::Everything));
+        store.follow_elements(id);
+        let news = |elements| [("small".to_owned(), None), ("large".to_owned(), elements)];
+        for key in ["small", "large"] {
+            edit_it(&mut store, key, |list| list.push_back(b"new", limits));
+            edit_it(&mut store, key, |list| {
+                list.push_front(b"new", limits);
+                assert!(list.pop_back(limits).is_some());
+                assert!(list.pop_back(limits).is_some());
+            });
+        }
+        assert_eq!(changed(&mut store, id), news(Some(1)));
+        assert_eq!(changed(&mut store, other), news(None));
+        // Only the deadline.
+        for key in ["small", "large"] {
+            store.rmw(0, key.as_bytes(), NOW, |_| RmwStep {
+                action: RmwAction::Keep,
+                expire: ExpireWrite::Set(UnixMillis(100)),
+                reply: (),
+            });
+        }
+        assert_eq!(changed(&mut store, id), news(Some(0)));
+        // It does not matter how many are new, as long as something is left.
+        edit_it(&mut store, "large", |list| {
+            (0..5_000).for_each(|_| list.push_back(b"new", limits));
+            list.trim(999, -1, limits);
+        });
+        assert_eq!(changed(&mut store, id), news(Some(5_000))[1..]);
+        edit_it(&mut store, "large", |list| list.trim(1, -1, limits));
+        edit_it(&mut store, "large", |list| {
+            list.trim(4_999, -1, limits);
+            (0..100).for_each(|_| list.push_back(b"new", limits));
+            assert!(list.pop_front(limits).is_some());
+        });
+        assert_eq!(changed(&mut store, id), news(None)[1..]);
+        // With this it is small, and then large again.
+        for (len, is_part) in [(3, false), (1_000, false), (1_001, true)] {
+            edit_it(&mut store, "large", |list| {
+                list.trim(0, 2.max(len - 3), limits);
+                while (list.len() as i64) < len {
+                    list.push_back(b"new", limits);
+                }
+            });
+            let elements = is_part.then_some(2);
+            assert_eq!(changed(&mut store, id), news(elements)[1..], "{len}");
+        }
     }
 
     #[test]
@@ -1683,13 +1825,23 @@ mod tests {
     /// The same with a list.
     fn edit_list(list: &mut dyn ListValue, below: &mut Below<'_>) -> bool {
         let limits = &EncodingThresholds::defaults();
-        match below(4) {
-            0 => list.push_front(&name(below(60)), limits),
-            1 => list.push_back(&name(below(60)), limits),
-            2 => drop(list.pop_front(limits)),
-            _ => drop(list.pop_back(limits)),
+        let len = list.len();
+        let [one, other] = [(); 2].map(|()| name(below(60)));
+        match below(16) {
+            0..=3 => (0..=below(3)).for_each(|_| list.push_front(&name(below(60)), limits)),
+            4..=7 => (0..=below(3)).for_each(|_| list.push_back(&name(below(60)), limits)),
+            8 | 9 => (0..=below(4)).for_each(|_| drop(list.pop_front(limits))),
+            10 | 11 => (0..=below(4)).for_each(|_| drop(list.pop_back(limits))),
+            12 => return list.set(below(80) as i64 - 40, &one, limits),
+            13 => drop(list.insert_before(&one, &other, limits)),
+            14 => drop(list.insert_after(&one, &other, limits)),
+            15 if below(2) == 0 => {
+                list.remove_matching(below(5) as i64 - 2, &one, limits);
+            }
+            _ => list.trim(below(4) as i64, -1 - below(4) as i64, limits),
         }
-        true
+        // Nothing of this leaves as many as before.
+        list.len() != len
     }
 
     type Below<'a> = dyn FnMut(u64) -> u64 + 'a;
@@ -1840,7 +1992,8 @@ mod tests {
                             match &mirror.news {
                                 None => mirror.ask(&mut store),
                                 Some(news) if news.table.is_none() && below(4) == 0 => {
-                                    mirror.put_back(&mut store);
+                                    let arrived = below(news.changed.len() as u64 + 1);
+                                    mirror.put_back(&mut store, arrived as usize);
                                 }
                                 Some(_) => drop(mirror.pass_on(&mut store)),
                             }

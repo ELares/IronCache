@@ -131,3 +131,30 @@ Rejected:
   replica wrong without a word. Now they all go through the same wrapper around the collection.
 - **Lists in the same way.** An element of a list has no name. What can be counted is how many were added and removed at
   the two ends. That comes later. Until then, a list is sent as a whole.
+
+## Amendment (2026-12-31): the two ends of a large list
+
+**Of a large list, the replica gets what is new at its two ends, and hears how much has gone from them.** A queue with a
+million elements and 100 changes per second used to cost 226 MB per second on the network. Now it is less than 0.1.
+
+- **The store counts** how many elements next to each other are still there, and how many have gone and come on both sides
+  of them. That takes the same few bytes for any number of changes.
+- **If an element in the middle changes**, everything in front of it counts as new, or everything behind it, whichever is
+  less. With 100 of them per second, anywhere in a list with 100,000 elements, a third less is sent than before (91 MB per
+  second instead of 140). That is still a lot. But mostly lists are queues, or they are cut off at some length, and both
+  only change at their ends.
+- **It may only be applied once**, unlike names. So the replica first compares how many elements the list had before, and
+  after a broken connection the list is sent as a whole.
+- **Large** means the same as above. The primary already has less to do from about 500 bytes on, and the replica always
+  has. But one limit for all collections is simpler.
+- What is sent is now always as it was at the moment when its name was taken from the list of changes: a key that has
+  changed again by then waits for the next round. So the replica always hears how many elements there are, also in a hash,
+  a set or a sorted set.
+
+Rejected:
+
+- **To write down the places of elements**, as if they were names. It would help somebody who uses a long list like an
+  array. But each push to the front moves all places, so they would have to be counted from something that stays. That
+  can still be added if somebody needs it.
+- **To cut a list into numbered pieces** and to send those that have changed. Then a list would need another form in
+  memory, or a second structure next to it, which every command would have to keep up to date.

@@ -41,6 +41,7 @@ use ironcache_storage::{
 };
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::ptr::NonNull;
 
 /// The packed per-key header (OBJECT_LAYOUT.md "packed header and metadata bits").
@@ -240,10 +241,15 @@ impl ListVal {
         }
     }
 
-    /// Make this list a `quicklist` whatever its size is, because it was one where the record comes from out of
-    /// which it is put together.
-    pub fn force_quicklist(&mut self) {
-        self.quicklisted = true;
+    /// Make this list a `quicklist`, or a `listpack`, whatever its size is, because that is what it is where the
+    /// record comes from out of which it is put together.
+    pub fn set_quicklist(&mut self, is_one: bool) {
+        self.quicklisted = is_one;
+    }
+
+    /// The elements at these `places`. They have to be there.
+    pub fn elements(&self, places: Range<usize>) -> impl DoubleEndedIterator<Item = &[u8]> {
+        self.elems.range(places).map(|element| &**element)
     }
 
     /// Call `f` with every element from head to tail, until it fails. Nothing is copied.
@@ -254,7 +260,7 @@ impl ListVal {
     /// Normalize a signed Redis index against the current length into a `usize`
     /// in-bounds offset, or `None` if it falls outside `[0, len)`. A negative index
     /// counts from the tail (`-1` is the last element).
-    fn resolve_index(&self, index: i64) -> Option<usize> {
+    pub(crate) fn resolve_index(&self, index: i64) -> Option<usize> {
         let len = self.elems.len() as i64;
         let i = if index < 0 { index + len } else { index };
         if i < 0 || i >= len {
@@ -268,7 +274,7 @@ impl ListVal {
     /// length into a half-open `usize` range `start_idx..end_idx` (end exclusive),
     /// clamped to bounds. Returns an EMPTY range (`a..a`) when the range is empty or
     /// inverted, matching Redis LRANGE/LTRIM normalization.
-    fn resolve_range(&self, start: i64, stop: i64) -> std::ops::Range<usize> {
+    pub(crate) fn resolve_range(&self, start: i64, stop: i64) -> Range<usize> {
         let len = self.elems.len() as i64;
         if len == 0 {
             return 0..0;
@@ -286,6 +292,80 @@ impl ListVal {
         }
         // s..=e inclusive -> s..(e+1) half-open. Both are now in [0, len).
         (s as usize)..((e + 1) as usize)
+    }
+
+    /// Where the first element is that is the same as `pivot`.
+    pub(crate) fn place_of(&self, pivot: &[u8]) -> Option<usize> {
+        self.elems.iter().position(|e| e.as_ref() == pivot)
+    }
+
+    /// Put `elem` at this place. Those that are there and behind it make room. Returns the new length.
+    pub(crate) fn insert_at(
+        &mut self,
+        place: usize,
+        elem: &[u8],
+        thresholds: &EncodingThresholds,
+    ) -> usize {
+        // VecDeque::insert shifts the shorter side once (one tail memmove, no
+        // predecessor rewrite), satisfying the cascade-free contract.
+        self.elems.insert(place, elem.to_vec().into_boxed_slice());
+        self.count_in(elem.len());
+        self.has_grown(thresholds);
+        self.elems.len()
+    }
+
+    /// [`ListValue::remove_matching`]. Also returns between which places the removed elements were.
+    pub(crate) fn remove_equal(
+        &mut self,
+        count: i64,
+        elem: &[u8],
+        thresholds: &EncodingThresholds,
+    ) -> (usize, Range<usize>) {
+        let most = match count.unsigned_abs() as usize {
+            0 => usize::MAX,
+            most => most,
+        };
+        let begin = if count >= 0 {
+            self.place_of(elem)
+        } else {
+            self.elems.iter().rposition(|e| e.as_ref() == elem)
+        };
+        let Some(begin) = begin else {
+            return (0, 0..0);
+        };
+        let (mut first, mut end) = (begin, begin + 1);
+        // The elements that stay close up to the end at which the search begins. What goes gathers behind them.
+        let gone = if count >= 0 {
+            let (mut kept, mut seen) = (first, first);
+            while seen < self.elems.len() && seen - kept < most {
+                if *self.elems[seen] == *elem {
+                    end = seen + 1;
+                } else {
+                    self.elems.swap(kept, seen);
+                    kept += 1;
+                }
+                seen += 1;
+            }
+            kept..seen
+        } else {
+            let (mut kept, mut seen) = (end, end);
+            while seen > 0 && kept - seen < most {
+                seen -= 1;
+                if *self.elems[seen] == *elem {
+                    first = seen;
+                } else {
+                    kept -= 1;
+                    self.elems.swap(seen, kept);
+                }
+            }
+            seen..kept
+        };
+        let removed = gone.len();
+        self.elems.drain(gone);
+        self.total_bytes -= removed * elem.len();
+        self.boxes -= removed * allocated_size(elem.len());
+        self.has_shrunk(thresholds);
+        (removed, first..end)
     }
 }
 
@@ -344,13 +424,8 @@ impl ListValue for ListVal {
         elem: &[u8],
         thresholds: &EncodingThresholds,
     ) -> Option<usize> {
-        let at = self.elems.iter().position(|e| e.as_ref() == pivot)?;
-        // VecDeque::insert shifts the shorter side once (one tail memmove, no
-        // predecessor rewrite), satisfying the cascade-free contract.
-        self.elems.insert(at, elem.to_vec().into_boxed_slice());
-        self.count_in(elem.len());
-        self.has_grown(thresholds);
-        Some(self.elems.len())
+        let at = self.place_of(pivot)?;
+        Some(self.insert_at(at, elem, thresholds))
     }
 
     fn insert_after(
@@ -359,11 +434,8 @@ impl ListValue for ListVal {
         elem: &[u8],
         thresholds: &EncodingThresholds,
     ) -> Option<usize> {
-        let at = self.elems.iter().position(|e| e.as_ref() == pivot)?;
-        self.elems.insert(at + 1, elem.to_vec().into_boxed_slice());
-        self.count_in(elem.len());
-        self.has_grown(thresholds);
-        Some(self.elems.len())
+        let at = self.place_of(pivot)?;
+        Some(self.insert_at(at + 1, elem, thresholds))
     }
 
     fn remove_matching(
@@ -372,44 +444,7 @@ impl ListValue for ListVal {
         elem: &[u8],
         thresholds: &EncodingThresholds,
     ) -> usize {
-        let most = match count.unsigned_abs() as usize {
-            0 => usize::MAX,
-            most => most,
-        };
-        // The elements that stay close up to the end at which the search begins. What goes gathers behind them.
-        let gone = if count >= 0 {
-            let (mut kept, mut seen) = (0, 0);
-            while seen < self.elems.len() && seen - kept < most {
-                if *self.elems[seen] != *elem {
-                    if kept < seen {
-                        self.elems.swap(kept, seen);
-                    }
-                    kept += 1;
-                }
-                seen += 1;
-            }
-            kept..seen
-        } else {
-            let (mut kept, mut seen) = (self.elems.len(), self.elems.len());
-            while seen > 0 && kept - seen < most {
-                seen -= 1;
-                if *self.elems[seen] != *elem {
-                    kept -= 1;
-                    if seen < kept {
-                        self.elems.swap(seen, kept);
-                    }
-                }
-            }
-            seen..kept
-        };
-        let removed = gone.len();
-        self.elems.drain(gone);
-        self.total_bytes -= removed * elem.len();
-        self.boxes -= removed * allocated_size(elem.len());
-        if removed > 0 {
-            self.has_shrunk(thresholds);
-        }
-        removed
+        self.remove_equal(count, elem, thresholds).0
     }
 
     fn trim(&mut self, start: i64, stop: i64, thresholds: &EncodingThresholds) {

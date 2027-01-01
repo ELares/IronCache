@@ -11,7 +11,7 @@
 //! halfway. If there are too many for that, they are sent without holding anybody up, and then those that have changed
 //! in the meantime, which are mostly fewer.
 //!
-//! **Large collections.** Of a large hash, set or sorted set only those elements are sent that have changed
+//! **Large collections.** Of a large collection only those elements are sent that have changed
 //! ([`ironcache_repl::part`]), as long as the other shard has all the others as they were here: it has got the key
 //! in the same session. The keys of slots that move are always sent as a whole.
 //!
@@ -50,7 +50,7 @@ use ironcache_runtime::{SecureStream, ShardId};
 use ironcache_server::View;
 use ironcache_server::dispatch::ServerContext;
 use ironcache_store::{
-    BeginsWith, ChangedKey, ChangedKeys, Entry, FollowerId, FrozenSlot, News, Wanted,
+    BeginsWith, ChangedKey, ChangedKeys, Elements, Entry, FollowerId, FrozenSlot, News, Wanted,
 };
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -1062,9 +1062,10 @@ impl Service {
             let before = piece.len();
             match (entry, elements) {
                 // Also if its time is up: the other shard has it, and hears of it when it is gone here.
-                (Some(entry), Some(elements)) if entry.data_type() == elements.kind() => {
-                    wire::part(piece, db, entry, elements.names(), now)?;
-                }
+                (Some(entry), Some(elements)) if elements.are_of(entry) => match elements {
+                    Elements::Named(of) => wire::part(piece, db, entry, of.names(), now)?,
+                    Elements::List(kept) => wire::part_of_list(piece, db, entry, kept)?,
+                },
                 (Some(entry), _) if !entry.is_expired(now) => wire::put(piece, db, entry)?,
                 _ => wire::gone(piece, db, key),
             }
@@ -2048,12 +2049,13 @@ pub(super) mod tests {
                 ),
                 ("SADD b", |n| format!("member-{n}")),
                 ("ZADD c", |n| format!("1.5 member-{n}")),
+                ("RPUSH d", |n| format!("element-{n}")),
             ] {
                 send(&ctx, &format!("{command} {}", elements(form)));
             }
             let mut target = Target::new(&ctx, 0, 1);
             target.connect().await.unwrap();
-            assert_eq!(target.unit().await, ["0 a", "0 b", "0 c"]);
+            assert_eq!(target.unit().await, ["0 a", "0 b", "0 c", "0 d"]);
 
             let before = target.decoder.taken();
             for command in [
@@ -2063,25 +2065,31 @@ pub(super) mod tests {
                 "SREM b member-6",
                 "ZADD c 2.5 member-5 3.5 new",
                 "ZPOPMIN c",
+                "LPOP d 3",
+                "RPUSH d new",
             ] {
                 send(&ctx, command);
             }
-            let parts = ["0 a in part", "0 b in part", "0 c in part"];
+            let parts = ["a", "b", "c", "d"].map(|key| format!("0 {key} in part"));
             assert_eq!(target.changes().await, parts);
             let bytes = target.decoder.taken() - before;
             assert!(bytes < 500, "{bytes}");
             assert_eq!(target.differences(), [""; 0]);
 
-            // This unit is lost with the connection. The shard sends the same again, and nothing else.
+            // This unit has arrived, but the connection breaks before the shard has heard of it. It sends the same again, and
+            // nothing else. But it does not know which elements the list has there, so it sends all of them.
             send(&ctx, "HSET a field-7 other-text");
-            while !matches!(
-                target.message().await,
-                None | Some(Message::Complete { .. })
-            ) {}
+            send(&ctx, "RPOP d");
+            while !target.take_next().await {}
             target.stream = None;
             send(&ctx, "HSET a field-8 other-text");
+            send(&ctx, "LPUSH d new");
             assert_eq!(target.connect().await, Ok(true));
-            assert_eq!(target.changes().await, ["0 a in part"]);
+            target.news.clear();
+            assert_eq!(target.changes().await, ["0 a in part", "0 d"]);
+            assert_eq!(target.differences(), [""; 0]);
+            send(&ctx, "LPUSH d new");
+            assert_eq!(target.changes().await, ["0 d in part"]);
             assert_eq!(target.differences(), [""; 0]);
 
             // For a new session, it does not matter what the other shard has done with it meanwhile.

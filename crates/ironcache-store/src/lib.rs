@@ -52,6 +52,7 @@ mod fields;
 mod follow;
 mod freeze;
 mod hash;
+mod kept;
 mod key_set;
 pub mod kvobj;
 mod members;
@@ -71,7 +72,8 @@ pub use kvobj::{Entry, KvObj};
 pub use follow::{BeginsWith, ChangedKey, ChangedKeys, FollowerId, News, Wanted};
 pub use freeze::FrozenSlot;
 pub use hash::seed_hashes;
-pub use key_set::Elements;
+pub use kept::Kept;
+pub use key_set::{Elements, Named};
 
 use bytes::Bytes;
 use freeze::may_count;
@@ -1346,12 +1348,16 @@ impl<E: EvictionHook, A: AccountingHook> Store for ShardStore<E, A> {
                 Some(names)
             });
             is_observed = touched.is_some();
-            let (mut string, mut hash, mut set, mut zset);
+            let (mut string, mut list, mut hash, mut set, mut zset);
             let view = match (obj.as_coll_val_mut(), touched) {
-                (Some(CollVal::List(l)), _) => OccupiedEntryMut::list(encoding, expire_at, l),
+                (Some(CollVal::List(l)), None) => OccupiedEntryMut::list(encoding, expire_at, l),
                 (Some(CollVal::Hash(h)), None) => OccupiedEntryMut::hash(encoding, expire_at, h),
                 (Some(CollVal::Set(s)), None) => OccupiedEntryMut::set(encoding, expire_at, s),
                 (Some(CollVal::ZSet(z)), None) => OccupiedEntryMut::zset(encoding, expire_at, z),
+                (Some(CollVal::List(value)), Some(touched)) => {
+                    list = Observed { value, touched };
+                    OccupiedEntryMut::list(encoding, expire_at, &mut list)
+                }
                 (Some(CollVal::Hash(value)), Some(touched)) => {
                     hash = Observed { value, touched };
                     OccupiedEntryMut::hash(encoding, expire_at, &mut hash)

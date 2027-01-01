@@ -4,18 +4,20 @@
 //! A command edits a collection where it is, and only says that it has done so. Whoever keeps a copy of
 //! a large one would have to get all of it for one field that is new ([`crate::follow`]). So the command
 //! gets the collection as an [`Observed`] one, which writes down the names of the elements that it
-//! touches. No command has to know about that, and none can forget it.
+//! touches, or what is left of a list. No command has to know about that, and none can forget it.
 
 use crate::fields::HashVal;
+use crate::kept::{BACK, FRONT, Kept};
+use crate::kvobj::ListVal;
 use crate::set::SetVal;
 use crate::zset::ZSetVal;
 use ironcache_storage::{
-    EncodingThresholds, HashValue, IncrOutcome, LexBound, ScanCursor, ScoreBound, SetValue,
-    UnixMillis, ZAddFlags, ZAddOutcome, ZSetValue,
+    EncodingThresholds, HashValue, IncrOutcome, LexBound, ListValue, ScanCursor, ScoreBound,
+    SetValue, UnixMillis, ZAddFlags, ZAddOutcome, ZSetValue,
 };
 use std::borrow::Cow;
 use std::iter::from_fn;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
 /// If the names have taken more room than this, it is given back.
 const ROOM: usize = 64 * 1024;
@@ -29,9 +31,10 @@ pub(crate) fn most_elements(len: usize) -> usize {
     (len / ONE_IN).max(1)
 }
 
-/// The names of the elements that a command has touched.
+/// The names of the elements that a command has touched, or what it has left of a list.
 #[derive(Debug, Default)]
 pub(crate) struct Touched {
+    pub(crate) kept: Kept,
     /// One after the other, each behind its length. One of them can be there twice.
     names: Vec<u8>,
     count: usize,
@@ -47,6 +50,7 @@ impl Touched {
     /// Begin anew, for a collection with `len` elements. All names may take `most` bytes.
     pub(crate) fn begin(&mut self, len: usize, most: usize) {
         self.clear();
+        self.kept = Kept::all(len);
         self.most = (most_elements(len), most);
     }
 
@@ -121,6 +125,93 @@ macro_rules! passes_on {
             }
         )*
     };
+}
+
+impl ListValue for Observed<'_, ListVal> {
+    fn push_front(&mut self, elem: &[u8], thresholds: &EncodingThresholds) {
+        self.touched.kept.add(FRONT, 1);
+        self.value.push_front(elem, thresholds);
+    }
+
+    fn push_back(&mut self, elem: &[u8], thresholds: &EncodingThresholds) {
+        self.touched.kept.add(BACK, 1);
+        self.value.push_back(elem, thresholds);
+    }
+
+    fn pop_front(&mut self, thresholds: &EncodingThresholds) -> Option<Vec<u8>> {
+        self.touched.kept.take(FRONT, 1);
+        self.value.pop_front(thresholds)
+    }
+
+    fn pop_back(&mut self, thresholds: &EncodingThresholds) -> Option<Vec<u8>> {
+        self.touched.kept.take(BACK, 1);
+        self.value.pop_back(thresholds)
+    }
+
+    fn set(&mut self, index: i64, elem: &[u8], thresholds: &EncodingThresholds) -> bool {
+        if let Some(place) = self.value.resolve_index(index) {
+            self.replaced(place..place + 1, 1);
+        }
+        self.value.set(index, elem, thresholds)
+    }
+
+    fn insert_before(
+        &mut self,
+        pivot: &[u8],
+        elem: &[u8],
+        thresholds: &EncodingThresholds,
+    ) -> Option<usize> {
+        let place = self.value.place_of(pivot)?;
+        self.replaced(place..place, 1);
+        Some(self.value.insert_at(place, elem, thresholds))
+    }
+
+    fn insert_after(
+        &mut self,
+        pivot: &[u8],
+        elem: &[u8],
+        thresholds: &EncodingThresholds,
+    ) -> Option<usize> {
+        let place = self.value.place_of(pivot)? + 1;
+        self.replaced(place..place, 1);
+        Some(self.value.insert_at(place, elem, thresholds))
+    }
+
+    fn remove_matching(
+        &mut self,
+        count: i64,
+        elem: &[u8],
+        thresholds: &EncodingThresholds,
+    ) -> usize {
+        let len = self.value.len();
+        let (removed, places) = self.value.remove_equal(count, elem, thresholds);
+        let others = places.len() - removed;
+        self.touched.kept.replace(places, len, others);
+        removed
+    }
+
+    fn trim(&mut self, start: i64, stop: i64, thresholds: &EncodingThresholds) {
+        let places = self.value.resolve_range(start, stop);
+        let behind = self.value.len() - places.end;
+        self.touched.kept.take(BACK, behind);
+        self.touched.kept.take(FRONT, places.start);
+        self.value.trim(start, stop, thresholds);
+    }
+
+    passes_on! {
+        fn len(&self) -> usize;
+        fn is_empty(&self) -> bool;
+        fn get(&self, index: i64) -> Option<Vec<u8>>;
+        fn range(&self, start: i64, stop: i64) -> Vec<Vec<u8>>;
+        fn pos(&self, elem: &[u8], rank: i64, count: Option<usize>, maxlen: usize) -> Vec<usize>;
+    }
+}
+
+impl Observed<'_, ListVal> {
+    /// The elements at these `places` are about to make way for `new` other ones.
+    fn replaced(&mut self, places: Range<usize>, new: usize) {
+        self.touched.kept.replace(places, self.value.len(), new);
+    }
 }
 
 impl HashValue for Observed<'_, HashVal> {
@@ -370,6 +461,113 @@ mod tests {
         // A command that does two things to one field has not touched two.
         assert_eq!(known(8, 100, &["a", "a", "b", "b"]), b);
         assert_eq!(known(4, 100, &["", ""]), Some(vec![""]));
+    }
+
+    /// What is left of a list of numbers after this. That has to be true.
+    fn left(
+        numbers: &[u32],
+        edit: impl FnOnce(&mut dyn ListValue, &EncodingThresholds),
+    ) -> (usize, [usize; 2], [usize; 2]) {
+        let limits = &EncodingThresholds::defaults();
+        let (mut list, mut touched) = (ListVal::new(), Touched::default());
+        for number in numbers {
+            list.push_back(number.to_string().as_bytes(), limits);
+        }
+        let was = list.range(0, -1);
+        touched.begin(was.len(), 0);
+        let mut observed = Observed {
+            value: &mut list,
+            touched: &mut touched,
+        };
+        edit(&mut observed, limits);
+        let Kept { count, gone, new } = touched.kept;
+        if count > 0 {
+            assert_eq!(touched.kept.before(), was.len());
+            assert_eq!(touched.kept.after(), list.len());
+            assert!(
+                list.elements(new[0]..new[0] + count)
+                    .eq(&was[gone[0]..][..count])
+            );
+        }
+        (count, gone, new)
+    }
+
+    #[test]
+    fn what_is_left_of_a_list_is_in_front_of_an_edit_or_behind_it() {
+        let all: Vec<u32> = (0..100).collect();
+        let none = [0; 2];
+        let nothing_new = left(&all, |list, limits| {
+            assert!(!list.set(100, b"x", limits) && !list.set(-101, b"x", limits));
+            assert!(list.insert_before(b"x", b"y", limits).is_none());
+            assert!(list.insert_after(b"x", b"y", limits).is_none());
+            assert_eq!(list.remove_matching(0, b"x", limits), 0);
+            list.trim(0, -1, limits);
+            assert_eq!((list.len(), list.is_empty()), (100, false));
+            assert_eq!(list.get(-1).unwrap(), b"99");
+            assert_eq!(list.range(0, 1), [b"0", b"1"]);
+            assert_eq!(list.pos(b"7", 1, None, 0), [7]);
+        });
+        assert_eq!(nothing_new, (100, none, none));
+
+        let ends = left(&all, |list, limits| {
+            (0..3).for_each(|_| list.push_front(b"x", limits));
+            (0..2).for_each(|_| list.push_back(b"x", limits));
+            assert_eq!(list.pop_front(limits).unwrap(), b"x");
+        });
+        assert_eq!(ends, (100, none, [2, 2]));
+        let ends = left(&all, |list, limits| {
+            assert_eq!(list.pop_front(limits).unwrap(), b"0");
+            assert_eq!(list.pop_back(limits).unwrap(), b"99");
+            assert_eq!(list.pop_back(limits).unwrap(), b"98");
+        });
+        assert_eq!(ends, (97, [1, 2], none));
+        let range = left(&all, |list, limits| list.trim(5, -11, limits));
+        assert_eq!(range, (85, [5, 10], none));
+        let (nothing, ..) = left(&all, |list, limits| list.trim(5, 4, limits));
+        assert_eq!(nothing, 0);
+
+        let set = |index| {
+            left(&all, |list, limits| {
+                assert!(list.set(index, b"x", limits));
+            })
+        };
+        assert_eq!(set(3), (96, [4, 0], [4, 0]));
+        assert_eq!(set(-2), (98, [0, 2], [0, 2]));
+        let front = left(&all, |list, limits| {
+            assert_eq!(list.insert_before(b"5", b"x", limits), Some(101));
+        });
+        assert_eq!(front, (95, [5, 0], [6, 0]));
+        let back = left(&all, |list, limits| {
+            assert_eq!(list.insert_after(b"97", b"x", limits), Some(101));
+        });
+        assert_eq!(back, (98, [0, 2], [0, 3]));
+    }
+
+    #[test]
+    fn what_is_left_of_a_list_is_not_between_two_that_are_removed() {
+        // The number 1 is at the places 2, 5 and 90.
+        let mut numbers: Vec<u32> = (100..200).collect();
+        for place in [2, 5, 90] {
+            numbers[place] = 1;
+        }
+        let remove = |count| {
+            left(&numbers, |list, limits| {
+                let removed = list.remove_matching(count, b"1", limits);
+                let all = if count == 0 {
+                    3
+                } else {
+                    count.unsigned_abs() as usize
+                };
+                assert_eq!(removed, all.min(3));
+            })
+        };
+        assert_eq!(remove(1), (97, [3, 0], [2, 0]));
+        assert_eq!(remove(2), (94, [6, 0], [4, 0]));
+        assert_eq!(remove(-1), (90, [0, 10], [0, 9]));
+        assert_eq!(remove(-2), (9, [91, 0], [89, 0]));
+        for all in [0, 3, 5, -3, -5] {
+            assert_eq!(remove(all), (9, [91, 0], [88, 0]));
+        }
     }
 
     #[test]

@@ -67,7 +67,7 @@ use std::time::Duration;
 
 use ironcache_env::Monotonic;
 use ironcache_storage::UnixMillis;
-use ironcache_store::{Entry, KvObj};
+use ironcache_store::{Entry, Kept, KvObj};
 
 use crate::kvcodec::{RecordSource, decode_kvobj, record_len, write_entry};
 use crate::part::{self, Part};
@@ -764,10 +764,28 @@ pub fn part<'n>(
     names: impl Iterator<Item = &'n [u8]>,
     now: UnixMillis,
 ) -> io::Result<()> {
+    put_part(out, db, |out| part::write(out, entry, names, now))
+}
+
+/// Add to `out` what is new in the list `entry` of the database `db`, for a target that has it as it was before, when it had
+/// these elements that are `kept`, and others.
+///
+/// # Errors
+///
+/// If this is no list, or not the one that they are of, or if an element of it is longer than 4 GiB.
+pub fn part_of_list(out: &mut Vec<u8>, db: u32, entry: &Entry, kept: Kept) -> io::Result<()> {
+    put_part(out, db, |out| part::write_list(out, entry, kept))
+}
+
+fn put_part(
+    out: &mut Vec<u8>,
+    db: u32,
+    write: impl FnOnce(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
     begin(out, PART, db);
     let at = out.len();
     out.extend_from_slice(&[0; LENGTH]);
-    part::write(out, entry, names, now)?;
+    write(out)?;
     let len = (out.len() - at - LENGTH) as u64;
     out[at..at + LENGTH].copy_from_slice(&len.to_le_bytes());
     Ok(())
@@ -1306,6 +1324,18 @@ mod tests {
         let now = UnixMillis(5);
         part(&mut out, 6, set, names(), now).unwrap();
         part::write(&mut bytes, set, names(), now).unwrap();
+        expected.push(format!("part 6 {:?}", Part::read(&bytes).unwrap()));
+        let list = ["one", "two", "three"].map(Vec::from).into();
+        let list = KvObj::from_new_owned(b"list", NewValueOwned::list(list), None, &limits);
+        store.insert_object(0, list);
+        let (list, mut bytes) = (store.peek(0, b"list").unwrap(), Vec::new());
+        let kept = Kept {
+            count: 1,
+            gone: [4, 5],
+            new: [1, 1],
+        };
+        part_of_list(&mut out, 6, list, kept).unwrap();
+        part::write_list(&mut bytes, list, kept).unwrap();
         expected.push(format!("part 6 {:?}", Part::read(&bytes).unwrap()));
         gone(&mut out, 7, b"a key");
         gone(&mut out, 8, b"");

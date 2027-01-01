@@ -446,9 +446,7 @@ impl RecordHead {
                 for _ in 0..source.take_u32()? {
                     list.push_back(source.take_string()?, limits);
                 }
-                if self.encoding == Encoding::QuickList {
-                    list.force_quicklist();
-                }
+                list.set_quicklist(self.encoding == Encoding::QuickList);
                 KvObj::from_list(key, list, expire_at)
             }
             type_tag::HASH => {

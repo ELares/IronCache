@@ -97,29 +97,39 @@ A key is sent in the format that it has in a snapshot, with its encoding and its
 ### Large collections
 
 Mostly a command changes a few elements of a collection, and the replica has all the others already.
-So if a hash, a set or a sorted set takes 1 KB of memory or more, the store also remembers the names of
-the elements that have changed, and only what those are now is sent
-(`crates/ironcache-repl/src/part.rs`).
+So if a collection takes 1 KB of memory or more, the store also remembers what has changed in it, and
+only that is sent (`crates/ironcache-repl/src/part.rs`).
 
+- Of a hash, a set or a sorted set, it remembers the names of the elements that have changed, and
+  what those are now is sent. As with keys, an element that changes a thousand times in the meantime
+  is sent once.
+- The elements of a list have no names, and their places change as soon as something comes or goes in
+  front of them. So the store counts how many elements next to each other are still there, and how
+  many have gone and come on both sides of them (`crates/ironcache-store/src/kept.rs`). Those that
+  have come are sent. For a queue, that is only what is new in it. If something changes in the middle,
+  everything in front of it counts as new, or everything behind it, whichever is less. So one such
+  change can cost half of the list, and several of them more.
 - No command has to know about that. If there is a replica, a command that changes such a collection
-  gets it in a wrapper that writes down the names (`crates/ironcache-store/src/touched.rs`).
-- As with keys, an element that changes a thousand times in the meantime is sent once.
+  gets it in a wrapper that writes down what happens (`crates/ironcache-store/src/touched.rs`).
 - It only works if the replica has the rest of the collection as the primary had it. So all of it
   is sent in the first copy, if the key was set anew, and if the replica only knows that there may be
   a difference (after a failover or a restart, see below).
-- All of it is also sent if more than a quarter of the elements have changed, and if the names of all
-  changed keys and elements take more memory than they may. Then the shard first forgets the names
-  of elements, and only if that is not enough, those of keys.
-- Below 1 KB, the primary has nothing to gain from it (measured, ADR-0037).
+- After a broken connection, the primary does not know how much of the last unit has arrived. For
+  names that does not matter, but nobody may take the same three elements from a list twice. So then
+  the list is sent as a whole.
+- All of it is also sent if more than a quarter of the elements with names have changed, if nothing of
+  a list is left, and if the names of all changed keys and elements take more memory than they may.
+  Then the shard first forgets the names of elements, and only if that is not enough, those of keys.
+- Below 1 KB, the primary has little or nothing to gain from it (measured, ADR-0037).
 
-The replica checks what it gets, because it also hears how many elements the collection has. Fields
-whose time is up do not count, since maybe only one of the two nodes has removed them so far. If the
-replica has another number, or no such collection at all, it connects again, says that this key is
-different here, and gets all of it. Until then, clients can't read from it. This should only happen if
-the clocks of two nodes differ, or if one of them is set back: a key whose time is up is left out by
-one of them, and goes on living at the other one.
+The replica checks what it gets, because it also hears how many elements the collection has, or how
+many a list had before. Fields whose time is up do not count, since maybe only one of the two nodes has
+removed them so far. If the replica has another number, or no such collection at all, it connects again,
+says that this key is different here, and gets all of it. Until then, clients can't read from it. This
+should only happen if the clocks of two nodes differ, or if one of them is set back: a key whose time is
+up is left out by one of them, and goes on living at the other one.
 
-Strings, lists, and all keys of slots that move to another node are always sent as a whole.
+Strings, and all keys of slots that move to another node, are always sent as a whole.
 
 ### Units
 
@@ -557,8 +567,8 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
   too, but it may still lack some after a large move, or be busy with a copy from scratch.
 - **Two slots of a replica can show different moments,** if they are on different shards. Two keys of the
   same slot cannot, as long as the primary lives.
-- A value is sent as a whole when something in it has changed. With lists or sets of many megabytes that
-  change all the time, this is a lot.
+- A string is sent as a whole when something in it has changed. With one of many megabytes that changes
+  all the time, this is a lot. A long list that changes in the middle can cost nearly as much.
 - A node that has crashed mostly makes a new copy, and so does one that was away for more than five minutes. Until that is
   complete, it can't take over from another one.
 - If a primary fails for good before the first copy was complete, the replica cannot take its place, and
@@ -591,7 +601,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 
 ## Open questions
 
-- Large collections: which changes can be sent as such, instead of the whole value.
+- Large strings: if a part of one changes, all of it is sent. The same goes for the collections in slots that move.
 - Going on without a new copy after a crash. The primary would have to keep the names of all that a replica has not saved yet.
 
 ## Acceptance and test hooks

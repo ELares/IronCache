@@ -2,9 +2,12 @@
 //! A set of keys that may get large, and then goes as a whole.
 //!
 //! A shard keeps the names of the keys here that have changed ([`crate::follow`]). If a key is a large
-//! collection, these can be the names of the elements that have changed in it.
+//! collection, there can be the names of the elements that have changed in it, too, or how much is left of
+//! a list.
 
 use crate::hash::TableHash;
+use crate::kept::Kept;
+use crate::kvobj;
 use hashbrown::hash_table::{Entry, HashTable};
 use ironcache_storage::DataType;
 use std::hash::{BuildHasher, Hasher};
@@ -173,11 +176,16 @@ pub(crate) struct KeySet {
 
 /// The elements that count, if those are not all.
 #[derive(Debug, Clone, Copy)]
-struct Part {
-    kind: DataType,
-    len: u32,
-    /// The places of the first and the last of their names, or [`NOWHERE`].
-    ends: [u32; 2],
+enum Part {
+    /// Some of a hash, a set or a sorted set.
+    Named {
+        kind: DataType,
+        len: u32,
+        /// The places of the first and the last of their names, or [`NOWHERE`].
+        ends: [u32; 2],
+    },
+    /// All of a list but these.
+    List(Kept),
 }
 
 impl KeySet {
@@ -210,18 +218,17 @@ impl KeySet {
         names: impl Iterator<Item = &'n [u8]>,
         most: usize,
     ) {
-        if self.has_only_keys {
-            return self.insert(key);
-        }
-        let new = self.parts.len() as u32;
-        let (at, is_new) = self.add(key, new);
-        if is_new {
-            let ends = [NOWHERE; 2];
-            self.parts.push(Part { kind, len: 0, ends });
-        }
-        let number = find(&self.keys.chunks, at).map_or(WHOLE, |(number, _)| number);
-        let Some(part) = self.parts.get_mut(number as usize) else {
+        let ends = [NOWHERE; 2];
+        let Some((at, number)) = self.add_part(key, Part::Named { kind, len: 0, ends }) else {
             return;
+        };
+        let Part::Named {
+            kind: known,
+            len,
+            ends,
+        } = &mut self.parts[number as usize]
+        else {
+            return self.keys.set_number(at, WHOLE);
         };
         for name in names {
             let mut hasher = self.hasher.build_hasher();
@@ -230,19 +237,55 @@ impl KeySet {
             let (hash, name) = (hasher.finish() as u32, [&number.to_le_bytes(), name]);
             let (at, is_new) = self.elements.add(hash, name, NOWHERE);
             if is_new {
-                match part.ends {
-                    [_, NOWHERE] => part.ends = [at; 2],
+                match *ends {
+                    [_, NOWHERE] => *ends = [at; 2],
                     [_, last] => {
                         self.elements.set_number(last, at);
-                        part.ends[1] = at;
+                        ends[1] = at;
                     }
                 }
-                part.len += 1;
+                *len += 1;
             }
         }
-        if part.kind != kind || part.len as usize > most {
+        if *known != kind || *len as usize > most {
             self.keys.set_number(at, WHOLE);
         }
+    }
+
+    /// Add `key`, if it is not there yet. It is a list, and everything but this counts. If some of it did already, less is
+    /// left now. `is_earlier`: that was after this.
+    pub(crate) fn insert_list(&mut self, key: &[u8], kept: Kept, is_earlier: bool) {
+        let nothing = Part::List(Kept::all(kept.before()));
+        let Some((at, number)) = self.add_part(key, nothing) else {
+            return;
+        };
+        let part = &mut self.parts[number as usize];
+        let left = match *part {
+            Part::List(known) if is_earlier => kept.then(known),
+            Part::List(known) => known.then(kept),
+            Part::Named { .. } => Kept::default(),
+        };
+        *part = Part::List(left);
+        if left.count == 0 {
+            self.keys.set_number(at, WHOLE);
+        }
+    }
+
+    /// Add `key` with this `part`, if it is not there yet. Returns where the key is, and which of the parts is about it, or
+    /// `None` if everything counts.
+    fn add_part(&mut self, key: &[u8], part: Part) -> Option<(u32, u32)> {
+        if self.has_only_keys {
+            self.insert(key);
+            return None;
+        }
+        let new = self.parts.len() as u32;
+        let (at, is_new) = self.add(key, new);
+        if is_new {
+            self.parts.push(part);
+            return Some((at, new));
+        }
+        let (number, _) = find(&self.keys.chunks, at)?;
+        (number != WHOLE).then_some((at, number))
     }
 
     /// Everything counts about all keys, also about those that are still to come.
@@ -269,8 +312,17 @@ impl KeySet {
     /// The keys, and which elements of them count. `None`: everything does.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&[u8], Option<Elements<'_>>)> + Clone + '_ {
         self.keys.iter().map(|(number, key)| {
-            let part = self.parts.get(number as usize);
-            let elements = part.map(|&part| Elements { of: self, part });
+            let elements = self.parts.get(number as usize).map(|part| match *part {
+                Part::Named { kind, ends, .. } => {
+                    let [first, _] = ends;
+                    Elements::Named(Named {
+                        names: &self.elements,
+                        kind,
+                        first,
+                    })
+                }
+                Part::List(kept) => Elements::List(kept),
+            });
             (key, elements)
         })
     }
@@ -279,23 +331,45 @@ impl KeySet {
 /// Those elements of a collection that have changed. Everything else about it is as it was before,
 /// except maybe its deadline.
 #[derive(Debug, Clone, Copy)]
-pub struct Elements<'a> {
-    of: &'a KeySet,
-    part: Part,
+pub enum Elements<'a> {
+    /// Some of a hash, a set or a sorted set.
+    Named(Named<'a>),
+    /// All of a list but these.
+    List(Kept),
 }
 
-impl<'a> Elements<'a> {
+impl Elements<'_> {
+    /// Whether this is about what `entry` is now.
+    #[must_use]
+    pub fn are_of(&self, entry: &kvobj::Entry) -> bool {
+        let (kind, len) = (entry.data_type(), entry.collection_len());
+        match self {
+            Elements::Named(named) => kind == named.kind,
+            Elements::List(kept) => kind == DataType::List && len == Some(kept.after()),
+        }
+    }
+}
+
+/// The elements of a collection with these names.
+#[derive(Debug, Clone, Copy)]
+pub struct Named<'a> {
+    names: &'a Names,
+    kind: DataType,
+    /// The place of the first name, or [`NOWHERE`].
+    first: u32,
+}
+
+impl<'a> Named<'a> {
     /// What kind of collection it is.
     #[must_use]
     pub fn kind(&self) -> DataType {
-        self.part.kind
+        self.kind
     }
 
     /// The fields of a hash, or the members of a set or a sorted set. Each of them is there once, in the
     /// order in which they have changed for the first time.
     pub fn names(&self) -> impl Iterator<Item = &'a [u8]> + Clone + use<'a> {
-        let chunks = &self.of.elements.chunks;
-        let [mut next, _] = self.part.ends;
+        let (chunks, mut next) = (&self.names.chunks, self.first);
         from_fn(move || {
             // There is nothing at `NOWHERE`.
             let (after, name) = find(chunks, next)?;
@@ -390,23 +464,31 @@ mod tests {
         }
         // There should be about 19 of them.
         assert!(same > 0);
-        let has_it = |(_, elements): (_, Option<Elements<'_>>)| {
-            elements.is_some_and(|elements| elements.names().eq([b"a"]))
+        assert!(set.iter().all(|(_, elements)| names(elements) == ["a"]));
+    }
+
+    /// The names of these elements.
+    fn names(elements: Option<Elements<'_>>) -> Vec<String> {
+        let Some(Elements::Named(of)) = elements else {
+            return Vec::new();
         };
-        assert!(set.iter().all(has_it));
+        let names = of.names().map(|name| name.escape_ascii().to_string());
+        names.collect()
     }
 
     /// `key: element element`, or only the key if everything about it counts.
     fn shown(set: &KeySet) -> Vec<String> {
         let keys = set.iter().map(|(key, elements)| {
             let key = key.escape_ascii();
-            let Some(elements) = elements else {
-                return key.to_string();
-            };
-            let names = elements
-                .names()
-                .map(|name| format!(" {}", name.escape_ascii()));
-            format!("{:?} {key}:{}", elements.kind(), names.collect::<String>())
+            match elements {
+                None => key.to_string(),
+                Some(Elements::Named(of)) => {
+                    format!("{:?} {key}: {}", of.kind(), names(elements).join(" "))
+                }
+                Some(Elements::List(Kept { count, gone, new })) => {
+                    format!("{key}: {count}, {gone:?} gone, {new:?} new")
+                }
+            }
         });
         keys.collect()
     }
@@ -424,14 +506,14 @@ mod tests {
         insert(&mut set, "deadline", &[], 3);
         set.insert(b"three");
         insert(&mut set, "one", &["b", "", "a"], 3);
-        let known = ["Hash one: a b ", "Hash two: b", "Hash deadline:", "three"];
+        let known = ["Hash one: a b ", "Hash two: b", "Hash deadline: ", "three"];
         assert_eq!(shown(&set), known);
         // One of them is one too many, the next is everything, and with the third nothing can be added.
         insert(&mut set, "one", &["c"], 3);
         set.insert(b"two");
         insert(&mut set, "three", &["a"], 3);
         insert(&mut set, "one", &["d"], 100);
-        assert_eq!(shown(&set), ["one", "two", "Hash deadline:", "three"]);
+        assert_eq!(shown(&set), ["one", "two", "Hash deadline: ", "three"]);
         // If it is something else now, nobody knows what was there before.
         insert(&mut set, "four", &["a"], 3);
         set.insert_elements(b"four", DataType::Set, [&b"b"[..]].into_iter(), 3);
@@ -452,6 +534,40 @@ mod tests {
         insert(&mut set, "one", &["c"], 3);
         insert(&mut set, "two", &["a"], 3);
         assert_eq!(shown(&set), ["zero", "one", "two"]);
+    }
+
+    #[test]
+    fn it_knows_what_is_left_of_a_list() {
+        let kept = |count, gone, new| Kept { count, gone, new };
+        let (first, second) = (kept(10, [1, 0], [0, 2]), kept(9, [3, 0], [1, 0]));
+        let both = "7, [4, 0] gone, [1, 2] new";
+        let mut set = KeySet::default();
+        set.insert_list(b"a", first, false);
+        assert_eq!(shown(&set), ["a: 10, [1, 0] gone, [0, 2] new"]);
+        set.insert_list(b"a", second, false);
+        // Whoever has to wait brings the first one back when the second one is there.
+        set.insert_list(b"b", second, false);
+        set.insert_list(b"b", first, true);
+        assert_eq!(shown(&set), [format!("a: {both}"), format!("b: {both}")]);
+
+        // Nothing is left any more, and that stays like that.
+        set.insert_list(b"a", kept(2, [8, 0], [0, 0]), false);
+        set.insert_list(b"a", Kept::all(2), false);
+        assert_eq!(shown(&set)[0], "a");
+        // Everything about a key is more than what is left of a list.
+        set.insert(b"b");
+        set.insert_list(b"b", first, true);
+        assert_eq!(shown(&set)[1], "b");
+        // It was something else before, or it is now.
+        insert(&mut set, "c", &["d"], 3);
+        set.insert_list(b"c", first, false);
+        set.insert_list(b"d", first, false);
+        insert(&mut set, "d", &["e"], 3);
+        assert_eq!(shown(&set)[2..], ["c", "d"]);
+
+        set.forget_elements();
+        set.insert_list(b"e", first, false);
+        assert_eq!(shown(&set), ["a", "b", "c", "d", "e"]);
     }
 
     /// What it has to be: a list of keys, and with each of them a list of elements, or none.
@@ -499,7 +615,10 @@ mod tests {
                 }
             }
             let copy = |(key, elements): (&[u8], Option<Elements>)| {
-                let names = elements.map(|elements| elements.names().map(<[u8]>::to_vec).collect());
+                let names = elements.map(|elements| match elements {
+                    Elements::Named(named) => named.names().map(<[u8]>::to_vec).collect(),
+                    Elements::List(kept) => panic!("{kept:?}"),
+                });
                 (key.to_vec(), names)
             };
             let all: Simple = set.iter().map(copy).collect();

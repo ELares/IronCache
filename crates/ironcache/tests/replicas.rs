@@ -634,22 +634,32 @@ const FORMS_FOR_LARGE: &[&str] = &[
     "ZREM zset:[0|1] {name}",
     "[ZPOPMIN|ZPOPMAX] zset:[0|1]",
     "ZREMRANGEBYRANK zset:[0|1] 5 6",
-    "EXPIRE [hash|set|zset]:[0|1] 3000",
-    "PERSIST [hash|set|zset]:[0|1]",
+    "[LPUSH|RPUSH] list:[0|1] {name} {name} {name} {name} {name}",
+    "[LPOP|RPOP] list:[0|1] [1|2|3]",
+    "LMOVE list:0 list:0 [LEFT|RIGHT] [LEFT|RIGHT]",
+    "BLMOVE list:1 list:1 [LEFT|RIGHT] [LEFT|RIGHT] 1",
+    "RPOPLPUSH list:1 list:1",
+    "LSET list:[0|1] [0|-1|7|-9] {name}",
+    "LINSERT list:[0|1] [BEFORE|AFTER] {name} {word}",
+    "LREM list:[0|1] [-1|0|2] {name}",
+    "LTRIM list:[0|1] [0|1|2] [-1|-2|-3]",
+    "EXPIRE [hash|set|zset|list]:[0|1] 3000",
+    "PERSIST [hash|set|zset|list]:[0|1]",
 ];
 
-/// What is at the keys of [`FORMS_FOR_LARGE`], with the form of each and all deadlines, whatever order it is in.
+/// What is at the keys of [`FORMS_FOR_LARGE`], with the form of each and all deadlines. Only the order of a list matters.
 async fn large_collections(node: &mut Client) -> Vec<String> {
+    let keys = ["hash", "set", "zset", "list"].map(|kind| [0, 1].map(|n| (kind, n)));
     let mut found = Vec::new();
-    for key in ["hash:0", "hash:1", "set:0", "set:1", "zset:0", "zset:1"] {
-        let kind = &key[..key.len() - 2];
-        let all = match kind {
-            "hash" => format!("HGETALL {key}"),
-            "set" => format!("SMEMBERS {key}"),
-            _ => format!("ZRANGE {key} 0 -1 WITHSCORES"),
+    for (kind, n) in keys.into_iter().flatten() {
+        let key = format!("{kind}:{n}");
+        let (all, words) = match kind {
+            "hash" => (format!("HGETALL {key}"), 2),
+            "set" => (format!("SMEMBERS {key}"), 1),
+            "zset" => (format!("ZRANGE {key} 0 -1 WITHSCORES"), 2),
+            _ => (format!("LRANGE {key} 0 -1"), 1),
         };
         let all = list(node, all).await;
-        let words = if kind == "set" { 1 } else { 2 };
         let elements = all.chunks(words).map(|element| element.join(" "));
         let mut elements: Vec<String> = elements.collect();
         if kind == "hash" {
@@ -660,7 +670,9 @@ async fn large_collections(node: &mut Client) -> Vec<String> {
                 element.push_str(&deadline);
             }
         }
-        elements.sort_unstable();
+        if kind != "list" {
+            elements.sort_unstable();
+        }
         for about in ["OBJECT ENCODING", "PEXPIRETIME"] {
             elements.push(node.ask(format!("{about} {key}")).await);
         }
@@ -698,6 +710,7 @@ fn large_collections_are_the_same_at_all_nodes() {
                 nodes[0].ask(format!("HSET hash:{key} {name} {key}")).await;
                 nodes[0].ask(format!("SADD set:{key} {name}")).await;
                 nodes[0].ask(format!("ZADD zset:{key} {key} {name}")).await;
+                nodes[0].ask(format!("RPUSH list:{key} {name}")).await;
             }
         }
         let name = "one-of-the-names-{element}-{element}";
