@@ -2953,10 +2953,14 @@ fn a_hash_with_many_deadlines_has_few_timers() {
     }
     shard.pass(shard.now + 10_000);
     assert_eq!((shard.st.len(), shard.st.timers()), (0, 0));
-    // Without a hash that has any there is nothing to keep.
+    // A deadline that moves on does not need another one.
     shard.run(&[b"HSET", b"h", b"f", b"value"]);
-    shard.run(&[b"HEXPIRE", b"h", b"100", b"FIELDS", b"1", b"f"]);
-    assert_eq!(shard.st.timers(), 1);
+    for seconds in 100..200_u32 {
+        let life = seconds.to_string().into_bytes();
+        shard.run(&[b"HEXPIRE", b"h", &life, b"FIELDS", b"1", b"f"]);
+        assert_eq!(shard.st.timers(), 1);
+    }
+    // Without a hash that has any there is nothing to keep.
     shard.run(&[b"FLUSHALL"]);
     assert_eq!((shard.st.timers(), shard.st.used_memory()), (0, 0));
 }

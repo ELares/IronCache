@@ -154,11 +154,11 @@ pub(crate) use serve_shard_state::{
 // `use super::*`), so their re-exports/imports are `#[cfg(test)]` (mirrors the serve_signal
 // test-only re-exports below): the expiry-tick internals + the reap interval the expiry test drives.
 #[cfg(test)]
-use ironcache_server::{EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, TIMERS_PER_CYCLE};
+use ironcache_server::{EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_AT_ONCE, TIMERS_PER_CYCLE};
 #[cfg(test)]
 pub(crate) use serve_shard_state::{
-    SlotsLost, evict_cycle_tick, expire_cycle_tick, fresh_shard_store, housekeeping_tick,
-    make_way_tick, spawn_expire_task,
+    EXPIRE_TURN, SlotsLost, evict_cycle_tick, expire_cycle_tick, expire_for_a_turn,
+    fresh_shard_store, housekeeping_tick, make_way_tick, spawn_expire_task,
 };
 // #625: `encode_into` (reply-encoder shim, ~28 call sites) + `ascii_upper` (routing-token
 // uppercaser, also used by `crate::coordinator` as `crate::serve::ascii_upper`). `pub(crate)` so the

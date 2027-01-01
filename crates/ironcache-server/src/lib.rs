@@ -89,7 +89,7 @@ pub use command_spec::{
 pub use command_stats::{Outcome, Ran, command_number};
 pub use conn::{ConnState, with_its_own_memory};
 pub use dispatch::{
-    EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_PER_CALL, MAX_RECLAIM_PER_CYCLE, MemoryFn,
+    EXPIRE_CYCLE_INTERVAL, KeyspaceFn, MAX_RECLAIM_AT_ONCE, MAX_RECLAIM_PER_CALL, MemoryFn,
     RollupFn, ServerContext, Shutdown, ShutdownMode, TIMERS_PER_CYCLE, acl_enforce,
     acl_resolve_if_stale, dispatch, dispatch_remote_keyed, dispatch_remote_whole_keyspace,
     dispatch_with_cmd, exec_denies, is_logged_out, look_up, maybe_hot_swap_policy, must_log_in,
