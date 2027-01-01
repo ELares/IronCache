@@ -83,9 +83,12 @@ pub enum VerifyError {
     },
     /// The detached minisign signature over `SHA256SUMS` could not be read (the `<sums>.minisig` file
     /// is missing/unreadable), so authenticity could not be checked (#386).
-    #[error("reading the minisign signature {path}: {detail}")]
+    #[error(
+        "no signature can be read at {path} ({detail}), and nothing is installed without one. The rolling releases up \
+         to 2026.0921.1 have none: docs/UPGRADE.md says how to install them by hand"
+    )]
     ReadSignature {
-        /// The `.minisig` path.
+        /// The `.minisig` path, or its address.
         path: String,
         /// The IO error.
         detail: String,

@@ -27,8 +27,10 @@ use ironcache::raft_boot;
 use ironcache::serve;
 use ironcache_config::{Config, ConfigOverlay, TlsMode};
 use ironcache_observe::MetricsRegistry;
+use std::backtrace::BacktraceStatus;
 use std::io::Write as _;
 use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -116,7 +118,34 @@ pub static malloc_conf: Option<&'static libc::c_char> = Some(unsafe {
     &*MALLOC_CONF_CSTR.as_ptr().cast::<libc::c_char>()
 });
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    let Err(err) = run() else {
+        return ExitCode::SUCCESS;
+    };
+    let _ = writeln!(std::io::stderr(), "Error: {}", in_words(&err));
+    ExitCode::FAILURE
+}
+
+/// The error, and below it what led to it. Many errors name their cause in their own text. Then the cause is not
+/// named again.
+fn in_words(err: &anyhow::Error) -> String {
+    if err.backtrace().status() == BacktraceStatus::Captured {
+        return format!("{err:?}");
+    }
+    let mut last = err.to_string();
+    let mut words = last.clone();
+    let mut before = "\n\nCaused by:\n    ";
+    for cause in err.chain().skip(1).map(ToString::to_string) {
+        if !last.contains(&cause) {
+            words = words + before + &cause;
+            before = "\n    ";
+            last = cause;
+        }
+    }
+    words
+}
+
+fn run() -> anyhow::Result<()> {
     // With the name `redis-cli` this program is `ironcache cli` (ADR-0020).
     let mut words: Vec<_> = std::env::args_os().collect();
     let name = words.first().map(|name| name.to_string_lossy());
@@ -897,6 +926,34 @@ mod tests {
         assert_eq!(bin, std::path::PathBuf::from("/tmp/ic"));
         assert_eq!(sums, std::path::PathBuf::from("/tmp/SUMS"));
         assert!(fetched.is_none(), "local mode does not fetch");
+    }
+
+    #[test]
+    fn a_cause_is_named_only_once() {
+        let words = |causes: &[&str]| {
+            let (last, rest) = causes.split_last().unwrap();
+            let mut err = anyhow::anyhow!("{last}");
+            for text in rest.iter().rev() {
+                err = err.context((*text).to_owned());
+            }
+            in_words(&err)
+        };
+        assert_eq!(words(&["no such file"]), "no such file");
+        assert_eq!(words(&["a", "b"]), "a\n\nCaused by:\n    b");
+        assert_eq!(words(&["a", "b", "c"]), "a\n\nCaused by:\n    b\n    c");
+        assert_eq!(
+            words(&["reading x: no such file", "no such file"]),
+            "reading x: no such file"
+        );
+        assert_eq!(
+            words(&[
+                "unpacking",
+                "checking: reading x: no such file",
+                "reading x: no such file",
+                "no such file"
+            ]),
+            "unpacking\n\nCaused by:\n    checking: reading x: no such file"
+        );
     }
 
     #[test]
