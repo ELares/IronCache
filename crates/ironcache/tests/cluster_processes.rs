@@ -71,6 +71,8 @@ fn a_node_says_after_a_start_which_keys_nobody_can_reach() {
     run(async {
         let mut cluster = Processes::new("unreachable", "", &[(2, ALL), (1, &[])]);
         cluster.start().await;
+        let odd = "cluster_topology only names two nodes";
+        assert!(cluster.log(0).contains(odd), "{}", cluster.log(0));
         let mut clients = [
             cluster.nodes[0].client().await,
             cluster.nodes[1].client().await,
