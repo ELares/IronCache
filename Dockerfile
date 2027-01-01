@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# Production container image for IronCache (PROD-10).
+# Production container image for IronCache.
 #
 # This image reuses the SAME fully-static musl binary the release pipeline
 # already produces (.github/workflows/release.yml / rolling-release.yml build the

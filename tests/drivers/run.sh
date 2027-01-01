@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# PROD-8 client-DRIVER compatibility matrix (issue #158).
+# Client-DRIVER compatibility matrix (issue #158).
 #
 # Boots a REAL IronCache server (single-node) AND a turnkey 3-node Raft cluster, then runs each
 # available real Redis CLIENT LIBRARY (redis-py / go-redis / ioredis) against both, asserting the

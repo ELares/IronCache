@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
-# IronCache client-driver compatibility matrix (PROD-8 / #158)
+# IronCache client-driver compatibility matrix (#158)
 
 This harness runs **real Redis client libraries** against a live IronCache, in three modes:
 
@@ -158,7 +158,7 @@ asserts the identical property over a raw socket, and
 * **Client / op:** redis-py `RedisCluster`, every routed keyed op (`SET`, `GET`, `MGET`, ...).
 * **Observed:** `RedisError: SET command doesn't exist in Redis commands` -- the cluster client
   could discover the topology but **could not route a single keyed op**.
-* **Root cause:** IronCache's `COMMAND` introspection was an empty PR-1 stub
+* **Root cause:** IronCache's `COMMAND` introspection was an empty stub
   (`COMMAND COUNT` -> 0, `COMMAND` -> `[]`, `COMMAND INFO <x>` -> empty). redis-py's
   `RedisCluster` calls bare `COMMAND` at connect to build its command -> key-position table so it
   can compute each command's slot. With an empty table it has no key-spec for `SET`/`GET`/`MGET`

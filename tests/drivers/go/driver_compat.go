@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
-// PROD-8 go-redis compatibility driver (issue #158).
+// go-redis compatibility driver (issue #158).
 //
 // Runs the real github.com/redis/go-redis/v9 client against a live IronCache, in TWO modes:
 //

@@ -138,7 +138,7 @@ ADR-0013's posture. None is a measured IronCache result.
   optional doorkeeper OFF by default [wtinylfu-cmsketch-4bit] [wtinylfu-caffeine-sketch].
 - The filter is invoked only at admission/eviction, never per GET; a hot-path
   lint/test asserts no per-read sketch mutation [hit-ratio-can-hurt-throughput].
-  (DEFERRED: the PR-3c first-cut implementation samples the full read stream with
+  (DEFERRED: the implementation samples the full read stream with
   an inline O(depth) min-increment in `on_access` instead, a conscious divergence
   for a fuller frequency signal; the decision-path-only model, a read buffer drained
   off the GET critical path, and this no-per-read-mutation lint are tracked

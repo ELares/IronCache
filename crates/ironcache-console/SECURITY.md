@@ -15,7 +15,8 @@ exposed beyond loopback.
 The console is a read-mostly control-plane component. It:
 
 - connects OUTBOUND to each IronCache node over RESP (AUTH + `INFO` / `SLOWLOG` /
-  `CLIENT LIST`) and, for trend history, OUTBOUND to a Prometheus HTTP API;
+  `CLIENT LIST`, and the commands that an admin sends with it) and, for trend
+  history, OUTBOUND to a Prometheus HTTP API;
 - serves INBOUND a small HTTP surface: the static dashboard (`/`, `/app.css`,
   `/app.js`), a JSON API (`/api/*`), and ops probes (`/livez`, `/readyz`,
   `/metrics`).
@@ -155,22 +156,25 @@ the controls that history demands.
 | Gate | Status |
 | --- | --- |
 | No PII in the OPEN tier | MET (`/api/cluster` aggregate-only, #360) |
-| No `+@all` node user | PENDING: requires the least-privilege `console_monitor` ACL user (#367, infra). Until it lands the console must use a scoped user, NOT `superuser`. |
-| Step-up auth for ADMIN actions | N/A today (no ADMIN action exists; gating lands with #371) |
+| No `+@all` node user | UP TO WHOEVER RUNS IT: `deploy/aclfile.console.example` has the users for it, `console_monitor` to watch only and `console_admin` (#367). The console must not log in as `superuser`. |
+| Step-up auth for ADMIN actions | MET: the admin token with every request, and a typed confirmation for what destroys something (#361, #371) |
 | SSRF allowlisting | MET (#356 metric allowlist + #369 no-redirect + metadata-IP block) |
 | Console not internet-reachable | MET by default (loopback bind). Exposure requires the deployment gate below. |
-| Credential blast radius bounded | PARTIAL: zeroized/redacted/least-tier-on-the-console-side; the NODE-side least-privilege user is #367. |
+| Credential blast radius bounded | MET on the side of the console (zeroized, redacted, least tier). On the nodes it depends on the user that the console logs in as, see above. |
 
 ## Residual risks and the deployment gate (MUST hold before exposing the console)
 
-1. NODE TLS: the console-to-node RESP link is plaintext today (the prod node is
-   plaintext); the optional node TLS uses a fixed cluster SNI and is not yet a
-   verified per-host link. Until that lands, the console MUST reach nodes over a
-   trusted network only.
+1. NODE TLS: the links to the nodes are in plain text unless `node_tls` is on.
+   With it, the certificate of a node is checked against `node_tls_ca`, for the
+   name in `node_tls_name` or else its address (and not at all with
+   `node_tls_insecure_skip_verify`). Without it, the console MUST reach nodes over
+   a trusted network only.
 2. HTTPS to Prometheus is deferred (HTTP only, in-VPC); the console MUST reach
    Prometheus over a trusted network only.
-3. LEAST-PRIVILEGE NODE USER (#367): provision and use the read-only
-   `console_monitor` ACL user; do NOT wire `superuser` into the console.
+3. LEAST-PRIVILEGE NODE USER (#367): create the users of
+   `deploy/aclfile.console.example` on the nodes, and use the read-only
+   `console_monitor` if the console is only there to watch. Do NOT give it
+   `superuser`.
 4. EXPOSURE (#369 deployment): the console must run behind a VPN-locked,
    SG-restricted load balancer, reachable by
    operators only, never the public internet or the data-client network. When
@@ -183,6 +187,5 @@ The CODE-side security controls (RBAC, constant-time token auth, SSRF/injection
 defense, PII tiering, credential hygiene, hostile-peer bounds, XSS-safe UI + CSP +
 security headers) are implemented and adversarially reviewed. The console is safe
 to run on its loopback default and on a trusted network with the tokens
-configured. It is NOT cleared for public/internet exposure until the deployment
-gate above (the least-privilege node user #367 and the VPN-locked exposure #369)
-is satisfied in the infrastructure repo.
+configured. It is NOT cleared for public/internet exposure, and behind a VPN only
+if what is listed above holds.

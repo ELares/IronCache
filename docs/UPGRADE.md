@@ -10,7 +10,7 @@ rolling back a bad one. It covers the supported upgrade shapes:
   instead of getting `ECONNREFUSED`.
 - **Single node, live**: a new process takes over from the running one, which serves until the
   new one has all the data.
-- **HA cluster** (raft-governance mode) via a controlled replica failover (#392 / HA-8):
+- **HA cluster** (raft-governance mode) via a controlled replica failover (#392):
   promote an in-sync replica, upgrade the demoted node, repeat.
 
 Every command, metric, `INFO` field, CLI flag, config key, and unit-file directive named

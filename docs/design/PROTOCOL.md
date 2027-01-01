@@ -144,12 +144,11 @@ A line of a web request, `POST` or `Host:` in the place of a command, closes the
 reply, as in Redis. A web page can make the browser of somebody inside the network send a request to this
 port, and its body would be taken for commands otherwise.
 
-## Open questions
+`RESET` puts a connection back to how it was at the beginning, as in Redis: RESP2, database 0, no name, no
+transaction, no watched keys, no subscriptions, no `CLIENT TRACKING`, and no `READONLY`. If there is a password, the
+client has to log in again. What `CLIENT SETINFO` has said stays.
 
-- Exact `RESET` semantics (what connection state it clears) pending the admin
-  command design.
-- Whether `COMMAND DOCS` ships a real table in v1 or a minimal stub (driven by
-  which clients hard-require it at startup).
+`COMMAND DOCS` always returns an empty map. redis-py, go-redis and ioredis do not need it.
 
 ## Acceptance and test hooks
 

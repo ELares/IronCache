@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
-# Deploying IronCache (PROD-10)
+# Deploying IronCache
 
 This guide covers the production deployment artifacts that ship in this repo:
 
@@ -113,8 +113,8 @@ owning shard's port and skips the internal cross-shard hop -- the zero-hop mode
 behind the cluster-aware benchmark numbers. Its constraints are enforced at boot
 (`Config::validate` / `validate_shard_owners` in `ironcache-config`): it REQUIRES
 `cluster_enabled = true`, takes NO `cluster_topology` (owners derive from the shard
-count), is REJECTED with the io_uring runtime (per-shard listeners are a follow-up
-there), and is incompatible with systemd socket activation (it needs N self-bound
+count), is REJECTED with the io_uring runtime (which has no listener for each
+shard), and is incompatible with systemd socket activation (it needs N self-bound
 ports, but activation passes one inherited socket -- the bootstrap refuses the
 combo, `bind_shard_owner_listeners` in `ironcache-runtime`). The address in `bind` is the
 one at which clients are told to find the shards. With `bind = "0.0.0.0"` that is
@@ -356,8 +356,8 @@ Notes:
   adopted the passed fd, or `... FELL BACK to self-binding ...` (with the reason)
   otherwise, so a mis-set unit is diagnosable from `journalctl -u ironcache`.
 - Scope: activation covers the RESP CLIENT listener. The Raft cluster-bus and
-  replication listeners still self-bind (a follow-up), so this is aimed at the
-  single-node upgrade path.
+  replication listeners always self-bind, so this is aimed at the single-node
+  upgrade path.
 
 ### io_uring runtime (Linux, opt-in, from-source only)
 
@@ -831,10 +831,12 @@ real typo is still caught) and set it only for the rollback (CONFIG.md, #527).
   there is nothing to do.
 - **Names**: peer DNS is resolved LAZILY at dial time, so a peer that is not up yet does not
   abort another node's boot -- the others try again and again. If a name has an IPv4 and
-  an IPv6 address, both are tried, the IPv4 one first. (If a topology declares
-  NO slots at all, slot ownership is established entirely by runtime `CLUSTER
-  ADDSLOTS` / `SETSLOT` proposals. A key whose slot no node has is refused with
-  `-CLUSTERDOWN Hash slot not served`.)
+  an IPv6 address, both are tried, the IPv4 one first.
+- **Without slots in the topology** (`slots = []` for every node), the nodes still find each other and
+  elect a leader, but all keys are refused with `-CLUSTERDOWN Hash slot not served` until somebody has
+  given the slots away: with `CLUSTER ADDSLOTSRANGE`, or all at once with `redis-cli --cluster create
+  <host>:<port> ...` and the addresses of all nodes. That makes some of them replicas as well, if it is told to
+  (`--cluster-replicas 1`).
 - **Quorum / PDB**: a Raft cluster needs a majority alive: two of three nodes, three of five,
   but four of six. So an even number only makes sense if the nodes are needed anyway, as with
   three primaries and a replica of each. The PodDisruptionBudget (`maxUnavailable: 1`) ensures a
@@ -1094,7 +1096,7 @@ keys are still at this one. It says so in its log: see "Keys that nobody can rea
 ## 10. What is tested, and what is not
 
 A single server is tested a lot, and a cluster with real processes on one machine. Nobody has tried yet, or not since much
-of it was written anew: clusters on several machines, Kubernetes with more than one node, and runs of weeks.
+of it was written anew: clusters on several machines, Kubernetes on real ones, and runs of weeks.
 [docs/PRODUCTION_READINESS.md](docs/PRODUCTION_READINESS.md) has the whole list, and what to know before you rely on
 IronCache.
 

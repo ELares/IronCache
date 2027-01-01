@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""PROD-8 redis-py compatibility driver (issue #158).
+"""redis-py compatibility driver (issue #158).
 
 Runs the real `redis` Python client against a live IronCache, in TWO modes:
 

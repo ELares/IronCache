@@ -23,16 +23,16 @@ mechanics (#75).
 
 ### Raft group and the replicated state machine
 
-- A single Raft group of 3 to 5 voters owns the authoritative state; Raft is the
+- A single Raft group owns the authoritative state; Raft is the
   multi-Paxos-equivalent decomposition into leader election, log replication, and
   safety [raft-overview]. The replicated state machine is exactly the config: the
   slot->node map of ADR-0025, the monotonic config epoch, the membership roster,
   and replica role assignments. No user data ever passes through the log, which
   keeps the blast radius config-sized and the log small enough to snapshot cheaply.
-- Data nodes are non-voting learners: they receive committed map deltas and apply
-  them but do not vote, so commit latency stays bounded by the 3-to-5 voters even
-  at the several-thousand-node target of ADR-0012. The voter set is itself a
-  committed entry, so growing or shrinking it is an ordinary config change.
+- Every node of the cluster has a vote. One that has just joined gets the log without having one (a learner),
+  and its vote as soon as it has everything that the leader has. So the more nodes there are, the more of them
+  have to confirm each change. The first plan was that three to five nodes vote, however many others there are
+  (ADR-0012 aims at several thousand). That is not built. Who votes is in the log itself (ADR-0040).
 
 ### Config epoch and committed-map projection
 
@@ -296,8 +296,8 @@ mechanics (#75).
 
 ## Open questions
 
-- Fixed 3 voters or 5: higher fault tolerance versus commit latency under the
-  ADR-0012 failover budget.
+- From how many nodes on only some of them should vote: higher fault tolerance versus commit latency under
+  the ADR-0012 failover budget.
 - The node-count or commit-latency threshold that forces sharded/hierarchical
   multi-Raft instead of one group.
 

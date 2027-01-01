@@ -3,8 +3,8 @@
 # IronCache cluster benchmark: 3-node horizontal scaling on AWS Graviton (2026-06-17)
 
 The first multi-node head-to-head IronCache against itself: does a 3-node cluster do
-roughly 3x the throughput of a single node? This validates the Wave 3 clustering work
-(slices 1-2: CRC16/XMODEM slots, the static slot map, MOVED redirects, the multi-node
+roughly 3x the throughput of a single node? This validates what a cluster could do then
+(CRC16/XMODEM slots, the static slot map, MOVED redirects, the multi-node
 CLUSTER SLOTS/SHARDS/NODES projection) on real hardware with a real Redis-cluster client.
 
 ## Setup
@@ -14,8 +14,8 @@ CLUSTER SLOTS/SHARDS/NODES projection) on real hardware with a real Redis-cluste
   (2026.0617.2), `shards = 2`, `maxmemory = 600mb`, `maxmemory-policy = allkeys-lru`,
   `cluster_enabled = true`, a per-node `cluster-announce-id`, and the SAME static
   `[[cluster_topology.nodes]]` block splitting the 16384 slots `[0,5461] / [5462,10922] /
-  [10923,16383]` across the three private IPs. No `redis-cli --cluster create` needed (slice
-  3); the static config IS the cluster.
+  [10923,16383]` across the three private IPs. No `redis-cli --cluster create` needed;
+  the static config IS the cluster.
 - **Load generator:** a separate instance running `memtier_benchmark --cluster-mode`, which
   reads `CLUSTER SLOTS`, computes each key's slot, and routes it directly to the owning node
   (following MOVED on a miss) - exactly like go-redis / lettuce / `redis-cli -c`.
@@ -55,10 +55,9 @@ contract (CLUSTER SLOTS + MOVED) works end to end with an unmodified cluster cli
 - INDICATIVE, not publishable: `t4g.micro` burstable nodes + a shared-tenant VM; the
   authoritative number wants non-burstable, dedicated instances. The scaling SHAPE
   (near-linear to 3 nodes) is the takeaway, not the absolute ops/sec.
-- The cluster was formed by static TOML config (slice 2). Self-formation via
-  `redis-cli --cluster create` (the CLUSTER MEET/ADDSLOTS/SETSLOT mutators) is slice 3;
-  online resharding (ASK) is slice 4; replication + failover are the later HA tier. None of
-  those affect steady-state sharded throughput, which is what this benchmark measures.
+- The cluster was formed by static TOML config. Commands that form one, moving slots while it runs, and
+  replicas came later. None of them changes the steady-state sharded throughput, which is what this
+  benchmark measures.
 - All AWS resources were torn down after the run.
 
 ## Reproduce

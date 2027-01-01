@@ -15,8 +15,7 @@
 #      (invariant 2, ADR-0003). Line comments are stripped before matching so prose
 #      mentioning these APIs does not false-positive.
 #   3. Shared-nothing: no `std::sync::{Mutex,RwLock}` in the store/shard hot-path
-#      crates (invariant 1, ADR-0002). PR-1 has no store yet, so the guarded set
-#      is the per-shard crates that exist; it grows as the store lands.
+#      crates (invariant 1, ADR-0002).
 #   4. SPDX header: every `.rs` file in the REPO (not just crates/) starts with the
 #      SPDX-License-Identifier line. Scans from the repo root so root-level
 #      build.rs / examples are covered; iterates NUL-safely for paths with spaces.
@@ -107,7 +106,7 @@ fi
 # 3. Shared-nothing: no std::sync lock types in hot-path crates (invariant 1).
 # ---------------------------------------------------------------------------
 section "no std::sync locks in hot-path crates"
-# The hot-path crates: those that own per-shard state. As of PR-3a these are the
+# The hot-path crates: those that own per-shard state. These are the
 # storage waist (ironcache-storage), the concrete per-shard store (ironcache-store),
 # the per-shard eviction policy (ironcache-eviction: which policy, and its RNG,
 # unsynchronized per ADR-0005), the per-shard TTL timing wheel (ironcache-expiry,

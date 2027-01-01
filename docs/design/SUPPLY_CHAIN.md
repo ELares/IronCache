@@ -1,5 +1,9 @@
 # Design: Supply-chain audit gate (dependency vulnerabilities and licenses)
 
+**Status: built in part.** `cargo-deny` checks every change of the code or the dependencies against `deny.toml`, and
+nothing is merged without it (`.github/workflows/rust.yml`). `cargo-audit` does not run, a release is not checked once
+more, and an exception in `deny.toml` has a reason, but no day on which it ends.
+
 Issue: #144. Decisions: ADR-0020 (artifact signing + cargo-auditable SBOM),
 ADR-0017 (Simple gate: minimal, auditable dependency surface). Related: #84
 (packaging/distribution and the SBOM), #81 (single static binary), #54/ADR-0021
@@ -11,11 +15,8 @@ A from-scratch cache that takes dependencies must prove, on every merge and ever
 release, that it ships no known-vulnerable crate and no license it cannot honor.
 This specifies that gate: a `cargo-deny` policy (advisories, licenses, bans,
 sources) plus a `cargo-audit` / RustSec scan, wired as a merge and release block.
-It completes the supply-chain loop ADR-0020 opened with signing and the SBOM. The
-repo is docs-only today, so this specifies the policy and its enforcement
-contract; the `deny.toml` and the CI job land with the first Cargo project and
-activate the moment a `Cargo.lock` exists. The (future) Rust dependency list is
-out of scope.
+It completes the supply-chain loop ADR-0020 opened with signing and the SBOM.
+Which dependencies there are is out of scope.
 
 ## Design
 
@@ -57,20 +58,10 @@ out of scope.
   an expiry, so a silent permanent ignore is impossible and the exception
   resurfaces as a failure when it lapses. There is no blanket allow.
 
-### Activation in the docs-only phase
-
-- The repo carries no `Cargo.lock` yet, so the CI job is authored to run the gate
-  only once a Cargo project exists (a presence check on `Cargo.toml`/`Cargo.lock`)
-  and is a no-op until then, rather than failing an empty workspace. The documented
-  policy here is the deliverable now; the `deny.toml` and the CI job land with the
-  first crate, matching the design-now / build-at-implementation milestone posture.
-
 ## Open questions
 
-- The exact SPDX allow-list contents (finalized with the first real dependency
-  set and the ADR-0021 C-binding license review).
 - Whether cargo-deny alone suffices or cargo-audit runs as a scheduled second
-  engine (cost vs redundancy), measured once the dependency tree exists.
+  engine (cost vs redundancy).
 - The exception expiry window (for example 30 vs 90 days) before a lapsed ignore
   re-blocks.
 
@@ -78,7 +69,7 @@ out of scope.
 
 - A committed `deny.toml` encodes all four checks with advisories deny-by-default
   and an explicit SPDX allow-list [cargo-deny-four-checks]; CI runs it on every PR
-  and blocks merge on any violation once a `Cargo.lock` exists.
+  and blocks merge on any violation.
 - A seeded known-vulnerable crate in a test lockfile is caught by both cargo-deny
   advisories and cargo-audit against the RustSec database
   [cargo-audit-rustsec-lockfile-scan][rustsec-advisory-db-wg-secure-code].

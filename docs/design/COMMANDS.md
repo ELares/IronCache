@@ -64,13 +64,12 @@ Specified once, applied per command:
   are observable only through `OBJECT ENCODING` [valkey-assert-encoding-vocab]
   (#40); the command result is identical across the transition.
 
-## Open questions
+## What was open at first
 
-- Whether to ship one design child per group or one generated table (this doc
-  takes the table approach; per-group children may still split the implementation
-  work).
-- Which Tier 2 commands are v1 vs deferred within each group (the long tail of
-  rare commands), gated by the conformance tier (#16).
+- There is one table for all commands (`crates/ironcache-server/src/command_spec.rs`), and no design document for
+  each group.
+- Which of the rare commands there are, and which are missing, is in
+  [COMMAND_COVERAGE.md](../COMMAND_COVERAGE.md#what-is-missing).
 
 ## Acceptance and test hooks
 
