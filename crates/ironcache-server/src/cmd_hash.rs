@@ -12,8 +12,8 @@
 //! field). READ-ONLY hash commands (HGET/HMGET/HGETALL/HKEYS/HVALS/HLEN/HEXISTS/
 //! HSTRLEN/HRANDFIELD/HSCAN) only borrow the hash ([`Store::read`]).
 //!
-//! Every command gets at the hash through [`read_hash`] or [`edit_hash`]. These two make sure that
-//! no command uses or shows a field whose time is up.
+//! Every command gets at the hash through [`read_hash`], [`read_whole_hash`] or [`edit_hash`]. These
+//! make sure that no command uses or shows a field whose time is up.
 //!
 //! WRONGTYPE is checked before any mutation: a hash command on a non-hash key returns
 //! `-WRONGTYPE` with no write (the typed [`OccupiedEntryMut::as_hash_mut`] returns
@@ -46,6 +46,7 @@ use ironcache_storage::{
     EncodingThresholds, ExpireWrite, HashValue, NewValueOwned, RmwAction, RmwEntry, RmwStep,
     ScanCursor, Store, UnixMillis, ValueRef,
 };
+use std::iter;
 
 /// A field and its value.
 type FieldValue = (Vec<u8>, Vec<u8>);
@@ -67,8 +68,8 @@ fn wrong_type() -> RmwStep<Value> {
 
 /// What there is to read of a hash: all its fields, except those whose time is up.
 ///
-/// Normally those are removed before a command looks at the hash. On a replica they stay until the primary
-/// has removed them, and a read there must not show them either.
+/// Normally those are removed before a command looks at the hash. But if they are many, most of them are still
+/// there ([`MOST_REMOVED`]). On a replica all of them stay until the primary has removed them.
 pub(crate) struct HashView<'a> {
     /// `None`: there is no such key. That is the same as a hash without fields.
     hash: Option<&'a dyn HashValue>,
@@ -76,7 +77,13 @@ pub(crate) struct HashView<'a> {
     leave_out: Option<UnixMillis>,
 }
 
-impl HashView<'_> {
+impl<'a> HashView<'a> {
+    fn new(hash: Option<&'a dyn HashValue>, now: UnixMillis) -> Self {
+        let has_some = hash.is_some_and(|hash| hash.may_have_expired(now));
+        let leave_out = has_some.then_some(now);
+        HashView { hash, leave_out }
+    }
+
     fn is_over(&self, field: &[u8]) -> bool {
         let (Some(hash), Some(now)) = (self.hash, self.leave_out) else {
             return false;
@@ -148,26 +155,42 @@ impl HashView<'_> {
     }
 }
 
-/// Remove the fields whose time is up, and record the event for it. Returns what the store has to know about that.
+/// If the time of more fields is up, a command removes only so many of them, and those that it names. For its answer that
+/// makes no difference, because it leaves out the others as well. To remove a million of them takes 150 ms, and nobody else
+/// would have a turn meanwhile. They go little by little, as if nobody had asked for the hash (EXPIRATION.md).
+const MOST_REMOVED: usize = 20;
+
+/// Whether nothing is in it but fields whose time is up.
+fn has_nothing_left(hash: &dyn HashValue, now: UnixMillis) -> bool {
+    hash.count_expired(now) == hash.len()
+}
+
+/// Remove fields whose time is up, at most so many, and record the event for it. Returns what the store has to do about that.
 ///
-/// If nothing is left of the hash then, its key has to go too.
+/// If nothing else is left of the hash, its key has to go. Then all of it goes at once, however large it is: with short fields,
+/// that is 30 times as quick as to take out one after the other.
 fn remove_expired_fields(
     hash: &mut dyn HashValue,
     now: UnixMillis,
+    most: usize,
     key: &[u8],
     db: u32,
 ) -> RmwAction {
-    if hash.reap_expired_fields(now) == 0 {
+    if !hash.may_have_expired(now) {
         return RmwAction::Keep;
     }
     record(EventClass::Hash, "hexpired", key, db);
+    if has_nothing_left(hash, now) {
+        return RmwAction::Delete;
+    }
+    hash.reap_expired_fields(now, most);
     RmwAction::Tidied
 }
 
 /// Answer something about the hash at `key`; WRONGTYPE if it is not one.
 ///
-/// This removes the fields whose time is up, unless the store is that of a replica. Such a one only leaves them out: they go
-/// when its primary does not have them any more, or when it becomes a primary. (#408)
+/// This removes a few of the fields whose time is up, and leaves out the others. If the store is that of a replica, it only
+/// leaves them out: they go when its primary does not have them any more, or when it becomes a primary. (#408)
 pub(crate) fn read_hash<S: Store>(
     store: &mut S,
     db: u32,
@@ -175,23 +198,47 @@ pub(crate) fn read_hash<S: Store>(
     key: &[u8],
     answer: impl FnOnce(&HashView<'_>) -> Value,
 ) -> Value {
+    read_after_removal(store, db, now, key, MOST_REMOVED, answer)
+}
+
+/// The same for a command that goes through all fields, however many there are. This removes all of those whose time is up:
+/// that takes hardly longer than to ask of each field whether it is one of them, and the next command does not have to do it
+/// again.
+pub(crate) fn read_whole_hash<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    answer: impl FnOnce(&HashView<'_>) -> Value,
+) -> Value {
+    read_after_removal(store, db, now, key, usize::MAX, answer)
+}
+
+/// Answer something about the hash at `key` after `most` of the fields are gone whose time is up.
+fn read_after_removal<S: Store>(
+    store: &mut S,
+    db: u32,
+    now: UnixMillis,
+    key: &[u8],
+    most: usize,
+    answer: impl FnOnce(&HashView<'_>) -> Value,
+) -> Value {
     let passive = store.is_passive();
     match look_at(store, db, now, key, ValueRef::as_hash) {
         Err(error) => return Value::error(error),
         Ok(hash) => {
-            let is_over = hash.is_some_and(|hash| hash.may_have_expired(now));
-            if passive || !is_over {
-                let leave_out = is_over.then_some(now);
-                return answer(&HashView { hash, leave_out });
+            let view = HashView::new(hash, now);
+            if passive || view.leave_out.is_none() {
+                return answer(&view);
             }
         }
     }
-    // Only now is something changed. If the last field goes, the store deletes the key.
+    // Only now is something changed.
     store.rmw_mut(db, key, now, |entry| {
         let action = match entry {
             RmwEntry::OccupiedMut(mut value) => value
                 .as_hash_mut()
-                .map(|hash| remove_expired_fields(hash, now, key, db)),
+                .map(|hash| remove_expired_fields(hash, now, most, key, db)),
             _ => None,
         };
         RmwStep {
@@ -202,32 +249,36 @@ pub(crate) fn read_hash<S: Store>(
     });
     // This has been counted.
     count_lookups(store, 0, |store| {
-        look_at(store, db, now, key, ValueRef::as_hash).map_or_else(Value::error, |hash| {
-            answer(&HashView {
-                hash,
-                leave_out: None,
-            })
-        })
+        let hash = look_at(store, db, now, key, ValueRef::as_hash);
+        hash.map_or_else(Value::error, |hash| answer(&HashView::new(hash, now)))
     })
 }
 
-/// Change the hash at `key`; WRONGTYPE if it is not one. The fields whose time is up are removed first, so
-/// nothing is computed from their values.
+/// What a command is about to change: the hash at `key`, and there these `fields`.
+struct Target<'a, F> {
+    db: u32,
+    key: &'a [u8],
+    fields: F,
+}
+
+/// Change a hash; WRONGTYPE if there is something else at this key. If the time of a field is up that the command names, it is
+/// removed first, so nothing is computed from its value.
 ///
-/// `edit` changes the hash, and says what to reply and whether there was a change. `create` says what to do
-/// if there is no such key. That is also the case if nothing is left of the hash without those fields: then
-/// the key is deleted first, and one that `create` makes inherits nothing from it.
+/// `edit` changes the hash, and says what to reply and whether there was a change. It may only ask for the fields of the
+/// `target`: others may still be there although their time is up. `create` says what to do if there is no such key. That is
+/// also the case if nothing is left of the hash without such fields: then the key is deleted first, and one that `create`
+/// makes inherits nothing from it.
 ///
 /// `events` are the names of what subscribers are told if there was a change, or a new hash.
-fn edit_hash<S: Store>(
+fn edit_hash<'a, S: Store>(
     store: &mut S,
-    db: u32,
     now: UnixMillis,
-    key: &[u8],
+    target: Target<'a, impl Iterator<Item = &'a Bytes>>,
     events: &[&'static str],
     create: impl FnOnce() -> RmwStep<Value>,
     edit: impl FnOnce(&mut dyn HashValue, &EncodingThresholds) -> (Value, bool),
 ) -> Value {
+    let Target { db, key, fields } = target;
     let tell = || {
         for &event in events {
             record(EventClass::Hash, event, key, db);
@@ -253,19 +304,26 @@ fn edit_hash<S: Store>(
         let Some(hash) = value.as_hash_mut() else {
             return done(wrong_type());
         };
-        let removed = remove_expired_fields(hash, now, key, db);
-        if hash.is_empty() {
+        let removed = remove_expired_fields(hash, now, MOST_REMOVED, key, db);
+        if matches!(removed, RmwAction::Delete) {
             return RmwStep {
-                action: RmwAction::Delete,
+                action: removed,
                 expire: ExpireWrite::Unchanged,
                 reply: Err(create),
             };
+        }
+        if hash.may_have_expired(now) {
+            for field in fields {
+                if hash.field_ttl(field).is_some_and(|at| at <= now) {
+                    hash.del(field);
+                }
+            }
         }
         let (reply, changed) = edit(hash, &thresholds);
         if changed {
             tell();
         }
-        let action = if hash.is_empty() {
+        let action = if has_nothing_left(hash, now) {
             RmwAction::Delete
         } else if changed {
             RmwAction::Mutated
@@ -336,11 +394,15 @@ fn hset_generic<S: Store>(
             Value::Integer(added)
         }
     };
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: pairs.iter().step_by(2),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &["hset"],
         || {
             // Count the DISTINCT new fields (a repeated field in one HSET counts once and keeps
@@ -381,11 +443,15 @@ pub fn cmd_hsetnx<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         return Value::error(ErrorReply::wrong_arity("hsetnx"));
     }
     let (field, value) = (&req.args[2], &req.args[3]);
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: iter::once(field),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &["hset"],
         || create_with(vec![(field.to_vec(), value.to_vec())], Value::Integer(1)),
         |hash, thresholds| {
@@ -440,7 +506,7 @@ pub fn cmd_hgetall<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("hgetall"));
     }
-    read_hash(store, db, now, &req.args[1], |hash| {
+    read_whole_hash(store, db, now, &req.args[1], |hash| {
         let pairs = hash.pairs().into_iter();
         Value::Map(
             pairs
@@ -455,7 +521,7 @@ pub fn cmd_hkeys<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("hkeys"));
     }
-    read_hash(store, db, now, &req.args[1], |hash| {
+    read_whole_hash(store, db, now, &req.args[1], |hash| {
         let fields = hash.pairs().into_iter().map(|(field, _)| bulk(field));
         Value::Array(Some(fields.collect()))
     })
@@ -466,7 +532,7 @@ pub fn cmd_hvals<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
     if req.args.len() != 2 {
         return Value::error(ErrorReply::wrong_arity("hvals"));
     }
-    read_hash(store, db, now, &req.args[1], |hash| {
+    read_whole_hash(store, db, now, &req.args[1], |hash| {
         let values = hash.pairs().into_iter().map(|(_, value)| bulk(value));
         Value::Array(Some(values.collect()))
     })
@@ -532,11 +598,15 @@ pub fn cmd_hdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Request
     if req.args.len() < 3 {
         return Value::error(ErrorReply::wrong_arity("hdel"));
     }
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: req.args[2..].iter(),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &["hdel"],
         || keep(Value::Integer(0)),
         |hash, _| {
@@ -568,11 +638,15 @@ pub fn cmd_hincrby<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
     let Some(incr) = parse_i64(&req.args[3]) else {
         return Value::error(ErrorReply::not_an_integer());
     };
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: iter::once(field),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &["hincrby"],
         || {
             // Absent key/field: current is 0, result is the increment.
@@ -621,11 +695,15 @@ pub fn cmd_hincrbyfloat<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: 
             .map(String::into_bytes)
             .ok_or_else(|| Value::error(ErrorReply::increment_nan_or_inf()))
     };
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: iter::once(field),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &["hincrbyfloat"],
         || match add_to(b"0") {
             Ok(result) => create_with(vec![(field.to_vec(), result.clone())], bulk(result)),
@@ -673,7 +751,7 @@ pub fn cmd_hrandfield<S: Store>(
         Ok(picks) => picks,
         Err(error) => return Value::error(error),
     };
-    read_hash(store, db, now, &req.args[1], |hash| {
+    read_whole_hash(store, db, now, &req.args[1], |hash| {
         hrandfield_reply(hash, count, with_values, seed, allowance)
     })
 }
@@ -768,9 +846,9 @@ pub fn cmd_hscan<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reques
 // Per-field expiry: HEXPIRE/HPEXPIRE/HEXPIREAT/HPEXPIREAT set a TTL on individual hash
 // fields, HTTL/HPTTL/HEXPIRETIME/HPEXPIRETIME read them, and HPERSIST removes them. The
 // deadlines live in an optional side-map on the hash value (zero cost for a hash with no
-// field TTLs). Expiry is LAZY: every access reaps fields whose deadline is at or before now
-// (matching Redis hashTypeIsExpired); when reaping empties the hash the key is deleted, as
-// Redis does. A field that nobody asks for stays until then: there are no timers for fields yet.
+// field TTLs). From its deadline on (at or before now, matching Redis hashTypeIsExpired) no
+// command finds a field any more. The store removes those that nobody asks for
+// (EXPIRATION.md). With the last field the key is deleted, as Redis does.
 // ---------------------------------------------------------------------------
 
 /// The Redis 7 per-field conditional flags (NX/XX/GT/LT), applied against each field's
@@ -922,11 +1000,15 @@ fn hexpire_generic<S: Store>(
         Ok(fields) => fields,
         Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: fields.iter(),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &[event_of(deadline, now)],
         || keep(no_such_fields(fields)),
         |hash, _| {
@@ -1056,11 +1138,15 @@ pub fn cmd_hpersist<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Req
         Ok(fields) => fields,
         Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: fields.iter(),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &["hpersist"],
         || keep(no_such_fields(fields)),
         |hash, _| {
@@ -1101,11 +1187,15 @@ pub fn cmd_hgetdel<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Requ
         Ok(fields) => fields,
         Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: fields.iter(),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &["hdel"],
         || keep(no_values(fields)),
         |hash, _| {
@@ -1192,11 +1282,15 @@ pub fn cmd_hgetex<S: Store>(
         Ok(parsed) => parsed,
         Err(error) => return refuse(store, db, now, &req.args[1], error),
     };
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: fields.iter(),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         &[ttl.event(now)],
         || keep(no_values(fields)),
         |hash, _| {
@@ -1319,11 +1413,15 @@ pub fn cmd_hsetex<S: Store>(store: &mut S, db: u32, now: UnixMillis, req: &Reque
         FieldTtl::Set(_) => &events[..],
         FieldTtl::Keep | FieldTtl::Remove => &events[..1],
     };
+    let target = Target {
+        db,
+        key: &req.args[1],
+        fields: pairs.iter().step_by(2),
+    };
     edit_hash(
         store,
-        db,
         now,
-        &req.args[1],
+        target,
         events,
         || match ttl {
             // There is no field that FXX could find.

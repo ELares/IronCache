@@ -324,8 +324,8 @@ impl HashValue for HashVal {
         self.deadlines.is_some()
     }
 
-    fn reap_expired_fields(&mut self, now: UnixMillis) -> usize {
-        self.take_out_first(self.count_expired(now))
+    fn reap_expired_fields(&mut self, now: UnixMillis, most: usize) -> usize {
+        self.take_out_first(self.count_expired(now).min(most))
     }
 }
 
@@ -469,7 +469,7 @@ mod tests {
                 assert_eq!(simple.expire(now, most), most);
                 assert_eq!(hash.count_expired(now), count - most);
             } else {
-                assert_eq!(hash.reap_expired_fields(now), count);
+                assert_eq!(hash.reap_expired_fields(now, usize::MAX), count);
                 assert_eq!(simple.expire(now, count + 1), count);
                 assert!(!hash.may_have_expired(now) && hash.count_expired(now) == 0);
             }
@@ -658,8 +658,8 @@ mod tests {
         assert_eq!((hash.field_ttl(b"a"), hash.has_field_ttls()), (None, true));
 
         // With its moment it goes, and the last deadline with it.
-        assert_eq!(hash.reap_expired_fields(UnixMillis(49)), 0);
-        assert_eq!(hash.reap_expired_fields(UnixMillis(50)), 1);
+        assert_eq!(hash.reap_expired_fields(UnixMillis(49), usize::MAX), 0);
+        assert_eq!(hash.reap_expired_fields(UnixMillis(50), usize::MAX), 1);
         assert_eq!(
             (shown(&hash), hash.has_field_ttls()),
             ("a=1 c=3".to_owned(), false)
@@ -718,7 +718,7 @@ mod tests {
             hash.set_field_ttl(field.as_bytes(), UnixMillis(number * 7_919 % FIELDS));
         }
         for now in 0..FIELDS / 5 {
-            assert_eq!(hash.reap_expired_fields(UnixMillis(now)), 1);
+            assert_eq!(hash.reap_expired_fields(UnixMillis(now), usize::MAX), 1);
         }
         assert_eq!(hash.len() as u64, FIELDS / 5 * 4);
         // The memory for them goes, too.

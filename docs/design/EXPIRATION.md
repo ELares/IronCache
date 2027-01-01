@@ -94,6 +94,17 @@ expiries exactly per shard instead.
   once. A command removes 20 expired keys at most before it runs. The background task of
   the shard goes on for a quarter of a millisecond. While there are more, it comes back
   after a millisecond, and clients get their turn in between.
+- It is the same with the fields of a hash. A command on it removes 20 at most whose time is
+  up, and those that it names. The others are still there, but the client does not see
+  them: `HGET` looks at the deadline of its field, `HLEN` does not count them, and `HSCAN`
+  leaves them out. They go in the background. When a command still removed all of them, it
+  took 150 ms after a million fields had expired together.
+- Commands that go through all fields of the hash do remove all of these first: `HGETALL`,
+  `HKEYS`, `HVALS`, `HRANDFIELD` and `DUMP`. To leave them out takes almost as long, and
+  the next such command would have to do it again.
+- If there are no other fields in the hash, its key goes with the next command, and all of it
+  at once. If the fields are short, that is about 30 times as fast as to take out one after
+  the other.
 - The same goes for the timers that move down a level. The clock of the wheel stands
   still until all of them have arrived. With 5 million keys that have the same TTL, the
   longest single step took 7 ms. It was 428 ms when a slot moved down in one go.
@@ -131,9 +142,9 @@ expiries exactly per shard instead.
   `lazyfree-lazy-expire`, and other commands wait for that. The idea is a bounded queue
   for each shard that the owning core works off between commands, never `fork()`
   (invariant 4, ADR-0014).
-- A command removes all fields of its hash whose time is up before it does anything else.
-  If there are very many and the shard has not come to them yet, other commands wait for
-  that.
+- If a command goes through all fields of a hash, and very many have expired that the shard
+  has not come to yet, other commands wait until these are gone. `HRANDFIELD` could look for
+  a field that is still valid instead.
 
 ## Open questions
 

@@ -6,6 +6,9 @@
 //! HSET. Here it is gone at once.
 
 use super::*;
+use ironcache_env::SplitMix64;
+use ironcache_storage::{ExpireWrite, RmwAction, RmwEntry, RmwStep};
+use ironcache_store::Entry;
 
 /// When the tests begin.
 const START: u64 = 1_766_000_000_000;
@@ -31,6 +34,23 @@ impl Server {
         assert_eq!(server.ask("HSET h a 5 b 1"), "2");
         assert_eq!(server.ask("HPEXPIRE h 10 FIELDS 1 a"), "[1]");
         server
+    }
+
+    /// Give `h` so many more fields, `x0` and so on, that only have 5 ms to live.
+    fn add(&mut self, count: usize) {
+        let names = (0..count).map(|n| format!("x{n}")).collect::<Vec<_>>();
+        if count > 0 {
+            let pairs = names.join(" 1 ");
+            assert_eq!(self.ask(&format!("HSET h {pairs} 1")), count.to_string());
+            let names = names.join(" ");
+            self.ask(&format!("HPEXPIRE h 5 FIELDS {count} {names}"));
+        }
+    }
+
+    /// How many fields `h` has, also if their time is up.
+    fn count_all(&self) -> usize {
+        let hash = self.store.peek(0, b"h");
+        hash.and_then(Entry::collection_len).unwrap_or(0)
     }
 
     fn run(&mut self, command: &[&[u8]]) -> Value {
@@ -76,14 +96,196 @@ fn no_command_uses_or_shows_a_field_whose_time_is_up() {
         ("SORT l BY nosort GET *->a GET *->b", "[nil 1]", "nil"),
         ("SORT l BY *->a GET *->a", "[nil]", "nil"),
     ] {
+        // With a hundred others, `a` is not among the first that go.
+        for others in [0, 100] {
+            let mut server = Server::new();
+            server.add(others);
+            assert_eq!(server.ask("RPUSH l h"), "1");
+            server.now += 11;
+            assert_eq!(server.ask(command), answer, "{command}");
+            assert_eq!(server.ask("HGET h a"), after, "{command}");
+            // If it is there it is a new one, and does not have the old deadline.
+            let left = if after == "nil" { "[-2]" } else { "[-1]" };
+            assert_eq!(server.ask("HTTL h FIELDS 1 a"), left, "{command}");
+        }
+    }
+}
+
+/// To remove a million of them takes a long time, and nobody else has a turn meanwhile.
+#[test]
+fn a_command_only_removes_a_few_of_very_many() {
+    // The command, and how many are left of a thousand fields and `a`, whose time is up, and `b`.
+    for (command, left) in [
+        ("HGET h b", 982),
+        ("HMGET h x500 b", 982),
+        ("HEXISTS h a", 982),
+        ("HLEN h", 982),
+        ("HPTTL h FIELDS 2 a b", 982),
+        ("HSCAN h 0", 982),
+        ("SORT l BY nosort GET *->b", 982),
+        ("HSET h b 2", 982),
+        ("HSET h c 1 d 2", 984),
+        ("HPEXPIRE h 10 FIELDS 1 b", 982),
+        // Those that a command names have to go as well.
+        ("HDEL h a x500", 980),
+        ("HGETDEL h FIELDS 1 a", 981),
+        ("HPERSIST h FIELDS 3 a b x500", 980),
+        ("HINCRBY h a 1", 982),
+        // To go through all fields takes that long in any case.
+        ("HGETALL h", 1),
+        ("HKEYS h", 1),
+        ("HVALS h", 1),
+        ("HRANDFIELD h", 1),
+        ("DUMP h", 1),
+        // Without `b` it is no hash any more, and goes as a whole.
+        ("HDEL h b", 0),
+        ("HGETDEL h FIELDS 1 b", 0),
+        ("HPEXPIRE h 0 FIELDS 1 b", 0),
+        // These do not look at the fields.
+        ("EXISTS h", 1_002),
+        ("TYPE h", 1_002),
+        ("EXPIRE h 10", 1_002),
+    ] {
         let mut server = Server::new();
+        server.add(1_000);
         assert_eq!(server.ask("RPUSH l h"), "1");
         server.now += 11;
-        assert_eq!(server.ask(command), answer, "{command}");
-        assert_eq!(server.ask("HGET h a"), after, "{command}");
-        // If it is there it is a new one, and does not have the old deadline.
-        let left = if after == "nil" { "[-2]" } else { "[-1]" };
-        assert_eq!(server.ask("HTTL h FIELDS 1 a"), left, "{command}");
+        assert_eq!(server.count_all(), 1_002);
+        server.ask(command);
+        assert_eq!(server.count_all(), left, "{command}");
+    }
+}
+
+/// Nobody can tell that they are still there: the answers are those of a server on which they all go before each command.
+#[test]
+fn nobody_notices_those_that_are_left() {
+    let mut had_some_left = 0;
+    for seed in 1..=4 {
+        let mut servers = [Server::new(), Server::new()];
+        for server in &mut servers {
+            // The background task and the other commands would help.
+            assert_eq!(server.ask("DEBUG SET-ACTIVE-EXPIRE 0"), "OK");
+            assert_eq!(server.ask("CONFIG SET hash-max-listpack-entries 50"), "OK");
+        }
+        let mut rng = SplitMix64::new(seed);
+        for step in 0..3_000 {
+            let command = some_command(&mut |limit| rng.gen_below(limit));
+            let wait = [0, 0, 0, 1, 100, 1_000][rng.gen_below(6) as usize];
+            let what = format!("{command} (seed {seed}, step {step})");
+            for server in &mut servers {
+                server.now += wait;
+            }
+            let [server, other] = &mut servers;
+            other.remove_all();
+            had_some_left += usize::from(server.count_all() > other.count_all() + 20);
+            assert_eq!(server.answer(&command), other.answer(&command), "{what}");
+            // It is the same key, with the same deadline, or there is none.
+            assert_eq!(server.ask("PTTL h"), other.ask("PTTL h"), "{what}");
+        }
+    }
+    assert!(had_some_left > 1_000, "{had_some_left} times");
+}
+
+/// A command on `h` with fields that `below` chooses. Some of them have a deadline after it.
+fn some_command(below: &mut dyn FnMut(u64) -> u64) -> String {
+    let mut fields = |most: u64, value: &str| {
+        let count = 1 + below(most);
+        let fields = (0..count).map(|_| format!(" f{}{value}", below(300)));
+        format!("{count}{}", fields.collect::<String>())
+    };
+    let without_count = |fields: String| fields.split_once(' ').unwrap().1.to_owned();
+    let (few, many) = (fields(3, ""), fields(150, ""));
+    let (few_values, many_values) = (fields(3, " 1"), fields(150, " 2"));
+    let one = without_count(fields(1, ""));
+    let ms = [1, 50, 500, 5_000][below(4) as usize];
+    match below(32) {
+        0..4 => format!("HSET h {}", without_count(many_values)),
+        4..9 => format!("HPEXPIRE h {ms} FIELDS {many}"),
+        9 => format!(
+            "HPEXPIRE h {ms} {} FIELDS {many}",
+            ["NX", "XX", "GT", "LT"][below(4) as usize]
+        ),
+        10 => format!("HSETEX h PX {ms} FIELDS {many_values}"),
+        11 => format!("HSETEX h KEEPTTL FIELDS {few_values}"),
+        12 => format!(
+            "HSETEX h {} FIELDS {few_values}",
+            ["FNX", "FXX"][below(2) as usize]
+        ),
+        13 => format!("HSET h {}", without_count(few_values)),
+        14 => format!("HSETNX h {one} 3"),
+        15 => format!("HINCRBY h {one} 4"),
+        16 => format!("HINCRBYFLOAT h {one} 0.5"),
+        17 => format!(
+            "HDEL h {}",
+            without_count(if below(4) == 0 { many } else { few })
+        ),
+        18 => format!("HGETDEL h FIELDS {few}"),
+        19 => format!("HGETEX h PX {ms} FIELDS {few}"),
+        20 => format!("HGETEX h PERSIST FIELDS {few}"),
+        21 => format!("HPERSIST h FIELDS {few}"),
+        22 => format!("HGET h {one}"),
+        23 => format!("HMGET h {}", without_count(many)),
+        24 => format!("HEXISTS h {one}"),
+        25 => format!("HSTRLEN h {one}"),
+        26 => format!("HPEXPIRETIME h FIELDS {many}"),
+        27..29 => "HLEN h".to_owned(),
+        29 => "PEXPIRE h 100000".to_owned(),
+        30 => "HSCAN".to_owned(),
+        _ => ["HGETALL h", "HKEYS h", "HVALS h", "HRANDFIELD h 1000"][below(4) as usize].to_owned(),
+    }
+}
+
+impl Server {
+    /// Remove all fields of `h` whose time is up.
+    fn remove_all(&mut self) {
+        let now = UnixMillis(START + self.now);
+        self.store.rmw_mut(0, b"h", now, |entry| {
+            if let RmwEntry::OccupiedMut(mut entry) = entry {
+                let hash = entry.as_hash_mut().expect("it is a hash");
+                hash.reap_expired_fields(now, usize::MAX);
+            }
+            RmwStep {
+                action: RmwAction::Tidied,
+                expire: ExpireWrite::Unchanged,
+                reply: (),
+            }
+        });
+    }
+
+    /// The answer to a command, in order if that is what it is about. `HSCAN` stands for all steps of one.
+    fn answer(&mut self, command: &str) -> Vec<String> {
+        let mut answer = String::new();
+        if command == "HSCAN" {
+            let mut cursor = "0".to_owned();
+            loop {
+                let step = self.ask(&format!("HSCAN h {cursor} COUNT 7"));
+                let step = step.trim_start_matches('[').trim_end_matches(']');
+                let (next, fields) = step.split_once(" [").expect("a cursor and a list");
+                answer = format!("{answer} {fields}");
+                next.clone_into(&mut cursor);
+                if cursor == "0" {
+                    break;
+                }
+            }
+        } else {
+            answer = self.ask(command);
+        }
+        let mut words: Vec<String> = answer.split_whitespace().map(str::to_owned).collect();
+        if [
+            "HSCAN",
+            "HGETALL h",
+            "HKEYS h",
+            "HVALS h",
+            "HRANDFIELD h 1000",
+        ]
+        .contains(&command)
+        {
+            for word in &mut words {
+                *word = word.trim_matches(['[', ']']).to_owned();
+            }
+            words.sort();
+        }
+        words
     }
 }
 
@@ -112,12 +314,15 @@ fn a_hash_with_no_field_left_is_no_key() {
         ("HSCAN h 0", "[0 []]", "-2"),
         ("DUMP h", "nil", "-2"),
     ] {
-        let mut server = Server::new();
-        assert_eq!(server.ask("HDEL h b"), "1");
-        assert_eq!(server.ask("PEXPIRE h 100000"), "1");
-        server.now += 11;
-        assert_eq!(server.ask(command), answer, "{command}");
-        assert_eq!(server.ask("PTTL h"), left, "{command}");
+        for others in [0, 100] {
+            let mut server = Server::new();
+            server.add(others);
+            assert_eq!(server.ask("HDEL h b"), "1");
+            assert_eq!(server.ask("PEXPIRE h 100000"), "1");
+            server.now += 11;
+            assert_eq!(server.ask(command), answer, "{command}");
+            assert_eq!(server.ask("PTTL h"), left, "{command}");
+        }
     }
 }
 

@@ -939,10 +939,10 @@ pub trait HashValue {
         false
     }
 
-    /// Remove every field whose deadline is at or before `now` (matching Redis `hashTypeIsExpired`), and
-    /// return how many those were. Does NOT delete the key when the hash empties; the caller checks
-    /// [`Self::is_empty`] and deletes the key, as Redis does.
-    fn reap_expired_fields(&mut self, _now: UnixMillis) -> usize {
+    /// Remove fields whose deadline is at or before `now` (matching Redis `hashTypeIsExpired`), at most so
+    /// many, and those with the first deadlines first. Returns how many that were. Does NOT delete the key
+    /// when the hash empties; the caller checks [`Self::is_empty`] and deletes the key, as Redis does.
+    fn reap_expired_fields(&mut self, _now: UnixMillis, _most: usize) -> usize {
         0
     }
 }
