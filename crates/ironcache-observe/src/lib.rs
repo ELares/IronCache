@@ -12,6 +12,7 @@ use core::time::Duration;
 use ironcache_env::Clock;
 use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError}; // lint-allow: shared-nothing -- for node-level state off the per-command hot path: see `OpsPerSecSampler` and `ProcessMemoryGauge`.
+use tally::{Tally, bump};
 
 /// The clients that are connected, and what they can do to each other (`CLIENT LIST`, `CLIENT KILL`, ...).
 pub mod clients;
@@ -19,6 +20,7 @@ pub mod clients;
 pub use clients::{ClientHandle, ClientRegistry, Hold};
 
 mod sections;
+mod tally;
 
 pub use sections::Sections;
 
@@ -141,9 +143,9 @@ impl LatencyHistogramCell {
             .iter()
             .filter(|&&bound| elapsed_us > bound)
             .count();
-        self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.sum_micros.fetch_add(elapsed_us, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
+        bump(&self.buckets[idx], 1);
+        bump(&self.sum_micros, elapsed_us);
+        bump(&self.count, 1);
     }
 
     /// Read this shard's histogram into an immutable, summable [`LatencyHistogram`] (each load
@@ -231,68 +233,69 @@ pub const ERROR_STAT_SLOTS: usize = 32;
 
 /// One command's cross-shard-readable execution tally (#527): the atomic backing of a [`CmdStat`],
 /// one per command SLOT in a [`ShardCountersCell`]. Written ONLY by the owning shard's serve loop
-/// (uncontended `Relaxed` adds -- the SAME single-increment the counters use, no lock and no
-/// allocation) and READ across threads by the node-wide INFO COMMANDSTATS rollup
+/// (no lock and no allocation) and READ across threads by the node-wide INFO COMMANDSTATS rollup
 /// ([`MetricsRegistry::aggregate_command_stats`]).
 #[derive(Debug, Default)]
 struct CmdStatCell {
-    calls: AtomicU64,
-    usec: AtomicU64,
-    rejected_calls: AtomicU64,
-    failed_calls: AtomicU64,
+    calls: Tally,
+    usec: Tally,
+    rejected_calls: Tally,
+    failed_calls: Tally,
 }
 
 impl CmdStatCell {
-    /// Record one executed command into this slot: one `Relaxed` calls-increment + a usec add, plus
+    /// Record one executed command into this slot: one calls-increment + a usec add, plus
     /// a failed-increment when the reply was an error. No lock, no allocation (the slot exists).
     fn record(&self, usec: u64, failed: bool) {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        self.usec.fetch_add(usec, Ordering::Relaxed);
+        self.calls.add(1);
+        self.usec.add(usec);
         if failed {
-            self.failed_calls.fetch_add(1, Ordering::Relaxed);
+            self.failed_calls.add(1);
         }
     }
 
-    /// Read this slot into an immutable, summable [`CmdStat`] (each load `Relaxed`).
+    /// Read this slot into an immutable, summable [`CmdStat`].
     fn snapshot(&self) -> CmdStat {
         CmdStat {
-            calls: self.calls.load(Ordering::Relaxed),
-            usec: self.usec.load(Ordering::Relaxed),
-            rejected_calls: self.rejected_calls.load(Ordering::Relaxed),
-            failed_calls: self.failed_calls.load(Ordering::Relaxed),
+            calls: self.calls.get(),
+            usec: self.usec.get(),
+            rejected_calls: self.rejected_calls.get(),
+            failed_calls: self.failed_calls.get(),
         }
     }
 
-    /// Zero this slot (`CONFIG RESETSTAT`), each store `Relaxed`.
+    /// Zero this slot (`CONFIG RESETSTAT`).
     fn reset(&self) {
-        self.calls.store(0, Ordering::Relaxed);
-        self.usec.store(0, Ordering::Relaxed);
-        self.rejected_calls.store(0, Ordering::Relaxed);
-        self.failed_calls.store(0, Ordering::Relaxed);
+        self.calls.reset();
+        self.usec.reset();
+        self.rejected_calls.reset();
+        self.failed_calls.reset();
     }
 }
 
-/// The per-shard counter STORAGE: a flat bag of `AtomicU64`s, one cell per counter, owned
+/// The per-shard counter STORAGE: a flat bag of numbers, one cell per counter, owned
 /// by ONE shard and shared (by `Arc`) into the process-wide [`MetricsRegistry`] so the
 /// out-of-band metrics HTTP task can READ the live values from another thread WITHOUT a lock
 /// (it is the lock-free way to expose per-shard state from the shared-nothing model, exactly
 /// like the raft control plane's `Copy` status snapshot).
 ///
-/// ## Why atomics, and why this is NOT new hot-path cost
+/// ## What it costs to count
 ///
-/// A shard mutates only ITS OWN cell, so every store is UNCONTENDED: the cache line is owned
-/// by that core, and a `Relaxed` `fetch_add` on an uncontended line is the same single
-/// increment the prior plain `u64 += 1` compiled to, with no lock and no cross-core traffic.
-/// This is the canonical Prometheus-counter pattern (a per-core counter read by a scraper).
-/// `Relaxed` is correct: the counters are independent monotonic tallies with no
+/// A shard mutates only ITS OWN cell, and the others only read it. So its counters are [`Tally`]s:
+/// to add to one takes a plain load and a plain store, no locked instruction, and there is no
+/// cross-core traffic. Every command does that in seven or eight places. `clients_cut_off` is an
+/// exception, because another shard may have to count there: it is an `AtomicU64` with a
+/// `fetch_add`, and so are the gauges that change with a connection.
+///
+/// `Relaxed` is correct for all of them: the counters are independent monotonic tallies with no
 /// happens-before relationship to publish, and the reader tolerates reading them at slightly
 /// different instants (a metrics scrape is inherently a fuzzy snapshot). `connected_clients`
 /// is a GAUGE (a `fetch_sub` on close), so it uses `saturating`-style guards via a CAS-free
 /// `fetch_sub` that never underflows in practice (open precedes close on the same shard).
 #[derive(Debug)]
 pub struct ShardCountersCell {
-    connections_received: AtomicU64,
-    commands_processed: AtomicU64,
+    connections_received: Tally,
+    commands_processed: Tally,
     connected_clients: AtomicU64,
     /// Connections PARKED on a blocking command (BLPOP/BRPOP/BLMOVE/WAIT, ...) right now (INFO
     /// `blocked_clients`, #661). A GAUGE like `connected_clients`: incremented when a client parks,
@@ -302,18 +305,18 @@ pub struct ShardCountersCell {
     /// bumped once per serve RECV on both datapaths (tokio + io_uring). `redis_exporter` reads
     /// `redis_net_input_bytes_total` from this INFO field. A since-start stat (`CONFIG RESETSTAT`
     /// clears it, matching Redis's `resetServerStats`).
-    total_net_input_bytes: AtomicU64,
+    total_net_input_bytes: Tally,
     /// Cumulative bytes WRITTEN to this shard's client sockets (INFO `total_net_output_bytes`,
     /// #527): bumped once per serve SEND on both datapaths. `redis_exporter` reads
     /// `redis_net_output_bytes_total` from this INFO field. Resettable like the input total.
-    total_net_output_bytes: AtomicU64,
+    total_net_output_bytes: Tally,
     /// Clients whose connection was closed because more waited for them than they may leave unread (INFO
     /// `client_output_buffer_limit_disconnections`).
     clients_cut_off: AtomicU64,
-    evicted_keys: AtomicU64,
-    expired_keys: AtomicU64,
-    keyspace_hits: AtomicU64,
-    keyspace_misses: AtomicU64,
+    evicted_keys: Tally,
+    expired_keys: Tally,
+    keyspace_hits: Tally,
+    keyspace_misses: Tally,
     /// This shard's live KEY COUNT (sum of its per-DB lengths), a GAUGE published OFF the
     /// command hot path by the shard's periodic active-expiry tick (and on connection close), so
     /// the `/metrics` keyspace gauge is eventually-consistent (bounded by the expiry cycle) at
@@ -325,8 +328,7 @@ pub struct ShardCountersCell {
     tracking_keys: AtomicU64,
     tracking_items: AtomicU64,
     /// COORDINATOR HOP counters (#556) -- the #517 zero-hop MEASUREMENT harness. Same shared-nothing
-    /// `Relaxed`-atomic pattern as the counters above (one writer per counter, uncontended on this
-    /// shard's own cache line), so each is the SAME single increment a plain `u64 += 1` compiled to.
+    /// pattern as the counters above (one writer per counter).
     ///
     /// * `hops_sent`: cross-shard requests THIS shard DISPATCHED to a peer's inbox (the hop it PAID),
     ///   bumped on the coordinator's single-target keyed hop branch in `route_and_dispatch`.
@@ -339,9 +341,9 @@ pub struct ShardCountersCell {
     /// ~0 (every key homes on its owner), which is now a metric an operator/test can ASSERT instead
     /// of a claim. The inbox-DEPTH gauge is deliberately NOT stored here: it is sampled from the mpsc
     /// channel length at scrape time (see `render_inbox_depth`), so it costs the hop path nothing.
-    hops_sent: AtomicU64,
-    hops_served: AtomicU64,
-    local_served: AtomicU64,
+    hops_sent: Tally,
+    hops_served: Tally,
+    local_served: Tally,
     /// This shard's command-latency HISTOGRAM (#546): a fixed atomic bucket array + micros sum +
     /// observation count, recorded per command by the serve loop (reusing the SLOWLOG/COMMANDSTATS
     /// elapsed micros, no new clock read) and summed across shards by the metrics task for the
@@ -358,7 +360,7 @@ pub struct ShardCountersCell {
     /// RESETSTAT` clears it (a since-start stat, like the counters).
     cmd_stats: Box<[CmdStatCell]>,
     /// How many errors of each kind the clients of this shard have been sent.
-    errors: [AtomicU64; ERROR_STAT_SLOTS],
+    errors: [Tally; ERROR_STAT_SLOTS],
 }
 
 impl Default for ShardCountersCell {
@@ -367,28 +369,28 @@ impl Default for ShardCountersCell {
         // derived `Box<[_]>::default()` is empty), and `AtomicU64`/`CmdStatCell` are not `Copy` so
         // the slots are built explicitly. A one-time boot cost per shard, never per command.
         ShardCountersCell {
-            connections_received: AtomicU64::new(0),
-            commands_processed: AtomicU64::new(0),
+            connections_received: Tally::default(),
+            commands_processed: Tally::default(),
             connected_clients: AtomicU64::new(0),
             blocked_clients: AtomicU64::new(0),
-            total_net_input_bytes: AtomicU64::new(0),
-            total_net_output_bytes: AtomicU64::new(0),
+            total_net_input_bytes: Tally::default(),
+            total_net_output_bytes: Tally::default(),
             clients_cut_off: AtomicU64::new(0),
-            evicted_keys: AtomicU64::new(0),
-            expired_keys: AtomicU64::new(0),
-            keyspace_hits: AtomicU64::new(0),
-            keyspace_misses: AtomicU64::new(0),
+            evicted_keys: Tally::default(),
+            expired_keys: Tally::default(),
+            keyspace_hits: Tally::default(),
+            keyspace_misses: Tally::default(),
             keyspace_keys: AtomicU64::new(0),
             tracking_keys: AtomicU64::new(0),
             tracking_items: AtomicU64::new(0),
-            hops_sent: AtomicU64::new(0),
-            hops_served: AtomicU64::new(0),
-            local_served: AtomicU64::new(0),
+            hops_sent: Tally::default(),
+            hops_served: Tally::default(),
+            local_served: Tally::default(),
             latency: LatencyHistogramCell::default(),
             cmd_stats: (0..COMMAND_STAT_SLOTS)
                 .map(|_| CmdStatCell::default())
                 .collect(),
-            errors: [const { AtomicU64::new(0) }; ERROR_STAT_SLOTS],
+            errors: core::array::from_fn(|_| Tally::default()),
         }
     }
 }
@@ -401,32 +403,30 @@ impl ShardCountersCell {
     #[must_use]
     pub fn snapshot(&self) -> CounterSnapshot {
         CounterSnapshot {
-            connections_received: self.connections_received.load(Ordering::Relaxed),
-            commands_processed: self.commands_processed.load(Ordering::Relaxed),
+            connections_received: self.connections_received.get(),
+            commands_processed: self.commands_processed.get(),
             connected_clients: self.connected_clients.load(Ordering::Relaxed),
             blocked_clients: self.blocked_clients.load(Ordering::Relaxed),
-            total_net_input_bytes: self.total_net_input_bytes.load(Ordering::Relaxed),
-            total_net_output_bytes: self.total_net_output_bytes.load(Ordering::Relaxed),
+            total_net_input_bytes: self.total_net_input_bytes.get(),
+            total_net_output_bytes: self.total_net_output_bytes.get(),
             clients_cut_off: self.clients_cut_off.load(Ordering::Relaxed),
-            evicted_keys: self.evicted_keys.load(Ordering::Relaxed),
-            expired_keys: self.expired_keys.load(Ordering::Relaxed),
-            keyspace_hits: self.keyspace_hits.load(Ordering::Relaxed),
-            keyspace_misses: self.keyspace_misses.load(Ordering::Relaxed),
+            evicted_keys: self.evicted_keys.get(),
+            expired_keys: self.expired_keys.get(),
+            keyspace_hits: self.keyspace_hits.get(),
+            keyspace_misses: self.keyspace_misses.get(),
             keyspace_keys: self.keyspace_keys.load(Ordering::Relaxed),
             tracking_keys: self.tracking_keys.load(Ordering::Relaxed),
             tracking_items: self.tracking_items.load(Ordering::Relaxed),
-            hops_sent: self.hops_sent.load(Ordering::Relaxed),
-            hops_served: self.hops_served.load(Ordering::Relaxed),
-            local_served: self.local_served.load(Ordering::Relaxed),
+            hops_sent: self.hops_sent.get(),
+            hops_served: self.hops_served.get(),
+            local_served: self.local_served.get(),
             error_replies: self.errors().sum(),
         }
     }
 
     /// How many errors of each kind there have been.
     fn errors(&self) -> impl Iterator<Item = u64> {
-        self.errors
-            .iter()
-            .map(|count| count.load(Ordering::Relaxed))
+        self.errors.iter().map(Tally::get)
     }
 
     /// Record one command's elapsed micros into this shard's latency HISTOGRAM (#546): a
@@ -475,39 +475,37 @@ impl ShardCountersCell {
     /// the same relaxation the increments use).
     pub fn reset_stats(&self) {
         self.clients_cut_off.store(0, Ordering::Relaxed);
-        self.evicted_keys.store(0, Ordering::Relaxed);
-        self.expired_keys.store(0, Ordering::Relaxed);
-        self.keyspace_hits.store(0, Ordering::Relaxed);
-        self.keyspace_misses.store(0, Ordering::Relaxed);
-        self.commands_processed.store(0, Ordering::Relaxed);
-        self.connections_received.store(0, Ordering::Relaxed);
+        self.evicted_keys.reset();
+        self.expired_keys.reset();
+        self.keyspace_hits.reset();
+        self.keyspace_misses.reset();
+        self.commands_processed.reset();
+        self.connections_received.reset();
         // The net-io byte totals (#527) are since-start `total_*` stats like `commands_processed`,
         // so RESETSTAT clears them too (Redis `resetServerStats` zeroes `stat_net_input_bytes` /
         // `stat_net_output_bytes`).
-        self.total_net_input_bytes.store(0, Ordering::Relaxed);
-        self.total_net_output_bytes.store(0, Ordering::Relaxed);
+        self.total_net_input_bytes.reset();
+        self.total_net_output_bytes.reset();
         // The per-command COMMANDSTATS table (#527) is the `cmdstat_*` since-start tally Redis
         // `resetServerStats` also clears; the registry fans this across every shard's cell so the
         // node-wide COMMANDSTATS rollup zeroes (#531 parity with the `# Stats` reset).
         for slot in &self.cmd_stats {
             slot.reset();
         }
-        for count in &self.errors {
-            count.store(0, Ordering::Relaxed);
-        }
+        self.errors.iter().for_each(Tally::reset);
         // The coordinator HOP counters (#556) are `_total` since-start stats like
         // `commands_processed`, so `CONFIG RESETSTAT` clears them too (an operator resetting stats
         // expects the hop-rate window to restart with them). The inbox-depth GAUGE is not a stat
         // and is sampled live, so there is nothing to reset for it.
-        self.hops_sent.store(0, Ordering::Relaxed);
-        self.hops_served.store(0, Ordering::Relaxed);
-        self.local_served.store(0, Ordering::Relaxed);
+        self.hops_sent.reset();
+        self.hops_served.reset();
+        self.local_served.reset();
     }
 }
 
-/// Per-shard counters. Each shard owns one of these and mutates it with no LOCK (its single
-/// backing [`ShardCountersCell`] is touched only by that core; the stores are uncontended
-/// `Relaxed` atomics, the same single-increment the prior plain `u64` was, see the cell docs).
+/// Per-shard counters. Each shard owns one of these and mutates it with no LOCK. Only its own thread may do
+/// that, because no other one writes to its [`ShardCountersCell`] (see there). The exception is
+/// [`Self::on_client_cut_off`].
 /// For INFO the server reads this shard's [`CounterSnapshot`]; for the out-of-band `/metrics`
 /// endpoint the [`MetricsRegistry`] reads EVERY shard's cell across threads and sums them.
 #[derive(Debug, Default, Clone)]
@@ -572,9 +570,7 @@ impl ShardCounters {
 
     /// Record a newly accepted connection.
     pub fn on_connection_open(&mut self) {
-        self.cell
-            .connections_received
-            .fetch_add(1, Ordering::Relaxed);
+        self.cell.connections_received.add(1);
         self.cell.connected_clients.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -612,7 +608,7 @@ impl ShardCounters {
 
     /// Record a processed command.
     pub fn on_command(&self) {
-        self.cell.commands_processed.fetch_add(1, Ordering::Relaxed);
+        self.cell.commands_processed.add(1);
     }
 
     /// Record one command's elapsed micros into this shard's latency HISTOGRAM (#546). Takes
@@ -624,27 +620,21 @@ impl ShardCounters {
     }
 
     /// Record `n` bytes READ off a client socket into this shard's `total_net_input_bytes` (#527):
-    /// ONE uncontended `Relaxed` add, reached from every serve RECV site on BOTH datapaths (tokio +
-    /// io_uring). Takes `&self` (the cell records through a `Relaxed` atomic, like
-    /// [`Self::observe_latency`]) so the serve loop needs no `&mut` borrow; no lock, no allocation --
-    /// the same single-increment the command counters compile to.
+    /// ONE add, reached from every serve RECV site on BOTH datapaths (tokio + io_uring). Takes `&self`
+    /// (like [`Self::observe_latency`]) so the serve loop needs no `&mut` borrow; no lock, no allocation.
     pub fn on_net_input(&self, n: u64) {
-        self.cell
-            .total_net_input_bytes
-            .fetch_add(n, Ordering::Relaxed);
+        self.cell.total_net_input_bytes.add(n);
     }
 
     /// Record `n` bytes WRITTEN to a client socket into this shard's `total_net_output_bytes`
-    /// (#527): the SEND-path complement of [`Self::on_net_input`], one `Relaxed` add reached from
+    /// (#527): the SEND-path complement of [`Self::on_net_input`], one add reached from
     /// every serve SEND site on both datapaths.
     pub fn on_net_output(&self, n: u64) {
-        self.cell
-            .total_net_output_bytes
-            .fetch_add(n, Ordering::Relaxed);
+        self.cell.total_net_output_bytes.add(n);
     }
 
     /// Record one executed command into this shard's per-command COMMANDSTATS slot (#527): ONE
-    /// `Relaxed` calls-increment + a usec add (+ a failed-increment on an error reply), the
+    /// calls-increment + a usec add (+ a failed-increment on an error reply), the
     /// per-command analog of [`Self::observe_latency`]. `number` is that of the command, below
     /// [`COMMAND_STAT_SLOTS`]. No lock, no allocation on the hot path -- the slot is pre-allocated.
     pub fn on_command_stat(&self, number: usize, usec: u64, failed: bool) {
@@ -653,29 +643,28 @@ impl ShardCounters {
 
     /// Count a command that was refused before it ran.
     pub fn on_command_refused(&self, number: usize) {
-        let refused = &self.cell.cmd_stats[number].rejected_calls;
-        refused.fetch_add(1, Ordering::Relaxed);
+        self.cell.cmd_stats[number].rejected_calls.add(1);
     }
 
     /// Count an error that a client is sent. `kind` is below [`ERROR_STAT_SLOTS`].
     pub fn on_error(&self, kind: usize) {
-        self.cell.errors[kind].fetch_add(1, Ordering::Relaxed);
+        self.cell.errors[kind].add(1);
     }
 
     /// Record that THIS shard DISPATCHED one single-target cross-shard keyed hop to a peer (#556):
     /// the hop it PAID (the #517 zero-hop harness's numerator). Bumped once on the coordinator's
-    /// single-owner remote branch in `route_and_dispatch`. Takes `&self` (the cell records through a
-    /// `Relaxed` atomic, like [`Self::observe_latency`]) so the serve loop needs no `&mut` borrow;
-    /// ONE uncontended increment, no alloc, no clock -- the additive hot-path budget #556 allows.
+    /// single-owner remote branch in `route_and_dispatch`. Takes `&self` (like
+    /// [`Self::observe_latency`]) so the serve loop needs no `&mut` borrow;
+    /// ONE increment, no alloc, no clock -- the additive hot-path budget #556 allows.
     pub fn on_hop_sent(&self) {
-        self.cell.hops_sent.fetch_add(1, Ordering::Relaxed);
+        self.cell.hops_sent.add(1);
     }
 
     /// Record that THIS shard SERVED one peer's cross-shard request off its inbox (#556): the drain
     /// loop ran a remote keyed / whole-keyspace unit for another shard. ONE `Relaxed` increment,
     /// reusing the drain loop's existing per-unit borrow.
     pub fn on_hop_served(&self) {
-        self.cell.hops_served.fetch_add(1, Ordering::Relaxed);
+        self.cell.hops_served.add(1);
     }
 
     /// Record that THIS shard served one keyed request LOCALLY (#556): the request's owner IS the
@@ -683,11 +672,12 @@ impl ShardCounters {
     /// operator/test derives hop-rate = `hops_sent / (hops_sent + local_served)`. ONE `Relaxed`
     /// increment on the existing home-serve branch.
     pub fn on_local_served(&self) {
-        self.cell.local_served.fetch_add(1, Ordering::Relaxed);
+        self.cell.local_served.add(1);
     }
 
     /// A client has to go, because it does not read what it is sent (INFO
-    /// `client_output_buffer_limit_disconnections`).
+    /// `client_output_buffer_limit_disconnections`). Another shard may find that out, when it publishes something: this
+    /// is for any thread.
     pub fn on_client_cut_off(&self) {
         self.cell.clients_cut_off.fetch_add(1, Ordering::Relaxed);
     }
@@ -695,23 +685,23 @@ impl ShardCounters {
     /// Record `n` keys evicted to honor the memory ceiling (INFO
     /// `evicted_keys`). Called by the dispatch admission path after `evict_to_fit`.
     pub fn on_evicted(&mut self, n: u64) {
-        self.cell.evicted_keys.fetch_add(n, Ordering::Relaxed);
+        self.cell.evicted_keys.add(n);
     }
 
     /// Record `n` keys reclaimed due to TTL expiry (INFO `expired_keys`).
     /// Called by the serve loop after a command, and by the shard's background task.
     pub fn on_expired(&mut self, n: u64) {
-        self.cell.expired_keys.fetch_add(n, Ordering::Relaxed);
+        self.cell.expired_keys.add(n);
     }
 
     /// Record `n` keyspace hits (a read found a live key, INFO `keyspace_hits`).
     pub fn on_keyspace_hits(&mut self, n: u64) {
-        self.cell.keyspace_hits.fetch_add(n, Ordering::Relaxed);
+        self.cell.keyspace_hits.add(n);
     }
 
     /// Record `n` keyspace misses (a read found no live key, INFO `keyspace_misses`).
     pub fn on_keyspace_misses(&mut self, n: u64) {
-        self.cell.keyspace_misses.fetch_add(n, Ordering::Relaxed);
+        self.cell.keyspace_misses.add(n);
     }
 
     /// Fold a batch of per-command counter deltas (what dispatch and the store have counted
@@ -733,24 +723,16 @@ impl ShardCounters {
             self.cell.reset_stats();
         }
         if d.evicted != 0 {
-            self.cell
-                .evicted_keys
-                .fetch_add(d.evicted, Ordering::Relaxed);
+            self.cell.evicted_keys.add(d.evicted);
         }
         if d.expired != 0 {
-            self.cell
-                .expired_keys
-                .fetch_add(d.expired, Ordering::Relaxed);
+            self.cell.expired_keys.add(d.expired);
         }
         if d.keyspace_hits != 0 {
-            self.cell
-                .keyspace_hits
-                .fetch_add(d.keyspace_hits, Ordering::Relaxed);
+            self.cell.keyspace_hits.add(d.keyspace_hits);
         }
         if d.keyspace_misses != 0 {
-            self.cell
-                .keyspace_misses
-                .fetch_add(d.keyspace_misses, Ordering::Relaxed);
+            self.cell.keyspace_misses.add(d.keyspace_misses);
         }
     }
 
