@@ -1029,7 +1029,7 @@ mod tests {
                 for ChangedKey { db, key, elements } in news.changed.with_elements() {
                     match (from.store.peek(db, key), elements) {
                         (Some(entry), Some(elements)) => {
-                            wire::part(out, db, entry, elements.names(), Some(now)).unwrap();
+                            wire::part(out, db, entry, elements.names(), now).unwrap();
                         }
                         (Some(entry), None) => wire::put(out, db, entry).unwrap(),
                         (None, _) => wire::gone(out, db, key),

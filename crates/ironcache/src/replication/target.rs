@@ -1598,6 +1598,7 @@ mod tests {
                 emptied(0),
                 put(first, "2"),
                 put(second, "2"),
+                part(second, &[("f", "1")], &["f"]),
                 gone(third),
                 complete(20),
             ];

@@ -27,7 +27,8 @@
 //!
 //! **Order.** The news of one call has to be passed on in the order above, and after the news of the call
 //! before. If a key changes between the call and the moment when the follower looks it up, it is in the
-//! news again the next time, so nothing is lost by that.
+//! news again the next time. So it can wait until then ([`ShardStore::is_new_again`]), and everything
+//! that is passed on is as it was at the moment of the call.
 //!
 //! **How far a copy is.** The store counts its changes ([`ShardStore::changes`]). Whoever has passed on
 //! all news when the count was `n` has everything up to the change `n`. A key that goes because its time is
@@ -214,6 +215,19 @@ impl Follower {
         self.note_in(at, key, most, |changed| {
             changed.insert_elements(key, kind, names, few);
         });
+    }
+
+    /// This follower did not get what these news say about a key.
+    fn note_again(&mut self, at: (usize, usize), changed: &ChangedKey<'_>, most: usize) {
+        let Some(elements) = changed.elements else {
+            return self.note(at, changed.key, most);
+        };
+        let edit = Edit {
+            kind: elements.kind(),
+            names: elements.names(),
+            few: usize::MAX,
+        };
+        self.note_edit(at, changed.key, edit, most);
     }
 
     fn note_in(
@@ -431,19 +445,30 @@ impl<E: EvictionHook, A: AccountingHook> ShardStore<E, A> {
         for &db in emptied {
             follower.of_db[db as usize].emptied = true;
         }
-        for ChangedKey { db, key, elements } in changed.with_elements() {
-            let at = (db as usize, slot_index(key, slots));
-            let Some(elements) = elements else {
-                follower.note(at, key, most);
-                continue;
-            };
-            let edit = Edit {
-                kind: elements.kind(),
-                names: elements.names(),
-                few: usize::MAX,
-            };
-            follower.note_edit(at, key, edit, most);
+        for key in changed.with_elements() {
+            follower.note_again((key.db as usize, slot_index(key.key, slots)), &key, most);
         }
+    }
+
+    /// Whether something has happened to this key since the follower has taken the news that it is from. Then it does
+    /// not have to be passed on now: it is in the next news as well, and those say about it what these do, too.
+    pub fn is_new_again(&mut self, id: FollowerId, changed: &ChangedKey<'_>) -> bool {
+        let (db, slot) = (changed.db as usize, slot_index(changed.key, self.slots));
+        let most = most_names(self.used);
+        let Some(at) = self.position(id) else {
+            return false;
+        };
+        let follower = &mut self.followers[at];
+        let progress = &follower.of_db[db];
+        if slot >= progress.next {
+            // It is passed on with its table now, whatever has happened to it.
+            return true;
+        }
+        let is_it = progress.changed.has(changed.key);
+        if is_it {
+            follower.note_again((db, slot), changed, most);
+        }
+        is_it
     }
 
     /// What is at `key` in the database `db` is new for this follower, although nothing has happened to it here.
@@ -623,8 +648,9 @@ mod tests {
     use ironcache_eviction::Policy;
     use ironcache_storage::{
         ActiveExpiry, Admit, CountingAccounting, EncodingThresholds, ExpireWrite, HashValue,
-        Keyspace, LexBound, MoveMode, NewValue, NewValueOwned, OccupiedEntryMut, RmwAction,
-        RmwEntry, RmwStep, ScoreBound, SetValue, Store, UnixMillis, ZAddFlags, ZSetValue,
+        Keyspace, LexBound, ListValue, MoveMode, NewValue, NewValueOwned, OccupiedEntryMut,
+        RmwAction, RmwEntry, RmwStep, ScoreBound, SetValue, Store, UnixMillis, ZAddFlags,
+        ZSetValue,
     };
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
@@ -716,8 +742,8 @@ mod tests {
         news: Option<News>,
         /// How long it takes for that.
         slowness: u64,
-        /// How many collections it has got as a few elements, and how many of those were none that are there any more.
-        parts: [usize; 2],
+        /// How many parts of collections it has passed on, and how many keys it did not because they were new again.
+        passed_on: [usize; 2],
     }
 
     impl Mirror {
@@ -732,7 +758,7 @@ mod tests {
                 copy: test_store(store.databases() as u32, 4),
                 news: None,
                 slowness,
-                parts: [0; 2],
+                passed_on: [0; 2],
             }
         }
 
@@ -745,33 +771,16 @@ mod tests {
             self.news = store.take_news(self.id);
         }
 
-        /// Pass on what these elements of the collection at `key` are now. If there was no other change since it has asked,
-        /// the two are the same after that.
-        fn pass_on_elements(&mut self, entry: &Entry, db: u32, elements: Elements, is_exact: bool) {
-            let is_there = |name: &[u8]| match entry.as_coll_val() {
-                Some(CollVal::Hash(hash)) => hash.contains(name),
-                Some(CollVal::Set(set)) => set.contains(name),
-                Some(CollVal::ZSet(zset)) => zset.score(name).is_some(),
-                _ => unreachable!("it is of this kind"),
-            };
-            let mut names: Vec<Vec<u8>> = elements.names().map(<[u8]>::to_vec).collect();
-            self.parts[0] += 1;
-            if !names.is_empty() && !names.iter().any(|name| is_there(name)) {
-                // Otherwise there may be nothing left of it for a while.
-                self.parts[1] += 1;
-                names.push(match entry.as_coll_val() {
-                    Some(CollVal::Hash(hash)) => hash.field_at(0).unwrap().0.to_vec(),
-                    Some(CollVal::Set(set)) => set.member_at(0).unwrap().into_owned(),
-                    Some(CollVal::ZSet(zset)) => zset.member_at(0).unwrap().0.to_vec(),
-                    _ => unreachable!("it is of this kind"),
-                });
-            }
+        /// Pass on what these elements of the collection at `key` are now.
+        fn pass_on_elements(&mut self, entry: &Entry, db: u32, elements: Elements) {
+            let names = elements.names();
+            self.passed_on[0] += 1;
             let limits = &EncodingThresholds::unlimited();
             let deadline = entry.expire_at();
             let is_same = self.copy.change_object(db, entry.key(), deadline, |copy| {
                 match (copy, entry.as_coll_val()) {
                     (CollVal::Hash(copy), Some(CollVal::Hash(hash))) => {
-                        for name in &names {
+                        for name in names {
                             let Some(value) = hash.get(name) else {
                                 copy.del(name);
                                 continue;
@@ -785,10 +794,10 @@ mod tests {
                         if hash.encoding() == ironcache_storage::Encoding::HashTable {
                             copy.force_large_encoding();
                         }
-                        !is_exact || copy.len() == hash.len()
+                        copy.len() == hash.len()
                     }
                     (CollVal::Set(copy), Some(CollVal::Set(set))) => {
-                        for name in &names {
+                        for name in names {
                             if set.contains(name) {
                                 copy.add(name, limits);
                             } else {
@@ -800,10 +809,10 @@ mod tests {
                             ironcache_storage::Encoding::ListPack => copy.force_listpack(),
                             _ => {}
                         }
-                        !is_exact || copy.len() == set.len()
+                        copy.len() == set.len()
                     }
                     (CollVal::ZSet(copy), Some(CollVal::ZSet(zset))) => {
-                        for name in &names {
+                        for name in names {
                             match zset.score(name) {
                                 Some(score) => drop(copy.put(name, score, limits)),
                                 None => drop(copy.remove(name)),
@@ -812,7 +821,7 @@ mod tests {
                         if zset.encoding() == ironcache_storage::Encoding::SkipList {
                             copy.force_large_encoding();
                         }
-                        !is_exact || copy.len() == zset.len()
+                        copy.len() == zset.len()
                     }
                     _ => unreachable!("the copy is of another kind"),
                 }
@@ -820,9 +829,8 @@ mod tests {
             assert!(is_same, "{:?}", entry.key().escape_ascii().to_string());
         }
 
-        /// Pass on what it has asked for. Returns whether it has got all tables with that. `is_exact`: nothing has changed
-        /// since it has asked.
-        fn pass_on(&mut self, store: &TestStore, is_exact: bool) -> bool {
+        /// Pass on what it has asked for, except for what is new again. Returns whether it has got all tables with that.
+        fn pass_on(&mut self, store: &mut TestStore) -> bool {
             let news = self.news.take().unwrap();
             for db in news.emptied {
                 self.copy.flush_db(db);
@@ -834,16 +842,27 @@ mod tests {
                     self.copy.insert_object(table.db(), entry.to_kvobj());
                 }
             }
-            for ChangedKey { db, key, elements } in news.changed.with_elements() {
+            for changed in news.changed.with_elements() {
+                let ChangedKey { db, key, elements } = changed;
+                if store.is_new_again(self.id, &changed) {
+                    self.passed_on[1] += 1;
+                    continue;
+                }
                 assert!(self.wanted.as_ref().is_none_or(|wanted| wanted.has(key)));
                 assert!(self.wants_elements || elements.is_none());
                 match (store.peek(db, key), elements) {
                     (Some(entry), Some(elements)) if entry.data_type() == elements.kind() => {
-                        self.pass_on_elements(entry, db, elements, is_exact);
+                        self.pass_on_elements(entry, db, elements);
                     }
                     (Some(entry), _) => self.copy.insert_object(db, entry.to_kvobj()),
                     (None, _) => drop(self.copy.delete(db, key, NOW)),
                 }
+                // It is exactly the same now.
+                let [there, here] = [&*store, &self.copy].map(|store| {
+                    let entry = store.peek(db, key);
+                    entry.map(|entry| shown(&entry.to_kvobj().value, None))
+                });
+                assert_eq!(there, here, "{}", key.escape_ascii());
             }
             is_last
         }
@@ -857,15 +876,18 @@ mod tests {
 
         /// Pass on everything, and see whether the copy is right.
         fn catch_up(&mut self, store: &mut TestStore, now: UnixMillis) {
-            loop {
-                let is_exact = self.news.is_none();
-                if is_exact {
+            let mut is_done = false;
+            // For each table, and once more for the keys.
+            for _ in 0..1_000 {
+                if self.news.is_none() {
                     self.ask(store);
                 }
-                if self.pass_on(store, is_exact) && store.changed_keys(self.id) == Some(0) {
+                is_done = self.pass_on(store) && store.changed_keys(self.id) == Some(0);
+                if is_done {
                     break;
                 }
             }
+            assert!(is_done, "there is no end");
             // The others do not hear of fields whose time is up.
             let before = (!self.wants_elements).then_some(now);
             let expected = contents(store, self.wanted.as_ref(), before);
@@ -1414,6 +1436,56 @@ mod tests {
         set_fields(&mut store, "large", fields(0..1_000));
         set_fields(&mut store, "large", fields(0..1));
         assert_eq!(changed(&mut store, id), parts(&[("large", None)]));
+        // One of two fields is more than a quarter, but this is still less than both.
+        let long = |range: std::ops::Range<u32>| range.map(|i| i.to_string() + &"x".repeat(1_000));
+        set_fields(&mut store, "few", long(0..2));
+        changed(&mut store, id);
+        set_fields(&mut store, "few", long(0..1));
+        assert_eq!(changed(&mut store, id), parts(&[("few", Some(1))]));
+
+        // Once nobody wants to know about elements any more, the store does not look for them.
+        store.unfollow(other);
+        assert!(store.elements_are_wanted);
+        store.unfollow(id);
+        assert!(!store.elements_are_wanted);
+    }
+
+    /// A replica has to know which fields are still there although their time is up. Nobody else wants to hear of them.
+    #[test]
+    fn what_nobody_could_see_any_more_is_only_news_for_those_who_want_each_element() {
+        let mut store = test_store(1, 16);
+        set_fields(&mut store, "a", (0..1_000).map(|i| i.to_string()));
+        let [id, other] = [(); 2].map(|()| store.follow(BeginsWith::Everything));
+        store.follow_elements(id);
+        let count = store.changes();
+        for (action, field, is_news) in [
+            (RmwAction::Tidied, "5", false),
+            (RmwAction::Mutated, "6", true),
+        ] {
+            let before = count.load(Ordering::Relaxed);
+            store.rmw_mut(0, b"a", NOW, |entry| {
+                let RmwEntry::OccupiedMut(mut entry) = entry else {
+                    panic!("the hash is there");
+                };
+                let hash = entry.as_hash_mut().unwrap();
+                hash.set_field_ttl(field.as_bytes(), NOW);
+                assert_eq!(hash.reap_expired_fields(NOW), [field.as_bytes()]);
+                RmwStep {
+                    action,
+                    expire: ExpireWrite::Unchanged,
+                    reply: (),
+                }
+            });
+            let news = [("a".to_owned(), Some(1))];
+            assert_eq!(changed(&mut store, id), news);
+            let others: Vec<_> = is_news
+                .then(|| ("a".to_owned(), None))
+                .into_iter()
+                .collect();
+            assert_eq!(changed(&mut store, other), others);
+            let counted = count.load(Ordering::Relaxed) - before;
+            assert_eq!(counted, u64::from(is_news));
+        }
     }
 
     #[test]
@@ -1514,7 +1586,12 @@ mod tests {
                 has_changed = hash.contains(&field);
                 hash.set_field_ttl(&field, UnixMillis(now.0 + below(100)));
             }
-            10 => has_changed = hash.persist_field(&name(below(60))),
+            10 => {
+                let with_deadline = |field: &Vec<u8>| hash.field_ttl(field).is_some();
+                if let Some(field) = hash.fields().into_iter().find(with_deadline) {
+                    has_changed = hash.persist_field(&field);
+                }
+            }
             _ => {
                 // As the commands do it.
                 let before = hash.len().checked_ilog2();
@@ -1603,6 +1680,18 @@ mod tests {
         has_changed
     }
 
+    /// The same with a list.
+    fn edit_list(list: &mut dyn ListValue, below: &mut Below<'_>) -> bool {
+        let limits = &EncodingThresholds::defaults();
+        match below(4) {
+            0 => list.push_front(&name(below(60)), limits),
+            1 => list.push_back(&name(below(60)), limits),
+            2 => drop(list.pop_front(limits)),
+            _ => drop(list.pop_back(limits)),
+        }
+        true
+    }
+
     type Below<'a> = dyn FnMut(u64) -> u64 + 'a;
 
     /// The name of an element. Some of them are numbers.
@@ -1636,7 +1725,8 @@ mod tests {
                 DataType::Hash => return Some(edit_hash(entry.as_hash_mut()?, now, below)),
                 DataType::Set => edit_set(entry.as_set_mut()?, below),
                 DataType::ZSet => edit_zset(entry.as_zset_mut()?, below),
-                _ => return None,
+                DataType::List => edit_list(entry.as_list_mut()?, below),
+                DataType::String | DataType::Stream => return None,
             };
             Some(if has_changed {
                 RmwAction::Mutated
@@ -1651,9 +1741,10 @@ mod tests {
             };
             let action = action.unwrap_or_else(|| {
                 let names = (0..=below(60)).map(name);
-                let new = match below(3) {
+                let new = match below(4) {
                     0 => NewValueOwned::hash(names.map(|name| (name.clone(), name)).collect()),
                     1 => NewValueOwned::set(names.collect()),
+                    2 => NewValueOwned::list(names.collect()),
                     _ => NewValueOwned::zset(names.zip((0..20).map(f64::from).cycle()).collect()),
                 };
                 RmwAction::Replace(new)
@@ -1674,7 +1765,7 @@ mod tests {
 
     #[test]
     fn whoever_has_all_news_has_the_same_as_the_store() {
-        let (mut too_many, mut parts) = (0, [0; 2]);
+        let (mut too_many, mut passed_on) = (0, [0; 2]);
         for seed in 1..=4 {
             // splitmix64
             let mut state: u64 = seed;
@@ -1735,7 +1826,7 @@ mod tests {
                     72 if below(5) == 0 && !mirrors.is_empty() => {
                         let gone = mirrors.remove(below(mirrors.len() as u64) as usize);
                         store.unfollow(gone.id);
-                        parts = [0, 1].map(|i| parts[i] + gone.parts[i]);
+                        passed_on = [0, 1].map(|i| passed_on[i] + gone.passed_on[i]);
                     }
                     73 if !mirrors.is_empty() => {
                         let one = below(mirrors.len() as u64) as usize;
@@ -1751,7 +1842,7 @@ mod tests {
                                 Some(news) if news.table.is_none() && below(4) == 0 => {
                                     mirror.put_back(&mut store);
                                 }
-                                Some(_) => drop(mirror.pass_on(&store, false)),
+                                Some(_) => drop(mirror.pass_on(&mut store)),
                             }
                         }
                     }
@@ -1764,10 +1855,10 @@ mod tests {
             }
             for mut mirror in mirrors {
                 mirror.catch_up(&mut store, now);
-                parts = [0, 1].map(|i| parts[i] + mirror.parts[i]);
+                passed_on = [0, 1].map(|i| passed_on[i] + mirror.passed_on[i]);
             }
         }
         assert!(too_many > 0);
-        assert!(parts[0] > 100 && parts[1] > 10, "{parts:?}");
+        assert!(passed_on.iter().all(|&count| count > 100), "{passed_on:?}");
     }
 }

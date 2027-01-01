@@ -332,3 +332,52 @@ impl ZSetValue for Observed<'_, ZSetVal> {
         ) -> ScanCursor;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What it knows when a command has touched these, in a collection with `len` elements.
+    fn known<'a>(len: usize, most: usize, names: &[&'a str]) -> Option<Vec<&'a str>> {
+        let mut touched = Touched::default();
+        // It does not matter what was before.
+        touched.begin(4, 0);
+        for name in ["before", "that"] {
+            touched.add(name.as_bytes());
+        }
+        assert!(touched.names().is_none());
+        touched.begin(len, most);
+        for name in names {
+            touched.add(name.as_bytes());
+        }
+        let known: Vec<Vec<u8>> = touched.names()?.map(<[u8]>::to_vec).collect();
+        let mut names = names.to_vec();
+        names.dedup();
+        assert_eq!(known.len(), names.len());
+        assert!(names.iter().zip(&known).all(|(a, b)| a.as_bytes() == b));
+        Some(names)
+    }
+
+    #[test]
+    fn it_knows_a_quarter_of_the_elements_and_always_one() {
+        let (a, b) = (Some(vec!["a"]), Some(vec!["a", "b"]));
+        for len in [1, 2, 7] {
+            assert_eq!(known(len, 100, &["a"]), a);
+            assert_eq!(known(len, 100, &["a", "b"]), None);
+        }
+        assert_eq!(known(8, 100, &["a", "b"]), b);
+        assert_eq!(known(8, 100, &["a", "b", "c"]), None);
+        // A command that does two things to one field has not touched two.
+        assert_eq!(known(8, 100, &["a", "a", "b", "b"]), b);
+        assert_eq!(known(4, 100, &["", ""]), Some(vec![""]));
+    }
+
+    #[test]
+    fn it_does_not_write_down_any_number_of_bytes() {
+        let long = ["x".repeat(600), "y".repeat(600)];
+        let names = [&*long[0], &*long[1]];
+        assert_eq!(known(1_000, 1_300, &names), Some(names.to_vec()));
+        assert_eq!(known(1_000, 1_000, &names), None);
+        assert_eq!(known(1_000, 500, &names[..1]), None);
+    }
+}
