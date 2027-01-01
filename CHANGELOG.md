@@ -210,6 +210,9 @@ these three:
 - The reply to a cluster command says what has come of it. It could be an error although the change
   was made, or `OK` before the asked node knew about it.
 - `CLUSTER SHARDS` left out nodes without slots. As in Redis, they are there with an empty list now.
+- `CLUSTER NODES` called every node `connected`, and `CLUSTER SHARDS` called it `online`, also if it was
+  down. In a raft cluster, all nodes show after three seconds that it has failed, as in Redis.
+  `CLUSTER INFO` counts its slots as failed, and `CLUSTER SLOTS` leaves out replicas that are down.
 - `CLUSTER BUMPEPOCH` in a raft cluster made one node count a change that the others did not know. If
   that node was about to give a new cluster its slots, it never did. Now it replies `+STILL <epoch>`
   and changes nothing.

@@ -11,12 +11,13 @@
 //!   somebody has given a node a new configuration without taking its old log away, or has begun a second cluster beside
 //!   the first one. Their logs look the same to Raft, which only compares terms and places in the log. So a node that
 //!   belongs to a cluster takes nothing that is about another one ([`Envelope::is_about_another`]), and says so.
-//! - **The time** ([`Times`]), and who has not said anything for a while (the module `contact`).
+//! - **The time** ([`Times`]), who has not said anything for a while, and who is down (the module `contact`).
 //! - **Which process of its sender** has written it: there must never be two at once (the module `twin`).
 //!
 //! Version 0.1.0 has no envelopes. It says nothing of all this, and does not take messages that do.
 
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use ironcache_raft::{NodeId, RaftMsg, RaftNode, RaftStorage, StateMachine};
@@ -44,6 +45,9 @@ pub struct Envelope {
     /// If this is the log of the leader, or the answer to that: the members of the cluster that have not said for a while
     /// that they are well.
     pub silent: Option<Silent>,
+    /// If this is the log of the leader, or a part of its snapshot: the members of the cluster that have not answered it for so
+    /// long that they are down.
+    pub down: BTreeSet<NodeId>,
     /// The number of the process that has sent it ([`Who::life`](crate::Who::life)).
     pub life: Option<u64>,
     /// Where it has come from. Its sender does not write that down: whoever gets it sees where the connection comes from.
@@ -98,6 +102,7 @@ impl Envelope {
     const HAS_CLUSTER: u8 = 8;
     const HAS_SILENT: u8 = 16;
     const HAS_LIFE: u8 = 32;
+    const HAS_DOWN: u8 = 64;
 
     /// Whether the node of `raft` does not take `msg`, which goes with this, because of the cluster that it is about.
     ///
@@ -156,6 +161,13 @@ impl Envelope {
             out[0] |= Self::HAS_LIFE;
             put_u64(&mut out, life);
         }
+        if !self.down.is_empty() {
+            out[0] |= Self::HAS_DOWN;
+            put_u64(&mut out, self.down.len() as u64);
+            for &node in &self.down {
+                put_node(&mut out, node);
+            }
+        }
         out
     }
 
@@ -186,14 +198,17 @@ impl Envelope {
         if flags & Self::HAS_LIFE != 0 {
             envelope.life = Some(cur.u64()?);
         }
+        if flags & Self::HAS_DOWN != 0 {
+            for _ in 0..cur.u64()? {
+                envelope.down.insert(cur.node()?);
+            }
+        }
         Some(envelope)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use ironcache_raft::{EntryPayload, LogEntry, MemStorage, Members, ProposeOutcome, RaftConfig};
 
     use super::*;
@@ -362,19 +377,27 @@ mod tests {
                 (NodeId(u64::MAX), Duration::from_nanos(u64::MAX)),
             ])),
         ];
+        let down = [
+            BTreeSet::new(),
+            BTreeSet::from([0, 7, u64::MAX].map(NodeId)),
+        ];
         let mut envelopes = Vec::new();
         for to in to {
             for address in &address {
                 for times in &times {
                     for silent in &silent {
-                        envelopes.extend([None, Some(u64::MAX)].map(|number| Envelope {
-                            to,
-                            address: address.clone(),
-                            times: *times,
-                            cluster: number,
-                            silent: silent.clone(),
-                            life: number.map(|number| number - 1),
-                            postmark: None,
+                        let numbers = [None, Some(u64::MAX)];
+                        envelopes.extend(numbers.iter().zip(&down).map(|(&number, down)| {
+                            Envelope {
+                                to,
+                                address: address.clone(),
+                                times: *times,
+                                cluster: number,
+                                silent: silent.clone(),
+                                down: down.clone(),
+                                life: number.map(|number| number - 1),
+                                postmark: None,
+                            }
                         }));
                     }
                 }

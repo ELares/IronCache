@@ -66,7 +66,8 @@ routing (#147).
   internal partitions (ADR-0025) into the 16384-slot ranges the client expects, so
   the projection always renders the full 16384-slot space regardless of internal
   granularity. The nodes, the slots and who copies whom are what the log of the cluster says
-  (CONTROL_PLANE.md). There is no gossip as in Redis.
+  (CONTROL_PLANE.md). There is no gossip as in Redis. Which of the nodes are down is not in the log: the leader
+  says it to the others (CONTROL_PLANE.md, "Who notices that a node is gone").
   Replica role/health fields in CLUSTER SHARDS depend on the replication model,
   which serves replica reads via asynchronous replication
   [redis-cluster-async-replication]; the read-routing half is specified in #147.

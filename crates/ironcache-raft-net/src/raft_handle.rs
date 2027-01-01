@@ -16,8 +16,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::contact::HEARS_FROM_ALL;
 use crate::{
-    Address, ClusterConfig, ConfigSm, Event, NodeHandle, Outcome, Outcomes, Status, View, WhyNot,
-    node_id_from_announce,
+    Address, ClusterConfig, ConfigSm, Event, NodeHandle, Outcome, Outcomes, Presence, Status, View,
+    WhyNot, node_id_from_announce,
 };
 
 /// So long whoever needs a leader waits for one if there is none. An election takes one to two seconds, and now and
@@ -265,6 +265,28 @@ impl RaftHandle {
     #[must_use]
     pub fn silence_of(&self, id: &str) -> Option<Duration> {
         self.inner.contact.silence_of(node_id_from_announce(id))
+    }
+
+    /// Whether the node is there that is known by these ids: whether it is a member of the cluster with one of them, and
+    /// answers the leader. A moment later all nodes say the same.
+    #[must_use]
+    pub fn presence_of(&self, names: &[impl AsRef<str>]) -> Presence {
+        let names = names
+            .iter()
+            .map(|name| node_id_from_announce(name.as_ref()));
+        self.inner.contact.presence_of(&names.collect::<Vec<_>>())
+    }
+
+    /// For a test: of these members of the cluster, those with `false` are down.
+    #[doc(hidden)]
+    pub fn are_members_for_test(&self, members: &[(&str, bool)]) {
+        let members = members
+            .iter()
+            .map(|&(id, is_there)| (node_id_from_announce(id), is_there));
+        let down = members.clone().filter(|(_, is_there)| !is_there);
+        let down = down.map(|(node, _)| node).collect();
+        let members = members.map(|(node, _)| node).collect();
+        self.inner.contact.set_down(down, members);
     }
 
     /// For a test: the node with this id is well now.

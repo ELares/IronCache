@@ -73,6 +73,16 @@
 //! message from here had arrived at the other end, however long the answer was on its way. A node that was away itself says
 //! nothing about the others before the leader has told it more ([`Well::told`]).
 //!
+//! # Which nodes are down
+//!
+//! Whoever looks at the cluster wants to know that, with `CLUSTER NODES` for example. Nothing is decided by it: whether a
+//! replica may take a place is another question, and that one leaves no room for doubt. Only the leader hears from all the
+//! others, so it says with its log which members are down ([`Envelope::down`](crate::Envelope::down)). These are the ones that
+//! have not answered it for [`HEARS_NOBODY`]. So all nodes say the same, also if there are no replicas. Whoever is not a member
+//! can't answer: if a node has gone on without the others (`CLUSTER RECOVER`), it still knows them and their slots, and they
+//! are down until they are let in again. A node that has not heard the leader for so long itself can't tell
+//! ([`Presence::Unknown`]).
+//!
 //! # What this does not cover
 //!
 //! - A process that stands still exactly between its last look at its contact and the system call that sends the reply.
@@ -86,7 +96,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use ironcache_env::{Clock, Monotonic, SystemEnv};
@@ -96,7 +106,7 @@ use ironcache_raft::{
 use ironcache_runtime::Runtime;
 
 use crate::entry::{Cursor, put_u64};
-use crate::{RaftClusterBusNode, node_id_from_announce};
+use crate::{Envelope, RaftClusterBusNode, node_id_from_announce};
 
 /// A primary stops serving its keys so long before its patience is over.
 const STOPS_EARLIER: Duration = Duration::from_secs(1);
@@ -141,6 +151,36 @@ pub(crate) struct Contact {
     /// As of when this node was last in contact, in the same way. 0: never.
     last: AtomicU64,
     well: Mutex<Well>,
+    down: Mutex<Down>,
+}
+
+/// Whether a node of the cluster is there ([`RaftHandle::presence_of`](crate::RaftHandle::presence_of)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// It answers the leader. That does not mean that it serves anything yet.
+    Here,
+    /// The leader has had no answer from it for a few seconds, or it is not a member of the cluster.
+    Down,
+    /// Whoever was asked has not heard the leader for a few seconds itself.
+    Unknown,
+}
+
+/// The members of the cluster that are down, as the leader has said it for the last time.
+#[derive(Debug, Default)]
+struct Down {
+    nodes: BTreeSet<NodeId>,
+    /// All members. `None`: nobody has said who they are, so each node counts as one. That is only so in tests.
+    members: Option<BTreeSet<NodeId>>,
+    /// When the leader has said it. `None`: it has not said anything yet.
+    told: Option<Monotonic>,
+}
+
+impl Down {
+    /// Whether the leader has said it not long ago.
+    fn is_recent(&self, now: Monotonic) -> bool {
+        let age = |told| now.saturating_duration_since(told);
+        self.told.is_some_and(|told| age(told) < HEARS_NOBODY)
+    }
 }
 
 /// When the others were well, as far as this node knows.
@@ -186,6 +226,10 @@ impl Contact {
                 last: BTreeMap::new(),
                 told: Some(FOR_EVER),
             }),
+            down: Mutex::new(Down {
+                told: Some(FOR_EVER),
+                ..Down::default()
+            }),
         }
     }
 
@@ -194,6 +238,7 @@ impl Contact {
         self.lasts_until(None);
         self.note_last(None);
         *self.well() = Well::default();
+        *self.down() = Down::default();
     }
 
     pub(crate) fn now(&self) -> Monotonic {
@@ -235,9 +280,40 @@ impl Contact {
         self.well().silence_of(node, self.now())
     }
 
+    fn down(&self) -> MutexGuard<'_, Down> {
+        self.down.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The same as [`RaftHandle::presence_of`](crate::RaftHandle::presence_of) at the moment `now`.
+    fn presence_at(&self, names: &[NodeId], now: Monotonic) -> Presence {
+        let down = self.down();
+        let is_there = |name: &NodeId| {
+            let is_member = |members: &BTreeSet<NodeId>| members.contains(name);
+            down.members.as_ref().is_none_or(is_member) && !down.nodes.contains(name)
+        };
+        if !down.is_recent(now) {
+            Presence::Unknown
+        } else if names.iter().any(is_there) {
+            Presence::Here
+        } else {
+            Presence::Down
+        }
+    }
+
+    pub(crate) fn presence_of(&self, names: &[NodeId]) -> Presence {
+        self.presence_at(names, self.now())
+    }
+
+    /// Only for tests.
+    pub(crate) fn set_down(&self, nodes: BTreeSet<NodeId>, members: BTreeSet<NodeId>) {
+        let mut down = self.down();
+        (down.nodes, down.members) = (nodes, Some(members));
+    }
+
     /// Only for tests.
     pub(crate) fn set_lost(&self, is_lost: bool) {
         self.well().told = (!is_lost).then_some(FOR_EVER);
+        self.down().told = (!is_lost).then_some(FOR_EVER);
         let time = if is_lost { 0 } else { u64::MAX };
         self.until.store(time, Ordering::Release);
         self.last.store(time, Ordering::Release);
@@ -305,6 +381,14 @@ pub(crate) enum Word {
         committed: u64,
         known: Option<u64>,
         silent: Option<Silent>,
+        /// Who is down.
+        down: BTreeSet<NodeId>,
+    },
+    /// The leader of `term` has sent a part of its snapshot.
+    Snapshot {
+        term: u64,
+        /// Who is down.
+        down: BTreeSet<NodeId>,
     },
     /// `from` follows the leader of `term`.
     Answer {
@@ -316,12 +400,14 @@ pub(crate) enum Word {
 }
 
 impl Word {
-    pub(crate) fn of(
-        from: NodeId,
-        msg: &RaftMsg,
-        times: Option<&Times>,
-        silent: Option<Silent>,
-    ) -> Option<Self> {
+    /// What `msg` says, which has come from `from` with this envelope.
+    pub(crate) fn of(from: NodeId, msg: &RaftMsg, envelope: Envelope) -> Option<Self> {
+        let Envelope {
+            times,
+            silent,
+            down,
+            ..
+        } = envelope;
         let known = times.and_then(|times| times.known);
         match msg {
             RaftMsg::AppendEntries {
@@ -336,7 +422,9 @@ impl Word {
                 committed: *leader_commit,
                 known,
                 silent,
+                down,
             }),
+            &RaftMsg::InstallSnapshot { term, .. } => Some(Word::Snapshot { term, down }),
             &(RaftMsg::AppendEntriesResp { term, .. }
             | RaftMsg::InstallSnapshotResp { term, .. }) => {
                 let silent = silent.unwrap_or_default();
@@ -367,6 +455,9 @@ pub(crate) struct Heard {
     leads: Option<(u64, Monotonic)>,
     /// As of when each other node still followed this one, in that term.
     followed: BTreeMap<NodeId, Monotonic>,
+    /// Since when this one waits for the answers of each of them: since it has been elected, or since that one is a member.
+    /// `None`: that one was down then already.
+    awaited: BTreeMap<NodeId, Option<Monotonic>>,
     /// As of when this node was last in contact.
     in_contact: Option<Monotonic>,
     /// Whether its shards are at work.
@@ -387,6 +478,7 @@ impl Heard {
             well: BTreeMap::new(),
             leads: None,
             followed: BTreeMap::new(),
+            awaited: BTreeMap::new(),
             in_contact: None,
             is_at_work: false,
             well_since: None,
@@ -449,6 +541,7 @@ impl Heard {
         if self.leads.map(|(term, _)| term) != term {
             self.leads = term.map(|term| (term, now));
             self.followed.clear();
+            self.awaited.clear();
         }
     }
 
@@ -456,6 +549,24 @@ impl Heard {
     fn note_follower(&mut self, from: NodeId, at: Monotonic) {
         let last = self.followed.entry(from).or_insert(at);
         *last = at.max(*last);
+    }
+
+    /// Which ones of the `others` are down. This node leads them, so they have to answer it. If one of them `was_down` before
+    /// that, it does not get any time for its first answer.
+    fn who_is_down(
+        &mut self,
+        mut others: BTreeSet<NodeId>,
+        was_down: impl Fn(NodeId) -> bool,
+        now: Monotonic,
+    ) -> BTreeSet<NodeId> {
+        self.awaited.retain(|node, _| others.contains(node));
+        others.retain(|&node| {
+            let awaited = self.awaited.entry(node);
+            let since = *awaited.or_insert_with(|| (!was_down(node)).then_some(now));
+            let last = self.followed.get(&node).copied().max(since);
+            last.is_none_or(|last| now.saturating_duration_since(last) >= HEARS_NOBODY)
+        });
+        others
     }
 
     /// As of when at least `needed` of these nodes still followed this one.
@@ -537,6 +648,7 @@ where
                 committed,
                 known,
                 ref silent,
+                ..
             }) if of == term => {
                 let is_taken = effects.sends.iter().any(|(_, msg)| {
                     matches!(msg, RaftMsg::AppendEntriesResp { success: true, .. })
@@ -599,7 +711,30 @@ where
             self.contact
                 .lasts_until(served.map(|at| at.saturating_add(left)));
             self.contact.note_last(self.heard.in_contact);
+            self.note_down(word, now);
         }
+    }
+
+    /// Everybody who looks at the cluster may know now which nodes are down, if this one leads the others, or if `word` is what
+    /// the leader has said.
+    fn note_down(&mut self, word: Option<&Word>, now: Monotonic) {
+        let raft = &self.raft;
+        let mut last = self.contact.down();
+        last.nodes = match word {
+            _ if raft.is_leader() => {
+                let others = raft.members().all().filter(|&node| node != raft.id());
+                let was_down = |node| last.is_recent(now) && last.nodes.contains(&node);
+                self.heard.who_is_down(others.collect(), was_down, now)
+            }
+            Some(Word::Log { term, down, .. } | Word::Snapshot { term, down })
+                if *term == raft.current_term() =>
+            {
+                down.clone()
+            }
+            _ => return,
+        };
+        last.members = Some(raft.members().all().collect());
+        last.told = Some(now);
     }
 
     /// Whether the log has an entry that would give the place of this node to another one, and nobody knows
@@ -664,6 +799,17 @@ where
             (silence > not_named).then_some((node, silence))
         });
         Some(silent.collect())
+    }
+
+    /// The members of the cluster that are down. This goes with `msg` if it is the log of the leader, or a part of its
+    /// snapshot.
+    pub(crate) fn down_with(&self, msg: &RaftMsg) -> BTreeSet<NodeId> {
+        match msg {
+            RaftMsg::AppendEntries { .. } | RaftMsg::InstallSnapshot { .. } => {
+                self.contact.down().nodes.clone()
+            }
+            _ => BTreeSet::new(),
+        }
     }
 
     /// Whether this is a replica that wants to take the place of its primary on its own, although it is too

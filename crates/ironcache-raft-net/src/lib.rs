@@ -93,7 +93,7 @@ pub use alone::{Other, WhyNot};
 
 mod contact;
 use contact::{Contact, Heard, Word};
-pub use contact::{IsAtWork, Silent, Times};
+pub use contact::{IsAtWork, Presence, Silent, Times};
 
 mod envelope;
 pub use envelope::{Address, Envelope};
@@ -794,7 +794,7 @@ where
                             self.contact.well().note(from, at, Duration::ZERO);
                         }
                     }
-                    word = Word::of(from, &msg, times.as_ref(), envelope.silent);
+                    word = Word::of(from, &msg, envelope);
                 }
                 // Those about proposals are not for the engine.
                 match msg {

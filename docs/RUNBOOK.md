@@ -321,7 +321,9 @@ last successful save -- an upgrade watches this advance), `DBSIZE`, `SHUTDOWN [S
 
 ### CLUSTER / ACL
 `CLUSTER INFO | MYID | SLOTS | SHARDS | NODES | KEYSLOT <key> | COUNTKEYSINSLOT <slot>`
-(read/introspection). Mutators require cluster mode (see the cluster errors below).
+(read/introspection). Mutators require cluster mode (see the cluster errors below). In raft mode, `CLUSTER NODES` says
+`fail` of a node that has been down for more than three seconds, whichever node is asked. If it says `fail?` of all others, the
+asked node itself has no connection with the leader.
 `ACL WHOAMI | LIST | USERS | CAT | GETUSER <name> | GENPASS`. `ACL WHOAMI` confirms which
 user a connection authenticated as.
 
@@ -1000,8 +1002,8 @@ missing, because they are sent to the other nodes.
    take the place of the old ones, and when the slots have gone back, this node removes everything that it has of them.
 
 ### A primary is gone, and no replica takes its place
-Symptom: clients can't reach the owner of some slots. `CLUSTER NODES` on the others still names it with these slots, although
-it has been away for longer than its `failover_timeout_secs`, and has replicas.
+Symptom: clients can't reach the owner of some slots. `CLUSTER NODES` on the others says `fail` in its line, and still names it
+with these slots, although it has been away for longer than its `failover_timeout_secs`, and has replicas.
 1. If the others say `cluster_state:fail`, there is no majority: [Lost raft quorum](#lost-raft-quorum-no-leader).
 2. If the primary can be started again with its `data_dir`, do that. It asks its replicas for newer data, and goes on with
    whatever is newest.
@@ -1029,7 +1031,8 @@ Symptom: `/readyz` returns `not ready: raft: no leader recognized`, `CLUSTER INF
 answer `-CLUSTERDOWN The cluster is down`.
 1. `ironcache_raft_voters` and `ironcache_raft_is_leader` across nodes -- a majority must be
    up to elect a leader. With N voters you need floor(N/2)+1 alive.
-2. `GET /topology` / `CLUSTER INFO` per node to see who is reachable.
+2. `GET /topology` / `CLUSTER INFO` per node to see who is reachable. (`CLUSTER NODES` says `fail?` of all other nodes
+   then: without a leader, no node can tell which ones are down.)
 3. Look for the WARN `another node can't be reached` in the logs: it says which node, and why (a failed
    `handshake` points at a node with another `cluster_secret`, another `cluster_tls` or another
    version). The cluster bus is the client port + 10000.
@@ -1058,7 +1061,7 @@ answer `-CLUSTERDOWN The cluster is down`.
       - `The node <id> ... belongs to the cluster ...`: that one was sent the command before, and is alone in a new cluster.
         This node has to join it, as in step 5 below.
    3. If it answers `OK`, this node is the only member of a new cluster now (`cluster_raft_id` is another one), and leads it.
-      The nodes and slots in `CLUSTER NODES` are the same as before.
+      The nodes and slots in `CLUSTER NODES` are the same as before, and all others have the flag `fail` until they are let in.
    4. If that node is a replica of one that is gone, and was not restarted since then, it takes its place by itself after
       `failover_timeout_secs`. If it was, `CLUSTER FAILOVER FORCE` lets it go on with what it has saved
       ([A primary is gone, and no replica takes its place](#a-primary-is-gone-and-no-replica-takes-its-place)).
