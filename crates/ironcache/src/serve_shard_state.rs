@@ -9,14 +9,14 @@ use crate::blocking;
 use crate::coordinator::Inbox;
 use crate::keyspace_events::change_listeners;
 use ironcache_config::ClusterMode;
-use ironcache_env::{Clock, Env, Rng, SystemEnv};
+use ironcache_env::{Clock, Env, Monotonic, Rng, SystemEnv};
 use ironcache_eviction::{Policy, map_policy_name};
 use ironcache_observe::ShardCounters;
 use ironcache_runtime::{Runtime, TokioRuntime};
 use ironcache_server::dispatch::ServerContext;
 use ironcache_server::tracking;
 use ironcache_server::{
-    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_PER_CYCLE, Room, ShardAccounting,
+    CounterDeltas, EXPIRE_CYCLE_INTERVAL, MAX_RECLAIM_AT_ONCE, Room, ShardAccounting,
     TIMERS_PER_CYCLE, UnixMillis, make_room, maybe_hot_swap_policy,
 };
 use ironcache_storage::{ActiveExpiry, Admit};
@@ -30,6 +30,10 @@ use std::time::Duration;
 /// How long a shard that has more keys to expire or to evict waits before it goes on. The clients of
 /// the shard get their turn in between.
 const SHORT_PAUSE: Duration = Duration::from_millis(1);
+
+/// So long a shard goes on with keys and fields whose time is up before it makes such a pause. Its clients wait for that, so
+/// it should be less than they notice. With the pauses, it is about a fifth of the shard's time at most.
+pub(crate) const EXPIRE_TURN: Duration = Duration::from_micros(250);
 
 /// If the node would be over its limit with all that it uses, the shard that has found this out looks again after
 /// so long whether it still does.
@@ -375,8 +379,8 @@ pub(crate) fn evict_cycle_tick(
     room == Room::MoreToDo
 }
 
-/// Remove keys whose deadline has passed although nobody has asked for them. Returns whether there may
-/// be more to do, so that the caller comes back soon.
+/// Remove keys and fields whose deadline has passed although nobody has asked for them. Returns whether there
+/// may be more to do, so that the caller comes back soon.
 ///
 /// Like [`evict_cycle_tick`] this is SYNCHRONOUS and releases every borrow before it returns.
 pub(crate) fn expire_cycle_tick(
@@ -398,10 +402,8 @@ pub(crate) fn expire_cycle_tick(
     // The WORK (which keys are due) is decided by the Env clock (ADR-0003), so a DST
     // replay removes the identical keys; only the FIRING schedule is wall-clock.
     let now = UnixMillis(env.borrow().now_unix_millis());
-    let mut store = store_rc.borrow_mut();
-    let expired = store.expire_due(now, MAX_RECLAIM_PER_CYCLE);
-    let more = store.has_overdue(now);
-    drop(store);
+    let clock = || env.borrow().now();
+    let (expired, more) = expire_for_a_turn(&mut *store_rc.borrow_mut(), now, clock);
     if expired > 0 {
         state_rc.borrow_mut().counters.apply(CounterDeltas {
             expired,
@@ -409,6 +411,23 @@ pub(crate) fn expire_cycle_tick(
         });
     }
     more
+}
+
+/// Remove what is due at `now` until an [`EXPIRE_TURN`] is over by this `clock`. Returns how many keys that were, and
+/// whether there is more to do.
+pub(crate) fn expire_for_a_turn(
+    store: &mut impl ActiveExpiry,
+    now: UnixMillis,
+    clock: impl Fn() -> Monotonic,
+) -> (u64, bool) {
+    let (began, mut expired) = (clock(), 0);
+    loop {
+        expired += store.expire_due(now, MAX_RECLAIM_AT_ONCE);
+        let more = store.has_overdue(now);
+        if !more || clock().saturating_duration_since(began) >= EXPIRE_TURN {
+            return (expired, more);
+        }
+    }
 }
 
 pub(crate) fn shard_state() -> Rc<RefCell<ShardState>> {

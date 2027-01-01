@@ -6,7 +6,7 @@ use crate::test_shard::{Client, connect_to, is_writing, on_a_shard, run, until};
 use crate::test_support::{
     PRIMARY, REPLICA, context_of, link_to_primary, one_of_two, one_of_two_at, one_of_two_with_raft,
 };
-use ironcache_env::{Clock, Env, Rng};
+use ironcache_env::{Clock, Env, Monotonic, Rng};
 use ironcache_protocol::ErrorReply;
 use ironcache_repl::pairing::Pairing;
 use ironcache_repl::status::{Link, Replication};
@@ -14,6 +14,7 @@ use ironcache_runtime::{ShardId, TokioRuntime};
 use ironcache_server::dispatch::Fate;
 use ironcache_server::{CounterDeltas, Value};
 use ironcache_storage::{Admit, ExpireWrite, NewValue, Store};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -141,19 +142,48 @@ async fn resolve_signal_maps_each_arm() {
 }
 
 #[test]
-fn an_idle_shard_removes_expired_keys_in_short_turns() {
-    // Without any command.
+fn an_idle_shard_removes_expired_keys_without_any_command() {
     let (env, store, state) = timer_fixtures();
-    for i in 0..250 {
+    // One turn is not enough for so many.
+    for i in 0..5_000 {
         plant_expired(&store, format!("k{i}").as_bytes());
     }
     let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
     let tick = || expire_cycle_tick(&env, &store, &state, &rt_cfg);
     assert!(tick(), "it has to come back soon");
-    assert_eq!(store.borrow().len(), 250 - MAX_RECLAIM_PER_CYCLE);
+    assert_ne!(store.borrow().len(), 0, "others have to wait for it");
     while tick() {}
     assert_eq!(store.borrow().len(), 0);
-    assert_eq!(state.borrow().counters.snapshot().expired_keys, 250);
+    assert_eq!(state.borrow().counters.snapshot().expired_keys, 5_000);
+}
+
+/// It goes on for as long as a turn may take, whatever it can do in that time. But it always does something.
+#[test]
+fn a_shard_removes_expired_keys_in_short_turns() {
+    for (step, turns) in [
+        // So long it takes to remove a hundred keys, and so many turns it has to come back for.
+        (Duration::ZERO, 1),
+        (EXPIRE_TURN / 4, 3),
+        (EXPIRE_TURN / 2, 5),
+        (EXPIRE_TURN, 10),
+        (EXPIRE_TURN * 9, 10),
+    ] {
+        let (env, store, _) = timer_fixtures();
+        // That takes ten steps. After a full one, it would have to look whether there are more.
+        for i in 0..10 * MAX_RECLAIM_AT_ONCE - 1 {
+            plant_expired(&store, format!("k{i}").as_bytes());
+        }
+        let time = Cell::new(Monotonic::ZERO);
+        let clock = || time.replace(time.get().saturating_add(step));
+        let now = UnixMillis(env.borrow().now_unix_millis());
+        let (mut expired, mut taken, mut more) = (0, 0, true);
+        while more {
+            let (removed, is_more) = expire_for_a_turn(&mut *store.borrow_mut(), now, clock);
+            (expired, taken, more) = (expired + removed, taken + 1, is_more);
+        }
+        assert_eq!((expired, taken), (999, turns), "{step:?}");
+        assert_eq!(store.borrow().len(), 0);
+    }
 }
 
 #[test]
@@ -195,10 +225,7 @@ fn a_replica_does_not_keep_what_its_primary_has_lost() {
     store.borrow_mut().set_passive(true);
     store.borrow_mut().set_gone_there(Some(now));
     let rt_cfg = ironcache_config::RuntimeConfig::from_config(&ironcache_config::Config::default());
-    let tick = || expire_cycle_tick(&env, &store, &state, &rt_cfg);
-    assert!(tick(), "it has to come back soon");
-    assert_eq!(store.borrow().len(), 250 - MAX_RECLAIM_PER_CYCLE);
-    while tick() {}
+    while expire_cycle_tick(&env, &store, &state, &rt_cfg) {}
     assert_eq!(store.borrow().len(), 0);
     let counted = state.borrow().counters.snapshot().expired_keys;
     assert_eq!(counted, 0, "the primary has counted them");

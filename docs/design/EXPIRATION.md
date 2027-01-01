@@ -91,9 +91,9 @@ expiries exactly per shard instead.
 ### A little at a time
 
 - Millions of keys can get the same deadline, for example when a cache is filled at
-  once. A command removes 20 expired keys at most before it runs, and the background
-  task of the shard 100 at a time. While there are more, that task comes back after a
-  millisecond, and clients get their turn in between.
+  once. A command removes 20 expired keys at most before it runs. The background task of
+  the shard goes on for a quarter of a millisecond. While there are more, it comes back
+  after a millisecond, and clients get their turn in between.
 - The same goes for the timers that move down a level. The clock of the wheel stands
   still until all of them have arrived. With 5 million keys that have the same TTL, the
   longest single step took 7 ms. It was 428 ms when a slot moved down in one go.

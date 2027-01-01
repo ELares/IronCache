@@ -236,8 +236,11 @@ these three:
   of them. Until now they stayed until a command used it. So a hash that nobody needed any more took
   up its memory for good, and was still counted and listed as a key.
 - Many keys with the same deadline no longer hold up other commands. With 5 million of them on a
-  shard, a single command could take 0.4 seconds. Keys whose TTL is renewed again and again no
-  longer fill up the memory, and to renew it takes about a tenth less processor time.
+  shard, a single command could take 0.4 seconds. And a server with little to do frees their memory
+  soon: for half a million keys, that takes less than a second. In 0.1.0, three quarters of it were
+  still in use after 12 seconds.
+- Keys whose TTL is renewed again and again no longer fill up the memory, and to renew it takes about
+  a tenth less processor time.
 - `HINCRBY`, `HSETNX`, `SORT ... GET` and replicas went on with hash fields whose time was up, and
   `DUMP` lost the TTLs of hash fields.
 - `used_memory` no longer includes free memory that the allocator keeps at hand for each thread, as

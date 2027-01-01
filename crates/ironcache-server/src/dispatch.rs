@@ -66,17 +66,11 @@ pub use dispatch_acl::{acl_enforce, acl_resolve_if_stale, is_logged_out, must_lo
 /// returns, never correctness.
 pub const MAX_RECLAIM_PER_CALL: usize = 20;
 
-/// The bounded number of expired keys the PR-3c per-shard BACKGROUND timer task
-/// reclaims per cycle (EXPIRATION.md idle-shard memory boundedness). The timer task is
-/// what keeps an IDLE shard's resident memory bounded: an opportunistic
-/// (per-command) drain only fires when a command arrives, so a shard with no traffic
-/// would otherwise accumulate expired-but-not-reclaimed values until the next command.
-/// The per-cycle cap is larger than [`MAX_RECLAIM_PER_CALL`] (the background task is
-/// off the command critical section, so it may reclaim more aggressively per cycle),
-/// but still bounded so one cycle never monopolizes the shard's single thread. When
-/// more keys are due, the next cycle follows after a millisecond. It is a #8-tunable
-/// internal default, not a wire-exposed knob.
-pub const MAX_RECLAIM_PER_CYCLE: usize = 100;
+/// The number of expired keys that the background task of a shard removes before it looks at
+/// the clock again (EXPIRATION.md). That task frees the memory of expired keys also when no
+/// command arrives. It may remove more at a time than a command, because nobody waits for its
+/// reply, but never for long: then the clients get their turn.
+pub const MAX_RECLAIM_AT_ONCE: usize = 100;
 
 /// The number of timers that the background task looks at per cycle while the shard has
 /// too many old ones ([`ActiveExpiry::trim_timers`]): well under a millisecond of work.
