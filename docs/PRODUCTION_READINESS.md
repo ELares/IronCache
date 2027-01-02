@@ -43,13 +43,15 @@ Or not since much of it was written anew in December 2026:
 - **Clusters on several machines.** An earlier version ran on AWS. What a slow network does to today's is only
   simulated. A bad one was tried by hand in January 2027, on one computer where each node had a network of its own. For 0.3
   to 14 seconds a node, or the connection between two of them, was cut off, in both directions or only in one, or lost 20 to
-  80 % of its packets, while clients tried to write on all nodes. That was done about 1,600 times with three and with five
-  nodes, and more than 430 times a replica took over. Never did two nodes take writes of the same slot at a time, nothing was
+  80 % of its packets, while clients tried to write on all nodes. That was done about 2,900 times with three and with five
+  nodes, and more than 830 times a replica took over. Never did two nodes take writes of the same slot at a time, nothing was
   lost that all replicas had, and afterwards all had the same data. (Without the rule that a primary stops that is cut off,
-  this test finds two at a time within 20 seconds.) But when a replica took over, nobody took the writes of its slots for up to
-  2.6 seconds, and for up to 6 if two things went wrong at once. (That is from the last 670 times, with the rules of today.)
-  If half of all packets are lost, it can also be 10. And a primary that is cut off goes on for up to 4 seconds: what it
-  confirms in this time is lost if a replica takes its place.
+  this test finds two at a time within 20 seconds.) But before a replica takes over, nobody takes the writes of its slots for
+  a moment. If a node or a connection was cut off, that was less than a second as a rule, and at most 2.2 seconds (in the last
+  1,350 times, with the rules of today). If a node lost many of its packets, or if two things went wrong at once, it was up to
+  10 seconds. And if neither a primary nor any of its replicas can reach the node that leads the cluster, nobody takes these
+  writes until one of them can. A primary that is cut off goes on for up to 4 seconds: what it confirms in this time is lost
+  if a replica takes its place.
 - **Kubernetes on real machines.** With three to eight nodes it was only tried by hand, in December 2026 and January 2027, on
   Kubernetes 1.37 with all machines on one computer (kind): that a cluster forms, with and without replicas and TLS between the
   pods, updates, a crash, a drained machine, one that is gone, a lost volume, more nodes and fewer nodes
