@@ -336,12 +336,16 @@ impl Processes {
         });
     }
 
-    /// Start all of them for the first time, and wait until they agree.
+    /// Start all of them for the first time, and wait until they agree and are ready. A primary with replicas can have its
+    /// slots for a moment before it serves them: it has to hear from the leader first that they are still its own.
     pub async fn start(&mut self) {
         for node in &mut self.nodes {
             node.start();
         }
         self.until(&self.first_view).await;
+        for node in &self.nodes {
+            node.until_readiness(READY).await;
+        }
     }
 
     /// Wait until every node sees the cluster like this ([`view`]).
