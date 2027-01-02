@@ -805,10 +805,7 @@ where
                     RaftMsg::ForwardProposeResult { corr, outcome } => {
                         self.on_forward_result(corr, outcome);
                     }
-                    other => {
-                        let rng: &mut dyn RaftRng = self.env.rng();
-                        self.raft.on_message(now, rng, from, other, &mut effects);
-                    }
+                    other => self.hear(from, other, times.as_ref(), now, &mut effects),
                 }
             }
             Event::Timer { token, generation } => {
@@ -863,6 +860,28 @@ where
         self.note_contact(word.as_ref(), &effects, now);
         self.settle(&mut effects);
         Some(effects)
+    }
+
+    /// The engine gets `msg` from `from`, with these times.
+    fn hear(
+        &mut self,
+        from: NodeId,
+        msg: RaftMsg,
+        times: Option<&Times>,
+        now: Monotonic,
+        effects: &mut Effects,
+    ) {
+        // Only the votes of members count.
+        if self.is_member(from) {
+            self.heard.note_vote(from, &msg, times, now);
+        }
+        // Somebody can lead the cluster without this node knowing yet that it is a member.
+        let leads_in = codec::term_of(&msg).filter(|_| codec::is_from_leader(&msg));
+        let rng: &mut dyn RaftRng = self.env.rng();
+        self.raft.on_message(now, rng, from, msg, effects);
+        if leads_in == Some(self.raft.current_term()) {
+            self.heard.note_led(now);
+        }
     }
 
     /// Pass on what a step has led to: to the other nodes, and to the readers.
