@@ -110,7 +110,7 @@ stops does not give its place away.
 | An update | Nobody waited for longer than 0.1 s. Of 3.6 million writes none was lost | The slots of each node were away for 1.9 to 2.5 s, and with more data that takes longer: a node saves all of it, and loads it again. Of 2.4 million writes none was lost |
 | A machine was emptied (`kubectl drain`) | Nobody waited for longer than 0.05 s. Of a million writes none was lost | Not tried. The slots are away until the pod is back |
 | A server crashed (SIGKILL) | Its slots were away for 0.8 s. 4 of its 2,000 keys lacked their last write | Its slots were away for 1.1 s, and all 2,000 keys had the value that was saved last |
-| A machine was gone | Its slots were away for 5.4 and 6.0 s, and 1 and 4 of its 2,000 keys lacked their last write | Not tried. The slots are away until the pod is back with its volume |
+| A machine was gone | Its slots were away for 5.1 and 5.5 s, and 8 and 1 of its 2,000 keys lacked their last write | Not tried. The slots are away until the pod is back with its volume |
 | The cluster got another size, with the steps in [SCALING.md](SCALING.md) | Three nodes got a replica each, then there were eight nodes. And six became four, and then six again. Nobody waited for longer than 0.1 s. Of 6 million writes none was lost | Five nodes became three, and then five again. That restarts the nodes like an update. Who wrote to one that was away waited for 2.1 to 4.3 s. Of 4 million writes none was lost |
 | An update that came too early (see **Updates**) | All pods stopped, and nobody had an answer for 2.9 and 4.9 s. Of a million writes none was lost | Not tried |
 
