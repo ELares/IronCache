@@ -456,17 +456,13 @@ pub struct Claim {
 }
 
 impl Claim {
-    /// For how much longer than usual the leader must not have heard from the primary. The usual time is `patience`.
+    /// For how much longer than usual the leader must not have heard from the primary.
     ///
-    /// The replica with the newer copy may still have heard from the primary when the leader has not any more: a primary
-    /// that is cut off closes its connections when `patience` is over. Only then does this replica begin to wait.
+    /// All replicas hear from the leader for how long that is. So the one with the newer copy wants the place at the same time
+    /// as this one, or a little later if it stood still just then.
     #[must_use]
-    pub fn extra_time(self, patience: Duration) -> Duration {
-        if self.others_first {
-            patience.saturating_add(Duration::from_secs(2))
-        } else {
-            Duration::ZERO
-        }
+    pub fn extra_time(self) -> Duration {
+        Duration::from_secs(if self.others_first { 3 } else { 0 })
     }
 }
 

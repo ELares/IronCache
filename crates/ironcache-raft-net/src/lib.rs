@@ -92,8 +92,8 @@ use alone::Others;
 pub use alone::{Other, WhyNot};
 
 mod contact;
+pub use contact::{AGREES_EARLIER, IsAtWork, Presence, Silent, Times};
 use contact::{Contact, Heard, Word};
-pub use contact::{IsAtWork, Presence, Silent, Times};
 
 mod envelope;
 pub use envelope::{Address, Envelope};

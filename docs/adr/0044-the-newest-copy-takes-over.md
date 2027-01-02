@@ -54,3 +54,14 @@ so, it says that when it asks, and the leader lets the others go first.**
 - With several shards, a write that `WAIT` has confirmed for one of several replicas can still be lost, if it was one of the
   last ones, and another replica has more in total. If all of them have it, it can't.
 - If only a replica with an old copy is there, it still takes over, however old that copy is.
+
+## Amendment (2027-01-01): three seconds more, and not seven
+
+The replicas do not wait for their own silence any more, but go by what the leader has heard (ADR-0039, the amendment of the
+same day). So all of them know at the same moment that the place is free, no matter who has heard from the primary last.
+
+- The time that the leader gives to the others does not have to contain another `failover_timeout_secs` any more. It is 3
+  seconds: enough to ask, and to ask once more if the leader has changed or a message got lost.
+- If the replica with the newest copy fails as well, another one takes the place after 7.5 seconds instead of 11.5 with the
+  default.
+- A failover does not take a second longer any more if the one with the newest copy has heard from the primary last.

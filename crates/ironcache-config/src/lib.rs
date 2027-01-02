@@ -1030,8 +1030,8 @@ pub const DEFAULT_SAVE_BACKPRESSURE_PERCENT: u64 = 100;
 /// Default [`Config::replica_max_lag`]: how many changes a replica lacks does not matter, as in Redis.
 pub const DEFAULT_REPLICA_MAX_LAG: u64 = 0;
 
-/// Default [`Config::failover_timeout_secs`]: a primary may miss a few of its signs of life, one per second, before a
-/// replica takes its place.
+/// Default [`Config::failover_timeout_secs`]: a primary may stand still for a few seconds, or be cut off, before a replica
+/// takes its place.
 pub const DEFAULT_FAILOVER_TIMEOUT_SECS: u64 = 5;
 
 /// Default [`Config::failover_max_age_secs`]: the connection between two nodes may be broken for a moment.

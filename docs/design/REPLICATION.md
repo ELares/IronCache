@@ -323,21 +323,23 @@ replica has is good enough. The refusal of a `CLUSTER FAILOVER` says how much th
 the replica goes on with it, whatever that is: an old copy, a part of a copy, or only its own last snapshot after a
 restart. A majority of the nodes has to agree, as always. `TAKEOVER`, which does without that in Redis, does not exist.
 
-**Unplanned.** One shard of each replica watches the primary. If nothing has come from it for
-`failover_timeout_secs` (5, and at least 4), the replica proposes to take its place. This is the setting
-of the primary: it writes it to the log of the cluster when it begins to serve its replicas, so
-everybody goes by the same time. Three things have to be true:
+**Unplanned.** The node that leads the cluster hears from all others ten times a second. With its log, it says which of them
+have not told it for more than a second that they are well, and for how long. So every replica knows for how long nobody has
+heard from its primary, and one shard of it looks at that. Half a second before `failover_timeout_secs` (5, and at least 4)
+are over, the replica proposes to take the place. This is the setting of the primary: it writes it to the log of the cluster
+when it begins to serve its replicas, so everybody goes by the same time. Three things have to be true:
 
-- Its copy is complete. With `replica_max_lag`, it lacks no more changes than that, as far as this
-  node knows. 0, the default, means that the number does not matter.
-- The node could see a Raft leader for all of this time. Otherwise it may be the one that is cut
-  off, and not the primary.
-- It was awake itself: only the time counts in which it looked.
+- Its copy is complete. With `replica_max_lag`, it lacks no more changes than that, as far as this node knows. 0, the
+  default, means that the number does not matter.
+- It has heard from the leader in the last 3 seconds. Otherwise it may be the one that is cut off, and not the primary.
+- It has asked the other replicas for a second how much they have (see "Several replicas" below).
 
-The leader of the cluster only agrees if it has not heard from the primary for as long itself
-(ADR-0039). If only the connection between the primary and this replica is broken, the primary is
-well, and what it has taken since then would be lost. Then the replica goes on trying to connect, and
-says so in its log. `CLUSTER FAILOVER` does not depend on any of this.
+The leader only agrees if it has not heard from the primary for as long itself (ADR-0039).
+
+**It does not matter whether the replica itself hears from the primary.** If it does, but the leader does not, then the
+primary has stopped by now (see "When a primary is cut off"), and waiting any longer would help nobody. If the connection
+between these two is broken, and the others hear from the primary, that one is well, and what it has taken since then would be
+lost. Then the replica goes on trying to connect, and says so in its log. `CLUSTER FAILOVER` does not depend on any of this.
 
 **An old copy.** If the primary fails later, all that it has taken since that connection broke is lost with it. After a
 while, this is more than anybody would want to give up without having been asked. So a replica does not take over on its
@@ -351,16 +353,14 @@ after the failure does not count. A copy that was good enough when the primary f
 so long until there was a majority again. The value of the replica counts, and it is at least the
 `failover_timeout_secs` of the primary, since that one may be gone for so long before anybody takes its place.
 
-**Several replicas.** The connection of one of them may have been broken for a long time. It waits for nothing any more, so
-it asks first when the primary fails, although others have a newer copy. The newest one is to get the place (ADR-0044):
+**Several replicas.** All of them know at the same moment that it is time, but the copy of one of them may be old, because its
+connection has been broken for a while. The newest one is to get the place (ADR-0044):
 
-1. One second before its time is over, each replica begins to ask the others: how much do you have of this primary? A
-   primary that was started again asks the same (below), and what is the newest is decided in the same way. Nobody waits
-   for the answers. Whoever does not say anything, has no complete copy, or is about to stop does not count.
-2. If another one has a newer copy, the replica says so in its proposal. The leader only agrees to that one after twice the
-   time and two seconds more. By then the others have had their turn, even those that have heard from the primary for
-   longer: if it was cut off, it has closed the connections with its replicas when its own time was over, and from then on
-   they had to wait for the same time once more.
+1. One second before that moment, each replica begins to ask the others: how much do you have of this primary? A primary
+   that was started again asks the same (below), and what is the newest is decided in the same way. Nobody waits for the
+   answers. Whoever does not say anything, has no complete copy, or is about to stop does not count.
+2. If another one has a newer copy, the replica says so in its proposal. The leader only agrees to that one three seconds
+   later. By then the others have had their turn, even if one of them has to try it a second time.
 3. If the one with the newest copy does not take the place, because it fails as well, the next one gets it that way.
 
 What another replica has also counts for `replica_max_lag`. If several replicas have the same, the first entry in the log
@@ -385,9 +385,15 @@ happen (ADR-0039, `ironcache-raft-net/src/contact.rs`):
 2. If that is `failover_timeout_secs` less one second ago, a primary with replicas refuses all commands about its keys
    with `-CLUSTERDOWN The cluster is down`, reads as well. `CLUSTER INFO` says `cluster_state:fail`. Clients that keep
    copies of keys have to forget them. The leader lets no replica take the place earlier than half a second after that.
-3. If it goes on for another second, the primary closes the connections with its replicas, because none of them would
-   take its place as long as it hears from it. Clients that wait in a blocking command are sent away.
-4. When it is in contact again, it hears of what has happened. If its place is still its own, it goes on with all that
+   What comes late is no sign of life for the leader: a message that answers something older than two seconds. In a bad
+   network, the last messages of a primary can arrive long after it has stopped. The time of such a message does not go back
+   to its sender either, or that one would go on although the leader does not wait for it.
+3. If it goes on for another second, clients that wait in a blocking command are sent away.
+4. The connections with the replicas stay open. So what the primary has confirmed just before still gets to them, as far as
+   the network lets it through. But it does not tell them any more that this is all there is, since somebody else may have its
+   place. So a copy gets older from that moment on, and a replica that is cut off together with its primary stops showing it
+   to clients after twice the `failover_timeout_secs`.
+5. When it is in contact again, it hears of what has happened. If its place is still its own, it goes on with all that
    it has, and its replicas get what they have missed.
 
 It is the same for a machine that stands still for a while: when it goes on, the first command that it finds is refused
@@ -592,7 +598,7 @@ If somebody empties the new node (`FLUSHALL`), the keys that are on their way th
 | Silence before a replica connects again, or a primary closes the connection | 10 s, 30 s |
 | How long a primary waits after a start for the answers of its replicas | `failover_timeout_secs`, at most 10 s |
 | How long a primary with replicas goes on without contact with the majority | 1 s less than `failover_timeout_secs` |
-| How long the leader has not heard from a primary before it agrees that a replica takes its place | 0.5 s less than `failover_timeout_secs`; if another one has a newer copy, `failover_timeout_secs` and 2 s more than that |
+| How long the leader has not heard from a primary before it agrees that a replica takes its place | 0.5 s less than `failover_timeout_secs`; if another one has a newer copy, 3 s more than that |
 | For how long a primary may have gone on without a replica that takes its place on its own | `failover_max_age_secs` (60 s) |
 | How long the clients of a primary may have to wait while it hands over its place | 5 s for the replica, 2 s for the other nodes, 1 s until the replica serves them |
 | How long a primary that is stopped tries to give its place away | `shutdown_failover_timeout_secs` (10 s). After the first second whoever writes may have to wait |
