@@ -259,7 +259,7 @@ impl RaftHandle {
 
     /// For how long nobody in the cluster has heard from the node with this id that it is well. If that one is a primary with
     /// replicas, it was serving its clients until then. That is [`Duration::MAX`] if nobody who is there ever has. `None`:
-    /// this node does not know at the moment what the others have heard, or there are no replicas in the cluster.
+    /// this node does not know at the moment what the others have heard.
     ///
     /// It can be longer than it really was, by a few seconds at most, but not shorter.
     #[must_use]

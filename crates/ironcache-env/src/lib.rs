@@ -183,6 +183,12 @@ impl SystemEnv {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0xA076_1D64_78BD_642F, |d| d.as_nanos() as u64);
+        Self::with_seed(seed)
+    }
+
+    /// For a test that can't use [`TestEnv`]: one with the same random numbers in every run.
+    #[must_use]
+    pub fn with_seed(seed: u64) -> Self {
         SystemEnv {
             origin: std::time::Instant::now(),
             rng: SplitMix64::new(seed),
