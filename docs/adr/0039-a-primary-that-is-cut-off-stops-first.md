@@ -193,4 +193,7 @@ agrees, and by then the primary has stopped.
 - A replica that does not hear from its primary, while the leader does, still does not take
   over.
 - If only the connection between the primary and the leader is broken, nobody serves the
-  slots for less than a second. With half of all packets lost, it was 7 seconds at most.
+  slots for less than a second. With half of all packets lost, it was less than 2.5 seconds
+  in half of 141 attempts, less than 4.4 in nine of ten, and 10 at most: if the primary gets
+  a single sign of life through just before its time is over, the leader waits anew, because
+  the primary may have got the answer.

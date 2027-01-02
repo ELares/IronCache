@@ -47,9 +47,9 @@ Or not since much of it was written anew in December 2026:
   nodes, and more than 430 times a replica took over. Never did two nodes take writes of the same slot at a time, nothing was
   lost that all replicas had, and afterwards all had the same data. (Without the rule that a primary stops that is cut off,
   this test finds two at a time within 20 seconds.) But when a replica took over, nobody took the writes of its slots for up to
-  2.6 seconds, and for up to 7 if two things went wrong at once or many packets were lost. (That is from the last 670 times,
-  with the rules of today.) And a primary that is cut off goes on for up to 4 seconds: what it confirms in this time is lost
-  if a replica takes its place.
+  2.6 seconds, and for up to 6 if two things went wrong at once. (That is from the last 670 times, with the rules of today.)
+  If half of all packets are lost, it can also be 10. And a primary that is cut off goes on for up to 4 seconds: what it
+  confirms in this time is lost if a replica takes its place.
 - **Kubernetes on real machines.** With three to eight nodes it was only tried by hand, in December 2026 and January 2027, on
   Kubernetes 1.37 with all machines on one computer (kind): that a cluster forms, with and without replicas and TLS between the
   pods, updates, a crash, a drained machine, one that is gone, a lost volume, more nodes and fewer nodes
