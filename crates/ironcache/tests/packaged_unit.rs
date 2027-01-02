@@ -130,11 +130,19 @@ impl Service {
         said.trim().to_owned()
     }
 
-    /// Give it another limit while it runs.
-    fn may_have(&self, memory: &str) {
+    /// Give it another limit while it runs. systemd can say that this is done before Linux knows of it.
+    async fn may_have(&self, megabytes: u64) {
         let unit = format!("{}.service", self.name);
-        let limit = format!("MemoryMax={memory}");
+        let limit = format!("MemoryMax={megabytes}M");
         sudo_well(&["systemctl", "set-property", "--runtime", &unit, &limit]);
+        let bytes = (megabytes << 20).to_string();
+        let is_so = async {
+            while self.group("memory.max").trim() != bytes {
+                sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let in_time = timeout(DEADLINE, is_so).await.is_ok();
+        assert!(in_time, "it can have {}", self.group("memory.max"));
     }
 
     /// Install a new version that begins with another program. That takes so many MB, and keeps them until
@@ -264,7 +272,7 @@ fn the_server_gets_along_with_the_unit_that_we_ship() {
         assert_eq!(client.figure("memory", "maxmemory").await, 293_601_280);
 
         // Two processes would need more than this.
-        service.may_have("70M");
+        service.may_have(70).await;
         service.systemctl("kill -s USR1");
         service
             .says("not enough memory: the new process needs")
