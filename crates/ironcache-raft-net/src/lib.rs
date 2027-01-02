@@ -790,7 +790,7 @@ where
                 // Of strangers, nothing else is kept.
                 if self.is_member(from) {
                     if let Some(times) = &times {
-                        if let Some(at) = self.heard.note(from, times, now) {
+                        if let Some(at) = self.heard.note(from, &msg, times, now) {
                             self.contact.well().note(from, at, Duration::ZERO);
                         }
                     }

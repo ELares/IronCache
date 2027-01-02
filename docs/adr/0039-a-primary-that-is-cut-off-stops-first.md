@@ -140,3 +140,31 @@ still had all of these elements, and gave them to somebody else once more.
 
 Now the primary looks before each part. A client that has got only a part of a reply sees
 that the connection breaks off, as after a crash.
+
+## Amendment (2027-01-01): what is a sign of life
+
+The leader lets a replica take over `failover_timeout_secs` less half a second after it has
+last heard that the primary is well. The primary has stopped half a second before that. It
+counts from the last of its own times that the leader has sent back. So whenever a primary
+goes on because of some moment, the leader has to have heard from it since. And the leader
+should not wait because of something that is no news.
+
+- **What comes late** does not count any more: a message that answers something older than
+  2 seconds. A node gives a connection up after that time, but its system goes on trying to
+  deliver what was sent on it, for many seconds. So the leader used to wait anew each time
+  that something late arrived from a primary which had stopped long ago. It can't tell whether
+  a message was on its way for so long, or whether its sender has not heard from it for so
+  long. So it does not send the time of such a message back either, and the primary does not
+  go on because of it.
+- **A request for votes** does not count either. A primary that does not hear the leader any
+  more asks for votes, and used to say with that for 3 seconds that it was well.
+- **Every message says what time it is**, also if there are no replicas. Until now nobody said
+  it then. So when a node got its first replica, the leader had never heard that it was well,
+  or only long ago, and would have let the replica take over at once.
+- **One of two voters** goes on as a primary whether it hears from the other one or not,
+  because nothing can be decided without its consent. If a third one joined, it still had all
+  of its time left, although the leader might not have heard from it for a while. Now only
+  what the leader knows counts again at that moment.
+
+So far the wait of the replica has covered most of the last two: it does not take over before
+it has not heard anything from its primary itself for `failover_timeout_secs` either.

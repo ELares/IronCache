@@ -359,9 +359,9 @@ mod tests {
         let address = [None, Some(("cache-1.example".to_owned(), 6379))];
         let mut times = vec![None];
         for (sent, is_well, known) in [
-            (None, false, None),
-            (Some(1), true, None),
-            (Some(u64::MAX), false, Some(0)),
+            (0, false, None),
+            (1, true, None),
+            (u64::MAX, false, Some(0)),
         ] {
             times.push(Some(Times {
                 sent,

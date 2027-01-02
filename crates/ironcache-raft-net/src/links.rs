@@ -209,9 +209,9 @@ where
         Envelope {
             to: Some(to),
             address: self.address.clone(),
-            silent: self.silent_with(msg, times.as_ref(), now),
+            silent: self.silent_with(msg, &times, now),
             down: self.down_with(msg),
-            times,
+            times: Some(times),
             cluster: cluster_of(&self.raft, msg, self.asked),
             life: Some(self.life),
             postmark: None,
@@ -482,7 +482,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ConfigSm, Event};
+    use crate::{ConfigSm, Event, parse_command_array, parse_raftmsg};
     use ironcache_cluster::SlotMap;
     use ironcache_raft::{MemStorage, RaftConfig, RaftNode};
     use ironcache_runtime::TokioRuntime;
@@ -649,8 +649,8 @@ mod tests {
         }
     }
 
-    /// Something to say, and all that goes over the line for that if node 1 says it to `to`.
-    fn a_vote_for(to: NodeId) -> (RaftMsg, Vec<u8>) {
+    /// Something to say, and what goes with it if node 1 says it to `to`. What time it is goes with it as well.
+    fn a_vote_for(to: NodeId) -> (RaftMsg, Envelope) {
         let msg = RaftMsg::PreVoteResp {
             term: 1,
             vote_granted: true,
@@ -661,13 +661,25 @@ mod tests {
             life: Some(LIFE),
             ..Envelope::default()
         };
-        let bytes = encode_command(&[
-            RAFTMSG,
-            id(1).0.to_string().as_bytes(),
-            &encode_raft_msg(&msg),
-            &envelope.to_bytes(),
-        ]);
-        (msg, bytes)
+        (msg, envelope)
+    }
+
+    /// This vote comes next, and nothing else.
+    async fn gets_the_vote_for(stream: &mut TcpStream, to: NodeId) {
+        let mut received = Vec::new();
+        let (command, length) = loop {
+            if let Some(command) = parse_command_array(&received).unwrap() {
+                break command;
+            }
+            let reading = timeout(LONG, stream.read_buf(&mut received));
+            let more = reading.await.expect("nothing comes").unwrap();
+            assert!(more > 0, "the connection is closed");
+        };
+        assert_eq!(length, received.len());
+        let (from, msg, mut envelope) = parse_raftmsg(&command).unwrap();
+        assert!(envelope.times.take().is_some());
+        assert_eq!((from, (msg, envelope)), (id(1), a_vote_for(to)));
+        stream.write_all(OK).await.unwrap();
     }
 
     /// Exactly this is what comes next. `answer` goes back.
@@ -685,7 +697,7 @@ mod tests {
     fn a_node_that_was_removed_can_come_back_at_another_address() {
         run(async {
             let mut node = node_with(MemStorage::new());
-            let (msg, bytes) = a_vote_for(id(3));
+            let (msg, _) = a_vote_for(id(3));
             let mut open = Vec::new();
             for index in [1, 3] {
                 let (listener, _) = another_node().await;
@@ -694,13 +706,13 @@ mod tests {
                 hears(&mut node, (index, joined("127.0.0.1", port)), index);
                 node.send_to_peer(id(3), &msg);
                 let mut stream = accept(&listener).await;
-                gets(&mut stream, &bytes, OK).await;
+                gets_the_vote_for(&mut stream, id(3)).await;
                 // It may have a vote for a little longer than it is known.
                 let removed = ConfigCmd::RemoveNode { id: name(3) };
                 hears(&mut node, (index + 1, removed), index + 1);
                 assert!(node.can_reach(id(3)));
                 node.send_to_peer(id(3), &msg);
-                gets(&mut stream, &bytes, OK).await;
+                gets_the_vote_for(&mut stream, id(3)).await;
                 // At the old address somebody would still listen.
                 open.push(stream);
             }
@@ -731,10 +743,10 @@ mod tests {
                     },
                 };
                 let effects = node.take(event, Monotonic::ZERO).unwrap();
-                let (vote, bytes) = a_vote_for(id(stranger));
+                let (vote, _) = a_vote_for(id(stranger));
                 assert_eq!(effects.sends, [(id(stranger), vote)]);
                 node.tell(effects);
-                gets(&mut accept(&listener).await, &bytes, OK).await;
+                gets_the_vote_for(&mut accept(&listener).await, id(stranger)).await;
             }
         });
     }

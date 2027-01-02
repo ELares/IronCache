@@ -26,9 +26,17 @@
 //!   counts if it has taken the message, and if the last entry that was committed is from the term of this
 //!   leader, and applied here.
 //! - **One or two voters**: nothing can be decided without the consent of each of them, so they are always in
-//!   contact. That is only so as long as nobody is about to join or to leave.
+//!   contact. That is only so as long as nobody is about to join or to leave. Then only what the leader knows counts
+//!   again at once, because that is from where it waits.
+//! - **What comes late** does not count. When a connection has been given up, the system still tries to deliver what was sent
+//!   on it, for many seconds. If the leader took that for a sign of life, it would begin to wait anew each time, although the
+//!   node has stopped long ago. Nobody can tell how long a message was on its way, but it says what its sender had heard last
+//!   from the leader. If that is older than [`LATE`], the leader does not wait because of it, and does not send its time back
+//!   either. Only both together are safe, since a primary goes on with each time that comes back.
 //!
-//! They are only sent if there are replicas at all: without any, nobody can take the place of anybody.
+//! Every message has such times, also if there are no replicas: when a node gets its first one, the leader has to know when
+//! that node was well. Only a node of version 0.1.0 says nothing of this. Whoever hears from one is in contact as of when the
+//! message comes. That is only so as long as there are no replicas, and nobody can take the place of anybody.
 //!
 //! # Why nobody goes on after its place is gone
 //!
@@ -58,6 +66,10 @@
 //! whether it is well: whether its shards are at work, and whether it has been in contact not long ago
 //! ([`HEARS_NOBODY`]). If it is not, its messages are no sign of life, and for itself such times don't count
 //! either.
+//!
+//! **Whoever asks for votes hears no leader**, so that is no sign of life either. A primary that the leader can't reach any
+//! more asks the others for votes, and goes on with it after it has stopped. If they took that for more, they would wait up to
+//! three seconds longer than they have to.
 //!
 //! # When a node was last well
 //!
@@ -124,6 +136,10 @@ pub(crate) const HEARS_FROM_ALL: Duration = Duration::from_secs(1);
 /// A node that was not in contact for so long says that it is not well. That is longer than most elections
 /// take, and it is not longer than any primary goes on.
 const HEARS_NOBODY: Duration = Duration::from_secs(3);
+
+/// If a message answers something that is older than this, it may have been on its way for long, so it is no sign of life. A
+/// connection is given up after so long without a confirmation, too, and then Raft says again whatever still matters.
+const LATE: Duration = Duration::from_secs(2);
 
 /// The leader only names those nodes that have been silent for longer than this. The others know it from the leader, so for
 /// them it is [`HEARS_NOBODY`]. And a node that was in contact not longer ago can get something from another one
@@ -323,9 +339,8 @@ impl Contact {
 /// What a node says about the time with a message. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Times {
-    /// When the sender has sent the message. It means nothing to anybody else. `None`: the sender knows of no
-    /// replicas.
-    pub sent: Option<u64>,
+    /// When the sender has sent the message. It means nothing to anybody else.
+    pub sent: u64,
     /// Whether the sender is well.
     pub is_well: bool,
     /// The last `sent` that the sender has had from the receiver. If this is the log of the leader: less the
@@ -334,15 +349,13 @@ pub struct Times {
 }
 
 impl Times {
-    const HAS_SENT: u8 = 1;
-    const IS_WELL: u8 = 2;
-    const HAS_KNOWN: u8 = 4;
+    const IS_WELL: u8 = 1;
+    const HAS_KNOWN: u8 = 2;
 
     /// Append a byte that says what there is, then `sent` and `known`.
     pub(crate) fn put(&self, out: &mut Vec<u8>) {
         let mut flags = 0;
         for (is_so, flag) in [
-            (self.sent.is_some(), Self::HAS_SENT),
             (self.is_well, Self::IS_WELL),
             (self.known.is_some(), Self::HAS_KNOWN),
         ] {
@@ -351,7 +364,7 @@ impl Times {
             }
         }
         out.push(flags);
-        put_u64(out, self.sent.unwrap_or_default());
+        put_u64(out, self.sent);
         put_u64(out, self.known.unwrap_or_default());
     }
 
@@ -360,7 +373,7 @@ impl Times {
         let flags = cur.u8()?;
         let (sent, known) = (cur.u64()?, cur.u64()?);
         Some(Times {
-            sent: (flags & Self::HAS_SENT != 0).then_some(sent),
+            sent,
             is_well: flags & Self::IS_WELL != 0,
             known: (flags & Self::HAS_KNOWN != 0).then_some(known),
         })
@@ -379,7 +392,7 @@ pub(crate) enum Word {
         term: u64,
         last: u64,
         committed: u64,
-        known: Option<u64>,
+        times: Option<Times>,
         silent: Option<Silent>,
         /// Who is down.
         down: BTreeSet<NodeId>,
@@ -394,7 +407,7 @@ pub(crate) enum Word {
     Answer {
         from: NodeId,
         term: u64,
-        known: Option<u64>,
+        times: Option<Times>,
         silent: Silent,
     },
 }
@@ -408,7 +421,6 @@ impl Word {
             down,
             ..
         } = envelope;
-        let known = times.and_then(|times| times.known);
         match msg {
             RaftMsg::AppendEntries {
                 term,
@@ -420,7 +432,7 @@ impl Word {
                 term: *term,
                 last: prev_log_index + entries.len() as u64,
                 committed: *leader_commit,
-                known,
+                times,
                 silent,
                 down,
             }),
@@ -431,7 +443,7 @@ impl Word {
                 Some(Word::Answer {
                     from,
                     term,
-                    known,
+                    times,
                     silent,
                 })
             }
@@ -449,7 +461,9 @@ pub(crate) struct Heard {
     offset: u64,
     /// The last [`Times::sent`] of each other node.
     sent: BTreeMap<NodeId, u64>,
-    /// When each node, this one included, has last said that it is well.
+    /// The same, but only from messages that have not come late ([`LATE`]). If this node leads the others, it sends these back.
+    in_time: BTreeMap<NodeId, u64>,
+    /// When each node, this one included, has last said that it is well, and not late.
     well: BTreeMap<NodeId, Monotonic>,
     /// In which term this node leads the cluster, if it does, and since when.
     leads: Option<(u64, Monotonic)>,
@@ -464,8 +478,10 @@ pub(crate) struct Heard {
     is_at_work: bool,
     /// Since when it has been well without a break. `None`: it is not.
     well_since: Option<Monotonic>,
-    /// As of when it was last in contact while it was well.
+    /// As of when it was last in contact while it was well. A leader waits at least from there.
     served: Option<Monotonic>,
+    /// When it was last well while the others could not decide anything without it. `None`: they can.
+    was_needed: Option<Monotonic>,
 }
 
 impl Heard {
@@ -475,6 +491,7 @@ impl Heard {
             me,
             offset,
             sent: BTreeMap::new(),
+            in_time: BTreeMap::new(),
             well: BTreeMap::new(),
             leads: None,
             followed: BTreeMap::new(),
@@ -483,6 +500,7 @@ impl Heard {
             is_at_work: false,
             well_since: None,
             served: None,
+            was_needed: None,
         }
     }
 
@@ -520,20 +538,28 @@ impl Heard {
         self.leads.is_some_and(is_new)
     }
 
-    /// The node `from` has sent a message with these times. Returns as of when it was well, if that is certain.
+    /// The node `from` has sent `msg` with these times. Returns as of when it was well, if that is certain.
     pub(crate) fn note(
         &mut self,
         from: NodeId,
+        msg: &RaftMsg,
         times: &Times,
         now: Monotonic,
     ) -> Option<Monotonic> {
-        self.sent.insert(from, times.sent?);
-        if !times.is_well {
+        let sent = times.sent;
+        self.sent.insert(from, sent);
+        if matches!(msg, RaftMsg::PreVote { .. } | RaftMsg::RequestVote { .. }) {
             return None;
         }
-        self.well.insert(from, now);
         // It has sent this after it had heard `known` from this node.
-        self.to_moment(times.known?, now)
+        let after = self.to_moment(times.known?, now)?;
+        if now.saturating_duration_since(after) <= LATE {
+            self.in_time.insert(from, sent);
+            if times.is_well {
+                self.well.insert(from, now);
+            }
+        }
+        times.is_well.then_some(after)
     }
 
     /// This node leads the cluster in this term, or it does not.
@@ -594,6 +620,19 @@ impl Heard {
         self.served = self.served.max(at);
     }
 
+    /// Whether the others can't decide anything without this node now. If so, it is in contact.
+    fn note_needed(&mut self, is_needed: bool, now: Monotonic) {
+        if !is_needed {
+            self.was_needed = None;
+            return;
+        }
+        self.in_contact = Some(now);
+        self.note_health(now);
+        if self.well_since.is_some() {
+            self.was_needed = Some(now);
+        }
+    }
+
     /// For how long a replica still has to wait before it may take the place of `primary` on its own. `None`:
     /// not at all.
     fn too_early(&self, primary: NodeId, patience: Duration, now: Monotonic) -> Option<Duration> {
@@ -632,21 +671,18 @@ where
         let (term, log) = (raft.current_term(), raft.storage());
         heard.note_role(raft.is_leader().then_some(term), now);
 
-        // If nobody sends times, all that can be said is when a message has come.
-        let has_times = raft.state_machine().has_replicas();
-        let moment = |heard: &Heard, known: Option<u64>| {
-            if has_times {
-                known.and_then(|known| heard.to_moment(known, now))
-            } else {
-                Some(now)
-            }
+        let has_replicas = raft.state_machine().has_replicas();
+        let moment = |heard: &Heard, times: Option<Times>| match times {
+            Some(times) => heard.to_moment(times.known?, now),
+            // That is from version 0.1.0. All that can be said is when the message has come.
+            None => (!has_replicas).then_some(now),
         };
         match word {
             Some(&Word::Log {
                 term: of,
                 last,
                 committed,
-                known,
+                times,
                 ref silent,
                 ..
             }) if of == term => {
@@ -654,7 +690,7 @@ where
                     matches!(msg, RaftMsg::AppendEntriesResp { success: true, .. })
                 });
                 if is_taken && raft.commit_index() >= committed && log.term_at(committed) == term {
-                    let at = moment(heard, known);
+                    let at = moment(heard, times);
                     heard.note_contact(at, now);
                     // With the same log, both know the same members.
                     let is_whole = log.last_log_index() == last;
@@ -671,10 +707,10 @@ where
             Some(&Word::Answer {
                 from,
                 term: of,
-                known,
+                times,
                 ref silent,
             }) if of == term && raft.is_leader() => {
-                if let Some(at) = moment(heard, known) {
+                if let Some(at) = moment(heard, times) {
                     heard.note_follower(from, at);
                     let mut well = self.contact.well();
                     for (&node, &silence) in silent {
@@ -693,21 +729,20 @@ where
         let others = voters.iter().copied().filter(|&voter| voter != me);
         let is_voter = voters.contains(&me);
         let majority = voters.len() / 2 + 1;
-        let is_needed = is_voter && voters.len() == majority;
-        let is_settled = || raft.learners().is_empty() && !raft.has_membership_change_in_flight();
-        if is_needed && raft.has_caught_up() && is_settled() {
-            // The others can't decide anything on their own.
-            heard.note_contact(Some(now), now);
-        } else if raft.knows_what_is_committed() {
+        if raft.knows_what_is_committed() {
             let needed = majority - usize::from(is_voter);
             let at = heard.followed_by(others, needed, now);
             heard.note_contact(at, now);
         }
+        let is_needed = is_voter && voters.len() == majority;
+        let is_settled = || raft.learners().is_empty() && !raft.has_membership_change_in_flight();
+        heard.note_needed(is_needed && raft.has_caught_up() && is_settled(), now);
 
         if self.is_watched {
             let patience = raft.state_machine().my_patience();
             let left = patience.saturating_sub(STOPS_EARLIER);
-            let served = self.heard.served.filter(|_| !self.is_being_replaced());
+            let served = self.heard.served.max(self.heard.was_needed);
+            let served = served.filter(|_| !self.is_being_replaced());
             self.contact
                 .lasts_until(served.map(|at| at.saturating_add(left)));
             self.contact.note_last(self.heard.in_contact);
@@ -745,12 +780,9 @@ where
         log.last_log_index() >= next && log.entries_from(next).iter().any(is_it)
     }
 
-    /// The times that go with `msg` to the node `to`. `None`: there is nothing to say.
-    pub(crate) fn times_for(&self, to: NodeId, msg: &RaftMsg, now: Monotonic) -> Option<Times> {
+    /// The times that go with `msg` to the node `to`.
+    pub(crate) fn times_for(&self, to: NodeId, msg: &RaftMsg, now: Monotonic) -> Times {
         let heard = &self.heard;
-        let has_times = self.raft.state_machine().has_replicas();
-        let sent = has_times.then(|| heard.to_stamp(now));
-        let last = heard.sent.get(&to).copied();
         let known = if let RaftMsg::AppendEntries {
             prev_log_index,
             entries,
@@ -758,6 +790,7 @@ where
         } = msg
         {
             // The receiver takes this for the moment as of which it knows everything.
+            let last = heard.in_time.get(&to);
             let is_all =
                 prev_log_index + entries.len() as u64 == self.raft.storage().last_log_index();
             let in_contact = heard.in_contact.filter(|_| is_all);
@@ -765,16 +798,13 @@ where
             last.zip(silence)
                 .map(|(last, silence)| last.wrapping_sub(nanos(silence)))
         } else {
-            last
+            heard.sent.get(&to).copied()
         };
-        if sent.is_none() && known.is_none() {
-            return None;
-        }
-        Some(Times {
-            sent,
+        Times {
+            sent: heard.to_stamp(now),
             is_well: heard.well_since.is_some(),
             known,
-        })
+        }
     }
 
     /// The members of the cluster that have not said for a while that they are well, and this node: of itself, it says that
@@ -783,7 +813,7 @@ where
     pub(crate) fn silent_with(
         &self,
         msg: &RaftMsg,
-        times: Option<&Times>,
+        times: &Times,
         now: Monotonic,
     ) -> Option<Silent> {
         let not_named = match msg {
@@ -791,7 +821,7 @@ where
             RaftMsg::AppendEntriesResp { .. } => HEARS_NOBODY,
             _ => return None,
         };
-        times?.known?;
+        times.known?;
         let (raft, well) = (&self.raft, self.contact.well());
         let silent = raft.members().all().filter_map(|node| {
             let since = |&at| now.saturating_duration_since(at);
