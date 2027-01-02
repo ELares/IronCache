@@ -423,6 +423,14 @@ pub(crate) fn term_of(msg: &RaftMsg) -> Option<u64> {
     }
 }
 
+/// Whether the leader of its term has sent this.
+pub(crate) fn is_from_leader(msg: &RaftMsg) -> bool {
+    matches!(
+        msg,
+        RaftMsg::AppendEntries { .. } | RaftMsg::InstallSnapshot { .. }
+    )
+}
+
 /// Read a [`ProposeOutcome`].
 fn get_outcome(cur: &mut Cursor<'_>) -> Option<ProposeOutcome> {
     Some(match (cur.u8()?, cur.u64()?) {

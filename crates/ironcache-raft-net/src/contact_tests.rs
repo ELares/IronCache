@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 use ironcache_cluster::SlotMap;
 use ironcache_env::{Rng, SplitMix64};
 use ironcache_raft::{
-    Claim, ELECTION_TIMEOUT, FoundingNode, MemStorage, MembershipChange, ProposeOutcome,
+    Claim, ELECTION_TIMEOUT, FoundingNode, MemStorage, Members, MembershipChange, ProposeOutcome,
     RaftConfig, RaftNode, TimerOp,
 };
 use ironcache_runtime::TokioRuntime;
@@ -768,9 +768,7 @@ fn nobody_waits_because_of_what_a_primary_has_sent_long_ago() {
             made.go_on_for(SECOND * tenths / 10);
             made.deliver(0);
             made.until("it is replaced", has_lost_its_place);
-            // If it was the leader, the next one waits since it was elected.
-            let most = if leader == 0 { SECOND * 8 } else { SECOND * 5 };
-            assert!(made.now < end + most, "{}", made.history.join("\n"));
+            assert!(made.now < end + SECOND * 5, "{}", made.history.join("\n"));
         });
     }
 }
@@ -811,6 +809,7 @@ fn a_request_for_a_vote_is_no_sign_of_life() {
         sent: 5,
         is_well: true,
         known: Some(heard.to_stamp(now)),
+        unled: None,
     };
     let (term, candidate) = (3, id(1));
     let (last_log_index, last_log_term) = (1, 1);
@@ -907,6 +906,179 @@ fn a_replica_with_less_gets_the_place_if_nobody_else_takes_it() {
             assert!(took > SECOND * 7 && took < SECOND * 11, "{took:?}");
         });
     }
+}
+
+/// The others say with their votes when they have last heard from the leader before. It does not matter how long the election
+/// takes, if it is over in time.
+#[test]
+fn a_new_leader_does_not_begin_to_wait_anew() {
+    for (seed, voters) in (0..30).flat_map(|seed| [(seed, 3), (seed, 5)]) {
+        made_up(seed, 0, voters, &[5; 5][..voters], |made| {
+            made.go_on_for(SECOND * 5);
+            made.cut_off(0, seed % 2 == 0);
+            let elected = made.until("there is another leader", |made| {
+                (1..voters).any(|node| made.leads(node))
+            });
+            let lost = elected + made.until("it is replaced", has_lost_its_place);
+            let due = (SECOND * 9 / 2).max(elected + SECOND);
+            assert!(
+                lost + SECOND / 2 > due && lost < due + SECOND / 2,
+                "{elected:?}, {lost:?}"
+            );
+        });
+    }
+}
+
+/// The first messages of a primary that is there say that it is not well if nobody led the cluster for long.
+#[test]
+fn a_new_leader_gives_the_primary_a_moment_to_say_that_it_is_there() {
+    for seed in 0..30 {
+        made_up(seed, 1, 3, &[5; 3], |made| {
+            made.go_on_for(SECOND * 5);
+            for node in 0..3 {
+                made.cut_off(node, true);
+            }
+            made.go_on_for(SECOND * 8);
+            assert!(!made.serves(0), "its time is over");
+            made.repair();
+            made.until("it goes on", |made| made.serves(0));
+            made.go_on_for(SECOND * 5);
+            assert_eq!(made.owner, Some(0), "{}", made.history.join("\n"));
+        });
+    }
+}
+
+#[test]
+fn a_leader_knows_when_nobody_has_followed_the_last_one_any_more() {
+    let at = |tenths: u32| Monotonic::from_since_origin(SECOND * tenths / 10);
+    let vote = |term, vote_granted| RaftMsg::RequestVoteResp { term, vote_granted };
+    let says = |unled: Option<u32>| Times {
+        sent: 0,
+        is_well: false,
+        known: None,
+        unled: unled.map(|tenths| SECOND * tenths / 10),
+    };
+    let heard = || {
+        let mut heard = Heard::new(id(0), 0);
+        heard.begin(true, at(100));
+        heard.note_led(at(150));
+        heard
+    };
+    let from = |heard: &mut Heard, term, now| {
+        heard.note_role(Some(term), at(now));
+        heard.leads.unwrap().from
+    };
+    for (votes, expected) in [
+        // The last one of them.
+        (&[(1, Some(12)), (2, Some(14))][..], 168),
+        (&[(1, Some(30)), (2, Some(14))], 166),
+        // This node itself.
+        (&[(1, Some(50)), (2, Some(40))], 150),
+        // That was before this node has begun. Or one of them has not said it.
+        (&[(1, Some(999))], 150),
+        (&[(1, Some(30)), (2, None)], 180),
+        (&[], 180),
+    ] {
+        let mut heard = heard();
+        for &(node, unled) in votes {
+            heard.note_vote(id(node), &vote(7, true), Some(&says(unled)), at(180));
+        }
+        assert_eq!(from(&mut heard, 7, 180), at(expected), "{votes:?}");
+    }
+
+    // Nobody else has voted in this term.
+    let mut it = heard();
+    it.note_vote(id(1), &vote(6, true), Some(&says(Some(1))), at(160));
+    assert_eq!(from(&mut it, 7, 180), at(180));
+    // Only votes for this term count, and only real ones.
+    let mut it = heard();
+    it.note_vote(id(1), &vote(6, true), Some(&says(Some(1))), at(160));
+    it.note_vote(id(1), &vote(7, false), Some(&says(Some(1))), at(170));
+    it.note_vote(id(2), &vote(7, true), Some(&says(Some(25))), at(180));
+    assert_eq!(from(&mut it, 7, 180), at(155));
+    // It has led the others itself until now.
+    it.note_vote(id(2), &vote(9, true), Some(&says(Some(50))), at(230));
+    it.note_role(None, at(200));
+    assert_eq!(from(&mut it, 9, 230), at(200));
+    // A node that was started again does not know whom it has followed before.
+    let mut it = Heard::new(id(0), 0);
+    it.begin(true, at(100));
+    it.begin(true, at(110));
+    it.note_vote(id(1), &vote(7, true), Some(&says(Some(50))), at(120));
+    assert_eq!(from(&mut it, 7, 120), at(100));
+}
+
+#[test]
+fn a_vote_says_for_how_long_its_sender_has_followed_nobody() {
+    let log = |term, leader| RaftMsg::AppendEntries {
+        term,
+        leader: id(leader),
+        prev_log_index: 0,
+        prev_log_term: 0,
+        entries: Vec::new(),
+        leader_commit: 0,
+    };
+    let snapshot = |term, leader| RaftMsg::InstallSnapshot {
+        term,
+        leader_id: id(leader),
+        last_included_index: 9,
+        last_included_term: 1,
+        offset: 0,
+        data: vec![0],
+        done: false,
+        members: Members::default(),
+    };
+    let asks = |term, candidate| RaftMsg::RequestVote {
+        term,
+        candidate: id(candidate),
+        last_log_index: 0,
+        last_log_term: 0,
+    };
+    on_a_local_set(|| {
+        let at = |tenths: u32| Monotonic::from_since_origin(SECOND * tenths / 10);
+        let (log_of_it, random) = (MemStorage::new(), &mut SplitMix64::new(1));
+        let mut node = Node::new(0, 3, 1, log_of_it, Duration::ZERO, random).raft;
+        node.start(at(100));
+        // What it hears when, and what its answer says.
+        for (from, msg, tenths, expected) in [
+            // It was started then.
+            (1, asks(2, 1), 130, Some(30)),
+            (2, asks(2, 2), 131, None),
+            (1, log(2, 1), 150, None),
+            // It has another leader by now.
+            (2, log(1, 2), 170, None),
+            (2, asks(3, 2), 200, Some(50)),
+            (2, snapshot(3, 2), 220, None),
+            (1, asks(4, 1), 290, Some(70)),
+            // It does not know yet that this one is a member.
+            (7, log(5, 7), 300, None),
+            (1, asks(6, 1), 340, Some(40)),
+        ] {
+            let what = format!("{msg:?}");
+            let event = Event::Inbound {
+                from: id(from),
+                msg,
+                envelope: Envelope::default(),
+            };
+            let sends = node.take(event, at(tenths)).unwrap().sends;
+            assert_eq!(sends.len(), 1, "{what}");
+            let times = node.envelope_for(sends[0].0, &sends[0].1, at(tenths)).times;
+            let expected = expected.map(|tenths: u32| SECOND * tenths / 10);
+            assert_eq!(times.unwrap().unled, expected, "{what}");
+        }
+
+        // Of strangers, it keeps no votes.
+        for from in [2, 7, 8] {
+            let (term, vote_granted) = (6, true);
+            let event = Event::Inbound {
+                from: id(from),
+                msg: RaftMsg::RequestVoteResp { term, vote_granted },
+                envelope: Envelope::default(),
+            };
+            node.take(event, at(350)).unwrap();
+        }
+        assert_eq!(node.heard.votes, (6, [(id(2), None)].into()));
+    });
 }
 
 /// Then a replica that has lost its connection with the primary knows for how long that one went on without it.

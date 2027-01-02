@@ -358,15 +358,17 @@ mod tests {
         let to = [None, Some(NodeId(0)), Some(NodeId(u64::MAX))];
         let address = [None, Some(("cache-1.example".to_owned(), 6379))];
         let mut times = vec![None];
-        for (sent, is_well, known) in [
-            (0, false, None),
-            (1, true, None),
-            (u64::MAX, false, Some(0)),
+        for (sent, is_well, known, unled) in [
+            (0, false, None, None),
+            (1, true, None, Some(0)),
+            (u64::MAX, false, Some(0), Some(u64::MAX)),
+            (2, true, Some(1), None),
         ] {
             times.push(Some(Times {
                 sent,
                 is_well,
                 known,
+                unled: unled.map(Duration::from_nanos),
             }));
         }
         let silent = [

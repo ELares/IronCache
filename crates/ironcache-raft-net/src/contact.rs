@@ -46,9 +46,18 @@
 //!    this leader decides on after that comes too soon.
 //! 2. What this leader had decided on before is in the log of the primary. If it is committed, it is applied.
 //!    If not, the primary stops at once (see below).
-//! 3. At `t`, a majority still followed that leader. So the next one is elected later, and it waits from there.
-//!    Whatever it has in its log from the time before is committed and applied before the primary can be in
-//!    contact with it.
+//! 3. At `t`, a majority still followed that leader. Whoever is elected later has the votes of a majority as well, so at
+//!    least one node belongs to both. Each node says with its vote for how long it has neither followed anybody nor led
+//!    the others ([`Times::unled`]). So the next leader knows a moment that is certainly not before `t`, and waits from
+//!    there, and not from its election, which can take a while. Whatever it has in its log from the time before is
+//!    committed and applied before the primary can be in contact with it.
+//!
+//! The third point also holds if members have joined or left since `t`. Two majorities only need to have no node in common
+//! if there was more than one such change. But each of them has to be committed before the next one begins, by a leader
+//! that was elected after `t` itself, and with a majority that has followed that one.
+//!
+//! A new leader waits for a second at least. If there was none for a while, the first message of a primary says that it is
+//! not well, because it does not know yet that somebody leads the cluster again.
 //!
 //! Both go by the same patience, because it is in the log: the primary says it when it begins to serve its replicas
 //! ([`ConfigCmd::Serves`]). It only goes on for longer than [`SHORTEST_PATIENCE`](ironcache_cluster::SHORTEST_PATIENCE)
@@ -350,18 +359,23 @@ pub struct Times {
     /// The last `sent` that the sender has had from the receiver. If this is the log of the leader: less the
     /// time for which the leader is not certain itself.
     pub known: Option<u64>,
+    /// If this goes with a vote: for how long the sender has neither followed anybody nor led the others. A node that was
+    /// started again does not know any more what was before, so then it is how long it runs.
+    pub unled: Option<Duration>,
 }
 
 impl Times {
     const IS_WELL: u8 = 1;
     const HAS_KNOWN: u8 = 2;
+    const HAS_UNLED: u8 = 4;
 
-    /// Append a byte that says what there is, then `sent` and `known`.
+    /// Append a byte that says what there is, then `sent` and `known`, and then `unled` if it is there.
     pub(crate) fn put(&self, out: &mut Vec<u8>) {
         let mut flags = 0;
         for (is_so, flag) in [
             (self.is_well, Self::IS_WELL),
             (self.known.is_some(), Self::HAS_KNOWN),
+            (self.unled.is_some(), Self::HAS_UNLED),
         ] {
             if is_so {
                 flags |= flag;
@@ -370,16 +384,25 @@ impl Times {
         out.push(flags);
         put_u64(out, self.sent);
         put_u64(out, self.known.unwrap_or_default());
+        if let Some(unled) = self.unled {
+            put_u64(out, nanos(unled));
+        }
     }
 
     /// `None`: that is too short.
     pub(crate) fn get(cur: &mut Cursor<'_>) -> Option<Self> {
         let flags = cur.u8()?;
         let (sent, known) = (cur.u64()?, cur.u64()?);
+        let unled = if flags & Self::HAS_UNLED != 0 {
+            Some(Duration::from_nanos(cur.u64()?))
+        } else {
+            None
+        };
         Some(Times {
             sent,
             is_well: flags & Self::IS_WELL != 0,
             known: (flags & Self::HAS_KNOWN != 0).then_some(known),
+            unled,
         })
     }
 }
@@ -456,6 +479,16 @@ impl Word {
     }
 }
 
+/// This node leads the cluster.
+#[derive(Debug, Clone, Copy)]
+struct Lead {
+    term: u64,
+    /// When it was elected.
+    since: Monotonic,
+    /// After this moment nobody was in contact any more through a leader before this one.
+    from: Monotonic,
+}
+
 /// What this node has heard from the others, and when.
 #[derive(Debug)]
 pub(crate) struct Heard {
@@ -469,8 +502,13 @@ pub(crate) struct Heard {
     in_time: BTreeMap<NodeId, u64>,
     /// When each node, this one included, has last said that it is well, and not late.
     well: BTreeMap<NodeId, Monotonic>,
-    /// In which term this node leads the cluster, if it does, and since when.
-    leads: Option<(u64, Monotonic)>,
+    leads: Option<Lead>,
+    /// When this node has last followed somebody, or led the others. At first: when it was started. `None`: it does not run
+    /// yet.
+    led: Option<Monotonic>,
+    /// For this term, these others have given their votes to this node. Each of them has not followed anybody since then, nor
+    /// led the others. `None`: it has not said that.
+    votes: (u64, BTreeMap<NodeId, Option<Monotonic>>),
     /// As of when each other node still followed this one, in that term.
     followed: BTreeMap<NodeId, Monotonic>,
     /// Since when this one waits for the answers of each of them: since it has been elected, or since that one is a member.
@@ -498,6 +536,8 @@ impl Heard {
             in_time: BTreeMap::new(),
             well: BTreeMap::new(),
             leads: None,
+            led: None,
+            votes: (0, BTreeMap::new()),
             followed: BTreeMap::new(),
             awaited: BTreeMap::new(),
             in_contact: None,
@@ -522,6 +562,7 @@ impl Heard {
     /// Something has happened by `now`. Before this node looks at it, it notes whether its own shards are at
     /// work.
     pub(crate) fn begin(&mut self, is_at_work: bool, now: Monotonic) {
+        self.led.get_or_insert(now);
         self.is_at_work = is_at_work;
         self.note_health(now);
     }
@@ -538,7 +579,7 @@ impl Heard {
 
     /// Whether this node leads the cluster for so short a time that somebody may be there from whom it has not heard yet.
     pub(crate) fn leads_since_just_now(&self, now: Monotonic) -> bool {
-        let is_new = |(_, since)| now.saturating_duration_since(since) < HEARS_FROM_ALL;
+        let is_new = |lead: Lead| now.saturating_duration_since(lead.since) < HEARS_FROM_ALL;
         self.leads.is_some_and(is_new)
     }
 
@@ -566,13 +607,60 @@ impl Heard {
         times.is_well.then_some(after)
     }
 
-    /// This node leads the cluster in this term, or it does not.
+    /// This node has just told a leader that it follows it.
+    pub(crate) fn note_led(&mut self, now: Monotonic) {
+        self.led = Some(now);
+    }
+
+    /// `from` has sent this to this node. If that is a vote for it, the next leader may need to know what it says.
+    pub(crate) fn note_vote(
+        &mut self,
+        from: NodeId,
+        msg: &RaftMsg,
+        times: Option<&Times>,
+        now: Monotonic,
+    ) {
+        let &RaftMsg::RequestVoteResp {
+            term,
+            vote_granted: true,
+        } = msg
+        else {
+            return;
+        };
+        if self.votes.0 != term {
+            self.votes = (term, BTreeMap::new());
+        }
+        // However long that was on its way: it was no later than this.
+        let unled = times.and_then(|times| times.unled);
+        let led = unled.map(|unled| now.checked_sub(unled).unwrap_or(Monotonic::ZERO));
+        self.votes.1.insert(from, led);
+    }
+
+    /// This node leads the cluster in this term since this step, or it does not.
     fn note_role(&mut self, term: Option<u64>, now: Monotonic) {
-        if self.leads.map(|(term, _)| term) != term {
-            self.leads = term.map(|term| (term, now));
+        if self.leads.is_some() {
+            self.led = Some(now);
+        }
+        if self.leads.map(|lead| lead.term) != term {
+            self.leads = term.map(|term| Lead {
+                term,
+                since: now,
+                from: self.nobody_led_since(term).unwrap_or(now),
+            });
             self.followed.clear();
             self.awaited.clear();
         }
+    }
+
+    /// This node has got the votes of a majority for this `term`. Since when has nobody been in contact through a leader
+    /// before it? See the module docs. `None`: one of them has not said anything about that.
+    fn nobody_led_since(&self, term: u64) -> Option<Monotonic> {
+        let (of, votes) = &self.votes;
+        if *of != term {
+            return None;
+        }
+        let mut all = votes.values().copied();
+        all.try_fold(self.led?, |last, led| Some(last.max(led?)))
     }
 
     /// As of `at` the node `from` still followed this one.
@@ -640,11 +728,16 @@ impl Heard {
     /// For how long a replica still has to wait before it may take the place of `primary` on its own. `None`:
     /// not at all.
     fn too_early(&self, primary: NodeId, patience: Duration, now: Monotonic) -> Option<Duration> {
-        let elected = self.leads.map(|(_, since)| since);
+        let from = self.leads.map(|lead| lead.from);
         let heard = self.well.get(&primary).copied();
-        let end = elected
+        let end = from
             .max(heard)?
             .saturating_add(patience.saturating_sub(AGREES_EARLIER));
+        // If the primary is there, it has told a new leader so by then.
+        let knows = self
+            .leads
+            .map(|lead| lead.since.saturating_add(HEARS_FROM_ALL));
+        let end = Some(end).max(knows)?;
         let left = end.saturating_duration_since(now);
         (!left.is_zero()).then_some(left)
     }
@@ -804,10 +897,19 @@ where
         } else {
             heard.sent.get(&to).copied()
         };
+        let is_vote = matches!(
+            msg,
+            RaftMsg::RequestVoteResp {
+                vote_granted: true,
+                ..
+            }
+        );
+        let led = heard.led.filter(|_| is_vote);
         Times {
             sent: heard.to_stamp(now),
             is_well: heard.well_since.is_some(),
             known,
+            unled: led.map(|led| now.saturating_duration_since(led)),
         }
     }
 

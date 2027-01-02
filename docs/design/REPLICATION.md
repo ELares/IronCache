@@ -386,6 +386,8 @@ happen (ADR-0039, `ironcache-raft-net/src/contact.rs`):
 2. If that is `failover_timeout_secs` less one second ago, a primary with replicas refuses all commands about its keys
    with `-CLUSTERDOWN The cluster is down`, reads as well. `CLUSTER INFO` says `cluster_state:fail`. Clients that keep
    copies of keys have to forget them. The leader lets no replica take the place earlier than half a second after that.
+   If the primary was the leader itself, the others tell the next one with their votes when they had last heard from it, so
+   the election does not come on top.
    What comes late is no sign of life for the leader: a message that answers something older than two seconds. In a bad
    network, the last messages of a primary can arrive long after it has stopped. The time of such a message does not go back
    to its sender either, or that one would go on although the leader does not wait for it.

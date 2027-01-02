@@ -197,3 +197,26 @@ agrees, and by then the primary has stopped.
   in half of 141 attempts, less than 4.4 in nine of ten, and 10 at most: if the primary gets
   a single sign of life through just before its time is over, the leader waits anew, because
   the primary may have got the answer.
+
+## Amendment (2027-01-01): a new leader does not begin to wait anew
+
+If the primary was the leader as well, the next leader waited from the moment at which it
+was elected, because it did not know when the primary was heard for the last time. An
+election takes one to two seconds, and longer if nobody wins the first one. So it took a
+replica about a second longer to take over than if the primary was not the leader, and in a
+cluster of three nodes every third failure is one of this kind.
+
+Now each node says with its vote for how long it has neither followed a leader nor led the
+others itself. A primary can only have been in contact through an earlier leader while a
+majority followed that one, and at least one node of that majority has voted for the new
+leader. So the new leader waits from the latest of these moments, and not from its election.
+
+- A replica takes over after the same time as always, if there is a new leader by then. So
+  nobody serves the slots for about half a second, and not for two.
+- The new leader lets at least a second go by after its election. If nobody led the cluster
+  for a while, the primaries have stopped, and the first message of each says that it is not
+  well. Within this second they hear from the new leader, and say that they are.
+- A node that was started again does not know any more whom it has followed before. So it
+  says for how long it has been running.
+- If one of the votes does not say anything about this, as from version 0.1.0, the new
+  leader waits from its election.
