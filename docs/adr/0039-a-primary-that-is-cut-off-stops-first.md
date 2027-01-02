@@ -168,3 +168,29 @@ should not wait because of something that is no news.
 
 So far the wait of the replica has covered most of the last two: it does not take over before
 it has not heard anything from its primary itself for `failover_timeout_secs` either.
+
+## Amendment (2027-01-01): a replica goes by what the leader has heard
+
+Until now a replica also waited until it had not heard anything from its primary itself
+for `failover_timeout_secs`. But the primary may be cut off from the leader, and not from
+its replicas. Then it stopped after 4 seconds, and closed the connections with them one
+second later. Only then their time began. So nobody served the slots for about 6 seconds.
+In a network that loses half of all packets, what the primary had sent long ago still
+arrived at a replica once in a while, and then it took up to 16 seconds.
+
+What a replica hears from its primary does not say whether that one still serves anything.
+Only the time of the leader does. So now a replica asks for the place as soon as the
+leader says, with its log (ADR-0045), that it has not heard from the primary for
+`failover_timeout_secs` less half a second. That is the moment from which on the leader
+agrees, and by then the primary has stopped.
+
+- So from now on only the leader sees to it that there are never two primaries at once.
+- A primary that is cut off does not close the connections with its replicas any more.
+  What it has confirmed right before it stopped still gets to them, as far as the network
+  lets it through. But it does not say any more that they have everything now. So the copy
+  of a replica that is cut off together with its primary gets older, and it stops showing
+  it to clients in time.
+- A replica that does not hear from its primary, while the leader does, still does not take
+  over.
+- If only the connection between the primary and the leader is broken, nobody serves the
+  slots for less than a second. With half of all packets lost, it was 7 seconds at most.

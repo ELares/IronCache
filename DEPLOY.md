@@ -976,8 +976,8 @@ There is a second form of the command, `CLUSTER REPLICATE <node-id> <slot> [slot
 ...]`, which any node accepts for another one: that one becomes a replica of the node that
 owns these slots. (There is no `REPLICAOF`/`SLAVEOF`.) The replica then copies the data over
 the replication port, serves reads on connections that have sent `READONLY`, and takes over
-all slots of its primary when that has said nothing for `failover_timeout_secs`, neither to it
-nor to the node that leads the cluster. (It does not if it had already been without a connection for
+all slots of its primary when the node that leads the cluster has not heard from that for
+`failover_timeout_secs`. (It does not if it had already been without a connection for
 more than `failover_max_age_secs` by then.) A primary that
 is started again sooner than that asks its replicas before it serves. If one of them has newer
 data than the last snapshot, which is what mostly happens after a crash, that one takes over.

@@ -897,14 +897,14 @@ fn a_replica_with_less_gets_the_place_if_nobody_else_takes_it() {
             made.until("it is replaced", has_lost_its_place);
             assert_eq!(made.owner, Some(2));
         });
-        // The primary has 5 seconds, then the other replica 5 more, and a little longer.
+        // The leader waits for 4.5 seconds, and then for 3 more, in which the other replica has its turn.
         made_up(10, leader, 3, &[5, 5, 5], |made| {
             made.has_less = vec![true; 3];
             made.go_on_for(SECOND * 20);
             assert!(made.serves(0), "{}", made.history.join("\n"));
             made.cut_off(0, true);
             let took = made.until("it is replaced", has_lost_its_place);
-            assert!(took > SECOND * 11 && took < SECOND * 15, "{took:?}");
+            assert!(took > SECOND * 7 && took < SECOND * 11, "{took:?}");
         });
     }
 }

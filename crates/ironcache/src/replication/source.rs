@@ -598,7 +598,7 @@ impl Source {
             }
         }
         if self.ctx.is_cut_off() {
-            // Who has a connection already keeps it for a moment ([`super::contact`]).
+            // Whoever has a connection already keeps it.
             return Err("this node has no contact with the majority of the cluster".to_owned());
         }
         self.check_again(hello)?;
@@ -855,8 +855,13 @@ impl Service {
         let mut bytes = [0; Ack::LEN];
         loop {
             in_time(SILENCE, reader.read_exact(&mut bytes)).await?;
-            let ack = Ack::from_bytes(bytes).ok_or_else(unknown)?;
+            let mut ack = Ack::from_bytes(bytes).ok_or_else(unknown)?;
             self.progress.heard(ack, self.now());
+            if self.source.ctx.is_cut_off() {
+                // Somebody else may have changed something by now. So whatever the other shard gets from here, that is not
+                // all there is at this time, and its copy gets older.
+                ack.time = acks.borrow().time;
+            }
             acks.send_replace(ack);
             // This counts even if the connection breaks now, so `send_units` hears of it before anything else is read.
             yield_now().await;
@@ -1328,6 +1333,10 @@ pub(super) mod tests {
         gone_before: Option<UnixMillis>,
         /// What time it is, as it has said on this connection.
         time: Monotonic,
+        /// The last unit was all there was at this time, as the shard has said.
+        as_of: Monotonic,
+        /// The shard may not know whether that is still so at `time`, because its node is cut off.
+        pub(crate) is_in_doubt: bool,
         /// How many slots are still about to move to its node, as far as that one knows.
         pub(crate) left: u32,
         /// Whether its node has contact with the majority of the cluster.
@@ -1409,6 +1418,8 @@ pub(super) mod tests {
                 position: 0,
                 gone_before: None,
                 time: Monotonic::ZERO,
+                as_of: Monotonic::ZERO,
+                is_in_doubt: false,
                 left: 0,
                 is_in_contact: true,
                 changed: Vec::new(),
@@ -1496,8 +1507,9 @@ pub(super) mod tests {
                     after,
                     gone_before,
                 } => {
-                    assert_eq!(after, self.time);
+                    assert!(after == self.time || self.is_in_doubt, "{after:?}");
                     (self.position, self.gone_before) = (position, gone_before);
+                    self.as_of = after;
                     true
                 }
                 Message::Ping(_) => false,
@@ -2719,47 +2731,52 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_primary_that_is_cut_off_closes_its_connections_after_a_while() {
+    fn a_primary_that_is_cut_off_still_gives_its_replicas_what_it_has() {
         let (ctx, raft) = one_of_two_with_raft(PRIMARY);
         on_a_shard(ctx, |ctx| async move {
             let mut target = Target::new(&ctx, 0, 1);
             assert_eq!(target.connect().await, Ok(false));
             target.unit().await;
+            let replication = ctx.replication.as_ref().unwrap();
+            let its = replication.replicas().pop().unwrap();
+            until(|| its.age(replication.now()).is_some()).await;
+            let last = target.time;
 
             send(&ctx, "SET a 1");
             raft.cut_off_for_test(true);
+            target.is_in_doubt = true;
             let refusal = refusal(&Target::new(&ctx, 0, 1)).await;
             let why = "this node has no contact with the majority of the cluster";
             assert_eq!((refusal.why.as_str(), refusal.is_up), (why, false));
-            let replication = ctx.replication.as_ref().unwrap();
             assert!(replication.last_hello(REPLICA).is_none(), "it is up");
             // Nothing can change any more. Who has a connection already still gets what has changed until now.
             assert_eq!(run(&ctx, 0, "SET b 1"), None);
             assert_eq!(target.changes().await, ["0 a"]);
 
-            let replication = ctx.replication.clone().unwrap();
+            // That also goes for somebody who is slow.
             let shard = Shard {
                 inbox: build_inboxes(1).0,
                 index: 0,
                 persist: None,
                 map: ctx.cluster.clone().unwrap(),
-                replication: Arc::clone(&replication),
+                replication: ctx.replication.clone().unwrap(),
                 security: None,
                 ctx: ctx.clone(),
             };
-            let began = replication.now();
             spawn_local(contact::run(Rc::new(shard)));
-            while target.message().await.is_some() {}
-            let took = replication.now().saturating_duration_since(began);
-            // That is not because the other shard says nothing.
-            let expected = Duration::from_secs(1)..SILENCE / 2;
-            assert!(expected.contains(&took), "{took:?}");
+            let end = replication.now().saturating_add(Duration::from_secs(3));
+            while replication.now() < end {
+                assert!(target.unit().await.is_empty());
+                // But nobody knows whether that is all there is by now.
+                assert_eq!(target.as_of, last);
+            }
 
-            // It has kept its place, and remembers how far they are.
+            // It has kept its place, and goes on.
             raft.cut_off_for_test(false);
             send(&ctx, "SET c 1");
-            assert_eq!(target.connect().await, Ok(true));
             assert_eq!(target.changes().await, ["0 c"]);
+            target.is_in_doubt = false;
+            target.unit().await;
         });
     }
 

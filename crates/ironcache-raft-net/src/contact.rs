@@ -68,13 +68,17 @@
 //! either.
 //!
 //! **Whoever asks for votes hears no leader**, so that is no sign of life either. A primary that the leader can't reach any
-//! more asks the others for votes, and goes on with it after it has stopped. If they took that for more, they would wait up to
-//! three seconds longer than they have to.
+//! more asks the others for votes, and goes on with it after it has stopped. If they took that for more, they would want its
+//! place later than the leader would agree.
 //!
 //! # When a node was last well
 //!
-//! If the connection between a primary and one of its replicas is broken, the copy of the replica gets older while the
-//! primary goes on. The replica has to know for how long, or it would take over with an old copy when the primary fails.
+//! A replica wants the place of its primary when nobody has heard for too long that the primary is well. What the replica
+//! hears itself does not matter: a primary that is cut off from the leader may still have a connection with its replicas,
+//! and if the network loses a part of everything, what the primary has sent before it stopped arrives one by one for a long
+//! time. And if that connection is broken, the copy gets older while the primary goes on. The replica has to know for how
+//! long, or it would take over with an old copy when the primary fails.
+//!
 //! So the leader says with its log which nodes have not told it for a while that they are well, and for how long
 //! ([`Envelope::silent`](crate::Envelope::silent)). All members that it does not name were well just before. That way
 //! every node still knows it if the leader fails, too. The others say the same with their answers, because the leader may
@@ -123,9 +127,9 @@ use crate::{Envelope, RaftClusterBusNode, node_id_from_announce};
 /// A primary stops serving its keys so long before its patience is over.
 const STOPS_EARLIER: Duration = Duration::from_secs(1);
 
-/// The leader lets a replica take over so long before the patience of the primary is over. The replica has
-/// waited for all of it, but it may have heard the primary a little earlier than the leader has.
-const AGREES_EARLIER: Duration = Duration::from_millis(500);
+/// The leader lets a replica take over so long before the patience of the primary is over, and no replica wants to do that any
+/// sooner. By then the primary has stopped half a second ago.
+pub const AGREES_EARLIER: Duration = Duration::from_millis(500);
 
 /// A leader that has only just been elected does not know enough yet, but it will after about this time.
 pub(crate) const SOON: Duration = Duration::from_millis(100);
@@ -862,7 +866,7 @@ where
             return Some(SOON);
         }
         let patience = raft.state_machine().patience_of(from);
-        let patience = patience.saturating_add(claim.extra_time(patience));
+        let patience = patience.saturating_add(claim.extra_time());
         let primary = node_id_from_announce(from);
         self.heard.too_early(primary, patience, now)
     }

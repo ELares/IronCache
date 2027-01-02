@@ -672,13 +672,13 @@ indexed below with the file that emits them. Message text is verbatim.
 - WARN `ironcache: the connection of another node is over before it has begun` (fields `from`, `error`) -> the same,
   seen by the primary. The cluster secret or the TLS files of the two are different, or somebody
   else tries to connect.
-- WARN `ironcache: the primary has not said anything for too long, so this replica wants to take its
+- WARN `ironcache: nobody has heard from the primary for too long, so this replica wants to take its
   place` (fields `node`, `seconds`) -> an automatic failover. `CLUSTER NODES` shows whether most of the
   nodes have agreed.
-- WARN `ironcache: the primary has not said anything for too long. Another replica has a newer copy than this one, so this
+- WARN `ironcache: nobody has heard from the primary for too long. Another replica has a newer copy than this one, so this
   one only takes its place if that one does not` (the same fields; `replica`: the other one; `changes`: how many this one
   lacks, if somebody can say that) -> the same. The other replica should have the place soon. If this one gets it all the
-  same, after about twice the time, then the other one has failed as well, and what this one lacks is lost.
+  same, about three seconds later, then the other one has failed as well, and what this one lacks is lost.
 - WARN `ironcache: the others still hear from the primary, so this replica does not take its place. Only the connection
   between these two seems to be broken` (the same fields) -> the replica can't reach the port of its primary + 20000, or
   is cut off from it in some other way. Clients notice nothing, but the copy gets older and older, and what is not in it
@@ -1011,7 +1011,7 @@ with these slots, although it has been away for longer than its `failover_timeou
    lack more changes than that, either, also compared with the other replicas.) So it does not if it was started again since
    then, or if it had not copied everything yet. It does not, either, if its connection with the primary had been broken for
    longer than `failover_max_age_secs` (60) by then: its log says so. If another one has a newer copy, but can't take the
-   place, it takes a little more than twice `failover_timeout_secs`.
+   place, it takes three seconds longer.
 4. Send `CLUSTER FAILOVER` to each of its replicas. It is refused as long as the primary is gone, and the error says what
    that replica has:
    - `it last had everything <n> seconds ago`: take the one with the smallest number.
