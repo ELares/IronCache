@@ -128,23 +128,23 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
             // What they have said before is old by the time that it matters.
             others = None;
         }
-        let Some(own) = replication.own(role.number) else {
-            continue;
-        };
+        // `None`: it has not been connected with this primary since it was started.
+        let own = replication.own(role.number);
         let (asked, ahead) = if is_soon {
             let begin = || (now, Asking::about(&primary.id, ASK_AGAIN));
             let (since, others) = others.get_or_insert_with(begin);
-            let ahead = who_is_ahead(&shard, others, &primary, own.point(), run);
+            let point = own.as_ref().and_then(|own| own.point());
+            let ahead = who_is_ahead(&shard, others, &primary, point, run);
             (now.saturating_duration_since(*since), ahead)
         } else {
             (Duration::ZERO, None)
         };
         let missing = ahead.as_ref().map_or(0, |ahead| ahead.changes);
         let seen = Seen {
-            silence: own.silence(now),
+            silence: own.as_ref().map_or(Duration::MAX, |own| own.silence(now)),
             watched,
-            age: own.age(now),
-            lag: own.lag().max(missing),
+            age: own.as_ref().and_then(|own| own.age(now)),
+            lag: own.map_or(0, |own| own.lag()).max(missing),
             asked,
         };
         if limits.is_well(seen, silence) {
@@ -156,7 +156,7 @@ pub(super) async fn keep_watch(shard: Rc<Shard>) {
             Next::OthersHearIt { is_too_old } => {
                 logged.others_hear_it(&primary, seen.quiet(), is_too_old);
             }
-            Next::IsTooOld { missed } => logged.is_too_old(&primary, missed),
+            Next::NotOnItsOwn(why) => logged.not_on_its_own(&primary, silence, why),
             Next::Claim(_) if now < next_attempt => {}
             Next::Claim(claim) => {
                 logged.claims(claim, &primary, silence, ahead);
@@ -185,7 +185,7 @@ struct Logged {
     claim: Option<Claim>,
     /// Whether the copy was too old by then.
     others_hear_it: Option<bool>,
-    is_too_old: bool,
+    not_on_its_own: bool,
 }
 
 impl Logged {
@@ -201,11 +201,9 @@ impl Logged {
             return;
         }
         let node = &primary.id;
-        // It may have been gone since before anybody has looked.
-        let silence = silence.filter(|&silence| silence < Duration::MAX);
-        let seconds = silence.map(|silence| silence.as_secs());
+        let seconds = seconds_of(silence);
         if let Some(Ahead { replica, changes }) = ahead {
-            let changes = Some(changes).filter(|&changes| changes < u64::MAX);
+            let changes = if_known(changes);
             tracing::warn!(
                 %node,
                 seconds,
@@ -247,17 +245,45 @@ impl Logged {
         }
     }
 
-    /// The primary is gone, and the copy was so old by then.
-    fn is_too_old(&mut self, primary: &NodeEntry, missed: Duration) {
-        if !replace(&mut self.is_too_old, true) {
-            tracing::error!(
-                node = %primary.id,
+    /// The primary is gone, and nobody has its place, this replica neither.
+    fn not_on_its_own(&mut self, primary: &NodeEntry, silence: Option<Duration>, why: WhyNot) {
+        if replace(&mut self.not_on_its_own, true) {
+            return;
+        }
+        let (node, seconds) = (&primary.id, seconds_of(silence));
+        match why {
+            WhyNot::IsTooOld { missed } => tracing::error!(
+                %node,
                 seconds = missed.as_secs(),
                 "ironcache: the primary is gone, but it had gone on for too long without this replica, so this one does \
                  not take its place on its own. If its old copy is better than none, send it CLUSTER FAILOVER FORCE"
-            );
+            ),
+            WhyNot::LacksTooMuch { changes } => tracing::error!(
+                %node,
+                seconds,
+                changes = if_known(changes),
+                "ironcache: the primary is gone, but this replica lacks more changes than replica_max_lag allows, so it \
+                 does not take its place on its own. If its copy is better than none, send it CLUSTER FAILOVER FORCE"
+            ),
+            WhyNot::IsNotComplete => tracing::warn!(
+                %node,
+                seconds,
+                "ironcache: nobody has heard from the primary for too long, but this replica has no complete copy, so it \
+                 does not take its place on its own"
+            ),
         }
     }
+}
+
+/// For so many seconds nobody has heard from a primary. `None`: it may have been gone since before anybody has looked.
+fn seconds_of(silence: Option<Duration>) -> Option<u64> {
+    let silence = silence.filter(|&silence| silence < Duration::MAX);
+    silence.map(|silence| silence.as_secs())
+}
+
+/// So many changes are missing, if anybody can say that.
+fn if_known(changes: u64) -> Option<u64> {
+    Some(changes).filter(|&changes| changes < u64::MAX)
 }
 
 /// Another replica of the same primary has a newer copy than this one.
@@ -348,11 +374,21 @@ enum Next {
     Claim(Claim),
     /// Only this node does not hear from the primary. If that one fails now, the copy may be too old for its place.
     OthersHearIt { is_too_old: bool },
-    /// The primary is gone, and nobody else has taken its place either. But it had gone on for so long without this replica
-    /// that the copy is too old for that.
-    IsTooOld { missed: Duration },
+    /// The primary is gone, and nobody else has taken its place either. But this replica is not good enough for that.
+    NotOnItsOwn(WhyNot),
     /// Nothing yet.
     Wait,
+}
+
+/// Why a replica does not take the place of its primary unless somebody tells it to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhyNot {
+    /// The primary had gone on without it for so long.
+    IsTooOld { missed: Duration },
+    /// So many changes are missing in its copy. `u64::MAX`: nobody knows how many.
+    LacksTooMuch { changes: u64 },
+    /// It was started again since it had a complete copy, or it has never had one.
+    IsNotComplete,
 }
 
 impl Limits {
@@ -386,30 +422,36 @@ impl Limits {
     /// Whether anything comes from the primary to this node does not matter for its place. If the others don't hear that it is
     /// well, it does not serve anything any more.
     fn next(self, seen: Seen, silence: Option<Duration>, others_first: bool) -> Next {
-        let Some((silence, age)) = silence.zip(seen.age) else {
+        let Some(silence) = silence else {
             return Next::Wait;
         };
         // What the primary has done since is lost if this replica takes its place.
-        let missed = age.saturating_sub(silence);
-        let is_too_old = missed > self.age;
+        let missed = seen.age.map(|age| age.saturating_sub(silence));
+        let is_too_old = missed.is_some_and(|missed| missed > self.age);
         if silence < self.silence {
             // The others would not agree. But it may have failed just now, or this node may have only just lost it.
             let long = if is_too_old { 1 } else { 2 };
-            if seen.quiet() >= self.patience.saturating_mul(long) {
+            return if missed.is_some() && seen.quiet() >= self.patience.saturating_mul(long) {
                 Next::OthersHearIt { is_too_old }
             } else {
                 Next::Wait
+            };
+        }
+        let why_not = match missed {
+            None => WhyNot::IsNotComplete,
+            Some(missed) if is_too_old => WhyNot::IsTooOld { missed },
+            _ if seen.asked < IN_GOOD_TIME => return Next::Wait,
+            _ if self.lag > 0 && seen.lag > self.lag => {
+                let changes = seen.lag;
+                WhyNot::LacksTooMuch { changes }
             }
-        } else if is_too_old {
-            // Another replica takes its place, if there is one with a newer copy.
-            let last = Claim { others_first: true }.extra_time();
-            if silence > self.silence.saturating_add(last) {
-                Next::IsTooOld { missed }
-            } else {
-                Next::Wait
-            }
-        } else if seen.asked >= IN_GOOD_TIME && (self.lag == 0 || seen.lag <= self.lag) {
-            Next::Claim(Claim { others_first })
+            _ => return Next::Claim(Claim { others_first }),
+        };
+        // Another replica takes its place, if there is one that can. And when the whole cluster has just been started, the
+        // primary may only need a moment longer than the others.
+        let last = Claim { others_first: true }.extra_time();
+        if seen.asked > last.saturating_add(IN_GOOD_TIME) {
+            Next::NotOnItsOwn(why_not)
         } else {
             Next::Wait
         }
@@ -457,6 +499,7 @@ mod tests {
     use super::super::source::tests::Target;
     use super::super::{PATIENCE, unix_now};
     use super::*;
+    use crate::test_log::begin_log;
     use crate::test_shard::{LONG, until};
     use crate::test_support::{PRIMARY, REPLICA, link_to_primary};
     use ironcache_cluster::SHORTEST_PATIENCE;
@@ -767,6 +810,39 @@ mod tests {
         });
     }
 
+    /// It was started again, and its primary is gone since then.
+    #[test]
+    fn a_replica_without_a_copy_says_that_it_does_not_take_over() {
+        with_a_primary(|shard, _primary| async move {
+            let asked = Arc::new(AtomicUsize::new(0));
+            let mut shard = Rc::into_inner(shard).unwrap();
+            let decides = {
+                let asked = Arc::clone(&asked);
+                move |_| {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    ProposeOutcome::NotLeader
+                }
+            };
+            shard.ctx.raft = Some(RaftHandle::that_decides(NodeId(1), decides));
+            let replication = Arc::clone(&shard.replication);
+            let (_guard, log) = begin_log();
+            let began = replication.now();
+            spawn_local(keep_watch(Rc::new(shard)));
+            let line = "but this replica has no complete copy";
+            until(|| log.text().contains(line)).await;
+            let took = replication.now().saturating_duration_since(began);
+            assert!(took > Duration::from_secs(4), "{took:?}");
+            assert!(!log.text().contains("seconds"), "nobody knows for how long");
+            let known = [11, u64::MAX].map(if_known);
+            assert_eq!(known, [Some(11), None], "the same goes for changes");
+
+            // It says so only once.
+            sleep(3 * LOOK).await;
+            assert_eq!(log.text().matches(line).count(), 1, "{}", log.text());
+            assert_eq!(asked.load(Ordering::Relaxed), 0);
+        });
+    }
+
     /// Another replica of the same primary.
     struct OtherReplica {
         /// What it answers if somebody asks how much it has. `None`: nothing.
@@ -877,9 +953,12 @@ mod tests {
     #[test]
     fn a_replica_does_not_take_over_if_another_one_has_much_more() {
         with_another_replica(10, 111, async |mut other| {
+            let (_guard, log) = begin_log();
             let wants = SHORTEST_PATIENCE + Duration::from_secs(1);
             let claim = timeout(wants, other.is_first()).await;
             assert!(claim.is_err(), "it lacks 11 changes, and says {claim:?}");
+            until(|| log.text().contains("more changes than replica_max_lag")).await;
+            assert!(log.text().contains("changes=11"), "{}", log.text());
             other.has(110, false);
             assert!(other.is_first().await);
         });
@@ -917,27 +996,43 @@ mod tests {
         let second = Next::Claim(Claim { others_first: true });
         assert_eq!(LIMITS.next(ALL_IS_WELL, for_ever, true), second);
 
-        // This node does not know it at all, it lacks something, or it does not know yet what the others have.
+        // This node does not know it at all, it does not know yet what the others have, or it lacks something. Then it says
+        // so, but another one has its turn before.
         assert_eq!(LIMITS.next(ALL_IS_WELL, None, false), Next::Wait);
+        let complete = Some(Duration::ZERO);
+        let not_complete = Next::NotOnItsOwn(WhyNot::IsNotComplete);
+        let lacks = |changes| Next::NotOnItsOwn(WhyNot::LacksTooMuch { changes });
         for (age, lag, asked, expected) in [
-            (None, 0, IN_GOOD_TIME, Next::Wait),
-            (Some(Duration::ZERO), 101, IN_GOOD_TIME, Next::Wait),
-            (Some(Duration::ZERO), 100, IN_GOOD_TIME, FIRST),
-            (
-                Some(Duration::ZERO),
-                0,
-                Duration::from_millis(999),
-                Next::Wait,
-            ),
+            (complete, 0, 999, Next::Wait),
+            (complete, 0, 1000, FIRST),
+            (complete, 100, 1000, FIRST),
+            (complete, 100, 9000, FIRST),
+            (complete, 101, 1000, Next::Wait),
+            (complete, 101, 4000, Next::Wait),
+            (complete, 101, 4001, lacks(101)),
+            (complete, u64::MAX, 4001, lacks(u64::MAX)),
+            (None, 0, 4000, Next::Wait),
+            (None, 0, 4001, not_complete),
         ] {
             let seen = Seen {
                 age,
                 lag,
-                asked,
+                asked: Duration::from_millis(asked),
                 ..ALL_IS_WELL
             };
             assert_eq!(LIMITS.next(seen, for_ever, false), expected, "{seen:?}");
+            // The others still hear from it.
+            let silence = Some(Duration::from_millis(4499));
+            assert_eq!(LIMITS.next(seen, silence, false), Next::Wait, "{seen:?}");
         }
+        // If it can't connect with a primary that is well, the log says that elsewhere.
+        let seen = Seen {
+            silence: Duration::MAX,
+            age: None,
+            ..ALL_IS_WELL
+        };
+        let silence = Some(Duration::ZERO);
+        assert_eq!(LIMITS.next(seen, silence, false), Next::Wait);
         let limits = Limits { lag: 0, ..LIMITS };
         let seen = Seen {
             lag: u64::MAX,
@@ -950,6 +1045,7 @@ mod tests {
     fn a_replica_does_not_take_over_if_its_copy_was_too_old() {
         let others_hear_it = |is_too_old| Next::OthersHearIt { is_too_old };
         let missed = Duration::from_secs(3600);
+        let is_too_old = Next::NotOnItsOwn(WhyNot::IsTooOld { missed });
         for (own, silence, age, expected) in [
             // The others have not heard from the primary for as long as this one.
             (5, 5, 5, FIRST),
@@ -965,7 +1061,7 @@ mod tests {
             // Then it fails. Somebody else may have a newer copy.
             (3605, 5, 3605, Next::Wait),
             (3607, 7, 3607, Next::Wait),
-            (3608, 8, 3608, Next::IsTooOld { missed }),
+            (3608, 8, 3608, is_too_old),
             // Something comes from it all the time, but this one can't keep up.
             (0, 5, 65, FIRST),
             (0, 5, 66, Next::Wait),
@@ -976,6 +1072,8 @@ mod tests {
             let seen = Seen {
                 silence: own,
                 age: Some(age),
+                // It begins to ask the others when it is soon time for that.
+                asked: (silence + IN_GOOD_TIME).saturating_sub(LIMITS.silence),
                 ..ALL_IS_WELL
             };
             let next = LIMITS.next(seen, Some(silence), false);

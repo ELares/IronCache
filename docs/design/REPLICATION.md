@@ -334,7 +334,8 @@ when it begins to serve its replicas, so everybody goes by the same time. Three 
 - It has heard from the leader in the last 3 seconds. Otherwise it may be the one that is cut off, and not the primary.
 - It has asked the other replicas for a second how much they have (see "Several replicas" below).
 
-The leader only agrees if it has not heard from the primary for as long itself (ADR-0039).
+The leader only agrees if it has not heard from the primary for as long itself (ADR-0039). If the primary is gone, but the copy
+of a replica is not good enough for its place, the log of that replica says why, a few seconds later.
 
 **It does not matter whether the replica itself hears from the primary.** If it does, but the leader does not, then the
 primary has stopped by now (see "When a primary is cut off"), and waiting any longer would help nobody. If the connection
