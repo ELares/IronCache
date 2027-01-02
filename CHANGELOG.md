@@ -135,7 +135,7 @@ these three:
   primary is stopped, so that nobody has to wait for a failover then.
 - A primary that hangs, or whose machine is gone, is replaced, too. The replica with the newest copy
   takes over, not just any of them. One whose connection to its primary had been broken for more
-  than a minute before does not do it on its own.
+  than a minute before does not do it on its own. If a replica does not take over, its log says why.
 - A primary that is cut off from the others stops taking writes before a replica can take its place.
   Before, it went on confirming writes that were lost later. Commands that were waiting on it at
   that moment, and the rest of long replies, are no longer carried out or sent either.
